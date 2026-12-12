@@ -176,6 +176,60 @@ def de_casteljau2(
     v: float,
 ) -> npt.NDArray[np.float64]: ...
 
+class Aabb:
+    @property
+    def min(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def max(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def dim(self) -> int: ...
+
+    def distance_sq_to_point(self, point: npt.NDArray[np.float64]) -> float: ...
+
+    def distance_to_point(self, point: npt.NDArray[np.float64]) -> float: ...
+
+    def contains_point(self, point: npt.NDArray[np.float64]) -> bool: ...
+
+    def intersects(self, other: Aabb) -> bool: ...
+
+class ProjectionResult:
+    @property
+    def u(self) -> float: ...
+
+    @property
+    def point(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def distance(self) -> float: ...
+
+    @property
+    def iterations(self) -> int: ...
+
+    @property
+    def converged(self) -> bool: ...
+
+class BatchProjection:
+    @property
+    def params(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def points(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def distances(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def iterations(self) -> npt.NDArray[np.uintp]: ...
+
+    @property
+    def converged(self) -> npt.NDArray[np.bool_]: ...
+
+    def __len__(self) -> int: ...
+
+def hull_aabb(curve: NurbsCurve) -> Aabb: ...
+
 class NurbsCurve:
     def __init__(
         self,
@@ -359,3 +413,29 @@ class NurbsCurve:
         gamma: float,
         delta: float,
     ) -> NurbsCurve: ...
+
+    def hull_aabb(self) -> Aabb: ...
+
+    def project_point(
+        self,
+        target: npt.NDArray[np.float64],
+        init_u: Optional[float] = None,
+        point_tol: float = 1e-12,
+        cosine_tol: float = 1e-12,
+        max_iter: int = 64,
+        samples_per_span: int = 0,
+        top_k: int = 4,
+        periodic: Optional[bool] = None,
+    ) -> ProjectionResult: ...
+
+    def project_points_batch(
+        self,
+        targets: npt.NDArray[np.float64],
+        init_u: Optional[npt.NDArray[np.float64]] = None,
+        point_tol: float = 1e-12,
+        cosine_tol: float = 1e-12,
+        max_iter: int = 64,
+        samples_per_span: int = 0,
+        top_k: int = 4,
+        periodic: Optional[bool] = None,
+    ) -> BatchProjection: ...

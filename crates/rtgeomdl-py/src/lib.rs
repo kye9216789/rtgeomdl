@@ -8,9 +8,143 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use rtgeomdl_core::{make_compatible as core_make_compatible, NurbsCurve as CoreNurbsCurve};
+use rtgeomdl_core::{
+    hull_aabb as core_hull_aabb, make_compatible as core_make_compatible, Aabb as CoreAabb,
+    NurbsCurve as CoreNurbsCurve, ProjectionOptions as CoreProjectionOptions,
+};
 
 type ResampledArc<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
+
+#[pyclass(name = "Aabb", module = "rtgeomdl._core", frozen)]
+pub struct PyAabb {
+    inner: CoreAabb,
+}
+
+#[pymethods]
+impl PyAabb {
+    #[getter]
+    fn min<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.min)
+    }
+
+    #[getter]
+    fn max<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.max)
+    }
+
+    #[getter]
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn distance_sq_to_point(&self, point: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+        let pt = as_c_slice_1d(&point, "point")?;
+        self.inner.distance_sq_to_point(pt).map_err(to_py_err)
+    }
+
+    fn distance_to_point(&self, point: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+        let pt = as_c_slice_1d(&point, "point")?;
+        self.inner.distance_to_point(pt).map_err(to_py_err)
+    }
+
+    fn contains_point(&self, point: PyReadonlyArray1<'_, f64>) -> PyResult<bool> {
+        let pt = as_c_slice_1d(&point, "point")?;
+        self.inner.contains_point(pt).map_err(to_py_err)
+    }
+
+    fn intersects(&self, other: &PyAabb) -> PyResult<bool> {
+        self.inner.intersects(&other.inner).map_err(to_py_err)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Aabb(min={:?}, max={:?})", self.inner.min, self.inner.max)
+    }
+}
+
+#[pyclass(name = "ProjectionResult", module = "rtgeomdl._core", frozen)]
+pub struct PyProjectionResult {
+    u: f64,
+    point: Py<PyArray1<f64>>,
+    distance: f64,
+    iterations: usize,
+    converged: bool,
+}
+
+#[pymethods]
+impl PyProjectionResult {
+    #[getter]
+    fn u(&self) -> f64 {
+        self.u
+    }
+
+    #[getter]
+    fn point<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.point.bind(py).clone()
+    }
+
+    #[getter]
+    fn distance(&self) -> f64 {
+        self.distance
+    }
+
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    #[getter]
+    fn converged(&self) -> bool {
+        self.converged
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ProjectionResult(u={}, distance={}, iterations={}, converged={})",
+            self.u, self.distance, self.iterations, self.converged
+        )
+    }
+}
+
+#[pyclass(name = "BatchProjection", module = "rtgeomdl._core", frozen)]
+pub struct PyBatchProjection {
+    params: Py<PyArray1<f64>>,
+    points: Py<PyArray2<f64>>,
+    distances: Py<PyArray1<f64>>,
+    iterations: Py<PyArray1<usize>>,
+    converged: Py<PyArray1<bool>>,
+}
+
+#[pymethods]
+impl PyBatchProjection {
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.params.bind(py).clone()
+    }
+
+    #[getter]
+    fn points<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.points.bind(py).clone()
+    }
+
+    #[getter]
+    fn distances<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.distances.bind(py).clone()
+    }
+
+    #[getter]
+    fn iterations<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<usize>> {
+        self.iterations.bind(py).clone()
+    }
+
+    #[getter]
+    fn converged<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
+        self.converged.bind(py).clone()
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        self.params.bind(py).len()
+    }
+}
 
 #[pyclass(name = "NurbsCurve", module = "rtgeomdl._core", frozen)]
 pub struct PyNurbsCurve {
@@ -438,6 +572,100 @@ impl PyNurbsCurve {
         Ok(Self { inner })
     }
 
+    fn hull_aabb(&self) -> PyAabb {
+        PyAabb {
+            inner: self.inner.hull_aabb(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, init_u = None, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
+    fn project_point(
+        &self,
+        py: Python<'_>,
+        target: PyReadonlyArray1<'_, f64>,
+        init_u: Option<f64>,
+        point_tol: f64,
+        cosine_tol: f64,
+        max_iter: usize,
+        samples_per_span: usize,
+        top_k: usize,
+        periodic: Option<bool>,
+    ) -> PyResult<PyProjectionResult> {
+        let pt_slice = as_c_slice_1d(&target, "target")?;
+        let opts = CoreProjectionOptions {
+            point_tol,
+            cosine_tol,
+            max_iter,
+            samples_per_span,
+            top_k,
+            periodic,
+        };
+        let res = py
+            .detach(|| self.inner.project_point(pt_slice, init_u, Some(opts)))
+            .map_err(to_py_err)?;
+        Ok(PyProjectionResult {
+            u: res.u,
+            point: PyArray1::from_vec(py, res.point).unbind(),
+            distance: res.distance,
+            iterations: res.iterations,
+            converged: res.converged,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (targets, init_u = None, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
+    fn project_points_batch(
+        &self,
+        py: Python<'_>,
+        targets: PyReadonlyArray2<'_, f64>,
+        init_u: Option<PyReadonlyArray1<'_, f64>>,
+        point_tol: f64,
+        cosine_tol: f64,
+        max_iter: usize,
+        samples_per_span: usize,
+        top_k: usize,
+        periodic: Option<bool>,
+    ) -> PyResult<PyBatchProjection> {
+        let shape = targets.shape();
+        let n_targets = shape[0];
+        let dim = self.inner.dim();
+        if shape[1] != dim {
+            return Err(PyValueError::new_err(format!(
+                "targets must have shape (N, {dim}), got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let target_slice = as_c_slice_2d(&targets, "targets")?;
+        let init_slice = match init_u {
+            Some(ref arr) => Some(as_c_slice_1d(arr, "init_u")?),
+            None => None,
+        };
+        let opts = CoreProjectionOptions {
+            point_tol,
+            cosine_tol,
+            max_iter,
+            samples_per_span,
+            top_k,
+            periodic,
+        };
+        let batch = py
+            .detach(|| {
+                self.inner
+                    .project_points_batch(target_slice, init_slice, Some(opts))
+            })
+            .map_err(to_py_err)?;
+        let points_arr = Array2::from_shape_vec((n_targets, dim), batch.points)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBatchProjection {
+            params: PyArray1::from_vec(py, batch.params).unbind(),
+            points: points_arr.into_pyarray(py).unbind(),
+            distances: PyArray1::from_vec(py, batch.distances).unbind(),
+            iterations: PyArray1::from_vec(py, batch.iterations).unbind(),
+            converged: PyArray1::from_vec(py, batch.converged).unbind(),
+        })
+    }
+
     fn __repr__(&self) -> String {
         let (u0, u1) = self.inner.domain();
         format!(
@@ -464,9 +692,20 @@ fn make_compatible(
         .collect())
 }
 
+#[pyfunction]
+fn hull_aabb(curve: &PyNurbsCurve) -> PyAabb {
+    PyAabb {
+        inner: core_hull_aabb(&curve.inner),
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNurbsCurve>()?;
+    m.add_class::<PyAabb>()?;
+    m.add_class::<PyProjectionResult>()?;
+    m.add_class::<PyBatchProjection>()?;
+    m.add_function(wrap_pyfunction!(hull_aabb, m)?)?;
     m.add_function(wrap_pyfunction!(make_compatible, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span_side, m)?)?;

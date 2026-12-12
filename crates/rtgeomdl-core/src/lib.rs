@@ -10,6 +10,7 @@ pub mod knot;
 pub(crate) mod parallel;
 pub mod param;
 pub mod quad;
+pub mod query;
 pub mod roots;
 
 pub use basis::{
@@ -38,6 +39,10 @@ pub use param::{
     parameterize_points, ParamMethod,
 };
 pub use quad::{adaptive_gauss_kronrod, gauss_kronrod_15_pair, gauss_legendre, QuadResult};
+pub use query::{
+    hull_aabb, project_point, project_points_batch, Aabb, BatchProjection, ProjectionOptions,
+    ProjectionResult,
+};
 pub use roots::{
     safeguarded_newton_1d, safeguarded_newton_2d, solve_2x2_closed_form, RootResult1D, RootResult2D,
 };

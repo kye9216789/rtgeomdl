@@ -238,7 +238,7 @@ impl NurbsCurve {
     }
 
     #[inline]
-    fn eval_ders_work_per_item(&self, order: usize) -> usize {
+    pub(crate) fn eval_ders_work_per_item(&self, order: usize) -> usize {
         let p1 = self.degree.saturating_add(1);
         let du1 = order.min(self.degree).saturating_add(1);
         let r = usize::from(self.weights.is_some());
@@ -1486,6 +1486,83 @@ impl NurbsCurve {
         let params = self.arc_length_params(num_samples, tol)?;
         let points = self.eval_batch(&params)?;
         Ok((params, points))
+    }
+}
+
+pub(crate) struct CurveDersScratch {
+    ders_buf: Vec<f64>,
+    ad_buf: Vec<f64>,
+    wd_buf: Vec<f64>,
+    hint: usize,
+}
+
+impl NurbsCurve {
+    pub(crate) fn new_ders_scratch(&self, order: usize) -> Result<CurveDersScratch, NurbsError> {
+        let stride = self.ders_stride(order)?;
+        let du = order.min(self.degree);
+        let ders_len = (du + 1) * (self.degree + 1);
+        let (ad_buf, wd_buf) = if self.weights.is_some() {
+            (vec![0.0_f64; stride], vec![0.0_f64; order + 1])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(CurveDersScratch {
+            ders_buf: vec![0.0_f64; ders_len],
+            ad_buf,
+            wd_buf,
+            hint: self.degree,
+        })
+    }
+
+    pub(crate) fn eval_ders_side_with_scratch(
+        &self,
+        u: f64,
+        order: usize,
+        side: Side,
+        out: &mut [f64],
+        scratch: &mut CurveDersScratch,
+    ) -> Result<(), NurbsError> {
+        let expected = self.ders_stride(order)?;
+        if out.len() != expected {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        let du = order.min(self.degree);
+        let ders_len = (du + 1) * (self.degree + 1);
+        if scratch.ders_buf.len() < ders_len {
+            scratch.ders_buf.resize(ders_len, 0.0);
+        }
+        if self.weights.is_some() {
+            if scratch.ad_buf.len() < expected {
+                scratch.ad_buf.resize(expected, 0.0);
+            }
+            if scratch.wd_buf.len() < order + 1 {
+                scratch.wd_buf.resize(order + 1, 0.0);
+            }
+            self.eval_ders_with_scratch_hint(
+                u,
+                order,
+                side,
+                out,
+                &mut scratch.ders_buf[..ders_len],
+                &mut scratch.ad_buf[..expected],
+                &mut scratch.wd_buf[..=order],
+                &mut scratch.hint,
+            )
+        } else {
+            self.eval_ders_with_scratch_hint(
+                u,
+                order,
+                side,
+                out,
+                &mut scratch.ders_buf[..ders_len],
+                &mut scratch.ad_buf,
+                &mut scratch.wd_buf,
+                &mut scratch.hint,
+            )
+        }
     }
 }
 

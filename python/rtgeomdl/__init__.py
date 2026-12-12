@@ -1,5 +1,8 @@
 from rtgeomdl._core import (
+    Aabb,
+    BatchProjection,
     NurbsCurve,
+    ProjectionResult,
     __version__,
     all_basis_funs,
     all_bernstein,
@@ -22,6 +25,7 @@ from rtgeomdl._core import (
     greville_abscissae,
     horner1,
     horner2,
+    hull_aabb,
     is_clamped,
     is_periodic_knots,
     knot_multiplicity,
@@ -35,7 +39,10 @@ from rtgeomdl._core import (
 )
 
 __all__ = [
+    "Aabb",
+    "BatchProjection",
     "NurbsCurve",
+    "ProjectionResult",
     "__version__",
     "all_basis_funs",
     "all_bernstein",
@@ -58,6 +65,7 @@ __all__ = [
     "greville_abscissae",
     "horner1",
     "horner2",
+    "hull_aabb",
     "is_clamped",
     "is_periodic_knots",
     "knot_multiplicity",
