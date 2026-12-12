@@ -1,0 +1,24 @@
+[package]
+name = "rtgeomdl-core"
+description = "Real-time pure Rust NURBS evaluation and rational fitting engine. Inspired by geomdl (independent reimplementation, not affiliated with or endorsed by the geomdl authors)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[dependencies]
+faer.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "curve_eval"
+harness = false

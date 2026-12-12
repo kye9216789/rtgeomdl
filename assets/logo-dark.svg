@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 232" width="960" height="232" role="img" aria-label="RTGEOMDL logo rendered with rtgeomdl rational NURBS curves">
+  <title>RTGEOMDL — Pure Rust Real-Time NURBS Engine</title>
+  <defs>
+    <style>
+      .meta { font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; font-size: 10.5px; letter-spacing: 0.14em; fill: #94A3B8; }
+      .tick { font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; font-size: 9px; letter-spacing: 0.04em; fill: #64748B; }
+    </style>
+  </defs>
+
+  <!-- Architectural CAD construction guides -->
+  <g id="guides">
+    <line x1="59.0" y1="54.0" x2="901.0" y2="54.0" stroke="#30363D" stroke-width="0.9" stroke-dasharray="2 4" />
+    <text x="51.0" y="57.0" text-anchor="end" class="tick">1.0</text>
+    <line x1="59.0" y1="106.0" x2="901.0" y2="106.0" stroke="#30363D" stroke-width="0.9" stroke-dasharray="1.5 5" />
+    <text x="51.0" y="109.0" text-anchor="end" class="tick">0.5</text>
+    <line x1="59.0" y1="158.0" x2="901.0" y2="158.0" stroke="#30363D" stroke-width="0.9" stroke-dasharray="2 4" />
+    <text x="51.0" y="161.0" text-anchor="end" class="tick">0.0</text>
+    <line x1="95.0" y1="38.0" x2="95.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="161.0" y1="38.0" x2="161.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="193.0" y1="38.0" x2="193.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="257.0" y1="38.0" x2="257.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="225.0" y1="42.0" x2="225.0" y2="170.0" stroke="#21262D" stroke-width="0.8" stroke-dasharray="2 4" />
+    <line x1="289.0" y1="38.0" x2="289.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="365.0" y1="38.0" x2="365.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="397.0" y1="38.0" x2="397.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="455.0" y1="38.0" x2="455.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="487.0" y1="38.0" x2="487.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="563.0" y1="38.0" x2="563.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="525.0" y1="42.0" x2="525.0" y2="170.0" stroke="#21262D" stroke-width="0.8" stroke-dasharray="2 4" />
+    <line x1="595.0" y1="38.0" x2="595.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="677.0" y1="38.0" x2="677.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="636.0" y1="42.0" x2="636.0" y2="170.0" stroke="#21262D" stroke-width="0.8" stroke-dasharray="2 4" />
+    <line x1="709.0" y1="38.0" x2="709.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="779.0" y1="38.0" x2="779.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="811.0" y1="38.0" x2="811.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <line x1="865.0" y1="38.0" x2="865.0" y2="45.0" stroke="#30363D" stroke-width="0.9" />
+    <path d="M 55.0 32.0 h 8 M 59.0 28.0 v 8" stroke="#64748B" stroke-width="0.9" />
+    <path d="M 897.0 32.0 h 8 M 901.0 28.0 v 8" stroke="#64748B" stroke-width="0.9" />
+    <path d="M 55.0 180.0 h 8 M 59.0 176.0 v 8" stroke="#64748B" stroke-width="0.9" />
+    <path d="M 897.0 180.0 h 8 M 901.0 176.0 v 8" stroke="#64748B" stroke-width="0.9" />
+  </g>
+
+  <!-- NURBS control polygons -->
+  <g id="control-polygons" fill="none">
+    <polyline points="133.00,54.00 159.00,54.00 159.00,80.00 159.00,106.00 133.00,106.00" stroke="#94A3B8" stroke-width="1.15" stroke-dasharray="3.2 3.2" stroke-linejoin="miter" opacity="0.72" />
+    <polyline points="357.74,75.44 346.36,54.00 327.00,54.00 289.00,54.00 289.00,106.00 289.00,158.00 327.00,158.00 365.00,158.00 365.00,106.00" stroke="#94A3B8" stroke-width="1.15" stroke-dasharray="3.2 3.2" stroke-linejoin="miter" opacity="0.72" />
+    <polyline points="563.00,106.00 563.00,54.00 525.00,54.00 487.00,54.00 487.00,106.00 487.00,158.00 525.00,158.00 563.00,158.00 563.00,106.00" stroke="#94A3B8" stroke-width="1.15" stroke-dasharray="3.2 3.2" stroke-linejoin="miter" opacity="0.72" />
+    <polyline points="729.00,54.00 779.00,54.00 779.00,106.00 779.00,158.00 729.00,158.00" stroke="#94A3B8" stroke-width="1.15" stroke-dasharray="3.2 3.2" stroke-linejoin="miter" opacity="0.72" />
+  </g>
+
+  <!-- Wordmark strokes evaluated via rtgeomdl.NurbsCurve.eval_batch -->
+  <g id="nurbs-strokes" fill="none">
+    <polyline points="95.00,158.00 95.00,54.00 133.00,54.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="miter" />
+    <polyline points="133.00,54.00 134.18,54.03 135.37,54.11 136.59,54.25 137.81,54.45 139.04,54.71 140.27,55.04 141.50,55.43 142.72,55.89 143.93,56.41 145.13,57.00 146.30,57.66 147.44,58.38 148.55,59.16 149.62,60.00 150.65,60.90 151.62,61.86 152.55,62.86 153.42,63.91 154.24,65.00 154.99,66.13 155.68,67.28 156.30,68.47 156.86,69.67 157.35,70.89 157.78,72.11 158.13,73.35 158.43,74.58 158.66,75.80 158.83,77.02 158.94,78.23 158.99,79.41 158.99,80.59 158.94,81.77 158.83,82.98 158.66,84.20 158.43,85.42 158.13,86.65 157.78,87.89 157.35,89.11 156.86,90.33 156.30,91.53 155.68,92.72 154.99,93.87 154.24,95.00 153.42,96.09 152.55,97.14 151.62,98.14 150.65,99.10 149.62,100.00 148.55,100.84 147.44,101.62 146.30,102.34 145.13,103.00 143.93,103.59 142.72,104.11 141.50,104.57 140.27,104.96 139.04,105.29 137.81,105.55 136.59,105.75 135.37,105.89 134.18,105.97 133.00,106.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="133.00,106.00 95.00,106.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="133.00,106.00 160.00,158.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="193.00,54.00 257.00,54.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="225.00,54.00 225.00,158.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="357.74,75.44 357.09,74.24 356.41,73.07 355.69,71.91 354.95,70.78 354.19,69.67 353.39,68.59 352.57,67.53 351.72,66.51 350.85,65.52 349.95,64.56 349.03,63.63 348.09,62.74 347.13,61.89 346.14,61.08 345.14,60.31 344.12,59.58 343.09,58.89 342.04,58.25 340.98,57.65 339.91,57.09 338.83,56.58 337.74,56.12 336.64,55.70 335.54,55.33 334.44,55.01 333.33,54.73 332.22,54.49 331.12,54.31 330.01,54.16 328.91,54.07 327.82,54.01 326.58,54.00 324.86,54.08 323.12,54.27 321.36,54.58 319.58,55.00 317.80,55.55 316.01,56.22 314.23,57.02 312.46,57.96 310.71,59.02 308.98,60.22 307.29,61.54 305.64,62.99 304.04,64.56 302.50,66.25 301.02,68.05 299.61,69.96 298.27,71.96 297.02,74.05 295.85,76.22 294.77,78.46 293.78,80.76 292.88,83.11 292.08,85.50 291.37,87.92 290.76,90.36 290.24,92.80 289.82,95.24 289.49,97.68 289.25,100.09 289.09,102.48 289.01,104.84 289.01,107.16 289.09,109.52 289.25,111.91 289.49,114.32 289.82,116.76 290.24,119.20 290.76,121.64 291.37,124.08 292.08,126.50 292.88,128.89 293.78,131.24 294.77,133.54 295.85,135.78 297.02,137.95 298.27,140.04 299.61,142.04 301.02,143.95 302.50,145.75 304.04,147.44 305.64,149.01 307.29,150.46 308.98,151.78 310.71,152.98 312.46,154.04 314.23,154.98 316.01,155.78 317.80,156.45 319.58,157.00 321.36,157.42 323.12,157.73 324.86,157.92 326.58,158.00 328.28,157.97 330.01,157.84 331.76,157.59 333.53,157.23 335.31,156.74 337.09,156.13 338.88,155.39 340.66,154.53 342.42,153.53 344.16,152.40 345.87,151.14 347.54,149.75 349.16,148.24 350.73,146.61 352.25,144.86 353.69,143.01 355.07,141.05 356.36,139.00 357.58,136.87 358.70,134.67 359.74,132.39 360.69,130.07 361.53,127.70 362.29,125.29 362.95,122.86 363.51,120.42 363.98,117.98 364.36,115.54 364.64,113.11 364.84,110.71 364.96,108.34 365.00,106.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="365.00,106.00 331.00,106.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="455.00,54.00 397.00,54.00 397.00,158.00 455.00,158.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="miter" />
+    <polyline points="397.00,106.00 445.00,106.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="563.00,106.00 562.97,103.93 562.88,101.82 562.72,99.70 562.49,97.55 562.20,95.39 561.83,93.22 561.40,91.05 560.88,88.88 560.29,86.72 559.63,84.59 558.89,82.48 558.08,80.40 557.19,78.36 556.23,76.37 555.20,74.43 554.10,72.56 552.94,70.75 551.71,69.02 550.43,67.36 549.10,65.80 547.72,64.32 546.29,62.93 544.83,61.64 543.33,60.45 541.81,59.36 540.26,58.38 538.69,57.49 537.12,56.71 535.53,56.04 533.94,55.46 532.36,54.98 530.78,54.61 529.22,54.32 527.67,54.13 526.13,54.02 524.62,54.00 523.10,54.06 521.56,54.21 520.00,54.45 518.43,54.78 516.85,55.21 515.26,55.74 513.68,56.36 512.09,57.09 510.52,57.92 508.96,58.86 507.43,59.89 505.92,61.03 504.43,62.27 502.99,63.61 501.58,65.04 500.23,66.57 498.92,68.18 497.67,69.87 496.47,71.65 495.34,73.49 494.28,75.39 493.28,77.36 492.36,79.37 491.51,81.43 490.73,83.53 490.03,85.65 489.40,87.80 488.85,89.96 488.38,92.13 487.97,94.30 487.64,96.47 487.38,98.63 487.19,100.76 487.07,102.88 487.01,104.97 487.01,107.03 487.07,109.12 487.19,111.24 487.38,113.37 487.64,115.53 487.97,117.70 488.38,119.87 488.85,122.04 489.40,124.20 490.03,126.35 490.73,128.47 491.51,130.57 492.36,132.63 493.28,134.64 494.28,136.61 495.34,138.51 496.47,140.35 497.67,142.13 498.92,143.82 500.23,145.43 501.58,146.96 502.99,148.39 504.43,149.73 505.92,150.97 507.43,152.11 508.96,153.14 510.52,154.08 512.09,154.91 513.68,155.64 515.26,156.26 516.85,156.79 518.43,157.22 520.00,157.55 521.56,157.79 523.10,157.94 524.62,158.00 526.13,157.98 527.67,157.87 529.22,157.68 530.78,157.39 532.36,157.02 533.94,156.54 535.53,155.96 537.12,155.29 538.69,154.51 540.26,153.62 541.81,152.64 543.33,151.55 544.83,150.36 546.29,149.07 547.72,147.68 549.10,146.20 550.43,144.64 551.71,142.98 552.94,141.25 554.10,139.44 555.20,137.57 556.23,135.63 557.19,133.64 558.08,131.60 558.89,129.52 559.63,127.41 560.29,125.28 560.88,123.12 561.40,120.95 561.83,118.78 562.20,116.61 562.49,114.45 562.72,112.30 562.88,110.18 562.97,108.07 563.00,106.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="595.00,158.00 595.00,54.00 636.00,130.00 677.00,54.00 677.00,158.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="729.00,158.00 709.00,158.00 709.00,54.00 729.00,54.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="miter" />
+    <polyline points="729.00,54.00 730.50,54.02 732.01,54.09 733.54,54.21 735.08,54.39 736.63,54.61 738.20,54.89 739.76,55.22 741.33,55.61 742.91,56.05 744.48,56.55 746.04,57.11 747.60,57.73 749.15,58.41 750.68,59.14 752.20,59.94 753.70,60.79 755.18,61.70 756.63,62.66 758.06,63.68 759.45,64.75 760.81,65.88 762.13,67.06 763.42,68.28 764.66,69.55 765.86,70.87 767.02,72.22 768.12,73.62 769.18,75.05 770.19,76.52 771.14,78.02 772.04,79.54 772.89,81.09 773.68,82.66 774.41,84.25 775.09,85.85 775.72,87.47 776.28,89.09 776.79,90.72 777.25,92.36 777.65,93.99 777.99,95.62 778.29,97.25 778.53,98.87 778.72,100.48 778.86,102.07 778.95,103.66 778.99,105.22 778.99,106.78 778.95,108.34 778.86,109.93 778.72,111.52 778.53,113.13 778.29,114.75 777.99,116.38 777.65,118.01 777.25,119.64 776.79,121.28 776.28,122.91 775.72,124.53 775.09,126.15 774.41,127.75 773.68,129.34 772.89,130.91 772.04,132.46 771.14,133.98 770.19,135.48 769.18,136.95 768.12,138.38 767.02,139.78 765.86,141.13 764.66,142.45 763.42,143.72 762.13,144.94 760.81,146.12 759.45,147.25 758.06,148.32 756.63,149.34 755.18,150.30 753.70,151.21 752.20,152.06 750.68,152.86 749.15,153.59 747.60,154.27 746.04,154.89 744.48,155.45 742.91,155.95 741.33,156.39 739.76,156.78 738.20,157.11 736.63,157.39 735.08,157.61 733.54,157.79 732.01,157.91 730.50,157.98 729.00,158.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" />
+    <polyline points="811.00,54.00 811.00,158.00 865.00,158.00" stroke="#F8FAFC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="miter" />
+  </g>
+
+  <!-- Control points (w=1) and rational weighted poles (w<1) -->
+  <g id="control-points">
+    <circle cx="95.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="95.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="133.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="159.00" cy="54.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="159.00" cy="54.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="159.00" cy="80.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="159.00" cy="106.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="159.00" cy="106.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="133.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="95.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="160.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="193.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="257.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="225.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="225.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="357.74" cy="75.44" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="346.36" cy="54.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="346.36" cy="54.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="327.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="289.00" cy="54.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="289.00" cy="54.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="289.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="289.00" cy="158.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="289.00" cy="158.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="327.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="365.00" cy="158.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="365.00" cy="158.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="365.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="331.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="455.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="397.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="397.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="455.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="397.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="445.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="563.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="563.00" cy="54.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="563.00" cy="54.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="525.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="487.00" cy="54.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="487.00" cy="54.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="487.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="487.00" cy="158.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="487.00" cy="158.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="525.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="563.00" cy="158.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="563.00" cy="158.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="595.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="595.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="636.00" cy="130.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="677.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="677.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="729.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="709.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="709.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="729.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="779.00" cy="54.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="779.00" cy="54.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="779.00" cy="106.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="779.00" cy="158.00" r="5.2" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.25" />
+    <circle cx="779.00" cy="158.00" r="2.0" fill="#F8FAFC" />
+    <circle cx="811.00" cy="54.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="811.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <circle cx="865.00" cy="158.00" r="2.35" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+  </g>
+
+  <!-- Footer metadata & legend -->
+  <g id="footer">
+    <text x="95.0" y="204.0" class="meta">RATIONAL NURBS · PURE RUST CORE · ZERO-COPY NUMPY</text>
+    <circle cx="719.0" cy="200.5" r="2.4" fill="#0D1117" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="727.0" y="204.0" class="tick">w = 1</text>
+    <circle cx="775.0" cy="200.5" r="4.6" fill="#0D1117" stroke="#F8FAFC" stroke-width="1.2" />
+    <circle cx="775.0" cy="200.5" r="1.8" fill="#F8FAFC" />
+    <text x="865.0" y="204.0" text-anchor="end" class="tick">w = cos(Δθ/2)</text>
+  </g>
+</svg>

@@ -1,0 +1,60 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rtgeomdl"
+version = "0.1.0"
+description = "Real-time pure Rust NURBS evaluation and rational fitting library with Python bindings. Inspired by geomdl; this is an independent Rust reimplementation and is not affiliated with or endorsed by the original geomdl authors."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["nurbs", "bspline", "geometry", "cad", "fitting", "rust"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.urls]
+Homepage = "https://github.com/kye9216789/rtgeomdl"
+Repository = "https://github.com/kye9216789/rtgeomdl"
+
+[project.optional-dependencies]
+dev = [
+    "geomdl>=5.3",
+    "maturin>=1.7,<2.0",
+    "numpy>=1.26",
+    "pytest>=8.0",
+    "scipy>=1.13",
+]
+
+[tool.uv]
+dev-dependencies = [
+    "geomdl>=5.3",
+    "maturin>=1.7,<2.0",
+    "numpy>=1.26",
+    "pytest>=8.0",
+    "scipy>=1.13",
+]
+
+[tool.maturin]
+bindings = "pyo3"
+manifest-path = "crates/rtgeomdl-py/Cargo.toml"
+python-source = "python"
+module-name = "rtgeomdl._core"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

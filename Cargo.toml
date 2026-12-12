@@ -1,0 +1,31 @@
+[workspace]
+members = [
+    "crates/rtgeomdl-core",
+    "crates/rtgeomdl-py",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "MIT"
+repository = "https://github.com/kye9216789/rtgeomdl"
+homepage = "https://github.com/kye9216789/rtgeomdl"
+keywords = ["nurbs", "bspline", "geometry", "cad", "fitting"]
+categories = ["mathematics", "science", "graphics"]
+
+[workspace.dependencies]
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+rayon = "1.12"
+thiserror = "2"
+criterion = { version = "0.8", features = ["html_reports"] }
+pyo3 = "0.30"
+numpy = "0.30"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+# Keep strip disabled so macOS 26/27+ dyld does not reject 4-byte aligned LINKEDIT string pools (rust-lang/rust#157750).
+strip = "none"
