@@ -143,6 +143,30 @@ pub struct QuadResult {
     pub converged: bool,
 }
 
+pub fn gauss_legendre_half_rule(order: usize) -> Result<&'static [(f64, f64)], NurbsError> {
+    match order {
+        1 => Ok(GL_1),
+        2 => Ok(GL_2),
+        3 => Ok(GL_3),
+        4 => Ok(GL_4),
+        5 => Ok(GL_5),
+        6 => Ok(GL_6),
+        7 => Ok(GL_7),
+        8 => Ok(GL_8),
+        9 => Ok(GL_9),
+        10 => Ok(GL_10),
+        11 => Ok(GL_11),
+        12 => Ok(GL_12),
+        13 => Ok(GL_13),
+        14 => Ok(GL_14),
+        15 => Ok(GL_15),
+        16 => Ok(GL_16),
+        _ => Err(NurbsError::InvalidQuadrature {
+            reason: "Gauss-Legendre order must be in 1..=16",
+        }),
+    }
+}
+
 pub fn gauss_legendre<F>(mut f: F, a: f64, b: f64, order: usize) -> Result<f64, NurbsError>
 where
     F: FnMut(f64) -> f64,
@@ -152,29 +176,7 @@ where
             reason: "integration bounds must be finite",
         });
     }
-    let table: &[(f64, f64)] = match order {
-        1 => GL_1,
-        2 => GL_2,
-        3 => GL_3,
-        4 => GL_4,
-        5 => GL_5,
-        6 => GL_6,
-        7 => GL_7,
-        8 => GL_8,
-        9 => GL_9,
-        10 => GL_10,
-        11 => GL_11,
-        12 => GL_12,
-        13 => GL_13,
-        14 => GL_14,
-        15 => GL_15,
-        16 => GL_16,
-        _ => {
-            return Err(NurbsError::InvalidQuadrature {
-                reason: "Gauss-Legendre order must be in 1..=16",
-            });
-        }
-    };
+    let table = gauss_legendre_half_rule(order)?;
 
     if a == b {
         return Ok(0.0);

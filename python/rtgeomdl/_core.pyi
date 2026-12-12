@@ -6,6 +6,7 @@ __version__: str
 
 SideLiteral = Literal["left", "right"]
 ParamMethodLiteral = Literal["uniform", "chord", "centripetal"]
+TangentMethodLiteral = Literal["bessel", "akima"]
 
 def find_span(
     n: int,
@@ -229,6 +230,129 @@ class BatchProjection:
     def __len__(self) -> int: ...
 
 def hull_aabb(curve: NurbsCurve) -> Aabb: ...
+
+class FitResult:
+    @property
+    def curve(self) -> NurbsCurve: ...
+
+    @property
+    def max_error(self) -> float: ...
+
+    @property
+    def rms_error(self) -> float: ...
+
+    @property
+    def iterations(self) -> int: ...
+
+    @property
+    def converged(self) -> bool: ...
+
+def solve_tridiagonal(
+    sub: npt.NDArray[np.float64],
+    diag: npt.NDArray[np.float64],
+    sup: npt.NDArray[np.float64],
+    rhs: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]: ...
+
+def interpolate_curve(
+    points: npt.NDArray[np.float64],
+    degree: int,
+    method: ParamMethodLiteral = "chord",
+    periodic: bool = False,
+    params: Optional[npt.NDArray[np.float64]] = None,
+    knots: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsCurve: ...
+
+def interpolate_cubic_with_tangents(
+    points: npt.NDArray[np.float64],
+    d0: npt.NDArray[np.float64],
+    dn: npt.NDArray[np.float64],
+    method: ParamMethodLiteral = "chord",
+    params: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsCurve: ...
+
+def interpolate_curve_end_derivs(
+    points: npt.NDArray[np.float64],
+    degree: int,
+    d0: npt.NDArray[np.float64],
+    dn: npt.NDArray[np.float64],
+    method: ParamMethodLiteral = "chord",
+    params: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsCurve: ...
+
+def interpolate_curve_hermite(
+    points: npt.NDArray[np.float64],
+    derivs: npt.NDArray[np.float64],
+    degree: int = 3,
+    method: ParamMethodLiteral = "chord",
+    params: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsCurve: ...
+
+def knot_removal_error_bound(
+    curve: NurbsCurve,
+    knot_index: int,
+) -> float: ...
+
+def remove_knots_bounded(
+    curve: NurbsCurve,
+    params: npt.NDArray[np.float64],
+    max_error: float,
+    initial_errors: Optional[npt.NDArray[np.float64]] = None,
+) -> tuple[NurbsCurve, npt.NDArray[np.float64]]: ...
+
+def approximate_curve(
+    points: npt.NDArray[np.float64],
+    degree: int,
+    num_ctrlpts: int,
+    method: ParamMethodLiteral = "chord",
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+    params: Optional[npt.NDArray[np.float64]] = None,
+    knots: Optional[npt.NDArray[np.float64]] = None,
+) -> FitResult: ...
+
+def approximate_curve_constrained(
+    points: npt.NDArray[np.float64],
+    degree: int,
+    num_ctrlpts: int,
+    point_weights: Optional[npt.NDArray[np.float64]] = None,
+    point_constraints: Optional[list[tuple[float, npt.NDArray[np.float64]]]] = None,
+    deriv_constraints: Optional[list[tuple[float, npt.NDArray[np.float64]]]] = None,
+    method: ParamMethodLiteral = "chord",
+    smoothing_lambda: float = 0.0,
+    params: Optional[npt.NDArray[np.float64]] = None,
+    knots: Optional[npt.NDArray[np.float64]] = None,
+) -> FitResult: ...
+
+def approximate_curve_to_tolerance(
+    points: npt.NDArray[np.float64],
+    degree: int,
+    max_error: float,
+    method: ParamMethodLiteral = "chord",
+    max_iter: int = 32,
+) -> FitResult: ...
+
+def estimate_tangents(
+    points: npt.NDArray[np.float64],
+    method: TangentMethodLiteral = "akima",
+) -> npt.NDArray[np.float64]: ...
+
+def interp_local_parabolic(
+    points: npt.NDArray[np.float64],
+    method: TangentMethodLiteral = "akima",
+) -> NurbsCurve: ...
+
+def interp_local_cubic(
+    points: npt.NDArray[np.float64],
+    method: TangentMethodLiteral = "akima",
+) -> NurbsCurve: ...
+
+def approx_local_cubic(
+    points: npt.NDArray[np.float64],
+    max_error: float,
+    method: TangentMethodLiteral = "akima",
+    corner_angle_deg: float = 45.0,
+) -> FitResult: ...
 
 class NurbsCurve:
     def __init__(

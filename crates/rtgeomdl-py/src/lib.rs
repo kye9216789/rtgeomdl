@@ -1,4 +1,5 @@
 mod basis_py;
+mod fitting_py;
 
 use basis_py::{as_c_slice_1d, as_c_slice_2d, parse_side, to_py_err};
 use numpy::ndarray::{Array2, Array3};
@@ -149,6 +150,16 @@ impl PyBatchProjection {
 #[pyclass(name = "NurbsCurve", module = "rtgeomdl._core", frozen)]
 pub struct PyNurbsCurve {
     inner: CoreNurbsCurve,
+}
+
+impl PyNurbsCurve {
+    pub(crate) fn from_core(inner: CoreNurbsCurve) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn as_core(&self) -> &CoreNurbsCurve {
+        &self.inner
+    }
 }
 
 #[pymethods]
@@ -705,8 +716,35 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAabb>()?;
     m.add_class::<PyProjectionResult>()?;
     m.add_class::<PyBatchProjection>()?;
+    m.add_class::<fitting_py::PyFitResult>()?;
     m.add_function(wrap_pyfunction!(hull_aabb, m)?)?;
     m.add_function(wrap_pyfunction!(make_compatible, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::solve_tridiagonal, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::interpolate_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        fitting_py::interpolate_cubic_with_tangents,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        fitting_py::interpolate_curve_end_derivs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::interpolate_curve_hermite, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::knot_removal_error_bound, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::remove_knots_bounded, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::approximate_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        fitting_py::approximate_curve_constrained,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        fitting_py::approximate_curve_to_tolerance,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::estimate_tangents, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::interp_local_parabolic, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::interp_local_cubic, m)?)?;
+    m.add_function(wrap_pyfunction!(fitting_py::approx_local_cubic, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span_side, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span_mult, m)?)?;

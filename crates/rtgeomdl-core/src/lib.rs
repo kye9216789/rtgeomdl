@@ -5,8 +5,10 @@ pub mod bezier;
 pub mod curve;
 pub mod curve_ops;
 pub mod error;
+pub mod fitting;
 pub mod homog;
 pub mod knot;
+pub mod linalg;
 pub(crate) mod parallel;
 pub mod param;
 pub mod quad;
@@ -26,6 +28,22 @@ pub use bezier::{
 pub use curve::NurbsCurve;
 pub use curve_ops::{make_compatible, BezierSegment, ChunkMetric, RemovalPlan};
 pub use error::NurbsError;
+pub use fitting::approximate::{
+    approximate_curve, approximate_curve_constrained, approximate_curve_to_tolerance,
+    CurveConstraint,
+};
+pub use fitting::interpolate::{
+    interpolate_cubic_with_tangents, interpolate_curve, interpolate_curve_end_derivs,
+    interpolate_curve_hermite, interpolate_multi,
+};
+pub use fitting::local::{
+    approx_local_cubic, estimate_tangents, interp_local_cubic, interp_local_parabolic,
+    TangentMethod,
+};
+pub use fitting::reduce::{
+    knot_removal_error_bound, remove_knots_bounded, remove_knots_bounded_with_errors,
+};
+pub use fitting::{compute_eval_errors, normalize_data, FitOptions, FitResult, NormalizedData};
 pub use homog::{
     lift_strided, project_strided, rat_deriv_quotient_1d, rat_deriv_quotient_2d, HomogCurve,
 };
@@ -33,6 +51,11 @@ pub use knot::{
     approx_knots, average_knots, average_knots_with_end_ders, generate_periodic, generate_uniform,
     greville_abscissae, is_clamped, is_periodic_knots, merge_close_knots, multiplicity, normalize,
     unique_knots_and_mults,
+};
+pub use linalg::{
+    check_schoenberg_whitney, collocation_banded, fairness_matrix_banded, normal_equations_banded,
+    solve_cyclic_banded, solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq, solve_tridiagonal,
+    BandedCholesky, BandedLu, BandedMatrix, BandedPivLu, LinalgPar, SymBandedMatrix,
 };
 pub use param::{
     deduplicate_consecutive_points, parameterize_closed_points, parameterize_grid,

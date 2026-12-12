@@ -93,7 +93,7 @@ pub(crate) fn parse_side(side: &str) -> PyResult<Side> {
     }
 }
 
-fn parse_param_method(method: &str) -> PyResult<ParamMethod> {
+pub(crate) fn parse_param_method(method: &str) -> PyResult<ParamMethod> {
     match method.to_ascii_lowercase().as_str() {
         "uniform" => Ok(ParamMethod::Uniform),
         "chord" | "chord_length" | "chordlength" => Ok(ParamMethod::ChordLength),
