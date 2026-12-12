@@ -1,8 +1,5 @@
-//! Error types for `rtgeomdl-core`.
-
 use thiserror::Error;
 
-/// Errors returned by NURBS construction, evaluation, and fitting routines.
 #[derive(Debug, Error, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum NurbsError {
@@ -18,15 +15,13 @@ pub enum NurbsError {
     #[error("invalid degree {degree} for {num_ctrlpts} control points (must satisfy 1 <= degree < num_ctrlpts)")]
     InvalidDegree { degree: usize, num_ctrlpts: usize },
 
-    #[error("invalid knot vector length: expected {expected} (num_ctrlpts + degree + 1), got {actual}")]
+    #[error(
+        "invalid knot vector length: expected {expected} (num_ctrlpts + degree + 1), got {actual}"
+    )]
     InvalidKnotVectorLength { expected: usize, actual: usize },
 
     #[error("knot vector must be non-decreasing, but knots[{index}] = {prev} > knots[{next_index}] = {next}", next_index = index + 1)]
-    NonMonotonicKnotVector {
-        index: usize,
-        prev: f64,
-        next: f64,
-    },
+    NonMonotonicKnotVector { index: usize, prev: f64, next: f64 },
 
     #[error("knot value {knot} has multiplicity {multiplicity}, exceeding maximum allowed {max_allowed}")]
     KnotMultiplicityTooHigh {

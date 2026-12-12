@@ -1,5 +1,3 @@
-//! Python bindings for Layer-0 basis, knot, and parameterization primitives.
-
 use numpy::ndarray::Array2;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
@@ -10,9 +8,9 @@ use pyo3::prelude::*;
 use rtgeomdl_core::{
     all_basis_funs as core_all_basis_funs, all_bernstein as core_all_bernstein,
     approx_knots as core_approx_knots, average_knots as core_average_knots,
-    average_knots_with_end_ders as core_average_knots_with_end_ders,
-    basis_funs as core_basis_funs, bernstein as core_bernstein, binomial as core_binomial,
-    de_casteljau1 as core_de_casteljau1, de_casteljau2 as core_de_casteljau2,
+    average_knots_with_end_ders as core_average_knots_with_end_ders, basis_funs as core_basis_funs,
+    bernstein as core_bernstein, binomial as core_binomial, de_casteljau1 as core_de_casteljau1,
+    de_casteljau2 as core_de_casteljau2,
     deduplicate_consecutive_points as core_deduplicate_consecutive_points,
     ders_basis_funs as core_ders_basis_funs, ders_one_basis_fun as core_ders_one_basis_fun,
     find_span as core_find_span, find_span_mult as core_find_span_mult,
@@ -31,7 +29,6 @@ pub(crate) fn to_py_err(err: NurbsError) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
-/// Strictly borrows a 1D float64 NumPy array as a C-contiguous slice.
 #[inline]
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn as_c_slice_1d<'a>(
@@ -50,8 +47,6 @@ pub(crate) fn as_c_slice_1d<'a>(
     })
 }
 
-/// Strictly borrows a 2D float64 NumPy array as a C-contiguous row-major slice.
-/// Rejects F-contiguous arrays (which `rust-numpy::as_slice` otherwise accepts in column-major order).
 #[inline]
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn as_c_slice_2d<'a>(
@@ -70,7 +65,6 @@ pub(crate) fn as_c_slice_2d<'a>(
     })
 }
 
-/// Strictly borrows a 3D float64 NumPy array as a C-contiguous row-major slice.
 #[inline]
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn as_c_slice_3d<'a>(
@@ -110,10 +104,6 @@ fn parse_param_method(method: &str) -> PyResult<ParamMethod> {
     }
 }
 
-/// Finds the knot span index `i` such that `knots[i] <= u < knots[i + 1]`
-/// (Algorithm A2.1 from *The NURBS Book*).
-///
-/// Note: `n` is the highest control point index (`num_ctrlpts - 1`).
 #[pyfunction]
 pub(crate) fn find_span(
     n: usize,
@@ -125,7 +115,6 @@ pub(crate) fn find_span(
     core_find_span(n, degree, u, knots_slice).map_err(to_py_err)
 }
 
-/// Finds the knot span index with explicit `'left'` or `'right'` limit convention at knots.
 #[pyfunction]
 #[pyo3(signature = (n, degree, u, knots, side = "right"))]
 pub(crate) fn find_span_side(
@@ -140,7 +129,6 @@ pub(crate) fn find_span_side(
     core_find_span_side(n, degree, u, knots_slice, s).map_err(to_py_err)
 }
 
-/// Finds `(span, multiplicity)` at `u` using exact knot equality.
 #[pyfunction]
 pub(crate) fn find_span_mult(
     n: usize,
@@ -152,8 +140,6 @@ pub(crate) fn find_span_mult(
     core_find_span_mult(n, degree, u, knots_slice).map_err(to_py_err)
 }
 
-/// Computes the `degree + 1` non-vanishing B-spline basis functions at `u`
-/// (Algorithm A2.2 from *The NURBS Book*).
 #[pyfunction]
 pub(crate) fn basis_funs<'py>(
     py: Python<'py>,
@@ -167,8 +153,6 @@ pub(crate) fn basis_funs<'py>(
     Ok(PyArray1::from_vec(py, basis))
 }
 
-/// Computes all non-vanishing B-spline basis functions for degrees `0..=degree` at `u`
-/// (*The NURBS Book*, §2.5 `AllBasisFuns`), returning shape `(degree + 1, degree + 1)`.
 #[pyfunction]
 pub(crate) fn all_basis_funs<'py>(
     py: Python<'py>,
@@ -184,8 +168,6 @@ pub(crate) fn all_basis_funs<'py>(
     Ok(arr.into_pyarray(py))
 }
 
-/// Computes non-vanishing B-spline basis functions and derivatives up to `order`
-/// (Algorithm A2.3 from *The NURBS Book*), returning shape `(order + 1, degree + 1)`.
 #[pyfunction]
 pub(crate) fn ders_basis_funs<'py>(
     py: Python<'py>,
@@ -202,7 +184,6 @@ pub(crate) fn ders_basis_funs<'py>(
     Ok(arr.into_pyarray(py))
 }
 
-/// Evaluates a single B-spline basis function `N_{i, degree}(u)` (Algorithm A2.4).
 #[pyfunction]
 pub(crate) fn one_basis_fun(
     degree: usize,
@@ -214,7 +195,6 @@ pub(crate) fn one_basis_fun(
     core_one_basis_fun(degree, knots_slice, i, u).map_err(to_py_err)
 }
 
-/// Evaluates a single B-spline basis function and its derivatives up to `order` (Algorithm A2.5).
 #[pyfunction]
 pub(crate) fn ders_one_basis_fun<'py>(
     py: Python<'py>,
@@ -229,7 +209,6 @@ pub(crate) fn ders_one_basis_fun<'py>(
     Ok(PyArray1::from_vec(py, ders))
 }
 
-/// Generates a clamped uniform knot vector on `[0.0, 1.0]`.
 #[pyfunction]
 pub(crate) fn generate_uniform_knots<'py>(
     py: Python<'py>,
@@ -240,7 +219,6 @@ pub(crate) fn generate_uniform_knots<'py>(
     Ok(PyArray1::from_vec(py, kv))
 }
 
-/// Generates an unclamped periodic-compatible uniform knot vector with active domain `[0.0, 1.0]`.
 #[pyfunction]
 pub(crate) fn generate_periodic_knots<'py>(
     py: Python<'py>,
@@ -251,14 +229,12 @@ pub(crate) fn generate_periodic_knots<'py>(
     Ok(PyArray1::from_vec(py, kv))
 }
 
-/// Returns `True` if `knots` is clamped at both ends for `degree`.
 #[pyfunction]
 pub(crate) fn is_clamped(knots: PyReadonlyArray1<'_, f64>, degree: usize) -> PyResult<bool> {
     let knots_slice = as_c_slice_1d(&knots, "knots")?;
     Ok(core_is_clamped(knots_slice, degree))
 }
 
-/// Computes an interpolation knot vector by parameter averaging (Eq. 9.8).
 #[pyfunction]
 pub(crate) fn average_knots<'py>(
     py: Python<'py>,
@@ -270,7 +246,6 @@ pub(crate) fn average_knots<'py>(
     Ok(PyArray1::from_vec(py, kv))
 }
 
-/// Computes a clamped knot vector for end-derivative interpolation (§9.2.2, Eq. 9.11–9.12).
 #[pyfunction]
 pub(crate) fn average_knots_with_end_ders<'py>(
     py: Python<'py>,
@@ -282,7 +257,6 @@ pub(crate) fn average_knots_with_end_ders<'py>(
     Ok(PyArray1::from_vec(py, kv))
 }
 
-/// Computes a least-squares approximation knot vector (Eq. 9.68–9.69).
 #[pyfunction]
 pub(crate) fn approx_knots<'py>(
     py: Python<'py>,
@@ -295,7 +269,6 @@ pub(crate) fn approx_knots<'py>(
     Ok(PyArray1::from_vec(py, kv))
 }
 
-/// Computes Greville abscissae for a knot vector.
 #[pyfunction]
 pub(crate) fn greville_abscissae<'py>(
     py: Python<'py>,
@@ -307,14 +280,12 @@ pub(crate) fn greville_abscissae<'py>(
     Ok(PyArray1::from_vec(py, xi))
 }
 
-/// Returns the exact multiplicity of `u` in `knots`.
 #[pyfunction]
 pub(crate) fn knot_multiplicity(knots: PyReadonlyArray1<'_, f64>, u: f64) -> PyResult<usize> {
     let knots_slice = as_c_slice_1d(&knots, "knots")?;
     Ok(core_multiplicity(knots_slice, u))
 }
 
-/// Returns a copy of `knots` with consecutive knots within `tol` snapped together.
 #[pyfunction]
 pub(crate) fn merge_close_knots<'py>(
     py: Python<'py>,
@@ -326,7 +297,6 @@ pub(crate) fn merge_close_knots<'py>(
     Ok(PyArray1::from_vec(py, kv))
 }
 
-/// Parameterizes an ordered 2D point array `(n_pts, dim)` using `'uniform'`, `'chord'`, or `'centripetal'`.
 #[pyfunction]
 #[pyo3(signature = (points, method = "chord"))]
 pub(crate) fn parameterize_points<'py>(
@@ -342,7 +312,6 @@ pub(crate) fn parameterize_points<'py>(
     Ok(PyArray1::from_vec(py, params))
 }
 
-/// Parameterizes a closed loop of points `(n_pts, dim)` in `[0, 1)` including the closing chord.
 #[pyfunction]
 #[pyo3(signature = (points, method = "chord"))]
 pub(crate) fn parameterize_closed_points<'py>(
@@ -360,7 +329,6 @@ pub(crate) fn parameterize_closed_points<'py>(
 
 type PyArray1Pair<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
 
-/// Computes averaged `(u_params, v_params)` for a 3D surface grid `(nu, nv, dim)` (Algorithm A9.3).
 #[pyfunction]
 #[pyo3(signature = (points, method = "chord"))]
 pub(crate) fn parameterize_grid<'py>(
@@ -376,7 +344,6 @@ pub(crate) fn parameterize_grid<'py>(
     Ok((PyArray1::from_vec(py, uk), PyArray1::from_vec(py, vl)))
 }
 
-/// Removes consecutive points whose Euclidean distance is `<= tol`.
 #[pyfunction]
 #[pyo3(signature = (points, tol = 0.0))]
 pub(crate) fn deduplicate_consecutive_points<'py>(
@@ -394,13 +361,11 @@ pub(crate) fn deduplicate_consecutive_points<'py>(
     Ok(arr.into_pyarray(py))
 }
 
-/// Returns the binomial coefficient C(n, k) as float64.
 #[pyfunction]
 pub(crate) fn binomial(n: usize, k: usize) -> f64 {
     core_binomial(n, k)
 }
 
-/// Evaluates a power-basis curve `(n + 1, dim)` at `u` via Horner's method (Algorithm A1.1).
 #[pyfunction]
 pub(crate) fn horner1<'py>(
     py: Python<'py>,
@@ -413,13 +378,11 @@ pub(crate) fn horner1<'py>(
     Ok(PyArray1::from_vec(py, pt))
 }
 
-/// Evaluates a single Bernstein polynomial B_{i,n}(u) (Algorithm A1.2).
 #[pyfunction]
 pub(crate) fn bernstein(i: usize, n: usize, u: f64) -> PyResult<f64> {
     core_bernstein(i, n, u).map_err(to_py_err)
 }
 
-/// Evaluates all n + 1 Bernstein polynomials B_{0..=n,n}(u) (Algorithm A1.3).
 #[pyfunction]
 pub(crate) fn all_bernstein<'py>(
     py: Python<'py>,
@@ -430,7 +393,6 @@ pub(crate) fn all_bernstein<'py>(
     Ok(PyArray1::from_vec(py, vals))
 }
 
-/// Evaluates a Bézier curve `(n + 1, dim)` at `u` via Bernstein basis (Algorithm A1.4).
 #[pyfunction]
 pub(crate) fn point_on_bezier_curve<'py>(
     py: Python<'py>,
@@ -443,7 +405,6 @@ pub(crate) fn point_on_bezier_curve<'py>(
     Ok(PyArray1::from_vec(py, pt))
 }
 
-/// Evaluates a Bézier curve `(n + 1, dim)` at `u` via de Casteljau's algorithm (Algorithm A1.5).
 #[pyfunction]
 pub(crate) fn de_casteljau1<'py>(
     py: Python<'py>,
@@ -456,7 +417,6 @@ pub(crate) fn de_casteljau1<'py>(
     Ok(PyArray1::from_vec(py, pt))
 }
 
-/// Evaluates a power-basis surface `(nu, nv, dim)` at `(u, v)` via nested Horner (Algorithm A1.6).
 #[pyfunction]
 pub(crate) fn horner2<'py>(
     py: Python<'py>,
@@ -471,7 +431,6 @@ pub(crate) fn horner2<'py>(
     Ok(PyArray1::from_vec(py, pt))
 }
 
-/// Evaluates a Bézier surface `(nu, nv, dim)` at `(u, v)` via nested de Casteljau (Algorithm A1.7).
 #[pyfunction]
 pub(crate) fn de_casteljau2<'py>(
     py: Python<'py>,

@@ -1,9 +1,3 @@
-"""Real-time pure Rust NURBS evaluation and rational fitting library.
-
-Inspired by `geomdl`. This is an independent Rust reimplementation and is not
-affiliated with or endorsed by the original `geomdl` authors.
-"""
-
 from rtgeomdl._core import (
     NurbsCurve,
     __version__,

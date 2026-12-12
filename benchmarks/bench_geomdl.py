@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""Reproducible performance and numerical parity benchmarks: rtgeomdl vs geomdl (and SciPy).
-
-Run with:
-    uv run --no-sync python benchmarks/bench_geomdl.py
-    uv run --no-sync python benchmarks/bench_geomdl.py --quick
-    uv run --no-sync python benchmarks/bench_geomdl.py --suite curve_eval --json benchmarks/results.json
-    uv run --no-sync python benchmarks/bench_geomdl.py --full --markdown benchmarks/results.md
-
-Methodology:
-- Measures steady-state evaluation / kernel time (object construction excluded from timed loops).
-- Every benchmark verifies numerical parity (`max_abs_err`) against `geomdl` (and `scipy` where
-  supported) before reporting speedup, ensuring speedups preserve double-precision accuracy.
-- Known-broken `geomdl 5.5.1` oracles are explicitly avoided.
-- Extensible by phase: add new `register_suite_*` builders as Phases 3-9 land.
-"""
 
 from __future__ import annotations
 
@@ -101,17 +86,14 @@ def measure(
     min_sample_s: float = 0.005,
     max_wall_s: float = 4.0,
 ) -> TimingStats:
-    """Adaptive wall-clock micro/macro benchmark harness using perf_counter_ns."""
     for _ in range(warmup):
         fn()
 
-    # Probe one call to choose inner loop count so each sample >= min_sample_s.
     t0 = time.perf_counter_ns()
     fn()
     probe_s = max((time.perf_counter_ns() - t0) * 1e-9, 1e-9)
 
     if probe_s >= max_wall_s * 0.5:
-        # Very slow reference call (e.g. geomdl on 100k points): keep total wait bounded.
         inner_loops = 1
         actual_min_rounds = 1
         actual_max_rounds = 3
@@ -166,7 +148,6 @@ def _max_abs_err(a: Any, b: Any) -> float:
 
 
 def _eval_scipy_homogeneous(sp_homog: ScipyBSpline, u: np.ndarray) -> np.ndarray:
-    """Evaluate a rational NURBS curve via SciPy's non-rational BSpline in (d+1)D homogeneous space."""
     cw = sp_homog(u)
     return cw[:, :-1] / cw[:, -1:]
 
@@ -209,7 +190,6 @@ def _make_3d_curve_fixture(
         g_curve.ctrlpts = ctrlpts.tolist()
         g_curve.weights = weights.tolist()
         g_curve.knotvector = knots.tolist()
-        # SciPy has no native rational NURBS; lift to (d+1)D homogeneous B-spline for fair comparison.
         ctrlpts_w = np.ascontiguousarray(
             np.column_stack([ctrlpts * weights[:, None], weights]),
             dtype=np.float64,
@@ -269,8 +249,6 @@ def build_curve_eval_suite() -> list[BenchCase]:
         err_sp = _max_abs_err(rt_out, sp_out) if sp_out is not None else None
         return err_g, err_sp
 
-    # 1. 3D Rational Cubic NURBS curve (64 ctrlpts) across batch sizes
-    #    SciPy comparison uses (d+1)D homogeneous BSpline + perspective divide.
     rt_rat3, g_rat3, sp_rat3, _ = _make_3d_curve_fixture(degree=3, num_ctrlpts=64, rational=True, seed=101)
     for n, full_only in [(100, False), (1_000, False), (10_000, False), (100_000, True)]:
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
@@ -291,7 +269,6 @@ def build_curve_eval_suite() -> list[BenchCase]:
             )
         )
 
-    # 2. 3D Non-Rational Cubic B-Spline (64 ctrlpts) — native 1:1 parity with scipy.interpolate.BSpline
     rt_bs3, g_bs3, sp_bs3, _ = _make_3d_curve_fixture(degree=3, num_ctrlpts=64, rational=False, seed=102)
     for n, full_only in [(100, False), (1_000, False), (10_000, False), (100_000, True)]:
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
@@ -312,7 +289,6 @@ def build_curve_eval_suite() -> list[BenchCase]:
             )
         )
 
-    # 3. 3D Non-Rational Quintic B-Spline (degree=5, 128 ctrlpts) — native SciPy comparison
     rt_bs5, g_bs5, sp_bs5, _ = _make_3d_curve_fixture(degree=5, num_ctrlpts=128, rational=False, seed=104)
     u_bs5_np = np.linspace(0.0, 1.0, 10_000, dtype=np.float64)
     u_bs5_list = u_bs5_np.tolist()
@@ -331,7 +307,6 @@ def build_curve_eval_suite() -> list[BenchCase]:
         )
     )
 
-    # 4. 2D Exact Rational Circle (degree=2, 9 ctrlpts)
     rt_circ, g_circ, sp_circ = _make_2d_rational_circle_fixture()
     u_circ_np = np.linspace(0.0, 1.0, 10_000, dtype=np.float64)
     u_circ_list = u_circ_np.tolist()
@@ -350,7 +325,6 @@ def build_curve_eval_suite() -> list[BenchCase]:
         )
     )
 
-    # 5. Higher-degree 3D Rational NURBS (degree=5, 128 ctrlpts)
     rt_rat5, g_rat5, sp_rat5, _ = _make_3d_curve_fixture(degree=5, num_ctrlpts=128, rational=True, seed=103)
     u_p5_np = np.linspace(0.0, 1.0, 10_000, dtype=np.float64)
     u_p5_list = u_p5_np.tolist()
@@ -369,7 +343,6 @@ def build_curve_eval_suite() -> list[BenchCase]:
         )
     )
 
-    # 6. Single-point evaluation overhead (PyO3 boundary latency vs geomdl & SciPy)
     u_single = 0.37125
     cases.append(
         BenchCase(
@@ -416,7 +389,6 @@ def build_layer0_basis_suite() -> list[BenchCase]:
     u_queries = np.linspace(0.0, 1.0, m_queries, dtype=np.float64).tolist()
     spans = [rtgeomdl.find_span(n_idx, p, u, knots_np) for u in u_queries]
 
-    # A2.1 find_span
     cases.append(
         BenchCase(
             suite="layer0_basis",
@@ -432,7 +404,6 @@ def build_layer0_basis_suite() -> list[BenchCase]:
         )
     )
 
-    # A2.2 basis_funs
     cases.append(
         BenchCase(
             suite="layer0_basis",
@@ -448,7 +419,6 @@ def build_layer0_basis_suite() -> list[BenchCase]:
         )
     )
 
-    # A2.3 ders_basis_funs
     order = 3
     cases.append(
         BenchCase(
@@ -468,7 +438,6 @@ def build_layer0_basis_suite() -> list[BenchCase]:
         )
     )
 
-    # A2.4 one_basis_fun (interior queries)
     interior_u = np.linspace(0.05, 0.95, m_queries, dtype=np.float64).tolist()
     interior_i = [rtgeomdl.find_span(n_idx, p, u, knots_np) - 1 for u in interior_u]
     cases.append(
@@ -489,7 +458,6 @@ def build_layer0_basis_suite() -> list[BenchCase]:
         )
     )
 
-    # A2.5 ders_one_basis_fun (order == p, avoiding geomdl's order > p IndexError)
     cases.append(
         BenchCase(
             suite="layer0_basis",
@@ -502,7 +470,7 @@ def build_layer0_basis_suite() -> list[BenchCase]:
                 for i, u in zip(interior_i, interior_u)
             ],
             geomdl_fn=lambda: [
-                geomdl_helpers.basis_function_ders_one(p, knots_list, i, u, order)  # oracle-ok: order == p <= degree
+                geomdl_helpers.basis_function_ders_one(p, knots_list, i, u, order)
                 for i, u in zip(interior_i, interior_u)
             ],
             verify_fn=lambda a, b, _: (_max_abs_err(a, b), None),
@@ -515,7 +483,6 @@ def build_layer0_basis_suite() -> list[BenchCase]:
 def build_layer0_knot_param_suite() -> list[BenchCase]:
     cases: list[BenchCase] = []
 
-    # 1. Uniform clamped knot vector generation
     cases.append(
         BenchCase(
             suite="layer0_knot_param",
@@ -529,7 +496,6 @@ def build_layer0_knot_param_suite() -> list[BenchCase]:
         )
     )
 
-    # 2. Eq. 9.8 knot averaging
     params_np = np.linspace(0.0, 1.0, 1_000, dtype=np.float64)
     params_list = params_np.tolist()
     cases.append(
@@ -545,7 +511,6 @@ def build_layer0_knot_param_suite() -> list[BenchCase]:
         )
     )
 
-    # 3. 3D curve parameterization (chord & centripetal, 10,000 points)
     rng = np.random.default_rng(202)
     t = np.linspace(0.0, 8.0 * math.pi, 10_000, dtype=np.float64)
     pts_3d = np.ascontiguousarray(
@@ -576,7 +541,6 @@ def build_layer0_knot_param_suite() -> list[BenchCase]:
             )
         )
 
-    # 4. A9.3 SurfMeshParams on a non-degenerate 100x100 3D grid (avoids geomdl collapsed-pole bug)
     nu, nv = 100, 100
     uu = np.linspace(0.0, 2.0, nu, dtype=np.float64)
     vv = np.linspace(0.0, 2.0, nv, dtype=np.float64)
@@ -585,7 +549,6 @@ def build_layer0_knot_param_suite() -> list[BenchCase]:
         np.stack([ug, vg, 0.3 * np.sin(2.0 * ug) * np.cos(2.0 * vg)], axis=-1),
         dtype=np.float64,
     )
-    # geomdl compute_params_surface expects flat u-major list of points: index = v + size_v * u
     grid_flat_list = grid_3d.reshape(nu * nv, 3).tolist()
 
     def verify_grid(rt_out: Any, g_out: Any, _: Any) -> tuple[float, Optional[float]]:
@@ -601,7 +564,7 @@ def build_layer0_knot_param_suite() -> list[BenchCase]:
             n_items=nu * nv,
             unit="pts",
             rtgeomdl_fn=lambda: rtgeomdl.parameterize_grid(grid_3d, "chord"),
-            geomdl_fn=lambda: geomdl_fitting.compute_params_surface(  # oracle-ok: non-degenerate 100x100 grid
+            geomdl_fn=lambda: geomdl_fitting.compute_params_surface(
                 grid_flat_list, nu, nv, centripetal=False
             ),
             verify_fn=verify_grid,
@@ -619,7 +582,6 @@ def build_curve_ders_suite() -> list[BenchCase]:
         err_sp = _max_abs_err(rt_out, sp_out) if sp_out is not None else None
         return err_g, err_sp
 
-    # 1. 3D Rational Cubic NURBS derivatives up to order 3 (1,000 and 10,000 points)
     rt_rat3, g_rat3, _, _ = _make_3d_curve_fixture(degree=3, num_ctrlpts=64, rational=True, seed=301)
     for n, full_only in [(1_000, False), (10_000, True)]:
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
@@ -641,7 +603,6 @@ def build_curve_ders_suite() -> list[BenchCase]:
             )
         )
 
-    # 2. 3D Non-Rational Cubic B-Spline derivatives up to order 3 vs geomdl & SciPy
     rt_bs3, g_bs3, sp_bs3, _ = _make_3d_curve_fixture(degree=3, num_ctrlpts=64, rational=False, seed=302)
     sp_d = [sp_bs3.derivative(k) for k in range(4)]
     for n, full_only in [(1_000, False), (10_000, True)]:
@@ -672,11 +633,6 @@ SUITE_BUILDERS: dict[str, Callable[[], list[BenchCase]]] = {
     "curve_ders": build_curve_ders_suite,
     "layer0_basis": build_layer0_basis_suite,
     "layer0_knot_param": build_layer0_knot_param_suite,
-    # Future phases plug in here:
-    # "curve_ops": build_curve_ops_suite,           # Phase 4 (A5.1..A5.11, A12.1)
-    # "fitting": build_fitting_suite,               # Phase 6 (A9.1, A9.2, A9.7, ...)
-    # "rational_fitting": build_rational_fit_suite, # Phase 7 (LM / VarPro / Rational)
-    # "surface_eval": build_surface_eval_suite,     # Phase 8 (A3.5, A3.6, A4.3, A4.4)
 }
 
 
@@ -795,7 +751,6 @@ def run_benchmarks(args: argparse.Namespace) -> tuple[dict[str, Any], list[Bench
     any_parity_fail = False
 
     for case in cases:
-        # 1. Verify numerical parity first (before timing)
         max_err_g = float("nan")
         max_err_sp: Optional[float] = None
         parity_ok = True
@@ -808,7 +763,6 @@ def run_benchmarks(args: argparse.Namespace) -> tuple[dict[str, Any], list[Bench
             if not parity_ok:
                 any_parity_fail = True
 
-        # 2. Measure rtgeomdl, geomdl, and optional scipy
         rt_stats = measure(case.rtgeomdl_fn, **timing_kwargs)
         g_stats = measure(case.geomdl_fn, **timing_kwargs)
         sp_stats = measure(case.scipy_fn, **timing_kwargs) if case.scipy_fn is not None else None

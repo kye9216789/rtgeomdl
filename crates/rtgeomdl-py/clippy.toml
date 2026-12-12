@@ -1,9 +1,3 @@
-# Type-resolved compile-time guard enforcing strict C-contiguous NumPy boundaries.
-# In rust-numpy 0.30, `as_slice`, `as_slice_mut`, and `to_vec` check `is_contiguous()`
-# (C OR F contiguous), which silently reads F-contiguous arrays in column-major order.
-# Only `as_c_slice_1d`, `as_c_slice_2d`, and `as_c_slice_3d` in `basis_py.rs` may carry
-# `#[allow(clippy::disallowed_methods)]` after asserting `is_c_contiguous()`.
-
 disallowed-methods = [
     { path = "numpy::borrow::PyReadonlyArray::as_slice", reason = "accepts F-contiguous memory; use as_c_slice_1d / as_c_slice_2d / as_c_slice_3d" },
     { path = "numpy::borrow::PyReadwriteArray::as_slice_mut", reason = "accepts F-contiguous memory; assert is_c_contiguous() in a dedicated guard helper" },

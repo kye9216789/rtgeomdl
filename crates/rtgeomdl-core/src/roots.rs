@@ -1,15 +1,5 @@
-//! Safeguarded 1D and 2D root-finding primitives.
-//!
-//! Canonical L0 (Rank 1) owner shared by:
-//! - `curve::param_at_length` (Phase 3)
-//! - `query::project_point` (Phase 5)
-//! - `fitting::approximate` Hoschek parameter correction / `A9.10` (Phase 6)
-//! - `fitting::rational` TDM/SDM foot-point updates (Phase 7)
-//! - `surface` §6.1 surface point projection & §6.2 tangent inversion (Phase 8, `DESIGN.md` E14)
-
 use crate::error::NurbsError;
 
-/// Result of a 1D safeguarded Newton–bisection solve.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RootResult1D {
     pub x: f64,
@@ -18,7 +8,6 @@ pub struct RootResult1D {
     pub converged: bool,
 }
 
-/// Result of a 2D box-constrained safeguarded Newton solve.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RootResult2D {
     pub u: f64,
@@ -28,12 +17,6 @@ pub struct RootResult2D {
     pub converged: bool,
 }
 
-/// Finds a root of a smooth scalar function `f(x) = 0` inside bracket `[a, b]` using
-/// safeguarded Newton–bisection (guaranteed bracket containment + quadratic convergence
-/// near simple roots).
-///
-/// `f_and_df(x)` returns `Result<(f(x), f'(x)), NurbsError>`.
-/// Requires `a <= b` and `f(a) * f(b) <= 0.0` (bracketed sign change or exact endpoint root).
 #[allow(clippy::too_many_arguments)]
 pub fn safeguarded_newton_1d<F>(
     mut f_and_df: F,
@@ -95,14 +78,9 @@ where
         });
     }
 
-    // Orient bracket so f(xl) < 0 < f(xh)
     let (mut xl, mut xh) = if fa < 0.0 { (a, b) } else { (b, a) };
 
-    let mut x = if x0 > a && x0 < b {
-        x0
-    } else {
-        0.5 * (a + b)
-    };
+    let mut x = if x0 > a && x0 < b { x0 } else { 0.5 * (a + b) };
     let mut dx_old = (b - a).abs();
     let mut dx = dx_old;
     let (mut f, mut df) = f_and_df(x)?;
@@ -117,14 +95,12 @@ where
             });
         }
 
-        // Tighten bracket with current evaluation
         if f < 0.0 {
             xl = x;
         } else {
             xh = x;
         }
 
-        // Take bisection if Newton would leave the bracket or is not converging fast enough
         let out_of_range = ((x - xh) * df - f) * ((x - xl) * df - f) >= 0.0;
         let too_slow = (2.0 * f).abs() > (dx_old * df).abs();
         let bad_deriv = !df.is_finite() || df == 0.0;
@@ -178,10 +154,6 @@ where
     })
 }
 
-/// Solves a 2×2 linear system `A * [x0, x1]^T = [b0, b1]^T` in closed form (~20 flops,
-/// zero heap allocation, no Rayon/faer overhead; `DESIGN.md` E14).
-///
-/// Returns `None` if the matrix is singular relative to `rel_eps` (`|det| <= rel_eps * scale`).
 #[inline]
 pub fn solve_2x2_closed_form(
     a00: f64,
@@ -209,10 +181,6 @@ pub fn solve_2x2_closed_form(
     }
 }
 
-/// Box-constrained damped 2D Newton solver using `solve_2x2_closed_form` with
-/// Armijo backtracking line search.
-///
-/// `f_and_j(u, v)` returns `((f0, f1), (j00, j01, j10, j11))`.
 #[allow(clippy::too_many_arguments)]
 pub fn safeguarded_newton_2d<F>(
     mut f_and_j: F,
@@ -261,7 +229,6 @@ where
             });
         };
 
-        // Backtracking line search with box projection
         let mut alpha = 1.0_f64;
         let mut accepted = false;
         for _ in 0..20 {
@@ -319,7 +286,6 @@ mod tests {
 
     #[test]
     fn test_safeguarded_newton_1d_smooth_and_flat() {
-        // Smooth root: x^3 - 2 = 0 on [1, 2]
         let r = safeguarded_newton_1d(
             |x| Ok((x * x * x - 2.0, 3.0 * x * x)),
             1.0,
@@ -334,7 +300,6 @@ mod tests {
         assert!((r.x - 2.0_f64.cbrt()).abs() < 1e-13);
         assert!(r.iterations <= 10);
 
-        // Flat / zero-derivative saddle: (x - 0.5)^3 = 0 (Newton alone is slow, bisection safeguards it)
         let r_flat = safeguarded_newton_1d(
             |x| {
                 let d = x - 0.5;
@@ -351,9 +316,8 @@ mod tests {
         assert!(r_flat.converged);
         assert!((r_flat.x - 0.5).abs() < 1e-5);
 
-        // Exact endpoint root
-        let r_end = safeguarded_newton_1d(|x| Ok((x - 1.0, 1.0)), 1.0, 2.0, 1.5, 1e-12, 1e-12, 10)
-            .unwrap();
+        let r_end =
+            safeguarded_newton_1d(|x| Ok((x - 1.0, 1.0)), 1.0, 2.0, 1.5, 1e-12, 1e-12, 10).unwrap();
         assert!(r_end.converged);
         assert_eq!(r_end.x, 1.0);
         assert_eq!(r_end.iterations, 0);
@@ -366,7 +330,6 @@ mod tests {
         assert!((y - 1.0).abs() < 1e-14);
         assert!(solve_2x2_closed_form(1.0, 2.0, 2.0, 4.0, 1.0, 2.0, 1e-14).is_none());
 
-        // Solve u^2 + v^2 - 1 = 0, u - v = 0 in [0, 2]^2 -> (1/sqrt(2), 1/sqrt(2))
         let r = safeguarded_newton_2d(
             |u, v| Ok(((u * u + v * v - 1.0, u - v), (2.0 * u, 2.0 * v, 1.0, -1.0))),
             (0.0, 2.0),

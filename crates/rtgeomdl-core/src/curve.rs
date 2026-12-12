@@ -1,13 +1,3 @@
-//! NURBS and B-spline curve representation, parallel evaluation, derivatives, and differential geometry.
-//!
-//! Independently implemented from *The NURBS Book* (Piegl & Tiller, 2nd ed.):
-//! - Algorithm A3.1 (non-rational B-spline curve point)
-//! - Algorithm A3.2 (`eval_ders` — B-spline curve derivatives via `DersBasisFuns`)
-//! - Algorithm A3.3 (`deriv_ctrlpts`, `derivative_curve` — derivative control points / hodograph)
-//! - Algorithm A3.4 (`eval_ders_via_cpts` — curve derivatives via `AllBasisFuns` + A3.3)
-//! - Algorithm A4.1 (rational NURBS curve point via homogeneous coordinates)
-//! - Algorithm A4.2 (`eval_ders` — rational curve derivatives, tangent, curvature, arc length)
-
 use rayon::prelude::*;
 
 use crate::basis::{
@@ -16,23 +6,14 @@ use crate::basis::{
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, rat_deriv_quotient_1d};
+use crate::parallel::plan_parallel_chunk;
 use crate::quad::adaptive_gauss_kronrod;
 use crate::roots::safeguarded_newton_1d;
 
-/// Stack buffer capacity for common curve degrees (avoids per-point heap allocations).
 const STACK_DEGREE_LIMIT: usize = 16;
 
-/// Minimum batch size before engaging Rayon parallelism (tuned so thread wakeup overhead
-/// never slows down medium batches of 500–2,000 points).
-const PARALLEL_THRESHOLD: usize = 2_048;
+const DERS_BASIS_MEMSET_WORK: usize = 176;
 
-/// Number of parameter samples processed per Rayon work chunk.
-const PARALLEL_CHUNK_SIZE: usize = 256;
-
-/// A general `D`-dimensional B-spline or rational NURBS curve.
-///
-/// Control points are stored in contiguous row-major order `[p0_x, p0_y, ..., p1_x, p1_y, ...]`
-/// of length `num_ctrlpts * dim` for cache locality and zero-copy interop with NumPy arrays.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NurbsCurve {
     degree: usize,
@@ -43,15 +24,6 @@ pub struct NurbsCurve {
 }
 
 impl NurbsCurve {
-    /// Constructs a validated `NurbsCurve` from a flat row-major control-point buffer.
-    ///
-    /// # Arguments
-    /// - `degree`: Polynomial degree `p >= 1` (`degree < num_ctrlpts`).
-    /// - `dim`: Spatial dimension `D >= 1` (e.g., 2 for 2D, 3 for 3D).
-    /// - `ctrlpts`: Flat row-major control points of length `num_ctrlpts * dim`.
-    /// - `knots`: Non-decreasing knot vector of length `num_ctrlpts + degree + 1`.
-    /// - `weights`: Optional strictly positive weights of length `num_ctrlpts`.
-    ///   Pass `None` for a non-rational B-spline curve.
     pub fn new(
         degree: usize,
         dim: usize,
@@ -123,8 +95,6 @@ impl NurbsCurve {
             });
         }
 
-        // Enforce maximum knot multiplicity <= degree + 1 (rejects zero-support basis
-        // functions that make collocation matrices singular and break knot ops).
         let mut run_len = 1usize;
         for idx in 1..knots.len() {
             if knots[idx] == knots[idx - 1] {
@@ -164,7 +134,6 @@ impl NurbsCurve {
         })
     }
 
-    /// Convenience constructor from fixed-dimension control point arrays (e.g. `&[[f64; 3]]`).
     pub fn from_points<const D: usize>(
         degree: usize,
         points: &[[f64; D]],
@@ -178,68 +147,57 @@ impl NurbsCurve {
         Self::new(degree, D, flat, knots, weights)
     }
 
-    /// Curve polynomial degree `p`.
     #[inline]
     pub fn degree(&self) -> usize {
         self.degree
     }
 
-    /// Spatial dimension `D`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.dim
     }
 
-    /// Number of control points (`n + 1`).
     #[inline]
     pub fn num_ctrlpts(&self) -> usize {
         self.ctrlpts.len() / self.dim
     }
 
-    /// Returns `true` if this curve has explicit rational weights.
     #[inline]
     pub fn is_rational(&self) -> bool {
         self.weights.is_some()
     }
 
-    /// Returns `true` if the knot vector is clamped at both ends (multiplicity `degree + 1`).
     #[inline]
     pub fn is_clamped(&self) -> bool {
         crate::knot::is_clamped(&self.knots, self.degree)
     }
 
-    /// Valid evaluation parameter domain `(u_min, u_max)`.
     #[inline]
     pub fn domain(&self) -> (f64, f64) {
         (self.knots[self.degree], self.knots[self.num_ctrlpts()])
     }
 
-    /// Flat row-major control points slice of length `num_ctrlpts * dim`.
     #[inline]
     pub fn ctrlpts(&self) -> &[f64] {
         &self.ctrlpts
     }
 
-    /// Knot vector slice.
     #[inline]
     pub fn knots(&self) -> &[f64] {
         &self.knots
     }
 
-    /// Optional weights slice.
     #[inline]
     pub fn weights(&self) -> Option<&[f64]> {
         self.weights.as_deref()
     }
 
-    /// Evaluates the curve at a single parameter `u`, returning a point of length `dim`.
     pub fn eval(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
         let mut out = vec![0.0; self.dim];
         self.eval_into(u, &mut out)?;
         Ok(out)
     }
 
-    /// Evaluates the curve at a single parameter `u` into `out` (length must be `dim`).
     pub fn eval_into(&self, u: f64, out: &mut [f64]) -> Result<(), NurbsError> {
         if out.len() != self.dim {
             return Err(NurbsError::OutputBufferMismatch {
@@ -264,20 +222,45 @@ impl NurbsCurve {
         }
     }
 
-    /// Evaluates the curve at every parameter in `params`, returning a flat row-major
-    /// `Vec<f64>` of length `params.len() * dim`.
-    ///
-    /// Uses Rayon parallelism automatically for large batches.
     pub fn eval_batch(&self, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
         let mut out = vec![0.0; params.len() * self.dim];
         self.eval_batch_into(params, &mut out)?;
         Ok(out)
     }
 
-    /// Evaluates the curve at every parameter in `params` into `out`
-    /// (length must equal `params.len() * dim`).
-    ///
-    /// Uses Rayon parallelism automatically when `params.len() >= 2048`.
+    #[inline]
+    fn eval_work_per_item(&self) -> usize {
+        let p1 = self.degree.saturating_add(1);
+        let r = usize::from(self.weights.is_some());
+        p1.saturating_mul(p1)
+            .saturating_add(p1.saturating_mul(self.dim.saturating_add(r)))
+            .saturating_add(16)
+    }
+
+    #[inline]
+    fn eval_ders_work_per_item(&self, order: usize) -> usize {
+        let p1 = self.degree.saturating_add(1);
+        let du1 = order.min(self.degree).saturating_add(1);
+        let r = usize::from(self.weights.is_some());
+        let order1 = order.saturating_add(1);
+
+        let basis_work = p1
+            .saturating_mul(p1)
+            .saturating_add(du1.saturating_mul(du1).saturating_mul(p1));
+        let accum_work = du1
+            .saturating_mul(p1)
+            .saturating_mul(self.dim.saturating_add(r));
+        let quotient_work = if r == 1 {
+            order1.saturating_mul(order1).saturating_mul(self.dim)
+        } else {
+            0
+        };
+        basis_work
+            .saturating_add(accum_work)
+            .saturating_add(quotient_work)
+            .saturating_add(DERS_BASIS_MEMSET_WORK)
+    }
+
     pub fn eval_batch_into(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
         let expected = params.len() * self.dim;
         if out.len() != expected {
@@ -290,18 +273,19 @@ impl NurbsCurve {
             return Ok(());
         }
 
-        if params.len() < PARALLEL_THRESHOLD {
-            self.eval_chunk(params, out)
-        } else {
-            let out_chunk_len = PARALLEL_CHUNK_SIZE * self.dim;
-            params
-                .par_chunks(PARALLEL_CHUNK_SIZE)
-                .zip(out.par_chunks_mut(out_chunk_len))
-                .try_for_each(|(u_chunk, out_chunk)| self.eval_chunk(u_chunk, out_chunk))
+        match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
+            None => self.eval_chunk(params, out),
+            Some(chunk_size) => {
+                let out_chunk_len = chunk_size * self.dim;
+                params
+                    .par_chunks(chunk_size)
+                    .zip(out.par_chunks_mut(out_chunk_len))
+                    .try_for_each(|(u_chunk, out_chunk)| self.eval_chunk(u_chunk, out_chunk))
+            }
         }
     }
 
-    fn eval_chunk(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
+    pub(crate) fn eval_chunk(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
         let mut hint = self.degree;
         if self.degree <= STACK_DEGREE_LIMIT {
             let mut basis = [0.0; STACK_DEGREE_LIMIT + 1];
@@ -337,7 +321,7 @@ impl NurbsCurve {
         let p = self.degree;
         let u_min = self.knots[p];
         let u_max = self.knots[num_ctrlpts];
-        // Single NaN-safe domain guard (knots were already validated once in NurbsCurve::new).
+
         if !(u >= u_min && u <= u_max) {
             return Err(NurbsError::ParameterOutOfDomain {
                 u,
@@ -346,7 +330,6 @@ impl NurbsCurve {
             });
         }
 
-        // DESIGN-EXCUSE: E3 — O(1) hint-accelerated unchecked span search + unchecked basis loop.
         let span = find_span_from_hint(n, p, u, &self.knots, *hint);
         *hint = span;
         basis_funs_unchecked(span, u, p, &self.knots, basis, left, right);
@@ -389,7 +372,6 @@ impl NurbsCurve {
                 }
             }
             (Some(weights), 3) => {
-                // DESIGN-EXCUSE: E1 — span-local weighted sum without lifting the entire curve.
                 let (mut x, mut y, mut z, mut w_sum) = (0.0, 0.0, 0.0, 0.0);
                 for (j, &n_j) in basis_slice.iter().enumerate() {
                     let cp_idx = first_cp + j;
@@ -409,7 +391,6 @@ impl NurbsCurve {
                 out[2] = z * inv_w;
             }
             (Some(weights), 2) => {
-                // DESIGN-EXCUSE: E1 — span-local weighted sum without lifting the entire curve.
                 let (mut x, mut y, mut w_sum) = (0.0, 0.0, 0.0);
                 for (j, &n_j) in basis_slice.iter().enumerate() {
                     let cp_idx = first_cp + j;
@@ -427,7 +408,6 @@ impl NurbsCurve {
                 out[1] = y * inv_w;
             }
             (Some(weights), _) => {
-                // DESIGN-EXCUSE: E1 — span-local weighted sum without lifting the entire curve.
                 out.fill(0.0);
                 let mut w_sum = 0.0;
                 for (j, &n_j) in basis_slice.iter().enumerate() {
@@ -453,41 +433,31 @@ impl NurbsCurve {
         Ok(())
     }
 
-    /// Evaluates the curve and its derivatives $C^{(0)}(u), \dots, C^{(\text{order})}(u)$
-    /// using the default right-limit convention (`Side::Right`), returning a flat row-major
-    /// `Vec<f64>` of shape `(order + 1, dim)`.
-    ///
-    /// Implements Algorithm A3.2 (non-rational) and Algorithm A4.2 (rational, via
-    /// `homog::rat_deriv_quotient_1d`). For non-rational curves, rows `k > degree` are zero;
-    /// for rational curves, higher derivatives `k > degree` are generally non-zero and computed exactly.
     pub fn eval_ders(&self, u: f64, order: usize) -> Result<Vec<f64>, NurbsError> {
         self.eval_ders_side(u, order, Side::Right)
     }
 
-    /// Evaluates the curve and derivatives up to `order` using explicit limit direction `side`
-    /// (`Side::Left` or `Side::Right` — distinguishes left/right derivatives at repeated interior knots).
-    pub fn eval_ders_side(
-        &self,
-        u: f64,
-        order: usize,
-        side: Side,
-    ) -> Result<Vec<f64>, NurbsError> {
-        let mut out = vec![0.0; (order + 1) * self.dim];
+    #[inline]
+    fn ders_stride(&self, order: usize) -> Result<usize, NurbsError> {
+        order
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(self.dim))
+            .ok_or(NurbsError::InvalidRange {
+                reason: "derivative order or output size overflows usize",
+            })
+    }
+
+    pub fn eval_ders_side(&self, u: f64, order: usize, side: Side) -> Result<Vec<f64>, NurbsError> {
+        let stride = self.ders_stride(order)?;
+        let mut out = vec![0.0; stride];
         self.eval_ders_side_into(u, order, side, &mut out)?;
         Ok(out)
     }
 
-    /// Evaluates the curve and derivatives up to `order` into `out` (length `(order + 1) * dim`).
-    pub fn eval_ders_into(
-        &self,
-        u: f64,
-        order: usize,
-        out: &mut [f64],
-    ) -> Result<(), NurbsError> {
+    pub fn eval_ders_into(&self, u: f64, order: usize, out: &mut [f64]) -> Result<(), NurbsError> {
         self.eval_ders_side_into(u, order, Side::Right, out)
     }
 
-    /// Evaluates the curve and derivatives up to `order` into `out` with explicit limit `side`.
     pub fn eval_ders_side_into(
         &self,
         u: f64,
@@ -495,7 +465,7 @@ impl NurbsCurve {
         side: Side,
         out: &mut [f64],
     ) -> Result<(), NurbsError> {
-        let expected = (order + 1) * self.dim;
+        let expected = self.ders_stride(order)?;
         if out.len() != expected {
             return Err(NurbsError::OutputBufferMismatch {
                 expected,
@@ -521,27 +491,32 @@ impl NurbsCurve {
         self.eval_ders_with_scratch(u, order, side, out, &mut ders_buf, &mut ad_buf, &mut wd_buf)
     }
 
-    /// Evaluates curve derivatives up to `order` at every parameter in `params`,
-    /// returning a flat row-major `Vec<f64>` of shape `(params.len(), order + 1, dim)`.
-    ///
-    /// Automatically engages Rayon parallelism for large batches.
     pub fn eval_ders_batch(&self, params: &[f64], order: usize) -> Result<Vec<f64>, NurbsError> {
-        let stride = (order + 1) * self.dim;
-        let mut out = vec![0.0; params.len() * stride];
+        let stride = self.ders_stride(order)?;
+        let total = params
+            .len()
+            .checked_mul(stride)
+            .ok_or(NurbsError::InvalidRange {
+                reason: "derivative batch output size overflows usize",
+            })?;
+        let mut out = vec![0.0; total];
         self.eval_ders_batch_into(params, order, &mut out)?;
         Ok(out)
     }
 
-    /// Evaluates curve derivatives up to `order` for every parameter in `params` into `out`
-    /// (length `params.len() * (order + 1) * dim`).
     pub fn eval_ders_batch_into(
         &self,
         params: &[f64],
         order: usize,
         out: &mut [f64],
     ) -> Result<(), NurbsError> {
-        let stride = (order + 1) * self.dim;
-        let expected = params.len() * stride;
+        let stride = self.ders_stride(order)?;
+        let expected = params
+            .len()
+            .checked_mul(stride)
+            .ok_or(NurbsError::InvalidRange {
+                reason: "derivative batch output size overflows usize",
+            })?;
         if out.len() != expected {
             return Err(NurbsError::OutputBufferMismatch {
                 expected,
@@ -552,18 +527,21 @@ impl NurbsCurve {
             return Ok(());
         }
 
-        if params.len() < PARALLEL_THRESHOLD {
-            self.eval_ders_chunk(params, order, out)
-        } else {
-            let out_chunk_len = PARALLEL_CHUNK_SIZE * stride;
-            params
-                .par_chunks(PARALLEL_CHUNK_SIZE)
-                .zip(out.par_chunks_mut(out_chunk_len))
-                .try_for_each(|(u_chunk, out_chunk)| self.eval_ders_chunk(u_chunk, order, out_chunk))
+        match plan_parallel_chunk(params.len(), self.eval_ders_work_per_item(order)) {
+            None => self.eval_ders_chunk(params, order, out),
+            Some(chunk_size) => {
+                let out_chunk_len = chunk_size * stride;
+                params
+                    .par_chunks(chunk_size)
+                    .zip(out.par_chunks_mut(out_chunk_len))
+                    .try_for_each(|(u_chunk, out_chunk)| {
+                        self.eval_ders_chunk(u_chunk, order, out_chunk)
+                    })
+            }
         }
     }
 
-    fn eval_ders_chunk(
+    pub(crate) fn eval_ders_chunk(
         &self,
         params: &[f64],
         order: usize,
@@ -643,7 +621,7 @@ impl NurbsCurve {
                         end: u_max,
                     });
                 }
-                // DESIGN-EXCUSE: E3 — O(1) hint-accelerated unchecked span search on pre-validated knots.
+
                 let s = find_span_from_hint(n, p, u, &self.knots, *hint);
                 *hint = s;
                 s
@@ -672,8 +650,6 @@ impl NurbsCurve {
                 Ok(())
             }
             Some(weights) => {
-                // DESIGN-EXCUSE: E1 — compute span-local weighted sums A^(k) and w^(k) on the fly
-                // without lifting the full curve, then delegate to canonical homog::rat_deriv_quotient_1d.
                 ad_buf.fill(0.0);
                 wd_buf.fill(0.0);
                 for k in 0..=du {
@@ -697,40 +673,20 @@ impl NurbsCurve {
         }
     }
 
-    /// Computes the unit tangent vector $T(u) = C'(u) / \|C'(u)\|$ (default `Side::Right`).
-    ///
-    /// Returns [`NurbsError::ZeroTangent`] if $\|C'(u)\| = 0$ (e.g. cusp or coincident control points).
-    pub fn tangent(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
-        self.tangent_side(u, Side::Right)
-    }
-
-    /// Computes the unit tangent vector $T(u)$ with explicit limit direction `side`.
-    pub fn tangent_side(&self, u: f64, side: Side) -> Result<Vec<f64>, NurbsError> {
-        let ders = self.eval_ders_side(u, 1, side)?;
-        let c1 = &ders[self.dim..2 * self.dim];
+    fn normalize_tangent_into(c1: &[f64], u: f64, out: &mut [f64]) -> Result<(), NurbsError> {
         let norm_sq: f64 = c1.iter().map(|&v| v * v).sum();
         let norm = norm_sq.sqrt();
         if !norm.is_finite() || norm == 0.0 {
             return Err(NurbsError::ZeroTangent { u });
         }
         let inv_norm = 1.0 / norm;
-        Ok(c1.iter().map(|&v| v * inv_norm).collect())
+        for (dst, &src) in out.iter_mut().zip(c1.iter()) {
+            *dst = src * inv_norm;
+        }
+        Ok(())
     }
 
-    /// Computes the scalar curvature $\kappa(u) = \|C''(u) - (C''(u)\cdot T(u)) T(u)\| / \|C'(u)\|^2$
-    /// valid in any spatial dimension `dim >= 1` (default `Side::Right`).
-    ///
-    /// Returns [`NurbsError::ZeroTangent`] if $\|C'(u)\| = 0$.
-    pub fn curvature(&self, u: f64) -> Result<f64, NurbsError> {
-        self.curvature_side(u, Side::Right)
-    }
-
-    /// Computes the scalar curvature $\kappa(u)$ with explicit limit direction `side`.
-    pub fn curvature_side(&self, u: f64, side: Side) -> Result<f64, NurbsError> {
-        let ders = self.eval_ders_side(u, 2, side)?;
-        let c1 = &ders[self.dim..2 * self.dim];
-        let c2 = &ders[2 * self.dim..3 * self.dim];
-
+    fn curvature_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
         let speed_sq: f64 = c1.iter().map(|&v| v * v).sum();
         let speed = speed_sq.sqrt();
         if !speed.is_finite() || speed == 0.0 {
@@ -738,30 +694,286 @@ impl NurbsCurve {
         }
         let inv_speed = 1.0 / speed;
 
-        // c2_dot_t = C'' . T
         let mut c2_dot_t = 0.0;
-        for d in 0..self.dim {
-            c2_dot_t += c2[d] * (c1[d] * inv_speed);
+        for (&v1, &v2) in c1.iter().zip(c2.iter()) {
+            c2_dot_t += v2 * (v1 * inv_speed);
         }
 
-        // a_perp = C'' - (C'' . T) * T
         let mut perp_sq = 0.0;
-        for d in 0..self.dim {
-            let t_d = c1[d] * inv_speed;
-            let perp_d = c2[d] - c2_dot_t * t_d;
+        for (&v1, &v2) in c1.iter().zip(c2.iter()) {
+            let perp_d = v2 - c2_dot_t * (v1 * inv_speed);
             perp_sq += perp_d * perp_d;
         }
 
         Ok(perp_sq.sqrt() / speed_sq)
     }
 
-    /// Computes control points of derivative curves $P_i^{(0)}, \dots, P_i^{(\text{order})}$
-    /// on control-point index subrange `[r1, r2]` (*The NURBS Book*, Algorithm A3.3, p. 98, Eq. 3.8).
-    ///
-    /// - For non-rational curves, each row `pk[k]` has length `(r2 - r1 - k + 1) * dim` (Euclidean).
-    /// - For rational curves (`DESIGN.md` §3.2), `A3.3` operates on homogeneous control points
-    ///   $P_i^w = (w_i P_i, w_i)$, so each row `pk[k]` has length `(r2 - r1 - k + 1) * (dim + 1)`.
-    /// - Supports `0 <= order <= degree` (the `order == degree` row holds piecewise-constant values).
+    fn signed_curvature_2d_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
+        let speed_sq = c1[0] * c1[0] + c1[1] * c1[1];
+        let speed = speed_sq.sqrt();
+        if !speed.is_finite() || speed == 0.0 {
+            return Err(NurbsError::ZeroTangent { u });
+        }
+        Ok((c1[0] * c2[1] - c1[1] * c2[0]) / (speed_sq * speed))
+    }
+
+    pub fn tangent(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
+        self.tangent_side(u, Side::Right)
+    }
+
+    pub fn tangent_side(&self, u: f64, side: Side) -> Result<Vec<f64>, NurbsError> {
+        let ders = self.eval_ders_side(u, 1, side)?;
+        let mut out = vec![0.0_f64; self.dim];
+        Self::normalize_tangent_into(&ders[self.dim..2 * self.dim], u, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn tangent_batch(&self, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
+        self.tangent_batch_side(params, Side::Right)
+    }
+
+    pub fn tangent_batch_side(&self, params: &[f64], side: Side) -> Result<Vec<f64>, NurbsError> {
+        let mut out = vec![0.0_f64; params.len() * self.dim];
+        self.tangent_batch_side_into(params, side, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn tangent_batch_into(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
+        self.tangent_batch_side_into(params, Side::Right, out)
+    }
+
+    pub fn tangent_batch_side_into(
+        &self,
+        params: &[f64],
+        side: Side,
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        let expected = params.len() * self.dim;
+        if out.len() != expected {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        if params.is_empty() {
+            return Ok(());
+        }
+
+        let dim = self.dim;
+        let work = self.eval_ders_work_per_item(1);
+        match plan_parallel_chunk(params.len(), work) {
+            None => self.tangent_chunk(params, side, out),
+            Some(chunk_size) => {
+                let out_chunk_len = chunk_size * dim;
+                params
+                    .par_chunks(chunk_size)
+                    .zip(out.par_chunks_mut(out_chunk_len))
+                    .try_for_each(|(p_chunk, out_chunk)| {
+                        self.tangent_chunk(p_chunk, side, out_chunk)
+                    })
+            }
+        }
+    }
+
+    fn tangent_chunk(&self, params: &[f64], side: Side, out: &mut [f64]) -> Result<(), NurbsError> {
+        let p = self.degree;
+        let dim = self.dim;
+        let mut out_ders = vec![0.0_f64; 2 * dim];
+        let mut ders_buf = vec![0.0_f64; 2 * (p + 1)];
+        let mut ad_buf = if self.weights.is_some() {
+            vec![0.0_f64; 2 * dim]
+        } else {
+            Vec::new()
+        };
+        let mut wd_buf = if self.weights.is_some() {
+            vec![0.0_f64; 2]
+        } else {
+            Vec::new()
+        };
+
+        let mut hint = p;
+        for (&u, sample_out) in params.iter().zip(out.chunks_exact_mut(dim)) {
+            self.eval_ders_with_scratch_hint(
+                u,
+                1,
+                side,
+                &mut out_ders,
+                &mut ders_buf,
+                &mut ad_buf,
+                &mut wd_buf,
+                &mut hint,
+            )?;
+            Self::normalize_tangent_into(&out_ders[dim..2 * dim], u, sample_out)?;
+        }
+        Ok(())
+    }
+
+    pub fn curvature(&self, u: f64) -> Result<f64, NurbsError> {
+        self.curvature_side(u, Side::Right)
+    }
+
+    pub fn curvature_side(&self, u: f64, side: Side) -> Result<f64, NurbsError> {
+        let ders = self.eval_ders_side(u, 2, side)?;
+        Self::curvature_from_ders(
+            &ders[self.dim..2 * self.dim],
+            &ders[2 * self.dim..3 * self.dim],
+            u,
+        )
+    }
+
+    pub fn curvature_batch(&self, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
+        self.curvature_batch_side(params, Side::Right)
+    }
+
+    pub fn curvature_batch_side(&self, params: &[f64], side: Side) -> Result<Vec<f64>, NurbsError> {
+        let mut out = vec![0.0_f64; params.len()];
+        self.curvature_batch_side_into(params, side, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn curvature_batch_into(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
+        self.curvature_batch_side_into(params, Side::Right, out)
+    }
+
+    pub fn curvature_batch_side_into(
+        &self,
+        params: &[f64],
+        side: Side,
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        if out.len() != params.len() {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: params.len(),
+                actual: out.len(),
+            });
+        }
+        if params.is_empty() {
+            return Ok(());
+        }
+
+        let work = self.eval_ders_work_per_item(2);
+        match plan_parallel_chunk(params.len(), work) {
+            None => self.curvature_chunk(params, side, out, false),
+            Some(chunk_size) => params
+                .par_chunks(chunk_size)
+                .zip(out.par_chunks_mut(chunk_size))
+                .try_for_each(|(p_chunk, out_chunk)| {
+                    self.curvature_chunk(p_chunk, side, out_chunk, false)
+                }),
+        }
+    }
+
+    pub fn signed_curvature_2d(&self, u: f64) -> Result<f64, NurbsError> {
+        self.signed_curvature_2d_side(u, Side::Right)
+    }
+
+    pub fn signed_curvature_2d_side(&self, u: f64, side: Side) -> Result<f64, NurbsError> {
+        if self.dim != 2 {
+            return Err(NurbsError::InvalidDimension { dim: self.dim });
+        }
+        let ders = self.eval_ders_side(u, 2, side)?;
+        Self::signed_curvature_2d_from_ders(&ders[2..4], &ders[4..6], u)
+    }
+
+    pub fn signed_curvature_2d_batch(&self, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
+        self.signed_curvature_2d_batch_side(params, Side::Right)
+    }
+
+    pub fn signed_curvature_2d_batch_side(
+        &self,
+        params: &[f64],
+        side: Side,
+    ) -> Result<Vec<f64>, NurbsError> {
+        let mut out = vec![0.0_f64; params.len()];
+        self.signed_curvature_2d_batch_side_into(params, side, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn signed_curvature_2d_batch_into(
+        &self,
+        params: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        self.signed_curvature_2d_batch_side_into(params, Side::Right, out)
+    }
+
+    pub fn signed_curvature_2d_batch_side_into(
+        &self,
+        params: &[f64],
+        side: Side,
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        if self.dim != 2 {
+            return Err(NurbsError::InvalidDimension { dim: self.dim });
+        }
+        if out.len() != params.len() {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: params.len(),
+                actual: out.len(),
+            });
+        }
+        if params.is_empty() {
+            return Ok(());
+        }
+
+        let work = self.eval_ders_work_per_item(2);
+        match plan_parallel_chunk(params.len(), work) {
+            None => self.curvature_chunk(params, side, out, true),
+            Some(chunk_size) => params
+                .par_chunks(chunk_size)
+                .zip(out.par_chunks_mut(chunk_size))
+                .try_for_each(|(p_chunk, out_chunk)| {
+                    self.curvature_chunk(p_chunk, side, out_chunk, true)
+                }),
+        }
+    }
+
+    fn curvature_chunk(
+        &self,
+        params: &[f64],
+        side: Side,
+        out: &mut [f64],
+        signed_2d: bool,
+    ) -> Result<(), NurbsError> {
+        let p = self.degree;
+        let dim = self.dim;
+        let du = 2usize.min(p);
+        let mut out_ders = vec![0.0_f64; 3 * dim];
+        let mut ders_buf = vec![0.0_f64; (du + 1) * (p + 1)];
+        let mut ad_buf = if self.weights.is_some() {
+            vec![0.0_f64; 3 * dim]
+        } else {
+            Vec::new()
+        };
+        let mut wd_buf = if self.weights.is_some() {
+            vec![0.0_f64; 3]
+        } else {
+            Vec::new()
+        };
+
+        let mut hint = p;
+        for (&u, slot) in params.iter().zip(out.iter_mut()) {
+            self.eval_ders_with_scratch_hint(
+                u,
+                2,
+                side,
+                &mut out_ders,
+                &mut ders_buf,
+                &mut ad_buf,
+                &mut wd_buf,
+                &mut hint,
+            )?;
+            let c1 = &out_ders[dim..2 * dim];
+            let c2 = &out_ders[2 * dim..3 * dim];
+            *slot = if signed_2d {
+                Self::signed_curvature_2d_from_ders(c1, c2, u)?
+            } else {
+                Self::curvature_from_ders(c1, c2, u)?
+            };
+        }
+        Ok(())
+    }
+
     pub fn deriv_ctrlpts(
         &self,
         order: usize,
@@ -793,7 +1005,6 @@ impl NurbsCurve {
         let ncomp = dim + usize::from(self.weights.is_some());
         let mut pk: Vec<Vec<f64>> = Vec::with_capacity(order + 1);
 
-        // Row k = 0: slice of Euclidean control points or lifted homogeneous Pw
         let count0 = r + 1;
         let row0 = match &self.weights {
             None => self.ctrlpts[r1 * dim..(r2 + 1) * dim].to_vec(),
@@ -833,13 +1044,6 @@ impl NurbsCurve {
         Ok(pk)
     }
 
-    /// Constructs the `order`-th hodograph B-spline curve for a **non-rational** curve
-    /// (*The NURBS Book*, Algorithm A3.3).
-    ///
-    /// - Rejects rational NURBS curves with [`NurbsError::UnsupportedRational`] because the
-    ///   derivative of a rational curve is not a NURBS curve of degree `p - order` over the same weights.
-    /// - Keeps the `NurbsCurve` `degree >= 1` invariant: supports `0 <= order < degree`.
-    ///   For `order >= degree`, use [`Self::deriv_ctrlpts`] or [`Self::eval_ders`].
     pub fn derivative_curve(&self, order: usize) -> Result<NurbsCurve, NurbsError> {
         if self.is_rational() {
             return Err(NurbsError::UnsupportedRational {
@@ -864,16 +1068,10 @@ impl NurbsCurve {
         NurbsCurve::new(self.degree - order, self.dim, ctrlpts, knots, None)
     }
 
-    /// Evaluates the curve and its derivatives up to `order` via derivative control points
-    /// (Algorithm A3.3) and `AllBasisFuns` (§2.5) — *The NURBS Book*, Algorithm A3.4 (p. 99).
-    ///
-    /// For rational curves (`DESIGN.md` §3.2), evaluates homogeneous derivatives on `Pw`
-    /// and applies `homog::rat_deriv_quotient_1d` (matching [`Self::eval_ders`] to machine precision).
     pub fn eval_ders_via_cpts(&self, u: f64, order: usize) -> Result<Vec<f64>, NurbsError> {
         self.eval_ders_via_cpts_side(u, order, Side::Right)
     }
 
-    /// Algorithm A3.4 with explicit limit direction `side`.
     pub fn eval_ders_via_cpts_side(
         &self,
         u: f64,
@@ -899,7 +1097,8 @@ impl NurbsCurve {
         }
 
         let pk = self.deriv_ctrlpts(du, span - p, span)?;
-        let mut out = vec![0.0_f64; (order + 1) * dim];
+        let out_len = self.ders_stride(order)?;
+        let mut out = vec![0.0_f64; out_len];
 
         if !self.is_rational() {
             for k in 0..=du {
@@ -939,7 +1138,6 @@ impl NurbsCurve {
         }
     }
 
-    /// Computes speed $\|C'(u)\|$ using reusable scratch buffers (internal helper for quadrature & roots).
     fn speed_at_with_scratch(
         &self,
         u: f64,
@@ -955,8 +1153,6 @@ impl NurbsCurve {
         Ok(speed_sq.sqrt())
     }
 
-    /// Collects strictly increasing knot breakpoints spanning `[u0, u1]` so adaptive quadrature
-    /// never integrates across reduced-continuity knot kinks (`DESIGN.md` V3).
     fn span_breakpoints(&self, u0: f64, u1: f64) -> Vec<f64> {
         let mut pts = Vec::new();
         pts.push(u0);
@@ -971,8 +1167,14 @@ impl NurbsCurve {
         pts
     }
 
-    /// Computes the arc length $L(u_0, u_1) = \int_{u_0}^{u_1} \|C'(u)\|\,du$ via per-span
-    /// adaptive Gauss–Kronrod (`G7/K15`) quadrature (`DESIGN.md` V3).
+    fn has_zero_control_polygon(&self) -> bool {
+        let first = &self.ctrlpts[..self.dim];
+        self.ctrlpts
+            .chunks_exact(self.dim)
+            .skip(1)
+            .all(|pt| pt == first)
+    }
+
     pub fn arc_length(&self, u0: f64, u1: f64, tol: f64) -> Result<f64, NurbsError> {
         let (u_min, u_max) = self.domain();
         if !u0.is_finite() || u0 < u_min || u0 > u_max {
@@ -999,7 +1201,7 @@ impl NurbsCurve {
                 reason: "arc_length tolerance must be finite and strictly positive",
             });
         }
-        if u0 == u1 {
+        if u0 == u1 || self.has_zero_control_polygon() {
             return Ok(0.0);
         }
 
@@ -1056,14 +1258,57 @@ impl NurbsCurve {
         Ok(total)
     }
 
-    /// Computes total arc length over the full curve domain `[u_min, u_max]`.
     pub fn total_arc_length(&self, tol: f64) -> Result<f64, NurbsError> {
         let (u_min, u_max) = self.domain();
         self.arc_length(u_min, u_max, tol)
     }
 
-    /// Finds the parameter $u \in [u_{\min}, u_{\max}]$ such that $L(u_{\min}, u) = s$,
-    /// using per-span cumulative bracketing and `roots::safeguarded_newton_1d`.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_span_arc_length(
+        &self,
+        a: f64,
+        b: f64,
+        seg_len: f64,
+        local_target: f64,
+        u0: f64,
+        tol: f64,
+        quad_tol: f64,
+        out_ders: &mut [f64],
+        ders_buf: &mut [f64],
+        ad_buf: &mut [f64],
+        wd_buf: &mut [f64],
+    ) -> Result<f64, NurbsError> {
+        if seg_len == 0.0 || local_target <= 0.0 {
+            return Ok(a);
+        }
+        if local_target >= seg_len {
+            return Ok(b);
+        }
+
+        let root = safeguarded_newton_1d(
+            |u| {
+                let f = self.arc_length(a, u, quad_tol)? - local_target;
+                let side = if u == b { Side::Left } else { Side::Right };
+                let df = self.speed_at_with_scratch(u, side, out_ders, ders_buf, ad_buf, wd_buf)?;
+                Ok((f, df))
+            },
+            a,
+            b,
+            u0,
+            tol * 1e-2,
+            tol,
+            64,
+        )?;
+
+        if !root.converged {
+            return Err(NurbsError::ConvergenceFailure {
+                reason: "arc-length Newton-bisection did not converge",
+                iterations: root.iterations,
+            });
+        }
+        Ok(root.x)
+    }
+
     pub fn param_at_length(&self, target_length: f64, tol: f64) -> Result<f64, NurbsError> {
         if !target_length.is_finite() || target_length < 0.0 {
             return Err(NurbsError::InvalidRange {
@@ -1100,7 +1345,6 @@ impl NurbsCurve {
         let (a, b, local_target, seg_len) = match bracket {
             Some(br) => br,
             None => {
-                // Allow tiny floating-point overshoot at exact total arc length
                 if target_length <= cum_len + 1e-10 * cum_len.max(1.0) {
                     return Ok(u_max);
                 }
@@ -1110,11 +1354,7 @@ impl NurbsCurve {
             }
         };
 
-        if seg_len == 0.0 {
-            return Ok(a);
-        }
-
-        let u0 = a + (b - a) * (local_target / seg_len).clamp(0.0, 1.0);
+        let u0 = a + (b - a) * (local_target / seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
         let p = self.degree;
         let dim = self.dim;
         let mut out_ders = vec![0.0_f64; 2 * dim];
@@ -1130,35 +1370,122 @@ impl NurbsCurve {
             Vec::new()
         };
 
-        let root = safeguarded_newton_1d(
-            |u| {
-                let f = self.arc_length(a, u, quad_tol)? - local_target;
-                let side = if u == b { Side::Left } else { Side::Right };
-                let df = self.speed_at_with_scratch(
-                    u,
-                    side,
-                    &mut out_ders,
-                    &mut ders_buf,
-                    &mut ad_buf,
-                    &mut wd_buf,
-                )?;
-                Ok((f, df))
-            },
+        self.solve_span_arc_length(
             a,
             b,
+            seg_len,
+            local_target,
             u0,
-            tol * 1e-2,
             tol,
-            64,
-        )?;
+            quad_tol,
+            &mut out_ders,
+            &mut ders_buf,
+            &mut ad_buf,
+            &mut wd_buf,
+        )
+    }
 
-        if !root.converged {
-            return Err(NurbsError::ConvergenceFailure {
-                reason: "param_at_length Newton-bisection did not converge",
-                iterations: root.iterations,
+    pub fn arc_length_params(&self, num_samples: usize, tol: f64) -> Result<Vec<f64>, NurbsError> {
+        if num_samples < 2 {
+            return Err(NurbsError::InvalidRange {
+                reason: "num_samples must be at least 2",
             });
         }
-        Ok(root.x)
+        if !tol.is_finite() || tol <= 0.0 {
+            return Err(NurbsError::InvalidQuadrature {
+                reason: "resample_arc_length tolerance must be finite and strictly positive",
+            });
+        }
+
+        let (u_min, u_max) = self.domain();
+        let breaks = self.span_breakpoints(u_min, u_max);
+        let quad_tol = (tol * 0.1).clamp(1e-15, 1e-12);
+
+        let mut span_lens = Vec::with_capacity(breaks.len().saturating_sub(1));
+        let mut total_len = 0.0_f64;
+        for w in breaks.windows(2) {
+            let seg_len = self.arc_length(w[0], w[1], quad_tol)?;
+            span_lens.push(seg_len);
+            total_len += seg_len;
+        }
+        if !total_len.is_finite() || total_len == 0.0 {
+            return Err(NurbsError::DegenerateData {
+                reason: "curve has zero total arc length",
+            });
+        }
+
+        let p = self.degree;
+        let dim = self.dim;
+        let mut out_ders = vec![0.0_f64; 2 * dim];
+        let mut ders_buf = vec![0.0_f64; 2 * (p + 1)];
+        let mut ad_buf = if self.weights.is_some() {
+            vec![0.0_f64; 2 * dim]
+        } else {
+            Vec::new()
+        };
+        let mut wd_buf = if self.weights.is_some() {
+            vec![0.0_f64; 2]
+        } else {
+            Vec::new()
+        };
+
+        let mut params = Vec::with_capacity(num_samples);
+        params.push(u_min);
+
+        let num_segs = span_lens.len();
+        let mut seg_idx = 0usize;
+        let mut cum_len = 0.0_f64;
+        let mut prev_u = breaks[0];
+        let mut prev_local = 0.0_f64;
+        let denom = (num_samples - 1) as f64;
+
+        for k in 1..(num_samples - 1) {
+            let target = total_len * (k as f64 / denom);
+            while seg_idx + 1 < num_segs && cum_len + span_lens[seg_idx] < target {
+                cum_len += span_lens[seg_idx];
+                seg_idx += 1;
+                prev_u = breaks[seg_idx];
+                prev_local = 0.0;
+            }
+
+            let a = breaks[seg_idx];
+            let b = breaks[seg_idx + 1];
+            let seg_len = span_lens[seg_idx];
+            let local_target = (target - cum_len).clamp(0.0, seg_len);
+            let rem_len = (seg_len - prev_local).max(f64::MIN_POSITIVE);
+            let frac = ((local_target - prev_local) / rem_len).clamp(0.0, 1.0);
+            let u0 = prev_u + (b - prev_u) * frac;
+
+            let u = self.solve_span_arc_length(
+                a,
+                b,
+                seg_len,
+                local_target,
+                u0,
+                tol,
+                quad_tol,
+                &mut out_ders,
+                &mut ders_buf,
+                &mut ad_buf,
+                &mut wd_buf,
+            )?;
+            params.push(u);
+            prev_u = u;
+            prev_local = local_target;
+        }
+
+        params.push(u_max);
+        Ok(params)
+    }
+
+    pub fn resample_arc_length(
+        &self,
+        num_samples: usize,
+        tol: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), NurbsError> {
+        let params = self.arc_length_params(num_samples, tol)?;
+        let points = self.eval_batch(&params)?;
+        Ok((params, points))
     }
 }
 
@@ -1177,18 +1504,15 @@ mod tests {
         )
         .unwrap();
 
-        // Check endpoints
         let p0 = curve.eval(0.0).unwrap();
         let p1 = curve.eval(1.0).unwrap();
         assert!((p0[0] - 1.0).abs() < 1e-14 && p0[1].abs() < 1e-14);
         assert!(p1[0].abs() < 1e-14 && (p1[1] - 1.0).abs() < 1e-14);
 
-        // Check midpoint = (sqrt(2)/2, sqrt(2)/2)
         let pm = curve.eval(0.5).unwrap();
         assert!((pm[0] - FRAC_1_SQRT_2).abs() < 1e-14);
         assert!((pm[1] - FRAC_1_SQRT_2).abs() < 1e-14);
 
-        // Verify unit radius across 1000 points (also exercises Rayon parallel path)
         let n = 1000;
         let params: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
         let pts = curve.eval_batch(&params).unwrap();
@@ -1200,7 +1524,7 @@ mod tests {
                 (r - 1.0).abs() < 1e-14,
                 "point {i}: radius {r} != 1.0 (pt = {chunk:?})"
             );
-            // Batch must match single eval
+
             let single = curve.eval(params[i]).unwrap();
             assert!((chunk[0] - single[0]).abs() < 1e-15);
             assert!((chunk[1] - single[1]).abs() < 1e-15);
@@ -1228,18 +1552,11 @@ mod tests {
         assert_eq!(curve.eval(0.0).unwrap(), vec![0.0, 0.0, 0.0]);
         assert_eq!(curve.eval(1.0).unwrap(), vec![4.0, 0.0, 2.0]);
 
-        // Analytic interior span values:
-        // At u = 0.5 (knots = {0,0,0,0, 0.5, 1,1,1,1}), non-zero basis on span 4 are
-        // N_{1,3}(0.5) = 0.25, N_{2,3}(0.5) = 0.5, N_{3,3}(0.5) = 0.25, N_{4,3}(0.5) = 0.0.
         let p_mid = curve.eval(0.5).unwrap();
         assert!((p_mid[0] - 2.0).abs() < 1e-14);
         assert!((p_mid[1] - 1.0).abs() < 1e-14);
         assert!((p_mid[2] - 1.0).abs() < 1e-14);
 
-        // At u = 0.25 (span 3): N_{0,3}=1/8, N_{1,3}=19/32, N_{2,3}=1/4, N_{3,3}=1/32
-        // x = 19/32 + 2/4 + 3/32 = 38/32 = 1.1875
-        // y = 2*(19/32) + 2*(1/32) = 40/32 = 1.25
-        // z = 0.5*(19/32) + 1.0*(1/4) + 1.5*(1/32) = 19/32 = 0.59375
         let p_q1 = curve.eval(0.25).unwrap();
         assert!((p_q1[0] - 1.1875).abs() < 1e-14);
         assert!((p_q1[1] - 1.25).abs() < 1e-14);
@@ -1248,7 +1565,6 @@ mod tests {
 
     #[test]
     fn test_degree_1_polyline_and_unclamped_and_high_degree() {
-        // Degree 1 polyline
         let poly = NurbsCurve::from_points(
             1,
             &[[0.0, 0.0], [2.0, 4.0], [6.0, 0.0]],
@@ -1263,10 +1579,6 @@ mod tests {
         assert!((p2[0] - 4.0).abs() < 1e-14);
         assert!((p2[1] - 2.0).abs() < 1e-14);
 
-        // Unclamped uniform quadratic B-spline on domain [2, 5]:
-        // U = [0, 1, 2, 3, 4, 5, 6, 7], n = 4 (5 ctrlpts), p = 2
-        // At u = 2.0: N_{0,2}(2)=0.5, N_{1,2}(2)=0.5, N_{2,2}(2)=0 -> midpoint of P0, P1
-        // At u = 5.0: N_{3,2}(5)=0.5, N_{4,2}(5)=0.5 -> midpoint of P3, P4
         let unclamped = NurbsCurve::from_points(
             2,
             &[[0.0, 0.0], [2.0, 4.0], [4.0, 0.0], [6.0, 4.0], [8.0, 0.0]],
@@ -1282,8 +1594,6 @@ mod tests {
         assert!((u_end[0] - 7.0).abs() < 1e-14);
         assert!((u_end[1] - 2.0).abs() < 1e-14);
 
-        // High degree p = 17 (> STACK_DEGREE_LIMIT = 16) exercises heap scratch path
-        // Linear control polygon P_i = [i / p, 2 * i / p] reproduces line C(u) = [u, 2u] exactly!
         let p = 17;
         let pts: Vec<[f64; 2]> = (0..=p)
             .map(|i| {
@@ -1319,7 +1629,6 @@ mod tests {
         ];
         let knots = vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
 
-        // 1. Uniform weights == non-rational to machine precision (1e-15)
         let non_rat = NurbsCurve::from_points(3, &pts, knots.clone(), None).unwrap();
         let unit_w = NurbsCurve::from_points(3, &pts, knots.clone(), Some(vec![1.0; 5])).unwrap();
         let const_w = NurbsCurve::from_points(3, &pts, knots.clone(), Some(vec![3.7; 5])).unwrap();
@@ -1335,7 +1644,6 @@ mod tests {
             }
         }
 
-        // 2. Weight scale invariance: w_i -> c * w_i leaves C(u) unchanged
         let base_w = vec![1.0, 0.4, 2.7, 0.9, 1.5];
         let c_base = NurbsCurve::from_points(3, &pts, knots.clone(), Some(base_w.clone())).unwrap();
         for &scale in &[1e-6_f64, 7.3_f64, 1e6_f64] {
@@ -1351,7 +1659,6 @@ mod tests {
             }
         }
 
-        // 3. Extreme weight ratio w = [1.0, 1e8, 1.0]
         let w_hi = 1e8_f64;
         let extreme = NurbsCurve::from_points(
             2,
@@ -1360,10 +1667,10 @@ mod tests {
             Some(vec![1.0, w_hi, 1.0]),
         )
         .unwrap();
-        // Exact endpoints
+
         assert_eq!(extreme.eval(0.0).unwrap(), vec![0.0, 0.0]);
         assert_eq!(extreme.eval(1.0).unwrap(), vec![2.0, 0.0]);
-        // At u = 0.5: basis = [0.25, 0.5, 0.25] -> C(0.5) = (0.25*P0 + 0.5*w_hi*P1 + 0.25*P2) / (0.5 + 0.5*w_hi)
+
         let mid = extreme.eval(0.5).unwrap();
         let denom = 0.5 + 0.5 * w_hi;
         let expected_x = (0.5 * w_hi * 1.0 + 0.25 * 2.0) / denom;
@@ -1371,8 +1678,7 @@ mod tests {
         assert!((mid[0] - expected_x).abs() < 1e-14);
         assert!((mid[1] - expected_y).abs() < 1e-14);
 
-        // 4. Defensive ZeroRationalDenominator guard via subnormal underflow
-        let tiny = f64::from_bits(1); // ~5e-324, finite and strictly > 0.0
+        let tiny = f64::from_bits(1);
         let subnormal = NurbsCurve::from_points(
             2,
             &[[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]],
@@ -1388,7 +1694,6 @@ mod tests {
 
     #[test]
     fn test_validation_errors() {
-        // Non-positive weight
         let err = NurbsCurve::from_points(
             2,
             &[[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]],
@@ -1396,9 +1701,11 @@ mod tests {
             Some(vec![1.0, 0.0, 1.0]),
         )
         .unwrap_err();
-        assert!(matches!(err, NurbsError::NonPositiveWeight { index: 1, .. }));
+        assert!(matches!(
+            err,
+            NurbsError::NonPositiveWeight { index: 1, .. }
+        ));
 
-        // Non-monotonic knots
         let err = NurbsCurve::from_points(
             2,
             &[[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]],
@@ -1408,7 +1715,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, NurbsError::NonMonotonicKnotVector { .. }));
 
-        // Knot multiplicity > degree + 1
         let err = NurbsCurve::from_points(
             2,
             &[[0.0, 0.0], [1.0, 1.0], [2.0, 0.0], [3.0, 1.0]],
@@ -1425,7 +1731,6 @@ mod tests {
             }
         ));
 
-        // InvalidDimension, ControlPointsShapeMismatch, InvalidWeightsLength, DegenerateDomain, NaN ctrlpts
         assert!(matches!(
             NurbsCurve::new(1, 0, vec![0.0, 1.0], vec![0.0, 0.0, 1.0, 1.0], None),
             Err(NurbsError::InvalidDimension { dim: 0 })
@@ -1469,7 +1774,6 @@ mod tests {
             })
         ));
 
-        // eval_into / eval_batch_into OutputBufferMismatch & parallel batch error propagation
         let valid = NurbsCurve::from_points(
             2,
             &[[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]],
@@ -1494,8 +1798,8 @@ mod tests {
             })
         ));
 
-        let mut bad_parallel: Vec<f64> = (0..600).map(|i| i as f64 / 599.0).collect();
-        bad_parallel[400] = 1.5;
+        let mut bad_parallel: Vec<f64> = (0..3_200).map(|i| i as f64 / 3_199.0).collect();
+        bad_parallel[2_400] = 1.5;
         assert!(matches!(
             valid.eval_batch(&bad_parallel),
             Err(NurbsError::ParameterOutOfDomain { .. })
@@ -1504,7 +1808,6 @@ mod tests {
 
     #[test]
     fn test_dim_1_dim_4_rayon_boundaries_and_rational_high_degree() {
-        // dim = 1 quadratic
         let c1 = NurbsCurve::from_points(
             2,
             &[[0.0], [1.0], [2.0]],
@@ -1514,15 +1817,19 @@ mod tests {
         .unwrap();
         assert!((c1.eval(0.5).unwrap()[0] - 1.0).abs() < 1e-14);
 
-        // dim = 4 rational curve at Rayon threshold boundaries (511, 512, 513, 640)
         let c4 = NurbsCurve::from_points(
             2,
-            &[[0.0, 1.0, 2.0, 3.0], [1.0, 2.0, 3.0, 4.0], [2.0, 3.0, 4.0, 5.0]],
+            &[
+                [0.0, 1.0, 2.0, 3.0],
+                [1.0, 2.0, 3.0, 4.0],
+                [2.0, 3.0, 4.0, 5.0],
+            ],
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             Some(vec![1.0, 2.0, 1.0]),
         )
         .unwrap();
-        for n in [511usize, 512, 513, 640] {
+        let thresh = crate::parallel::MIN_PARALLEL_WORK.div_ceil(c4.eval_work_per_item());
+        for n in [thresh - 1, thresh, thresh + 1, thresh + 500] {
             let params: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
             let batch = c4.eval_batch(&params).unwrap();
             assert_eq!(batch.len(), n * 4);
@@ -1534,7 +1841,6 @@ mod tests {
             }
         }
 
-        // Rational p = 17 (heap scratch path + rational weights)
         let p = 17;
         let pts: Vec<[f64; 2]> = (0..=p)
             .map(|i| {
@@ -1559,7 +1865,6 @@ mod tests {
 
     #[test]
     fn test_phase3_bspline_ders_a3_2_a3_3_a3_4_and_hodograph() {
-        // Non-uniform cubic B-spline with widely varying span lengths (catches off-by-k bugs)
         let pts = [
             [0.0, 0.0, 0.0],
             [0.5, 2.0, 0.2],
@@ -1571,7 +1876,6 @@ mod tests {
         let knots = vec![0.0, 0.0, 0.0, 0.0, 0.05, 0.7, 1.0, 1.0, 1.0, 1.0];
         let curve = NurbsCurve::from_points(3, &pts, knots, None).unwrap();
 
-        // Analytic endpoint derivative: C'(0) = p / (u_{p+1} - u_1) * (P1 - P0)
         let d0 = curve.eval_ders(0.0, 5).unwrap();
         let expected_c1 = [
             3.0 / 0.05 * (pts[1][0] - pts[0][0]),
@@ -1580,12 +1884,11 @@ mod tests {
         ];
         for d in 0..3 {
             assert!((d0[3 + d] - expected_c1[d]).abs() < 1e-11);
-            // Non-rational derivatives k > p must be zero
+
             assert_eq!(d0[4 * 3 + d], 0.0);
             assert_eq!(d0[5 * 3 + d], 0.0);
         }
 
-        // A3.2 == A3.4 parity and hodograph derivative_curve(1), derivative_curve(2) parity
         let h1 = curve.derivative_curve(1).unwrap();
         let h2 = curve.derivative_curve(2).unwrap();
         assert_eq!(h1.degree(), 2);
@@ -1608,10 +1911,7 @@ mod tests {
             for k in 0..=4 {
                 let row32 = &a32[k * 3..(k + 1) * 3];
                 let row34 = &a34[k * 3..(k + 1) * 3];
-                let scale = row32
-                    .iter()
-                    .map(|v| v.abs())
-                    .fold(1.0_f64, f64::max);
+                let scale = row32.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
                 for d in 0..3 {
                     assert!(
                         (row32[d] - row34[d]).abs() <= 1e-11 * scale,
@@ -1625,7 +1925,6 @@ mod tests {
             }
         }
 
-        // Batch derivatives sequential & Rayon parity
         let params: Vec<f64> = (0..600).map(|i| i as f64 / 599.0).collect();
         let batch = curve.eval_ders_batch(&params, 3).unwrap();
         assert_eq!(batch.len(), 600 * 4 * 3);
@@ -1640,7 +1939,6 @@ mod tests {
 
     #[test]
     fn test_phase3_multiplicity_kink_and_a3_3_zero_denom_guard() {
-        // Cubic with multiplicity-3 interior knot at u = 0.5 (C^0 kink; A3.3 denom == 0 for k=2,3)
         let pts = [
             [0.0, 0.0],
             [0.5, 1.5],
@@ -1653,17 +1951,15 @@ mod tests {
         let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
         let curve = NurbsCurve::from_points(3, &pts, knots, None).unwrap();
 
-        // A3.3 must not produce NaN/Inf when denom == 0 at k=2, 3
         let pk = curve.deriv_ctrlpts(3, 0, 6).unwrap();
         for row in &pk {
             assert!(row.iter().all(|v| v.is_finite()));
         }
 
-        // Left vs right limits at u = 0.5 must differ in C'(0.5) and match A3.4 on both sides
         let dl = curve.eval_ders_side(0.5, 3, Side::Left).unwrap();
         let dr = curve.eval_ders_side(0.5, 3, Side::Right).unwrap();
-        assert!((dl[0] - dr[0]).abs() < 1e-14 && (dl[1] - dr[1]).abs() < 1e-14); // C^0 continuous
-        assert!((dl[2] - dr[2]).abs() > 1e-2 || (dl[3] - dr[3]).abs() > 1e-2); // C^1 discontinuous
+        assert!((dl[0] - dr[0]).abs() < 1e-14 && (dl[1] - dr[1]).abs() < 1e-14);
+        assert!((dl[2] - dr[2]).abs() > 1e-2 || (dl[3] - dr[3]).abs() > 1e-2);
 
         let dl_a34 = curve.eval_ders_via_cpts_side(0.5, 3, Side::Left).unwrap();
         let dr_a34 = curve.eval_ders_via_cpts_side(0.5, 3, Side::Right).unwrap();
@@ -1675,7 +1971,6 @@ mod tests {
 
     #[test]
     fn test_phase3_rational_circle_golden_ders_curvature_arc_length_and_param_at_length() {
-        // Exact 90-degree quarter circle of radius R = 1
         let curve = NurbsCurve::from_points(
             2,
             &[[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
@@ -1684,7 +1979,6 @@ mod tests {
         )
         .unwrap();
 
-        // Rational derivative_curve must return UnsupportedRational
         assert!(matches!(
             curve.derivative_curve(1),
             Err(NurbsError::UnsupportedRational {
@@ -1692,7 +1986,6 @@ mod tests {
             })
         ));
 
-        // Golden Taylor-quotient values at u = 0.3 up to order 4 (d > p: non-zero!)
         let d = curve.eval_ders(0.3, 4).unwrap();
         let d_a34 = curve.eval_ders_via_cpts(0.3, 4).unwrap();
         let golden = [
@@ -1703,13 +1996,20 @@ mod tests {
             (21.114469, -0.751377),
         ];
         for (k, &(gx, gy)) in golden.iter().enumerate() {
-            assert!((d[k * 2] - gx).abs() < 1e-5, "k={k} x: {} vs {gx}", d[k * 2]);
-            assert!((d[k * 2 + 1] - gy).abs() < 1e-5, "k={k} y: {} vs {gy}", d[k * 2 + 1]);
+            assert!(
+                (d[k * 2] - gx).abs() < 1e-5,
+                "k={k} x: {} vs {gx}",
+                d[k * 2]
+            );
+            assert!(
+                (d[k * 2 + 1] - gy).abs() < 1e-5,
+                "k={k} y: {} vs {gy}",
+                d[k * 2 + 1]
+            );
             assert!((d[k * 2] - d_a34[k * 2]).abs() < 1e-12);
             assert!((d[k * 2 + 1] - d_a34[k * 2 + 1]).abs() < 1e-12);
         }
 
-        // Exact analytic C'(0) = 2 * w1 * (P1 - P0) = (0, sqrt(2)), non-constant speed!
         let d0 = curve.eval_ders(0.0, 1).unwrap();
         let d_mid = curve.eval_ders(0.5, 1).unwrap();
         assert!(d0[2].abs() < 1e-14);
@@ -1718,7 +2018,6 @@ mod tests {
         let speed_mid = d_mid[2].hypot(d_mid[3]);
         assert!((speed0 - speed_mid).abs() > 0.05);
 
-        // Orthogonality C(u) . C'(u) = 0, unit tangent, and exact curvature kappa = 1.0
         for &u in &[0.0, 0.15, 0.3, 0.5, 0.85, 1.0] {
             let du = curve.eval_ders(u, 1).unwrap();
             let dot = du[0] * du[2] + du[1] * du[3];
@@ -1729,7 +2028,6 @@ mod tests {
             assert!((kappa - 1.0).abs() < 1e-12, "u={u}: kappa={kappa}");
         }
 
-        // Scale invariance w_i -> 7.5 * w_i
         let scaled = NurbsCurve::from_points(
             2,
             &[[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
@@ -1742,7 +2040,6 @@ mod tests {
             assert!((d[i] - d_scaled[i]).abs() < 1e-12);
         }
 
-        // Exact arc length = pi / 2 and param_at_length round-trip
         let total = curve.total_arc_length(1e-12).unwrap();
         assert!((total - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
 
@@ -1751,13 +2048,12 @@ mod tests {
             let u_found = curve.param_at_length(target_s, 1e-11).unwrap();
             let s_check = curve.arc_length(0.0, u_found, 1e-12).unwrap();
             assert!((s_check - target_s).abs() < 1e-10);
-            // At exact midpoint s = pi/4, u must be 0.5 (symmetry of quarter circle)
+
             if (frac - 0.5).abs() < 1e-12 {
                 assert!((u_found - 0.5).abs() < 1e-10);
             }
         }
 
-        // Zero tangent (coincident P0 == P1) returns ZeroTangent
         let cusp = NurbsCurve::from_points(
             2,
             &[[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]],
@@ -1765,7 +2061,295 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(cusp.tangent(0.0), Err(NurbsError::ZeroTangent { .. })));
-        assert!(matches!(cusp.curvature(0.0), Err(NurbsError::ZeroTangent { .. })));
+        assert!(matches!(
+            cusp.tangent(0.0),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+        assert!(matches!(
+            cusp.curvature(0.0),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+    }
+
+    #[test]
+    fn test_work_based_parallel_bitwise_parity_seq_vs_rayon() {
+        let curve = NurbsCurve::from_points(
+            3,
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 2.0, 0.5],
+                [2.5, -1.0, 1.0],
+                [4.0, 3.0, 1.5],
+                [6.0, 0.5, 2.0],
+                [8.0, -1.5, 2.5],
+            ],
+            vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.7, 1.0, 1.0, 1.0, 1.0],
+            Some(vec![1.0, 0.8, 1.5, 0.6, 1.2, 1.0]),
+        )
+        .unwrap();
+
+        let pool_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool_4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        let eval_work = curve.eval_work_per_item();
+        let eval_thresh = crate::parallel::MIN_PARALLEL_WORK.div_ceil(eval_work);
+        assert_eq!(
+            crate::parallel::plan_chunks_with_threads(eval_thresh - 1, eval_work, 4),
+            None
+        );
+        for &n in &[
+            eval_thresh - 1,
+            eval_thresh,
+            eval_thresh + 1,
+            eval_thresh * 3,
+        ] {
+            if n >= eval_thresh {
+                assert!(crate::parallel::plan_chunks_with_threads(n, eval_work, 4).is_some());
+            }
+            let params: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+            let seq = pool_1.install(|| curve.eval_batch(&params).unwrap());
+            let par = pool_4.install(|| curve.eval_batch(&params).unwrap());
+            assert_eq!(seq.len(), par.len());
+            for (i, (a, b)) in seq.iter().zip(par.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "eval_batch bitwise mismatch at n={n}, idx={i}: {a} vs {b}"
+                );
+            }
+        }
+
+        let ders_work = curve.eval_ders_work_per_item(3);
+        let ders_thresh = crate::parallel::MIN_PARALLEL_WORK.div_ceil(ders_work);
+        assert!(ders_thresh < eval_thresh / 3);
+        assert_eq!(
+            crate::parallel::plan_chunks_with_threads(ders_thresh - 1, ders_work, 4),
+            None
+        );
+        for &n in &[
+            ders_thresh - 1,
+            ders_thresh,
+            ders_thresh + 1,
+            ders_thresh * 4,
+        ] {
+            if n >= ders_thresh {
+                assert!(crate::parallel::plan_chunks_with_threads(n, ders_work, 4).is_some());
+            }
+            let params: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+            let seq = pool_1.install(|| curve.eval_ders_batch(&params, 3).unwrap());
+            let par = pool_4.install(|| curve.eval_ders_batch(&params, 3).unwrap());
+            assert_eq!(seq.len(), par.len());
+            for (i, (a, b)) in seq.iter().zip(par.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "eval_ders_batch bitwise mismatch at n={n}, idx={i}: {a} vs {b}"
+                );
+            }
+        }
+
+        assert!(matches!(
+            curve.eval_ders_batch(&[0.0, 0.5], usize::MAX),
+            Err(NurbsError::InvalidRange { .. })
+        ));
+    }
+
+    #[test]
+    fn test_phase3_batch_diff_geom_signed_curvature_and_resampling() {
+        let ccw = NurbsCurve::from_points(
+            2,
+            &[[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
+        )
+        .unwrap();
+        let cw = NurbsCurve::from_points(
+            2,
+            &[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
+        )
+        .unwrap();
+        let curve_3d = NurbsCurve::from_points(
+            2,
+            &[[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
+        )
+        .unwrap();
+
+        let d0 = ccw.eval_ders(0.0, 1).unwrap();
+        let d_mid = ccw.eval_ders(0.5, 1).unwrap();
+        let speed0 = (d0[2] * d0[2] + d0[3] * d0[3]).sqrt();
+        let speed_mid = (d_mid[2] * d_mid[2] + d_mid[3] * d_mid[3]).sqrt();
+        assert!((speed0 - speed_mid).abs() > 0.1);
+
+        let scaled = NurbsCurve::from_points(
+            2,
+            &[[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            Some(vec![7.5, 7.5 * FRAC_1_SQRT_2, 7.5]),
+        )
+        .unwrap();
+        let d_orig = ccw.eval_ders(0.3, 5).unwrap();
+        let d_scaled = scaled.eval_ders(0.3, 5).unwrap();
+        for (a, b) in d_orig.iter().zip(d_scaled.iter()) {
+            assert!((a - b).abs() < 1e-11, "{a} vs {b}");
+        }
+
+        let high_order = ccw.eval_ders(0.3, 18).unwrap();
+        assert_eq!(high_order.len(), 19 * 2);
+        assert!(high_order.iter().all(|v| v.is_finite()));
+
+        assert!(ccw.tangent_batch(&[]).unwrap().is_empty());
+        assert!(ccw.curvature_batch(&[]).unwrap().is_empty());
+        assert!(ccw.signed_curvature_2d_batch(&[]).unwrap().is_empty());
+
+        let pool_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool_4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        let n = 1024usize;
+        assert!(
+            crate::parallel::plan_chunks_with_threads(n, ccw.eval_ders_work_per_item(1), 4)
+                .is_some()
+        );
+        assert!(
+            crate::parallel::plan_chunks_with_threads(n, ccw.eval_ders_work_per_item(2), 4)
+                .is_some()
+        );
+        let params: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+
+        let t_seq = pool_1.install(|| ccw.tangent_batch(&params).unwrap());
+        let t_par = pool_4.install(|| ccw.tangent_batch(&params).unwrap());
+        assert_eq!(t_seq.len(), n * 2);
+        for (a, b) in t_seq.iter().zip(t_par.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (i, &u) in params.iter().enumerate() {
+            let p = ccw.eval(u).unwrap();
+            let t = &t_seq[2 * i..2 * i + 2];
+            let norm = (t[0] * t[0] + t[1] * t[1]).sqrt();
+            assert!((norm - 1.0).abs() < 1e-13);
+            assert!((p[0] * t[0] + p[1] * t[1]).abs() < 1e-12);
+        }
+
+        let k_seq = pool_1.install(|| ccw.curvature_batch(&params).unwrap());
+        let k_par = pool_4.install(|| ccw.curvature_batch(&params).unwrap());
+        for (a, b) in k_seq.iter().zip(k_par.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+            assert!((a - 1.0).abs() < 1e-11);
+        }
+
+        let sk_ccw = pool_4.install(|| ccw.signed_curvature_2d_batch(&params).unwrap());
+        let sk_cw = pool_4.install(|| cw.signed_curvature_2d_batch(&params).unwrap());
+        for (&kc, &kw) in sk_ccw.iter().zip(sk_cw.iter()) {
+            assert!((kc - 1.0).abs() < 1e-11);
+            assert!((kw + 1.0).abs() < 1e-11);
+        }
+
+        assert!(matches!(
+            curve_3d.signed_curvature_2d(0.5),
+            Err(NurbsError::InvalidDimension { dim: 3 })
+        ));
+        assert!(matches!(
+            curve_3d.signed_curvature_2d_batch(&[]),
+            Err(NurbsError::InvalidDimension { dim: 3 })
+        ));
+
+        let mut bad_buf = vec![0.0; 3];
+        assert!(matches!(
+            ccw.tangent_batch_into(&[0.0, 0.5], &mut bad_buf),
+            Err(NurbsError::OutputBufferMismatch {
+                expected: 4,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            ccw.curvature_batch_into(&[0.0, 0.5], &mut bad_buf),
+            Err(NurbsError::OutputBufferMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+
+        let (rs_u, rs_pts) = ccw.resample_arc_length(9, 1e-11).unwrap();
+        assert_eq!(rs_u.len(), 9);
+        assert_eq!(rs_pts.len(), 18);
+        assert_eq!(rs_u[0], 0.0);
+        assert_eq!(rs_u[8], 1.0);
+        let step_angle = std::f64::consts::FRAC_PI_2 / 8.0;
+        for (i, &u) in rs_u.iter().enumerate() {
+            let theta = i as f64 * step_angle;
+            assert!((rs_pts[2 * i] - theta.cos()).abs() < 1e-10);
+            assert!((rs_pts[2 * i + 1] - theta.sin()).abs() < 1e-10);
+            if i > 0 {
+                let seg = ccw.arc_length(rs_u[i - 1], u, 1e-12).unwrap();
+                assert!((seg - step_angle).abs() < 1e-10);
+            }
+        }
+
+        let cusp = NurbsCurve::from_points(
+            2,
+            &[[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            cusp.tangent(0.0),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+        assert!(matches!(
+            cusp.tangent_batch(&[0.5, 0.0]),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+        assert!(matches!(
+            cusp.curvature(0.0),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+        assert!(matches!(
+            cusp.curvature_batch(&[0.5, 0.0]),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+        assert!(matches!(
+            cusp.signed_curvature_2d(0.0),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+        assert!(matches!(
+            cusp.signed_curvature_2d_batch(&[0.5, 0.0]),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+
+        let degenerate = NurbsCurve::from_points(
+            2,
+            &[[2.0, 3.0], [2.0, 3.0], [2.0, 3.0]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            degenerate.resample_arc_length(5, 1e-10),
+            Err(NurbsError::DegenerateData { .. })
+        ));
+        assert!(matches!(
+            ccw.resample_arc_length(1, 1e-10),
+            Err(NurbsError::InvalidRange { .. })
+        ));
+        assert!(matches!(
+            ccw.resample_arc_length(5, 0.0),
+            Err(NurbsError::InvalidQuadrature { .. })
+        ));
     }
 }

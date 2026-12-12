@@ -1,9 +1,3 @@
-//! Pure Rust real-time NURBS evaluation and rational fitting engine.
-//!
-//! Inspired by `geomdl`. This is an independent Rust reimplementation following
-//! *The NURBS Book* (Piegl & Tiller) and is not affiliated with or endorsed by
-//! the original `geomdl` authors.
-
 #![forbid(unsafe_code)]
 
 pub mod basis;
@@ -12,6 +6,7 @@ pub mod curve;
 pub mod error;
 pub mod homog;
 pub mod knot;
+pub(crate) mod parallel;
 pub mod param;
 pub mod quad;
 pub mod roots;
@@ -42,6 +37,5 @@ pub use param::{
 };
 pub use quad::{adaptive_gauss_kronrod, gauss_kronrod_15_pair, gauss_legendre, QuadResult};
 pub use roots::{
-    safeguarded_newton_1d, safeguarded_newton_2d, solve_2x2_closed_form, RootResult1D,
-    RootResult2D,
+    safeguarded_newton_1d, safeguarded_newton_2d, solve_2x2_closed_form, RootResult1D, RootResult2D,
 };

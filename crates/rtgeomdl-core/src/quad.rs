@@ -1,16 +1,7 @@
-//! Fixed-order Gauss-Legendre (1..=16) and adaptive Gauss-Kronrod (G7/K15) quadrature.
-//!
-//! Shared Layer-0 numerical integration primitives used by:
-//! - Phase 3: curve arc length `integral ||C'(u)|| du` (adaptive G7/K15 per knot span)
-//! - Phase 6/7: exact fairness energy matrix `E_{ij} = integral N_i''(u) N_j''(u) du`
-//!   (Gauss-Legendre with `p - 1` nodes per span integrates degree `2p - 4` polynomials exactly)
-
 #![allow(clippy::excessive_precision)]
 
 use crate::error::NurbsError;
 
-/// Positive-half `(abscissa, weight)` pairs for Gauss-Legendre rules of order `1..=16` on `[-1, 1]`.
-/// Entries with `x == 0.0` are evaluated once; entries with `x > 0.0` are evaluated symmetrically at `±x`.
 const GL_1: &[(f64, f64)] = &[(0.0, 2.0)];
 const GL_2: &[(f64, f64)] = &[(5.77350269189625842e-01, 1.0)];
 const GL_3: &[(f64, f64)] = &[
@@ -112,9 +103,6 @@ const GL_16: &[(f64, f64)] = &[
     (9.89400934991649939e-01, 2.71524594117538778e-02),
 ];
 
-/// QUADPACK G7/K15 positive-half abscissae on `[0, 1]`.
-/// Even indices (`1, 3, 5` and center `7`) are the embedded 7-point Gauss-Legendre nodes
-/// (exact to degree 13); all 15 points form the Kronrod rule (exact to degree 23).
 const GK15_X: [f64; 8] = [
     9.914553711208126392e-01,
     9.491079123427585245e-01,
@@ -126,7 +114,6 @@ const GK15_X: [f64; 8] = [
     0.0,
 ];
 
-/// 15-point Kronrod weights corresponding to [`GK15_X`].
 const GK15_WK: [f64; 8] = [
     2.293532201052922496e-02,
     6.309209262997855329e-02,
@@ -138,7 +125,6 @@ const GK15_WK: [f64; 8] = [
     2.094821410847278280e-01,
 ];
 
-/// Embedded 7-point Gauss-Legendre weights corresponding to `GK15_X[1, 3, 5, 7]`.
 const GK15_WG: [f64; 4] = [
     1.294849661688696933e-01,
     2.797053914892766679e-01,
@@ -146,21 +132,17 @@ const GK15_WG: [f64; 4] = [
     4.179591836734693878e-01,
 ];
 
-/// Result of adaptive numerical quadrature.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuadResult {
-    /// Estimated definite integral over `[a, b]`.
     pub value: f64,
-    /// Conservative absolute error estimate.
+
     pub error_estimate: f64,
-    /// Total number of integrand evaluations performed.
+
     pub evaluations: usize,
-    /// Whether the target tolerance was achieved within `max_depth`.
+
     pub converged: bool,
 }
 
-/// Evaluates the definite integral of `f` on `[a, b]` using an `order`-point Gauss-Legendre
-/// rule (`1 <= order <= 16`, exact for polynomials up to degree `2 * order - 1`).
 pub fn gauss_legendre<F>(mut f: F, a: f64, b: f64, order: usize) -> Result<f64, NurbsError>
 where
     F: FnMut(f64) -> f64,
@@ -214,10 +196,6 @@ where
     Ok(half * sum)
 }
 
-/// Evaluates the embedded Gauss-Kronrod G7/K15 rule on `[a, b]`.
-///
-/// Returns `(k15_integral, g7_integral)` where `g7_integral` is exact to polynomial degree 13
-/// and `k15_integral` is exact to polynomial degree 23.
 #[inline]
 pub fn gauss_kronrod_15_pair<F>(mut f: F, a: f64, b: f64) -> (f64, f64)
 where
@@ -245,8 +223,6 @@ where
     (half * res_k, half * res_g)
 }
 
-/// Evaluates the definite integral of `f` over `[a, b]` using adaptive Gauss-Kronrod (G7/K15)
-/// subdivision until the absolute error estimate is `<= tol` (or `max_depth` is reached).
 pub fn adaptive_gauss_kronrod<F>(
     mut f: F,
     a: f64,
@@ -321,8 +297,7 @@ mod tests {
     fn test_gauss_legendre_exactness_for_orders_1_to_16() {
         for order in 1..=16 {
             let deg = 2 * order - 1;
-            // Integrate x^deg + x^(deg-1) on [0, 2]
-            // Exact integral of x^k on [0, 2] is 2^(k+1) / (k+1)
+
             let exact = 2.0_f64.powi(deg as i32 + 1) / (deg as f64 + 1.0);
             let approx = gauss_legendre(|x| x.powi(deg as i32), 0.0, 2.0, order).unwrap();
             let rel_err = (approx - exact).abs() / exact.abs().max(1.0);
@@ -335,7 +310,6 @@ mod tests {
 
     #[test]
     fn test_gauss_kronrod_g7_deg_13_and_k15_deg_23_exactness() {
-        // Test monomials x^d on [-1, 1] (exact = 2/(d+1) for even d, 0 for odd d)
         for deg in 0..=23 {
             let exact = if deg % 2 == 0 {
                 2.0 / (deg as f64 + 1.0)
@@ -355,7 +329,6 @@ mod tests {
             }
         }
 
-        // Verify G7 is NOT exact at degree 14, and K15 is NOT exact at degree 24
         let (_, g7_14) = gauss_kronrod_15_pair(|x| x.powi(14), -1.0, 1.0);
         assert!((g7_14 - 2.0 / 15.0).abs() > 1e-6);
         let (k15_24, _) = gauss_kronrod_15_pair(|x| x.powi(24), -1.0, 1.0);
@@ -364,18 +337,20 @@ mod tests {
 
     #[test]
     fn test_adaptive_gauss_kronrod_arc_length_integrand() {
-        // Arc length of parabola y = x^2 on [0, 1]:
-        // integral_0^1 sqrt(1 + 4 x^2) dx = 0.5 * sqrt(5) + 0.25 * asinh(2)
         let exact = 0.5 * 5.0_f64.sqrt() + 0.25 * 2.0_f64.asinh();
         let res =
             adaptive_gauss_kronrod(|x| (1.0 + 4.0 * x * x).sqrt(), 0.0, 1.0, 1e-12, 16).unwrap();
         assert!(res.converged);
         assert!((res.value - exact).abs() < 1e-12);
 
-        // Integrand with a sharp peak requiring genuine adaptive refinement
-        let peak =
-            adaptive_gauss_kronrod(|x| 1.0 / (1.0 + 100.0 * (x - 0.3).powi(2)), 0.0, 1.0, 1e-10, 20)
-                .unwrap();
+        let peak = adaptive_gauss_kronrod(
+            |x| 1.0 / (1.0 + 100.0 * (x - 0.3).powi(2)),
+            0.0,
+            1.0,
+            1e-10,
+            20,
+        )
+        .unwrap();
         let peak_exact = ((10.0 * 0.7_f64).atan() - (10.0 * (-0.3_f64)).atan()) / 10.0;
         assert!(peak.converged);
         assert!((peak.value - peak_exact).abs() < 1e-10);

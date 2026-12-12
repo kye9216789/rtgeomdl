@@ -240,11 +240,35 @@ class NurbsCurve:
         side: SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
+    def tangent_batch(
+        self,
+        u: npt.NDArray[np.float64],
+        side: SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
     def curvature(
         self,
         u: float,
         side: SideLiteral = "right",
     ) -> float: ...
+
+    def curvature_batch(
+        self,
+        u: npt.NDArray[np.float64],
+        side: SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
+    def signed_curvature_2d(
+        self,
+        u: float,
+        side: SideLiteral = "right",
+    ) -> float: ...
+
+    def signed_curvature_2d_batch(
+        self,
+        u: npt.NDArray[np.float64],
+        side: SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
 
     def arc_length(
         self,
@@ -258,3 +282,15 @@ class NurbsCurve:
         target_length: float,
         tol: float = 1e-10,
     ) -> float: ...
+
+    def arc_length_params(
+        self,
+        num_samples: int,
+        tol: float = 1e-10,
+    ) -> npt.NDArray[np.float64]: ...
+
+    def resample_arc_length(
+        self,
+        num_samples: int,
+        tol: float = 1e-10,
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...

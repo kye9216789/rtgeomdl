@@ -1,21 +1,7 @@
-//! Power-basis, Bernstein polynomial, Bézier curve/surface, and binomial primitives.
-//!
-//! Independently implemented from *The NURBS Book* (Piegl & Tiller, 2nd ed.), Chapter 1:
-//! - Algorithm A1.1 (`horner1`): Power-basis curve evaluation via Horner's method
-//! - Algorithm A1.2 (`bernstein`): Single Bernstein polynomial $B_{i,n}(u)$
-//! - Algorithm A1.3 (`all_bernstein`): All $n$-th degree Bernstein polynomials $B_{0..=n,n}(u)$
-//! - Algorithm A1.4 (`point_on_bezier_curve`): Bézier curve evaluation via Bernstein basis
-//! - Algorithm A1.5 (`de_casteljau1`): Bézier curve evaluation via de Casteljau's algorithm
-//! - Algorithm A1.6 (`horner2`): Power-basis tensor-product surface via nested Horner
-//! - Algorithm A1.7 (`de_casteljau2`): Bézier tensor-product surface via nested de Casteljau
-//! - Exact binomial coefficients `binomial(n, k)` (const 17×17 table + dynamic fallback for `n > 16`)
-
 use crate::error::NurbsError;
 
-/// Stack buffer limit for common polynomial degrees (avoids heap allocations for `n <= 16`).
 const STACK_DEGREE_LIMIT: usize = 16;
 
-/// Precomputed Pascal's triangle `BINOMIAL_17[n][k] = C(n, k)` for `0 <= k <= n <= 16`.
 const BINOMIAL_17: [[f64; 17]; 17] = {
     let mut table = [[0.0_f64; 17]; 17];
     let mut n = 0usize;
@@ -32,10 +18,6 @@ const BINOMIAL_17: [[f64; 17]; 17] = {
     table
 };
 
-/// Returns the binomial coefficient $\binom{n}{k}$ as `f64`.
-///
-/// Uses an O(1) precomputed table for `n <= 16` and an overflow-resistant multiplicative
-/// fallback for `n > 16`. Returns `0.0` when `k > n`.
 #[inline]
 pub fn binomial(n: usize, k: usize) -> f64 {
     if k > n {
@@ -52,17 +34,7 @@ pub fn binomial(n: usize, k: usize) -> f64 {
     result
 }
 
-/// Evaluates a `dim`-dimensional power-basis curve $C(u) = \sum_{i=0}^{n} a_i u^i$
-/// into `out` using Horner's method (*The NURBS Book*, Algorithm A1.1).
-///
-/// `coeffs` is stored in flat row-major layout `[a0_0, ..., a0_{dim-1}, ..., an_{dim-1}]`
-/// of length `(degree + 1) * dim`.
-pub fn horner1_into(
-    coeffs: &[f64],
-    dim: usize,
-    u: f64,
-    out: &mut [f64],
-) -> Result<(), NurbsError> {
+pub fn horner1_into(coeffs: &[f64], dim: usize, u: f64, out: &mut [f64]) -> Result<(), NurbsError> {
     if dim == 0 {
         return Err(NurbsError::InvalidDimension { dim });
     }
@@ -101,15 +73,12 @@ pub fn horner1_into(
     Ok(())
 }
 
-/// Evaluates a `dim`-dimensional power-basis curve via Horner's method (Algorithm A1.1).
 pub fn horner1(coeffs: &[f64], dim: usize, u: f64) -> Result<Vec<f64>, NurbsError> {
     let mut out = vec![0.0; dim];
     horner1_into(coeffs, dim, u, &mut out)?;
     Ok(out)
 }
 
-/// Evaluates a single $n$-th degree Bernstein polynomial $B_{i,n}(u)$
-/// (*The NURBS Book*, Algorithm A1.2).
 pub fn bernstein(i: usize, n: usize, u: f64) -> Result<f64, NurbsError> {
     if i > n {
         return Err(NurbsError::InvalidBasisIndex {
@@ -147,8 +116,6 @@ pub fn bernstein(i: usize, n: usize, u: f64) -> Result<f64, NurbsError> {
     }
 }
 
-/// Computes all $n + 1$ Bernstein polynomials $B_{0,n}(u), \dots, B_{n,n}(u)$ into `out`
-/// (*The NURBS Book*, Algorithm A1.3).
 pub fn all_bernstein_into(n: usize, u: f64, out: &mut [f64]) -> Result<(), NurbsError> {
     if !u.is_finite() {
         return Err(NurbsError::NonFiniteValue {
@@ -178,15 +145,12 @@ pub fn all_bernstein_into(n: usize, u: f64, out: &mut [f64]) -> Result<(), Nurbs
     Ok(())
 }
 
-/// Computes all $n + 1$ Bernstein polynomials $B_{0..=n,n}(u)$ (Algorithm A1.3).
 pub fn all_bernstein(n: usize, u: f64) -> Result<Vec<f64>, NurbsError> {
     let mut out = vec![0.0; n + 1];
     all_bernstein_into(n, u, &mut out)?;
     Ok(out)
 }
 
-/// Evaluates a `dim`-dimensional Bézier curve at parameter `u` via the Bernstein basis
-/// (*The NURBS Book*, Algorithm A1.4).
 pub fn point_on_bezier_curve_into(
     ctrlpts: &[f64],
     dim: usize,
@@ -237,15 +201,12 @@ pub fn point_on_bezier_curve_into(
     Ok(())
 }
 
-/// Evaluates a `dim`-dimensional Bézier curve at parameter `u` via Bernstein basis (Algorithm A1.4).
 pub fn point_on_bezier_curve(ctrlpts: &[f64], dim: usize, u: f64) -> Result<Vec<f64>, NurbsError> {
     let mut out = vec![0.0; dim];
     point_on_bezier_curve_into(ctrlpts, dim, u, &mut out)?;
     Ok(out)
 }
 
-/// Evaluates a `dim`-dimensional Bézier curve at parameter `u` via de Casteljau's algorithm
-/// (*The NURBS Book*, Algorithm A1.5).
 pub fn de_casteljau1_into(
     ctrlpts: &[f64],
     dim: usize,
@@ -296,18 +257,12 @@ pub fn de_casteljau1_into(
     Ok(())
 }
 
-/// Evaluates a `dim`-dimensional Bézier curve via de Casteljau's algorithm (Algorithm A1.5).
 pub fn de_casteljau1(ctrlpts: &[f64], dim: usize, u: f64) -> Result<Vec<f64>, NurbsError> {
     let mut out = vec![0.0; dim];
     de_casteljau1_into(ctrlpts, dim, u, &mut out)?;
     Ok(out)
 }
 
-/// Evaluates a power-basis tensor-product surface $S(u, v) = \sum_{i=0}^{n}\sum_{j=0}^{m} a_{i,j} u^i v^j$
-/// using nested Horner's method (*The NURBS Book*, Algorithm A1.6).
-///
-/// `coeffs` uses flat row-major layout `(i * nv + j) * dim` of length `nu * nv * dim`,
-/// where `nu = n + 1` and `nv = m + 1`.
 pub fn horner2(
     coeffs: &[f64],
     nu: usize,
@@ -344,10 +299,6 @@ pub fn horner2(
     horner1(&u_coeffs, dim, u)
 }
 
-/// Evaluates a tensor-product Bézier surface at `(u, v)` via nested de Casteljau's algorithm
-/// (*The NURBS Book*, Algorithm A1.7).
-///
-/// `ctrlpts` uses flat row-major layout `(i * nv + j) * dim` of length `nu * nv * dim`.
 pub fn de_casteljau2(
     ctrlpts: &[f64],
     nu: usize,
@@ -394,10 +345,10 @@ mod tests {
         assert_eq!(binomial(5, 2), 10.0);
         assert_eq!(binomial(5, 6), 0.0);
         assert_eq!(binomial(16, 8), 12_870.0);
-        // Dynamic fallback n > 16
+
         assert!((binomial(20, 10) - 184_756.0).abs() < 1e-9);
         assert!((binomial(30, 15) - 155_117_520.0).abs() < 1e-6);
-        // Pascal identity across boundary n = 16 -> 17 -> 20
+
         for n in 1..=25 {
             for k in 1..n {
                 let lhs = binomial(n, k);
@@ -409,7 +360,6 @@ mod tests {
 
     #[test]
     fn test_horner1_and_horner2_exact_polynomials() {
-        // C(u) = (1 + 2u + 3u^2, -1 + 0.5u^2)
         let coeffs = [1.0, -1.0, 2.0, 0.0, 3.0, 0.5];
         for &u in &[-2.0, 0.0, 0.25, 1.0, 3.5] {
             let pt = horner1(&coeffs, 2, u).unwrap();
@@ -419,13 +369,7 @@ mod tests {
             assert!((pt[1] - ey).abs() < 1e-13);
         }
 
-        // S(u, v) = (1 + 2v + 3u + 4uv + 5u^2 v^2)
-        // nu = 3 (u^0, u^1, u^2), nv = 3 (v^0, v^1, v^2), dim = 1
-        let surf_coeffs = [
-            1.0, 2.0, 0.0, // u^0 * (1 + 2v)
-            3.0, 4.0, 0.0, // u^1 * (3 + 4v)
-            0.0, 0.0, 5.0, // u^2 * (5v^2)
-        ];
+        let surf_coeffs = [1.0, 2.0, 0.0, 3.0, 4.0, 0.0, 0.0, 0.0, 5.0];
         for &u in &[0.0, 0.3, 1.0, -0.5] {
             for &v in &[0.0, 0.7, 1.0, 2.0] {
                 let pt = horner2(&surf_coeffs, 3, 3, 1, u, v).unwrap();
@@ -441,12 +385,15 @@ mod tests {
             for &u in &[0.0, 0.17, 0.5, 0.83, 1.0] {
                 let all = all_bernstein(n, u).unwrap();
                 let sum: f64 = all.iter().sum();
-                assert!((sum - 1.0).abs() < 1e-14, "partition of unity failed for n={n}, u={u}");
+                assert!(
+                    (sum - 1.0).abs() < 1e-14,
+                    "partition of unity failed for n={n}, u={u}"
+                );
 
                 for (i, &bi) in all.iter().enumerate() {
                     let single = bernstein(i, n, u).unwrap();
                     assert!((single - bi).abs() < 1e-14);
-                    // Symmetry: B_{i,n}(u) == B_{n-i,n}(1 - u)
+
                     let sym = bernstein(n - i, n, 1.0 - u).unwrap();
                     assert!((single - sym).abs() < 1e-14);
                 }
@@ -457,12 +404,7 @@ mod tests {
 
     #[test]
     fn test_bezier_curve_and_surface_a1_4_a1_5_a1_7_parity() {
-        let ctrlpts = [
-            0.0, 0.0, 0.0, //
-            1.0, 2.0, 0.5, //
-            3.0, 1.5, -1.0, //
-            4.0, 0.0, 2.0, //
-        ];
+        let ctrlpts = [0.0, 0.0, 0.0, 1.0, 2.0, 0.5, 3.0, 1.5, -1.0, 4.0, 0.0, 2.0];
         for &u in &[0.0, 0.1, 0.37, 0.5, 0.9, 1.0, 1.25] {
             let p_bern = point_on_bezier_curve(&ctrlpts, 3, u).unwrap();
             let p_dc = de_casteljau1(&ctrlpts, 3, u).unwrap();
@@ -471,13 +413,11 @@ mod tests {
             }
         }
 
-        // Bilinear/quadratic tensor Bézier surface (nu=3, nv=2, dim=3)
         let surf_pts = [
-            0.0, 0.0, 0.0, 0.0, 1.0, 0.5, // i = 0
-            1.0, 0.0, 1.0, 1.0, 1.0, 1.5, // i = 1
-            2.0, 0.0, 0.0, 2.0, 1.0, 0.5, // i = 2
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0, 0.0, 1.0, 1.0, 1.0, 1.5, 2.0, 0.0, 0.0, 2.0, 1.0,
+            0.5,
         ];
-        // Analytic: x = 2u, y = v, z = 2u(1-u) + 0.5v
+
         for &u in &[0.0, 0.25, 0.6, 1.0] {
             for &v in &[0.0, 0.4, 1.0] {
                 let s = de_casteljau2(&surf_pts, 3, 2, 3, u, v).unwrap();

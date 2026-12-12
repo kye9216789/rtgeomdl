@@ -44,7 +44,7 @@ def test_find_span_side_and_mult():
     assert find_span_mult(4, 2, 1.0, kv) == (4, 3)
 
     with pytest.raises(ValueError, match="invalid side"):
-        find_span_side(4, 2, 0.5, kv, "center")  # type: ignore[arg-type]
+        find_span_side(4, 2, 0.5, kv, "center")
 
 
 def test_all_basis_funs_matches_basis_funs():
@@ -63,7 +63,6 @@ def test_all_basis_funs_matches_basis_funs():
 
 
 def test_ders_basis_funs_matches_geomdl_and_ex2_3_and_fd():
-    # Piegl & Tiller Ex. 2.3
     kv = np.array([0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 5.0, 5.0, 5.0], dtype=np.float64)
     span = find_span(7, 2, 2.5, kv)
     ders = ders_basis_funs(span, 2.5, 2, 4, kv)
@@ -74,7 +73,6 @@ def test_ders_basis_funs_matches_geomdl_and_ex2_3_and_fd():
     assert np.array_equal(ders[3], np.zeros(3))
     assert np.array_equal(ders[4], np.zeros(3))
 
-    # Parity with geomdl across degrees and interior/boundary points
     kv3 = np.array([0.0, 0.0, 0.0, 0.0, 0.2, 0.55, 0.8, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
     kv3_list = kv3.tolist()
     n3 = len(kv3) - 3 - 2
@@ -84,7 +82,6 @@ def test_ders_basis_funs_matches_geomdl_and_ex2_3_and_fd():
         gd_d = np.asarray(geomdl_helpers.basis_function_ders(3, kv3_list, sp, u, 3), dtype=np.float64)
         assert np.allclose(rt_d, gd_d, atol=1e-12, rtol=0.0)
 
-    # Central finite-difference check at an interior point
     u0 = 0.37
     h = 1e-6
     sp0 = find_span(n3, 3, u0, kv3)
@@ -113,9 +110,6 @@ def test_one_basis_fun_and_ders_one_basis_fun_match_geomdl():
             assert math.isclose(v, gd_v, abs_tol=1e-14)
 
             dv = ders_one_basis_fun(p, kv, i, u, 4)
-            # Note: geomdl.helpers.basis_function_ders_one crashes with IndexError when order > degree,
-            # so compare orders 0..=p against geomdl and verify k > p zero-fill against A2.3 (ders_basis_funs).
-            # oracle-ok: order == p <= degree
             gd_dv = np.asarray(geomdl_helpers.basis_function_ders_one(p, kv_list, i, u, p), dtype=np.float64)
             assert np.allclose(dv[: p + 1], gd_dv, atol=1e-12, rtol=0.0)
             assert dv[p + 1] == 0.0
@@ -125,11 +119,8 @@ def test_one_basis_fun_and_ders_one_basis_fun_match_geomdl():
             else:
                 assert np.array_equal(dv, np.zeros(5))
 
-    # Documented A2.5 endpoint quirk at u = U[m], i = n:
-    # A2.4 returns 1.0; printed A2.5 and geomdl.helpers.basis_function_ders_one return all zeros!
     assert one_basis_fun(p, kv, n, 1.0) == 1.0
     rt_end = ders_one_basis_fun(p, kv, n, 1.0, 3)
-    # oracle-ok: order == 3 == p <= degree
     gd_end = np.asarray(geomdl_helpers.basis_function_ders_one(p, kv_list, n, 1.0, 3), dtype=np.float64)
     assert np.array_equal(rt_end, np.zeros(4))
     assert np.array_equal(rt_end, gd_end)
@@ -148,17 +139,14 @@ def test_knot_utilities_match_geomdl_and_identities():
             assert math.isclose(rt_p[deg], 0.0, abs_tol=1e-15)
             assert math.isclose(rt_p[ncp], 1.0, abs_tol=1e-15)
 
-    # Ex. 9.1 golden knots
     params = np.array([0.0, 5.0 / 17.0, 9.0 / 17.0, 14.0 / 17.0, 1.0], dtype=np.float64)
     u_avg = average_knots(3, params)
     assert np.allclose(u_avg, [0, 0, 0, 0, 28.0 / 51.0, 1, 1, 1, 1], atol=1e-15)
 
-    # End-derivative knots
     u_end = average_knots_with_end_ders(3, params)
     assert len(u_end) == (len(params) + 2) + 3 + 1
     assert is_clamped(u_end, 3)
 
-    # Approx knots (Eq. 9.68-9.69) + Greville linear precision
     rng = np.random.default_rng(7)
     p_rand = np.sort(np.concatenate([[0.0], rng.uniform(0.01, 0.99, 18), [1.0]]))
     kv_approx = approx_knots(3, 8, p_rand)
@@ -169,7 +157,6 @@ def test_knot_utilities_match_geomdl_and_identities():
         bf = basis_funs(sp, float(u), 3, kv_approx)
         assert math.isclose(float(np.dot(bf, xi[sp - 3 : sp + 1])), float(u), abs_tol=1e-14)
 
-    # Multiplicity & merge_close_knots
     noisy = np.array([0.0, 0.0, 0.0, 0.5, 0.5 + 1e-11, 1.0, 1.0, 1.0], dtype=np.float64)
     assert knot_multiplicity(noisy, 0.5) == 1
     merged = merge_close_knots(noisy, 1e-9)
@@ -177,12 +164,10 @@ def test_knot_utilities_match_geomdl_and_identities():
 
 
 def test_parameterization_and_a9_3_surface_grid():
-    # Ex. 9.1 chord length
     q = np.array([[0, 0], [3, 4], [-1, 4], [-4, 0], [-4, -3]], dtype=np.float64)
     u_chord = parameterize_points(q, "chord")
     assert np.allclose(u_chord, [0.0, 5 / 17, 9 / 17, 14 / 17, 1.0], atol=1e-15)
 
-    # Duplicate point rejection & dedup
     q_dup = np.array([[0, 0], [1, 0], [1, 0], [2, 0]], dtype=np.float64)
     with pytest.raises(ValueError, match="duplicate"):
         parameterize_points(q_dup, "chord")
@@ -190,11 +175,9 @@ def test_parameterization_and_a9_3_surface_grid():
     assert q_clean.shape == (3, 2)
     assert np.allclose(parameterize_points(q_clean, "chord"), [0.0, 0.5, 1.0], atol=1e-15)
 
-    # Closed points
     sq = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float64)
     assert np.allclose(parameterize_closed_points(sq, "chord"), [0.0, 0.25, 0.5, 0.75], atol=1e-15)
 
-    # Non-degenerate grid parity against geomdl.fitting.compute_params_surface
     grid = np.array(
         [
             [[0, 0, 0], [1, 0, 0.2], [3, 0, 0.1], [4, 0, 0]],
@@ -205,15 +188,13 @@ def test_parameterization_and_a9_3_surface_grid():
     )
     rt_u, rt_v = parameterize_grid(grid, "chord")
     flat_pts = grid.reshape(-1, 3).tolist()
-    # oracle-ok: non-degenerate 3x4 grid
     gd_u, gd_v = geomdl_fitting.compute_params_surface(flat_pts, 3, 4)
     assert np.allclose(rt_u, gd_u, atol=1e-12, rtol=0.0)
     assert np.allclose(rt_v, gd_v, atol=1e-12, rtol=0.0)
 
-    # Collapsed pole row (geomdl crashes with ZeroDivisionError; verify our exact hand-computed values!)
     pole_grid = np.array(
         [
-            [[0, 0, 2], [0, 0, 2], [0, 0, 2], [0, 0, 2]],  # collapsed pole row
+            [[0, 0, 2], [0, 0, 2], [0, 0, 2], [0, 0, 2]],
             [[0, 0, 1], [1, 0, 1], [3, 0, 1], [4, 0, 1]],
             [[0, 0, 0], [2, 0, 0], [4, 0, 0], [6, 0, 0]],
         ],

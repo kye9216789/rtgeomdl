@@ -1,21 +1,11 @@
-//! Curve and surface-grid data parameterization methods.
-//!
-//! Independently implemented from *The NURBS Book* (Piegl & Tiller, 2nd ed., Chapter 9):
-//! - Eq. 9.4–9.6: Uniform, chord-length, and centripetal curve parameterization ([`parameterize_points`])
-//! - Closed/periodic curve parameterization ([`parameterize_closed_points`])
-//! - Algorithm A9.3 (`SurfMeshParams`, p.377, Eq. 9.31): Surface grid parameterization
-//!   with proper `1 / num` averaging over non-degenerate rows/columns ([`parameterize_grid`])
-
 use crate::error::NurbsError;
 
-/// Parameterization method for ordered point sequences and surface grids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ParamMethod {
-    /// Equally spaced parameters (Eq. 9.4).
     Uniform,
-    /// Cumulative Euclidean chord-length parameterization (Eq. 9.5; textbook default for A9.3).
+
     ChordLength,
-    /// Cumulative square-root chord-length (centripetal) parameterization (Eq. 9.6; Lee 1989).
+
     Centripetal,
 }
 
@@ -61,9 +51,6 @@ fn validate_points_buffer(points: &[f64], dim: usize, min_pts: usize) -> Result<
     Ok(n_pts)
 }
 
-/// Removes consecutive points whose Euclidean distance is `<= tol`.
-///
-/// Always keeps the first point; returns a flat row-major `Vec<f64>` of length `kept * dim`.
 pub fn deduplicate_consecutive_points(
     points: &[f64],
     dim: usize,
@@ -93,11 +80,6 @@ pub fn deduplicate_consecutive_points(
     Ok(out)
 }
 
-/// Computes normalized curve parameters `u_bar` in `[0.0, 1.0]` for an ordered sequence of
-/// `D`-dimensional points (*The NURBS Book*, Eq. 9.4–9.6).
-///
-/// Rejects consecutive coincident points with [`NurbsError::DuplicatePoints`]. Use
-/// [`deduplicate_consecutive_points`] beforehand if duplicate removal is desired.
 pub fn parameterize_points(
     points: &[f64],
     dim: usize,
@@ -150,10 +132,6 @@ pub fn parameterize_points(
     Ok(u)
 }
 
-/// Computes periodic curve parameters in `[0.0, 1.0)` for `n_pts >= 3` unique closed-loop points,
-/// including the closing chord from the last point back to the first point.
-///
-/// Returns `n_pts` strictly increasing parameters starting at `0.0` (with implied period `1.0`).
 pub fn parameterize_closed_points(
     points: &[f64],
     dim: usize,
@@ -202,18 +180,6 @@ pub fn parameterize_closed_points(
     Ok(u)
 }
 
-/// Computes averaged `(u_params, v_params)` for an `(nu, nv)` grid of `D`-dimensional points
-/// stored in flat row-major layout `(k * nv + l) * dim`.
-///
-/// Implements *The NURBS Book*, Algorithm A9.3 (`SurfMeshParams`, p.377, Eq. 9.31).
-///
-/// Degenerate (zero-length / collapsed pole) columns or rows are skipped and excluded from the
-/// averaging divisor `num`, matching the printed textbook algorithm (unlike `geomdl`, which raises
-/// `ZeroDivisionError`). Returns an error only if *all* columns (`num_u == 0`) or *all* rows
-/// (`num_v == 0`) are degenerate, or if consecutive averaged parameters coincide.
-///
-/// *Note:* Printed Algorithm A9.3 uses [`ParamMethod::ChordLength`]; [`ParamMethod::Centripetal`]
-/// and [`ParamMethod::Uniform`] are supported as extensions.
 pub fn parameterize_grid(
     points: &[f64],
     nu: usize,
@@ -229,12 +195,12 @@ pub fn parameterize_grid(
             reason: "surface grid requires at least 2x2 points",
         });
     }
-    let expected = nu
-        .checked_mul(nv)
-        .and_then(|n| n.checked_mul(dim))
-        .ok_or(NurbsError::DegenerateData {
-            reason: "surface grid dimensions overflow",
-        })?;
+    let expected =
+        nu.checked_mul(nv)
+            .and_then(|n| n.checked_mul(dim))
+            .ok_or(NurbsError::DegenerateData {
+                reason: "surface grid dimensions overflow",
+            })?;
     if points.len() != expected {
         return Err(NurbsError::ControlPointsShapeMismatch {
             dim,
@@ -259,7 +225,6 @@ pub fn parameterize_grid(
         return Ok((uk, vl));
     }
 
-    // Pass 1: u-direction (average over non-degenerate columns l = 0..nv)
     let mut uk = vec![0.0; nu];
     let mut cds_u = vec![0.0; nu];
     let mut num_u = 0usize;
@@ -307,7 +272,6 @@ pub fn parameterize_grid(
         }
     }
 
-    // Pass 2: v-direction (average over non-degenerate rows k = 0..nu)
     let mut vl = vec![0.0; nv];
     let mut cds_v = vec![0.0; nv];
     let mut num_v = 0usize;
@@ -364,8 +328,6 @@ mod tests {
 
     #[test]
     fn test_parameterize_points_example_9_1_and_collinear() {
-        // Piegl & Tiller Ex. 9.1: Q = (0,0),(3,4),(-1,4),(-4,0),(-4,-3)
-        // Chords = 5, 4, 5, 3 -> total = 17 -> u_bar = {0, 5/17, 9/17, 14/17, 1}
         let q = [0.0, 0.0, 3.0, 4.0, -1.0, 4.0, -4.0, 0.0, -4.0, -3.0];
         let u = parameterize_points(&q, 2, ParamMethod::ChordLength).unwrap();
         let expected = [0.0, 5.0 / 17.0, 9.0 / 17.0, 14.0 / 17.0, 1.0];
@@ -373,7 +335,6 @@ mod tests {
             assert!((a - b).abs() < 1e-15);
         }
 
-        // Collinear equispaced points yield exact uniform parameters for both chord & centripetal
         let line = [0.0, 0.0, 2.0, 2.0, 4.0, 4.0, 6.0, 6.0, 8.0, 8.0];
         for method in [
             ParamMethod::Uniform,
@@ -402,7 +363,6 @@ mod tests {
 
     #[test]
     fn test_parameterize_closed_points() {
-        // Unit square: 4 equal chords -> [0.0, 0.25, 0.5, 0.75]
         let sq = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
         for method in [
             ParamMethod::Uniform,
@@ -419,26 +379,10 @@ mod tests {
 
     #[test]
     fn test_parameterize_grid_collapsed_pole_row_hand_computed() {
-        // 3 x 4 grid (nu = 3, nv = 4, dim = 3) with row k = 0 collapsed to a north pole (0, 0, 2)
-        // Row k = 0: (0,0,2), (0,0,2), (0,0,2), (0,0,2)  -> v-chord length = 0 (SKIPPED! num_v = 2)
-        // Row k = 1: (0,0,1), (1,0,1), (3,0,1), (4,0,1)  -> v-chords 1, 2, 1 (total 4) -> v = [0, 0.25, 0.75, 1]
-        // Row k = 2: (0,0,0), (2,0,0), (4,0,0), (6,0,0)  -> v-chords 2, 2, 2 (total 6) -> v = [0, 1/3, 2/3, 1]
-        // Average over num_v = 2 non-degenerate rows:
-        //   vl[1] = 0.5 * (0.25 + 1/3) = 7/24
-        //   vl[2] = 0.5 * (0.75 + 2/3) = 17/24
-        //
-        // Columns (all 4 non-degenerate, num_u = 4):
-        //   l = 0: (0,0,2)->(0,0,1)->(0,0,0): d1=1, d2=1 -> u1 = 0.5
-        //   l = 1: (0,0,2)->(1,0,1)->(2,0,0): d1=sqrt(2), d2=sqrt(2) -> u1 = 0.5
-        //   l = 2: (0,0,2)->(3,0,1)->(4,0,0): d1=sqrt(10), d2=sqrt(2) -> u1 = sqrt(10)/(sqrt(10)+sqrt(2))
-        //   l = 3: (0,0,2)->(4,0,1)->(6,0,0): d1=sqrt(17), d2=sqrt(5) -> u1 = sqrt(17)/(sqrt(17)+sqrt(5))
         let grid = [
-            // k = 0 (collapsed pole row)
-            0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0,
-            // k = 1
-            0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 3.0, 0.0, 1.0, 4.0, 0.0, 1.0,
-            // k = 2
-            0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0, 6.0, 0.0, 0.0,
+            0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+            1.0, 3.0, 0.0, 1.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0, 6.0,
+            0.0, 0.0,
         ];
         let (uk, vl) = parameterize_grid(&grid, 3, 4, 3, ParamMethod::ChordLength).unwrap();
 

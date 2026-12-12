@@ -1,13 +1,3 @@
-"""Generate monochrome SVG brand & technical visuals directly with `rtgeomdl`.
-
-Every curved stroke in the `RTGEOMDL` wordmark and every curve/basis plot in
-the rational-weight diagram is evaluated via `rtgeomdl.NurbsCurve` and
-`rtgeomdl.basis_funs`.
-
-Run:
-    uv run --no-sync python scripts/generate_assets.py
-"""
-
 from __future__ import annotations
 
 import math
@@ -59,7 +49,6 @@ class StrokeSpec:
 
 
 def _line_curve(points: list[tuple[float, float]]) -> NurbsCurve:
-    """Degree-1 B-spline polyline evaluated through `rtgeomdl`."""
     ctrlpts = np.asarray(points, dtype=np.float64)
     n = len(points)
     if n == 2:
@@ -78,7 +67,6 @@ def _rational_elliptical_arc_ctrlpts(
     theta0_deg: float,
     theta1_deg: float,
 ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], float]:
-    """Exact degree-2 rational NURBS control points (P0, P1, P2) and weight w1 for an elliptical arc."""
     t0 = math.radians(theta0_deg)
     t1 = math.radians(theta1_deg)
     mid = 0.5 * (t0 + t1)
@@ -98,7 +86,6 @@ def _multi_arc_rational_curve(
     ry: float,
     segments_deg: list[tuple[float, float]],
 ) -> NurbsCurve:
-    """Stitch consecutive rational quadratic elliptical arcs into a single NurbsCurve."""
     pts: list[tuple[float, float]] = []
     weights: list[float] = []
     for idx, (a0, a1) in enumerate(segments_deg):
@@ -138,14 +125,12 @@ def _offset_curve(curve: NurbsCurve, dx: float) -> NurbsCurve:
 
 
 def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeSpec]]], float]:
-    """Build all 8 glyphs of `RTGEOMDL` in letter-space (y in [0, 104])."""
     h = 104.0
     mid = 52.0
     gap = 32.0
 
     glyph_defs: list[tuple[str, float, list[StrokeSpec]]] = []
 
-    # R (width = 66): stem + top/mid bars + exact rational semicircle bowl + diagonal leg
     r_bowl = _multi_arc_rational_curve(
         cx=38.0,
         cy=78.0,
@@ -166,7 +151,6 @@ def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeS
         )
     )
 
-    # T (width = 64)
     glyph_defs.append(
         (
             "T",
@@ -178,7 +162,6 @@ def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeS
         )
     )
 
-    # G (width = 76): exact 4-span rational elliptical C-arc + horizontal spur
     g_arc = _multi_arc_rational_curve(
         cx=38.0,
         cy=mid,
@@ -197,7 +180,6 @@ def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeS
         )
     )
 
-    # E (width = 58)
     glyph_defs.append(
         (
             "E",
@@ -209,7 +191,6 @@ def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeS
         )
     )
 
-    # O (width = 76): textbook 9-point closed rational NURBS ellipse
     o_loop = _multi_arc_rational_curve(
         cx=38.0,
         cy=mid,
@@ -219,7 +200,6 @@ def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeS
     )
     glyph_defs.append(("O", 76.0, [StrokeSpec(o_loop, samples=144, show_polygon=True)]))
 
-    # M (width = 82)
     glyph_defs.append(
         (
             "M",
@@ -234,7 +214,6 @@ def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeS
         )
     )
 
-    # D (width = 70): vertical stem + exact 2-span rational half-ellipse
     d_arc = _multi_arc_rational_curve(
         cx=20.0,
         cy=mid,
@@ -253,7 +232,6 @@ def _build_wordmark_glyphs() -> tuple[list[tuple[str, float, float, list[StrokeS
         )
     )
 
-    # L (width = 54)
     glyph_defs.append(
         (
             "L",
@@ -287,7 +265,6 @@ def _fmt_points(pts: np.ndarray, x_off: float, y_base: float) -> str:
 
 
 def _dedupe_nodes(nodes: Iterable[tuple[float, float, bool]]) -> list[tuple[float, float, bool]]:
-    """Merge coincident control points, keeping weighted=True if any coincident pole is weighted."""
     merged: list[tuple[float, float, bool]] = []
     for x, y, weighted in nodes:
         found = False
@@ -307,7 +284,7 @@ def render_logo_svg(theme_name: str) -> str:
     glyphs, word_w = _build_wordmark_glyphs()
 
     x_off = (width - word_w) * 0.5
-    y_base = 158.0  # y=0 in letter-space maps to 158.0; y=104 maps to 54.0
+    y_base = 158.0
     y_top = y_base - 104.0
     y_mid = y_base - 52.0
 
@@ -328,7 +305,6 @@ def render_logo_svg(theme_name: str) -> str:
     x_left_guide = x_off - 36.0
     x_right_guide = x_off + word_w + 36.0
 
-    # Horizontal metric lines (cap-height, midline, baseline)
     for y_line, label, dash in [
         (y_top, "1.0", "2 4"),
         (y_mid, "0.5", "1.5 5"),
@@ -342,7 +318,6 @@ def render_logo_svg(theme_name: str) -> str:
             f'    <text x="{x_left_guide - 8.0:.1f}" y="{y_line + 3.0:.1f}" text-anchor="end" class="tick">{label}</text>'
         )
 
-    # Subtle vertical glyph-boundary ticks above cap-height & registration crosshairs
     for ch, gx, gw, _ in glyphs:
         cx = x_off + gx + gw * 0.5
         lines.append(
@@ -353,14 +328,12 @@ def render_logo_svg(theme_name: str) -> str:
             f'    <line x1="{x_off + gx + gw:.1f}" y1="{y_top - 16.0:.1f}" x2="{x_off + gx + gw:.1f}" y2="{y_top - 9.0:.1f}" '
             f'stroke="{t["faint"]}" stroke-width="0.9" />'
         )
-        # Subtle center-axis hairline on symmetric letters T, O, M
         if ch in ("T", "O", "M"):
             lines.append(
                 f'    <line x1="{cx:.1f}" y1="{y_top - 12.0:.1f}" x2="{cx:.1f}" y2="{y_base + 12.0:.1f}" '
                 f'stroke="{t["grid"]}" stroke-width="0.8" stroke-dasharray="2 4" />'
             )
 
-    # Corner registration crosshairs
     for rx, ry in [
         (x_left_guide, y_top - 22.0),
         (x_right_guide, y_top - 22.0),
@@ -374,7 +347,6 @@ def render_logo_svg(theme_name: str) -> str:
     lines.append("  </g>")
     lines.append("")
 
-    # Layer 1: Control polygons (dashed construction cages for rational curves)
     lines.append("  <!-- NURBS control polygons -->")
     lines.append('  <g id="control-polygons" fill="none">')
     for _, _, _, strokes in glyphs:
@@ -389,7 +361,6 @@ def render_logo_svg(theme_name: str) -> str:
     lines.append("  </g>")
     lines.append("")
 
-    # Layer 2: Main NURBS strokes evaluated directly by `rtgeomdl.NurbsCurve.eval_batch`
     lines.append("  <!-- Wordmark strokes evaluated via rtgeomdl.NurbsCurve.eval_batch -->")
     lines.append('  <g id="nurbs-strokes" fill="none">')
     all_nodes: list[tuple[float, float, bool]] = []
@@ -413,14 +384,12 @@ def render_logo_svg(theme_name: str) -> str:
     lines.append("  </g>")
     lines.append("")
 
-    # Layer 3: Control points & rational weighted poles
     lines.append("  <!-- Control points (w=1) and rational weighted poles (w<1) -->")
     lines.append('  <g id="control-points">')
     for nx, ny, weighted in _dedupe_nodes(all_nodes):
         sx = x_off + nx
         sy = y_base - ny
         if weighted:
-            # Double-ring rational pole marker (e.g. w = sqrt(2)/2)
             lines.append(
                 f'    <circle cx="{sx:.2f}" cy="{sy:.2f}" r="5.2" fill="{t["surface"]}" '
                 f'stroke="{t["ink"]}" stroke-width="1.25" />'
@@ -429,7 +398,6 @@ def render_logo_svg(theme_name: str) -> str:
                 f'    <circle cx="{sx:.2f}" cy="{sy:.2f}" r="2.0" fill="{t["ink"]}" />'
             )
         else:
-            # Crisp small control point node
             lines.append(
                 f'    <circle cx="{sx:.2f}" cy="{sy:.2f}" r="2.35" fill="{t["surface"]}" '
                 f'stroke="{t["ink_soft"]}" stroke-width="1.2" />'
@@ -437,7 +405,6 @@ def render_logo_svg(theme_name: str) -> str:
     lines.append("  </g>")
     lines.append("")
 
-    # Layer 4: Minimalist bottom caption & symbol legend
     y_footer = 204.0
     lines.append("  <!-- Footer metadata & legend -->")
     lines.append('  <g id="footer">')
@@ -447,7 +414,6 @@ def render_logo_svg(theme_name: str) -> str:
         "</text>"
     )
 
-    # Compact legend flush-aligned to the right edge of the wordmark
     leg_x = x_off + word_w
     lines.append(
         f'    <circle cx="{leg_x - 146:.1f}" cy="{y_footer - 3.5:.1f}" r="2.4" fill="{t["surface"]}" '
@@ -472,17 +438,14 @@ def render_logo_svg(theme_name: str) -> str:
 
 
 def render_rational_weights_svg(theme_name: str) -> str:
-    """Two-panel monochrome technical diagram evaluated directly by `rtgeomdl`."""
     t = THEMES[theme_name]
     width, height = 880, 336
 
-    # Left panel: 90-degree control cage in [0, 1] x [0, 1]
     lx0, ly0, lsize = 76.0, 282.0, 206.0
     ctrlpts = np.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
     knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
     u = np.linspace(0.0, 1.0, 200, dtype=np.float64)
 
-    # Right panel: Rational basis functions R_{i,2}(u) for w1 = sqrt(2)/2
     rx0, ry0, rw, rh = 440.0, 282.0, 384.0, 206.0
 
     def map_left(pt: np.ndarray) -> tuple[float, float]:
@@ -529,7 +492,6 @@ def render_rational_weights_svg(theme_name: str) -> str:
         f'    <rect x="{lx0:.1f}" y="{ly0 - lsize:.1f}" width="{lsize:.1f}" height="{lsize:.1f}" '
         f'fill="none" stroke="{t["faint"]}" stroke-width="1.0" />'
     )
-    # Axes ticks
     for frac, txt in [(0.0, "0.0"), (0.5, "0.5"), (1.0, "1.0")]:
         lines.append(
             f'    <text x="{lx0 + frac * lsize:.1f}" y="{ly0 + 16:.1f}" text-anchor="middle" class="axis">{txt}</text>'
@@ -539,7 +501,6 @@ def render_rational_weights_svg(theme_name: str) -> str:
         )
     lines.append("  </g>")
 
-    # Control polygon P0 - P1 - P2
     p0s = map_left(ctrlpts[0])
     p1s = map_left(ctrlpts[1])
     p2s = map_left(ctrlpts[2])
@@ -548,14 +509,12 @@ def render_rational_weights_svg(theme_name: str) -> str:
         f'fill="none" stroke="{t["muted"]}" stroke-width="1.2" stroke-dasharray="4 3" />'
     )
 
-    # Diagonal symmetry line from origin (0,0) to P1=(1,1) showing radial pull
     orig_s = map_left(np.array([0.0, 0.0]))
     lines.append(
         f'  <line x1="{orig_s[0]:.2f}" y1="{orig_s[1]:.2f}" x2="{p1s[0]:.2f}" y2="{p1s[1]:.2f}" '
         f'stroke="{t["faint"]}" stroke-width="0.9" stroke-dasharray="2 3" />'
     )
 
-    # Evaluate rational family with rtgeomdl
     w_exact = math.sqrt(2.0) / 2.0
     weight_specs = [
         (0.25, t["subtle"], 1.25, "3 3", "w₁ = 0.25", (-24.0, 14.0), False),
@@ -577,7 +536,6 @@ def render_rational_weights_svg(theme_name: str) -> str:
             f'    <polyline points="{poly}" stroke="{stroke}" stroke-width="{sw}" '
             f'stroke-linecap="round"{dash_attr} />'
         )
-        # Place neat callout dot at midpoint u = 0.5
         mid_pt = crv.eval(0.5)
         mx, my = map_left(mid_pt)
         if is_exact:
@@ -624,7 +582,6 @@ def render_rational_weights_svg(theme_name: str) -> str:
             )
     lines.append("  </g>")
 
-    # Control point markers on left panel
     lines.append('  <g id="left-nodes">')
     lines.extend(label_elements)
     for idx, (sx, sy) in enumerate([p0s, p1s, p2s]):
@@ -648,7 +605,6 @@ def render_rational_weights_svg(theme_name: str) -> str:
             )
     lines.append("  </g>")
 
-    # Right panel: Grid + Rational basis functions computed with rtgeomdl.find_span & basis_funs
     lines.append('  <g id="right-grid">')
     for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
         gx = rx0 + frac * rw
@@ -700,7 +656,6 @@ def render_rational_weights_svg(theme_name: str) -> str:
             f'stroke-linecap="round"{dash_attr} />'
         )
 
-    # Basis labels
     lines.append("  </g>")
     lines.append('  <g id="basis-labels">')
     lx_r0, ly_r0 = map_right(0.17, float(r_vals[int(0.17 * (len(u) - 1)), 0]))

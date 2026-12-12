@@ -27,5 +27,4 @@ numpy = "0.30"
 lto = "thin"
 codegen-units = 1
 opt-level = 3
-# Keep strip disabled so macOS 26/27+ dyld does not reject 4-byte aligned LINKEDIT string pools (rust-lang/rust#157750).
 strip = "none"

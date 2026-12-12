@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Exponential-scale industrial benchmark runner & 2D log-log SVG chart generator.
-
-Sweeps every implemented rtgeomdl algorithm across logarithmic problem sizes up to
-industrially meaningful CAD / CAM / robotics scales (10^1 .. 3x10^5 points/queries),
-verifies numerical parity against geomdl (and SciPy where applicable), and writes:
-  - Per-algorithm 2D log-log latency comparison charts: <out_dir>/<algo_id>.svg
-  - Combined multi-panel dashboard chart:               <out_dir>/overview_scaling.svg
-  - Machine-readable JSON dataset:                      <out_dir>/scaling_results.json
-  - Markdown summary gallery:                           <out_dir>/scaling_summary.md
-
-Run with:
-    uv run --no-sync python benchmarks/bench_scaling.py
-    uv run --no-sync python benchmarks/bench_scaling.py --quick
-    uv run --no-sync python benchmarks/bench_scaling.py --algo rational_3d_p3_eval bspline_3d_p3_eval
-    uv run --no-sync python benchmarks/bench_scaling.py --out-dir benchmarks/charts --max-ref-s 1.2
-"""
 
 from __future__ import annotations
 
@@ -32,12 +16,11 @@ from geomdl import fitting as geomdl_fitting, helpers as geomdl_helpers, knotvec
 
 import rtgeomdl
 
-# Reuse canonical fixtures, timing harness, and parity utilities from bench_geomdl.py
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from bench_geomdl import (  # noqa: E402
+from bench_geomdl import (
     _eval_scipy_homogeneous,
     _make_3d_curve_fixture,
     _max_abs_err,
@@ -89,7 +72,6 @@ class AlgoSpec:
     quick_sizes: list[int]
     scipy_label: Optional[str]
     atol: float
-    # Given size N, returns (n_label, rt_fn, geomdl_fn, scipy_fn_or_None, verify_fn)
     build_case: Callable[
         [int],
         tuple[
@@ -143,13 +125,11 @@ def _verify_std(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], 
 def build_algo_specs() -> list[AlgoSpec]:
     specs: list[AlgoSpec] = []
 
-    # Shared curve fixtures (constructed once outside timed loops)
     rt_rat3, g_rat3, sp_rat3, _ = _make_3d_curve_fixture(3, 64, rational=True, seed=101)
     rt_bs3, g_bs3, sp_bs3, _ = _make_3d_curve_fixture(3, 64, rational=False, seed=102)
     rt_rat5, g_rat5, sp_rat5, _ = _make_3d_curve_fixture(5, 128, rational=True, seed=103)
     sp_bs3_d = [sp_bs3.derivative(k) for k in range(4)]
 
-    # 1. 3D Rational Cubic NURBS eval_batch
     def make_rat3_eval(n: int):
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
         u_list = u_np.tolist()
@@ -176,7 +156,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 2. 3D Non-Rational Cubic B-Spline eval_batch
     def make_bs3_eval(n: int):
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
         u_list = u_np.tolist()
@@ -203,7 +182,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 3. 3D Quintic Rational NURBS eval_batch
     def make_rat5_eval(n: int):
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
         u_list = u_np.tolist()
@@ -230,7 +208,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 4. 3D Rational Cubic NURBS Derivatives (order=3, A4.2)
     def make_rat3_ders(n: int):
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
         u_list = u_np.tolist()
@@ -257,7 +234,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 5. 3D Non-Rational Cubic B-Spline Derivatives (order=3, A3.2)
     def make_bs3_ders(n: int):
         u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
         u_list = u_np.tolist()
@@ -284,14 +260,12 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # Shared Layer-0 basis fixture (p=3, 200 ctrlpts)
     p_b = 3
     n_ctrl_b = 200
     n_idx_b = n_ctrl_b - 1
     kv_b_np = rtgeomdl.generate_uniform_knots(p_b, n_ctrl_b)
     kv_b_list = kv_b_np.tolist()
 
-    # 6. A2.1 find_span
     def make_a2_1(n: int):
         uq = np.linspace(0.0, 1.0, n, dtype=np.float64).tolist()
         return (
@@ -317,7 +291,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 7. A2.2 basis_funs
     def make_a2_2(n: int):
         uq = np.linspace(0.0, 1.0, n, dtype=np.float64).tolist()
         sp_list = [rtgeomdl.find_span(n_idx_b, p_b, u, kv_b_np) for u in uq]
@@ -344,7 +317,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 8. A2.3 ders_basis_funs
     def make_a2_3(n: int):
         uq = np.linspace(0.0, 1.0, n, dtype=np.float64).tolist()
         sp_list = [rtgeomdl.find_span(n_idx_b, p_b, u, kv_b_np) for u in uq]
@@ -374,7 +346,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 9. A2.4 one_basis_fun
     def make_a2_4(n: int):
         uq = np.linspace(0.05, 0.95, n, dtype=np.float64).tolist()
         iq = [rtgeomdl.find_span(n_idx_b, p_b, u, kv_b_np) - 1 for u in uq]
@@ -401,7 +372,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 10. A2.5 ders_one_basis_fun
     def make_a2_5(n: int):
         uq = np.linspace(0.05, 0.95, n, dtype=np.float64).tolist()
         iq = [rtgeomdl.find_span(n_idx_b, p_b, u, kv_b_np) - 1 for u in uq]
@@ -409,7 +379,7 @@ def build_algo_specs() -> list[AlgoSpec]:
             _fmt_n_short(n),
             lambda: [rtgeomdl.ders_one_basis_fun(p_b, kv_b_np, i, u, 3) for i, u in zip(iq, uq)],
             lambda: [
-                geomdl_helpers.basis_function_ders_one(p_b, kv_b_list, i, u, 3)  # oracle-ok: order == p <= degree
+                geomdl_helpers.basis_function_ders_one(p_b, kv_b_list, i, u, 3)
                 for i, u in zip(iq, uq)
             ],
             None,
@@ -431,7 +401,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 11. generate_uniform_knots
     def make_gen_knots(n: int):
         return (
             _fmt_n_short(n),
@@ -456,7 +425,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 12. average_knots (Eq. 9.8)
     def make_avg_knots(n: int):
         p_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
         p_list = p_np.tolist()
@@ -483,7 +451,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 13. parameterize_points (3D chord length — exposes geomdl's O(N^2) blowup!)
     def make_param_curve(n: int):
         rng = np.random.default_rng(202 + n)
         t = np.linspace(0.0, 8.0 * math.pi, n, dtype=np.float64)
@@ -521,7 +488,6 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
-    # 14. A9.3 parameterize_grid (3D surface grid side x side -> N = side^2 points)
     def make_param_grid(side: int):
         uu = np.linspace(0.0, 2.0, side, dtype=np.float64)
         vv = np.linspace(0.0, 2.0, side, dtype=np.float64)
@@ -542,7 +508,7 @@ def build_algo_specs() -> list[AlgoSpec]:
         return (
             f"{side}×{side}",
             lambda: rtgeomdl.parameterize_grid(grid, "chord"),
-            lambda: geomdl_fitting.compute_params_surface(  # oracle-ok: non-degenerate grid
+            lambda: geomdl_fitting.compute_params_surface(
                 grid_flat, side, side, centripetal=False
             ),
             None,
@@ -567,10 +533,6 @@ def build_algo_specs() -> list[AlgoSpec]:
     return specs
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python publication-grade 2D log-log SVG renderer (zero external deps)
-# ---------------------------------------------------------------------------
-
 COLOR_BG = "#ffffff"
 COLOR_PANEL_BG = "#fcfcfd"
 COLOR_BORDER = "#e5e7eb"
@@ -580,9 +542,9 @@ COLOR_TEXT = "#111827"
 COLOR_MUTED = "#6b7280"
 COLOR_SLA = "#9ca3af"
 
-COLOR_RT = "#111827"      # deep monochrome ink (brand primary)
-COLOR_SCIPY = "#2563eb"   # engineering cobalt blue
-COLOR_GEOMDL = "#dc2626"  # high-contrast vermilion red
+COLOR_RT = "#111827"
+COLOR_SCIPY = "#2563eb"
+COLOR_GEOMDL = "#dc2626"
 
 
 def _log10_bounds(values: list[float], pad_decades: float = 0.25) -> tuple[float, float]:
@@ -605,7 +567,6 @@ def _render_panel_elements(
     height: float,
     compact: bool = False,
 ) -> list[str]:
-    """Render one 2D log-log latency scaling chart inside bounding box (ox, oy, width, height)."""
     esc = html.escape
     pad_l = 66.0 if not compact else 56.0
     pad_r = 22.0 if not compact else 16.0
@@ -645,7 +606,6 @@ def _render_panel_elements(
 
     els: list[str] = []
 
-    # Card frame & plot background
     els.append(
         f'<rect x="{ox:.1f}" y="{oy:.1f}" width="{width:.1f}" height="{height:.1f}" '
         f'rx="8" fill="{COLOR_BG}" stroke="{COLOR_BORDER}" stroke-width="1"/>'
@@ -655,7 +615,6 @@ def _render_panel_elements(
         f'fill="{COLOR_PANEL_BG}" stroke="{COLOR_BORDER}" stroke-width="1"/>'
     )
 
-    # Title & subtitle
     title_fs = 15 if not compact else 12
     sub_fs = 11 if not compact else 9.5
     els.append(
@@ -668,7 +627,6 @@ def _render_panel_elements(
             f'{esc(res.subtitle)}</text>'
         )
     else:
-        # Peak speedup badge in compact header
         best_g = max((p.speedup_vs_geomdl for p in res.points if p.speedup_vs_geomdl), default=None)
         best_s = max((p.speedup_vs_scipy for p in res.points if p.speedup_vs_scipy), default=None)
         badge = f"up to {_fmt_speedup(best_g)} vs geomdl"
@@ -679,7 +637,6 @@ def _render_panel_elements(
             f'fill="{COLOR_MUTED}">{esc(badge)}</text>'
         )
 
-    # Log gridlines (X minor + major)
     for exp in range(x_lo_exp, x_hi_exp + 1):
         for mult in (2, 3, 5):
             xv = mult * (10**exp)
@@ -702,7 +659,6 @@ def _render_panel_elements(
             f'fill="{COLOR_MUTED}">{esc(_fmt_n_short(xv_maj))}</text>'
         )
 
-    # Log gridlines (Y minor + major)
     for exp in range(int(y_min_log), int(y_max_log) + 1):
         for mult in (2, 5):
             yv = mult * (10.0**exp)
@@ -725,7 +681,6 @@ def _render_panel_elements(
             f'fill="{COLOR_MUTED}">{esc(_fmt_latency(yv_maj))}</text>'
         )
 
-    # Industrial SLA horizontal guides: 1 ms (1 kHz real-time) and 16.7 ms (60 FPS)
     for sla_ms, sla_label in [(1.0, "1 ms (1 kHz RT)"), (16.667, "16.7 ms (60 FPS)")]:
         ly = math.log10(sla_ms)
         if y_min_log + 0.05 <= ly <= y_max_log - 0.05:
@@ -750,7 +705,6 @@ def _render_panel_elements(
     ) -> None:
         if not pts_xy:
             return
-        # Min-to-p95 confidence ribbon
         if len(pts_xy) >= 2:
             upper = " ".join(f"{map_x(x):.1f},{map_y(hi):.1f}" for x, _, _, hi in pts_xy)
             lower = " ".join(f"{map_x(x):.1f},{map_y(lo):.1f}" for x, _, lo, _ in reversed(pts_xy))
@@ -802,7 +756,6 @@ def _render_panel_elements(
     draw_series(scipy_series, color=COLOR_SCIPY, stroke_width=2.0 if not compact else 1.6, dasharray="3,2", marker="square")
     draw_series(rt_series, color=COLOR_RT, stroke_width=2.6 if not compact else 2.1, dasharray="", marker="circle")
 
-    # Mark geomdl cutoff if skipped at top scales
     if geomdl_series and len(geomdl_series) < len(res.points):
         lx, ly, _, _ = geomdl_series[-1]
         cx, cy = map_x(lx), map_y(ly)
@@ -812,7 +765,6 @@ def _render_panel_elements(
                 f'fill="{COLOR_GEOMDL}">cutoff (&gt;ref budget)</text>'
             )
 
-    # Direct speedup callout at largest shared N in standalone charts
     if not compact:
         shared = [p for p in res.points if p.speedup_vs_geomdl is not None]
         if shared:
@@ -821,7 +773,6 @@ def _render_panel_elements(
             cy_rt = map_y(last.rtgeomdl_ms)
             cy_g = map_y(last.geomdl_ms or last.rtgeomdl_ms)
             mid_y = 0.5 * (cy_rt + cy_g)
-            # Vertical bracket showing speedup gap
             els.append(
                 f'<line x1="{cx:.1f}" y1="{cy_g + 5:.1f}" x2="{cx:.1f}" y2="{cy_rt - 5:.1f}" '
                 f'stroke="{COLOR_RT}" stroke-width="1" stroke-dasharray="2,2" opacity="0.55"/>'
@@ -834,7 +785,6 @@ def _render_panel_elements(
                 f'font-size="10.5" font-weight="700" fill="{COLOR_RT}">{esc(lbl)}</text>'
             )
 
-    # Axis titles
     els.append(
         f'<text x="{px0 + pw / 2:.1f}" y="{py0 + ph + (38 if not compact else 31):.1f}" '
         f'text-anchor="middle" font-size="{11 if not compact else 9.5}" font-weight="600" '
@@ -847,7 +797,6 @@ def _render_panel_elements(
         f'transform="rotate(-90 {ox + (16 if not compact else 14):.1f} {ymid:.1f})">Latency (log scale, lower is better)</text>'
     )
 
-    # Legend box (top-left inside plot area)
     leg_items: list[tuple[str, str, str]] = [("rtgeomdl (Rust + Rayon)", COLOR_RT, "")]
     if res.scipy_label and scipy_series:
         leg_items.append((res.scipy_label, COLOR_SCIPY, "3,2"))
@@ -875,7 +824,6 @@ def _render_panel_elements(
                 f'{esc(label)}</text>'
             )
 
-        # Footer metadata inside card
         worst_err = max(
             (e for p in res.points for e in (p.max_err_geomdl, p.max_err_scipy) if e is not None),
             default=None,
@@ -932,7 +880,6 @@ def render_overview_svg(results: list[AlgoScalingResult], env: dict[str, Any]) -
         f'{esc(env["os"])} ({env["cpu_count"]} cores, RAYON={esc(str(env["rayon_num_threads"]))})</text>',
     ]
 
-    # Global legend strip on top right
     lx = total_w - 430.0
     ly = 36.0
     for idx, (label, col, dash) in enumerate(
@@ -1057,10 +1004,8 @@ def run_scaling(args: argparse.Namespace) -> int:
             n_val = raw_size * raw_size if spec.algo_id == "a9_3_param_grid" else raw_size
             n_label, rt_fn, g_fn, sp_fn, verify_fn = spec.build_case(raw_size)
 
-            # 1. Measure rtgeomdl
             rt_stats = measure(rt_fn, **timing_kwargs)
 
-            # 2. Measure geomdl unless previous scale already exceeded max_ref_s
             g_stats = None
             g_skip_reason: Optional[str] = None
             if geomdl_cutoff_hit:
@@ -1070,10 +1015,8 @@ def run_scaling(args: argparse.Namespace) -> int:
                 if g_stats.median_ms > args.max_ref_s * 1_000.0:
                     geomdl_cutoff_hit = True
 
-            # 3. Measure scipy if applicable
             sp_stats = measure(sp_fn, **timing_kwargs) if sp_fn is not None else None
 
-            # 4. Numerical parity check
             err_g: Optional[float] = None
             err_sp: Optional[float] = None
             parity_ok = True
@@ -1124,11 +1067,9 @@ def run_scaling(args: argparse.Namespace) -> int:
 
         results.append(algo_res)
 
-        # Save per-algorithm 2D log-log SVG immediately
         svg_path = out_dir / f"{spec.algo_id}.svg"
         svg_path.write_text(render_single_svg(algo_res, env), encoding="utf-8")
 
-    # Save combined overview dashboard, JSON, and Markdown gallery
     overview_path = out_dir / "overview_scaling.svg"
     overview_path.write_text(render_overview_svg(results, env), encoding="utf-8")
 

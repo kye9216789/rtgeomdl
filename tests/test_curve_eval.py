@@ -24,7 +24,6 @@ def _build_geomdl_nurbs(
     else:
         crv = GeomdlNURBS.Curve()
         crv.degree = degree
-        # Pass homogeneous coordinates (x*w, y*w, ..., w) directly to avoid any ambiguity.
         ctrlptsw = np.column_stack([ctrlpts * weights[:, None], weights])
         crv.ctrlptsw = ctrlptsw.tolist()
     crv.knotvector = knots.tolist()
@@ -55,7 +54,6 @@ def test_2d_rational_quarter_circle_matches_geomdl():
     assert rt_pts.flags["C_CONTIGUOUS"]
     assert np.allclose(rt_pts, gd_pts, atol=1e-12, rtol=0.0)
 
-    # Exact unit circle geometry check
     radii = np.linalg.norm(rt_pts, axis=1)
     assert np.allclose(radii, 1.0, atol=1e-12, rtol=0.0)
 
@@ -85,18 +83,16 @@ def test_2d_rational_full_circle_matches_geomdl():
     rt_crv = NurbsCurve(degree=2, ctrlpts=ctrlpts, knots=knots, weights=weights)
     gd_crv = _build_geomdl_nurbs(2, ctrlpts, knots, weights)
 
-    # Large batch (>512) exercises Rayon parallel evaluation
-    u = np.linspace(0.0, 1.0, 2048, dtype=np.float64)
+    u = np.linspace(0.0, 1.0, 4096, dtype=np.float64)
     rt_pts = rt_crv.eval_batch(u)
     gd_pts = np.asarray(gd_crv.evaluate_list(u.tolist()), dtype=np.float64)
 
-    assert rt_pts.shape == (2048, 2)
+    assert rt_pts.shape == (4096, 2)
     assert np.allclose(rt_pts, gd_pts, atol=1e-12, rtol=0.0)
     assert np.allclose(np.linalg.norm(rt_pts, axis=1), 1.0, atol=1e-12, rtol=0.0)
 
 
 def test_3d_rational_nurbs_arc_and_cubic_matches_geomdl():
-    # 3D rational quadratic semi-circular arc with rising Z
     w = math.sqrt(2.0) / 2.0
     ctrlpts = np.array(
         [
@@ -120,10 +116,8 @@ def test_3d_rational_nurbs_arc_and_cubic_matches_geomdl():
 
     assert rt_pts.shape == (1500, 3)
     assert np.allclose(rt_pts, gd_pts, atol=1e-12, rtol=0.0)
-    # XY projection lies on circle of radius 2
     assert np.allclose(np.hypot(rt_pts[:, 0], rt_pts[:, 1]), 2.0, atol=1e-12, rtol=0.0)
 
-    # 3D degree-3 non-uniform rational curve
     ctrlpts_c3 = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -241,7 +235,6 @@ def test_find_span_exhaustive_random_parity_with_geomdl():
 
     for degree in range(1, 6):
         for _ in range(15):
-            # Build random clamped knot vector on arbitrary non-[0, 1] domain
             a = float(rng.uniform(-5.0, 2.0))
             b = a + float(rng.uniform(0.5, 10.0))
             n_distinct = int(rng.integers(0, 6))
@@ -257,7 +250,6 @@ def test_find_span_exhaustive_random_parity_with_geomdl():
             num_ctrlpts = len(kv_list) - degree - 1
             n = num_ctrlpts - 1
 
-            # Test every unique knot value AND every non-empty span midpoint
             unique_vals = sorted(set(kv_list))
             test_u = list(unique_vals)
             for left_k, right_k in zip(unique_vals[:-1], unique_vals[1:]):
@@ -288,26 +280,22 @@ def test_find_span_and_basis_funs_edge_cases():
     with pytest.raises(ValueError, match="non-decreasing"):
         find_span(4, 2, 0.5, np.array([0.0, 0.0, 0.0, 0.8, 0.2, 1.0, 1.0, 1.0], dtype=np.float64))
 
-    # Degree p = 0 basis_funs
     kv_p0 = np.array([0.0, 0.5, 1.0], dtype=np.float64)
     assert np.array_equal(basis_funs(0, 0.25, 0, kv_p0), np.array([1.0], dtype=np.float64))
 
-    # C^0 multiplicity-p interior knot: exactly one basis value == 1.0 bit-exactly
     kv_c0 = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
     span_c0 = find_span(6, 3, 0.5, kv_c0)
     b_c0 = basis_funs(span_c0, 0.5, 3, kv_c0)
     assert np.array_equal(b_c0, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64))
 
-    # InvalidSpan raises ValueError
     with pytest.raises(ValueError, match="invalid knot span"):
         basis_funs(1, 0.5, 2, kv)
 
 
 def test_unclamped_high_degree_and_polyline_match_scipy():
-    # 1. Unclamped uniform cubic B-spline vs scipy.interpolate.BSpline (native on [t_p, t_{n+1}])
     rng = np.random.default_rng(42)
     ctrlpts = rng.uniform(-3.0, 3.0, size=(8, 3)).astype(np.float64)
-    knots = np.arange(len(ctrlpts) + 3 + 1, dtype=np.float64)  # [0..11], domain [3, 8]
+    knots = np.arange(len(ctrlpts) + 3 + 1, dtype=np.float64)
 
     rt_unclamped = NurbsCurve(degree=3, ctrlpts=ctrlpts, knots=knots)
     sp_unclamped = ScipyBSpline(knots, ctrlpts, 3)
@@ -316,7 +304,6 @@ def test_unclamped_high_degree_and_polyline_match_scipy():
     u = np.linspace(3.0, 8.0, 600, dtype=np.float64)
     assert np.allclose(rt_unclamped.eval_batch(u), sp_unclamped(u), atol=1e-12, rtol=0.0)
 
-    # 2. High degree p = 17 (heap scratch path in both eval and Rayon eval_batch) vs scipy
     p = 17
     ctrlpts_hi = rng.uniform(-2.0, 2.0, size=(p + 4, 3)).astype(np.float64)
     knots_hi = np.concatenate(
@@ -333,7 +320,6 @@ def test_unclamped_high_degree_and_polyline_match_scipy():
     assert np.allclose(rt_hi.eval_batch(u_hi), sp_hi(u_hi), atol=1e-11, rtol=0.0)
     assert np.allclose(rt_hi.eval(0.42), sp_hi(0.42), atol=1e-11, rtol=0.0)
 
-    # 3. Degree-1 polyline exact linear interpolation
     poly_pts = np.array([[0.0, 0.0], [1.0, 3.0], [4.0, 1.0]], dtype=np.float64)
     poly_kv = np.array([0.0, 0.0, 0.4, 1.0, 1.0], dtype=np.float64)
     rt_poly = NurbsCurve(degree=1, ctrlpts=poly_pts, knots=poly_kv)
@@ -356,12 +342,10 @@ def test_rational_invariants_and_extreme_weights():
     knots = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
     u = np.linspace(0.0, 1.0, 600, dtype=np.float64)
 
-    # Uniform weights == non-rational (atol=1e-15)
     nr = NurbsCurve(degree=3, ctrlpts=ctrlpts, knots=knots)
     uw = NurbsCurve(degree=3, ctrlpts=ctrlpts, knots=knots, weights=np.ones(5, dtype=np.float64))
     assert np.allclose(nr.eval_batch(u), uw.eval_batch(u), atol=1e-15, rtol=0.0)
 
-    # Weight scale invariance: w -> c * w
     base_w = np.array([1.0, 0.5, 2.2, 0.7, 1.4], dtype=np.float64)
     c_base = NurbsCurve(degree=3, ctrlpts=ctrlpts, knots=knots, weights=base_w)
     base_pts = c_base.eval_batch(u)
@@ -369,7 +353,6 @@ def test_rational_invariants_and_extreme_weights():
         c_scaled = NurbsCurve(degree=3, ctrlpts=ctrlpts, knots=knots, weights=base_w * scale)
         assert np.allclose(base_pts, c_scaled.eval_batch(u), atol=1e-13, rtol=0.0)
 
-    # Extreme weight ratio w = [1.0, 1e8, 1.0] vs geomdl & exact analytic midpoint
     ext_pts = np.array([[0.0, 0.0], [1.0, 2.0], [2.0, 0.0]], dtype=np.float64)
     ext_kv = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
     ext_w = np.array([1.0, 1e8, 1.0], dtype=np.float64)
@@ -390,11 +373,9 @@ def test_rational_invariants_and_extreme_weights():
 
 
 def test_python_boundary_and_rayon_edge_paths():
-    # 1. u_max multiplicity > p + 1 walk-left in standalone find_span
     extra_end = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
     assert find_span(3, 2, 1.0, extra_end) == 2
 
-    # 2. Constructor rejects multiplicity > p + 1
     with pytest.raises(ValueError, match="multiplicity"):
         NurbsCurve(
             degree=2,
@@ -402,24 +383,22 @@ def test_python_boundary_and_rayon_edge_paths():
             knots=extra_end,
         )
 
-    # 3. Parallel batch error propagation + Rayon threshold boundaries
     ctrlpts = np.array([[0.0, 0.0], [1.0, 2.0], [2.0, 0.0]], dtype=np.float64)
     knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
     crv = NurbsCurve(degree=2, ctrlpts=ctrlpts, knots=knots)
 
-    for n in (511, 512, 513, 2047, 2048, 2049, 2500):
+    for n in (512, 2580, 2581, 2582, 4000):
         u = np.linspace(0.0, 1.0, n, dtype=np.float64)
         batch = crv.eval_batch(u)
         assert batch.shape == (n, 2)
         for idx in (0, n // 2, n - 1):
             assert np.allclose(batch[idx], crv.eval(float(u[idx])), atol=1e-15, rtol=0.0)
 
-    bad_u = np.linspace(0.0, 1.0, 2500, dtype=np.float64)
-    bad_u[2100] = float("nan")
+    bad_u = np.linspace(0.0, 1.0, 4000, dtype=np.float64)
+    bad_u[3100] = float("nan")
     with pytest.raises(ValueError, match="outside the valid domain"):
         crv.eval_batch(bad_u)
 
-    # 4. dim = 1 and dim = 4 vs scipy
     for dim in (1, 4):
         pts = np.arange(5 * dim, dtype=np.float64).reshape(5, dim)
         kv = np.array([0.0, 0.0, 0.0, 0.4, 0.8, 1.0, 1.0, 1.0], dtype=np.float64)
@@ -428,7 +407,6 @@ def test_python_boundary_and_rayon_edge_paths():
         u = np.linspace(0.0, 1.0, 64, dtype=np.float64)
         assert np.allclose(rt_c.eval_batch(u), sp_c(u), atol=1e-13, rtol=0.0)
 
-    # 5. F-contiguous arrays raise ValueError; non-float64 dtypes raise TypeError (strict zero-copy contract)
     f_ctrlpts = np.asfortranarray(ctrlpts)
     with pytest.raises(ValueError, match="C-contiguous"):
         NurbsCurve(degree=2, ctrlpts=f_ctrlpts, knots=knots)

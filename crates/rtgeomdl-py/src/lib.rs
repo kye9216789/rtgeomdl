@@ -1,5 +1,3 @@
-//! PyO3 + rust-numpy Python bindings for `rtgeomdl-core`.
-
 mod basis_py;
 
 use basis_py::{as_c_slice_1d, as_c_slice_2d, parse_side, to_py_err};
@@ -12,7 +10,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::NurbsCurve as CoreNurbsCurve;
 
-/// General D-dimensional B-spline / rational NURBS curve backed by `rtgeomdl-core`.
+type ResampledArc<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
+
 #[pyclass(name = "NurbsCurve", module = "rtgeomdl._core", frozen)]
 pub struct PyNurbsCurve {
     inner: CoreNurbsCurve,
@@ -20,18 +19,6 @@ pub struct PyNurbsCurve {
 
 #[pymethods]
 impl PyNurbsCurve {
-    /// Creates a new `NurbsCurve`.
-    ///
-    /// Parameters
-    /// ----------
-    /// degree : int
-    ///     Polynomial degree `p >= 1`.
-    /// ctrlpts : numpy.ndarray
-    ///     C-contiguous float64 array of shape `(n_ctrlpts, dim)`.
-    /// knots : numpy.ndarray
-    ///     C-contiguous 1D float64 knot vector of length `n_ctrlpts + degree + 1`.
-    /// weights : numpy.ndarray, optional
-    ///     C-contiguous 1D float64 array of strictly positive weights of length `n_ctrlpts`.
     #[new]
     #[pyo3(signature = (degree, ctrlpts, knots, weights = None))]
     fn new(
@@ -108,19 +95,14 @@ impl PyNurbsCurve {
 
     #[getter]
     fn weights<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        self.inner
-            .weights()
-            .map(|w| PyArray1::from_slice(py, w))
+        self.inner.weights().map(|w| PyArray1::from_slice(py, w))
     }
 
-    /// Evaluates the curve at a single parameter `u`, returning a 1D array of shape `(dim,)`.
     fn eval<'py>(&self, py: Python<'py>, u: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let pt = self.inner.eval(u).map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, pt))
     }
 
-    /// Evaluates the curve at an array of parameters `u` (zero-copy input borrow, GIL-released
-    /// Rayon execution, and zero-copy output transfer), returning shape `(len(u), dim)`.
     fn eval_batch<'py>(
         &self,
         py: Python<'py>,
@@ -136,8 +118,6 @@ impl PyNurbsCurve {
         Ok(arr.into_pyarray(py))
     }
 
-    /// Evaluates the curve and its derivatives up to `order` at parameter `u` (A3.2 / A4.2),
-    /// returning a 2D array of shape `(order + 1, dim)`.
     #[pyo3(signature = (u, order, side = "right"))]
     fn eval_ders<'py>(
         &self,
@@ -153,8 +133,6 @@ impl PyNurbsCurve {
         Ok(arr.into_pyarray(py))
     }
 
-    /// Evaluates curve derivatives up to `order` at an array of parameters `u` (GIL-released
-    /// Rayon execution), returning a 3D array of shape `(len(u), order + 1, dim)`.
     fn eval_ders_batch<'py>(
         &self,
         py: Python<'py>,
@@ -171,8 +149,6 @@ impl PyNurbsCurve {
         Ok(arr.into_pyarray(py))
     }
 
-    /// Evaluates curve derivatives up to `order` via derivative control points (Algorithm A3.4),
-    /// returning shape `(order + 1, dim)`.
     #[pyo3(signature = (u, order, side = "right"))]
     fn eval_ders_via_cpts<'py>(
         &self,
@@ -191,8 +167,6 @@ impl PyNurbsCurve {
         Ok(arr.into_pyarray(py))
     }
 
-    /// Computes derivative control point tables PK[0..=order] on index subrange `[r1, r2]`
-    /// (Algorithm A3.3). For rational curves, rows contain homogeneous `Pw` of width `dim + 1`.
     #[pyo3(signature = (order, r1 = None, r2 = None))]
     fn deriv_ctrlpts<'py>(
         &self,
@@ -215,13 +189,11 @@ impl PyNurbsCurve {
             .collect()
     }
 
-    /// Returns the `order`-th hodograph B-spline curve for a non-rational curve (`0 <= order < degree`).
     fn derivative_curve(&self, order: usize) -> PyResult<Self> {
         let inner = self.inner.derivative_curve(order).map_err(to_py_err)?;
         Ok(Self { inner })
     }
 
-    /// Unit tangent vector `T(u) = C'(u) / ||C'(u)||`.
     #[pyo3(signature = (u, side = "right"))]
     fn tangent<'py>(
         &self,
@@ -234,14 +206,67 @@ impl PyNurbsCurve {
         Ok(PyArray1::from_vec(py, t))
     }
 
-    /// Scalar curvature `kappa(u)` (projected ND formula).
+    #[pyo3(signature = (u, side = "right"))]
+    fn tangent_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let s = parse_side(side)?;
+        let params = as_c_slice_1d(&u, "u")?;
+        let n = params.len();
+        let dim = self.inner.dim();
+        let flat = py
+            .detach(|| self.inner.tangent_batch_side(params, s))
+            .map_err(to_py_err)?;
+        let arr = Array2::from_shape_vec((n, dim), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py))
+    }
+
     #[pyo3(signature = (u, side = "right"))]
     fn curvature(&self, u: f64, side: &str) -> PyResult<f64> {
         let s = parse_side(side)?;
         self.inner.curvature_side(u, s).map_err(to_py_err)
     }
 
-    /// Arc length on `[u0, u1]` (defaults to full domain) via per-span adaptive Gauss-Kronrod G7/K15.
+    #[pyo3(signature = (u, side = "right"))]
+    fn curvature_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = parse_side(side)?;
+        let params = as_c_slice_1d(&u, "u")?;
+        let values = py
+            .detach(|| self.inner.curvature_batch_side(params, s))
+            .map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, values))
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn signed_curvature_2d(&self, u: f64, side: &str) -> PyResult<f64> {
+        let s = parse_side(side)?;
+        self.inner.signed_curvature_2d_side(u, s).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn signed_curvature_2d_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = parse_side(side)?;
+        let params = as_c_slice_1d(&u, "u")?;
+        let values = py
+            .detach(|| self.inner.signed_curvature_2d_batch_side(params, s))
+            .map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, values))
+    }
+
     #[pyo3(signature = (u0 = None, u1 = None, tol = 1e-10))]
     fn arc_length(&self, u0: Option<f64>, u1: Option<f64>, tol: f64) -> PyResult<f64> {
         let (d0, d1) = self.inner.domain();
@@ -250,12 +275,40 @@ impl PyNurbsCurve {
         self.inner.arc_length(a, b, tol).map_err(to_py_err)
     }
 
-    /// Parameter `u` whose arc length from `domain[0]` equals `target_length`.
     #[pyo3(signature = (target_length, tol = 1e-10))]
     fn param_at_length(&self, target_length: f64, tol: f64) -> PyResult<f64> {
         self.inner
             .param_at_length(target_length, tol)
             .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (num_samples, tol = 1e-10))]
+    fn arc_length_params<'py>(
+        &self,
+        py: Python<'py>,
+        num_samples: usize,
+        tol: f64,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let params = py
+            .detach(|| self.inner.arc_length_params(num_samples, tol))
+            .map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, params))
+    }
+
+    #[pyo3(signature = (num_samples, tol = 1e-10))]
+    fn resample_arc_length<'py>(
+        &self,
+        py: Python<'py>,
+        num_samples: usize,
+        tol: f64,
+    ) -> PyResult<ResampledArc<'py>> {
+        let dim = self.inner.dim();
+        let (params, flat_points) = py
+            .detach(|| self.inner.resample_arc_length(num_samples, tol))
+            .map_err(to_py_err)?;
+        let points = Array2::from_shape_vec((params.len(), dim), flat_points)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((PyArray1::from_vec(py, params), points.into_pyarray(py)))
     }
 
     fn __repr__(&self) -> String {
@@ -270,7 +323,6 @@ impl PyNurbsCurve {
     }
 }
 
-/// Native Rust extension module `rtgeomdl._core`.
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNurbsCurve>()?;
