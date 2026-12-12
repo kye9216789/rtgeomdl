@@ -402,20 +402,20 @@ def test_python_boundary_and_rayon_edge_paths():
             knots=extra_end,
         )
 
-    # 3. Parallel batch (>= 512) error propagation + Rayon threshold boundaries (511, 512, 513, 640)
+    # 3. Parallel batch error propagation + Rayon threshold boundaries
     ctrlpts = np.array([[0.0, 0.0], [1.0, 2.0], [2.0, 0.0]], dtype=np.float64)
     knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
     crv = NurbsCurve(degree=2, ctrlpts=ctrlpts, knots=knots)
 
-    for n in (511, 512, 513, 640):
+    for n in (511, 512, 513, 2047, 2048, 2049, 2500):
         u = np.linspace(0.0, 1.0, n, dtype=np.float64)
         batch = crv.eval_batch(u)
         assert batch.shape == (n, 2)
         for idx in (0, n // 2, n - 1):
             assert np.allclose(batch[idx], crv.eval(float(u[idx])), atol=1e-15, rtol=0.0)
 
-    bad_u = np.linspace(0.0, 1.0, 600, dtype=np.float64)
-    bad_u[420] = float("nan")
+    bad_u = np.linspace(0.0, 1.0, 2500, dtype=np.float64)
+    bad_u[2100] = float("nan")
     with pytest.raises(ValueError, match="outside the valid domain"):
         crv.eval_batch(bad_u)
 

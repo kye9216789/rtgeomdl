@@ -16,6 +16,13 @@ build/
 python/rtgeomdl/_core*.so
 python/rtgeomdl/_core*.pyd
 
+# Generated docs & charts (explicitly allow README.md files)
+*.svg
+*.md
+!README.md
+!**/README.md
+benchmarks/charts/*.json
+
 # IDE / OS
 .DS_Store
 .idea/

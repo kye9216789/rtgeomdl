@@ -611,12 +611,68 @@ def build_layer0_knot_param_suite() -> list[BenchCase]:
     return cases
 
 
+def build_curve_ders_suite() -> list[BenchCase]:
+    cases: list[BenchCase] = []
+
+    def verify_ders(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[float, Optional[float]]:
+        err_g = _max_abs_err(rt_out, g_out)
+        err_sp = _max_abs_err(rt_out, sp_out) if sp_out is not None else None
+        return err_g, err_sp
+
+    # 1. 3D Rational Cubic NURBS derivatives up to order 3 (1,000 and 10,000 points)
+    rt_rat3, g_rat3, _, _ = _make_3d_curve_fixture(degree=3, num_ctrlpts=64, rational=True, seed=301)
+    for n, full_only in [(1_000, False), (10_000, True)]:
+        u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
+        u_list = u_np.tolist()
+        cases.append(
+            BenchCase(
+                suite="curve_ders",
+                name=f"rational_3d_p3_ders3_n{n}",
+                description=f"3D rational NURBS (p=3, 64 ctrlpts) eval_ders_batch({n:,}, order=3)",
+                n_items=n,
+                unit="pts",
+                rtgeomdl_fn=lambda c=rt_rat3, u=u_np: c.eval_ders_batch(u, 3),
+                geomdl_fn=lambda c=g_rat3, u=u_list: [c.derivatives(t, order=3) for t in u],
+                scipy_fn=None,
+                scipy_note="unsupported (rational)",
+                verify_fn=verify_ders,
+                atol=1e-8,
+                full_only=full_only,
+            )
+        )
+
+    # 2. 3D Non-Rational Cubic B-Spline derivatives up to order 3 vs geomdl & SciPy
+    rt_bs3, g_bs3, sp_bs3, _ = _make_3d_curve_fixture(degree=3, num_ctrlpts=64, rational=False, seed=302)
+    sp_d = [sp_bs3.derivative(k) for k in range(4)]
+    for n, full_only in [(1_000, False), (10_000, True)]:
+        u_np = np.linspace(0.0, 1.0, n, dtype=np.float64)
+        u_list = u_np.tolist()
+        cases.append(
+            BenchCase(
+                suite="curve_ders",
+                name=f"bspline_3d_p3_ders3_n{n}",
+                description=f"3D B-spline (p=3, 64 ctrlpts) eval_ders_batch({n:,}, order=3)",
+                n_items=n,
+                unit="pts",
+                rtgeomdl_fn=lambda c=rt_bs3, u=u_np: c.eval_ders_batch(u, 3),
+                geomdl_fn=lambda c=g_bs3, u=u_list: [c.derivatives(t, order=3) for t in u],
+                scipy_fn=lambda d=sp_d, u=u_np: np.stack([fn(u) for fn in d], axis=1),
+                scipy_note="native",
+                verify_fn=verify_ders,
+                atol=1e-8,
+                full_only=full_only,
+            )
+        )
+
+    return cases
+
+
 SUITE_BUILDERS: dict[str, Callable[[], list[BenchCase]]] = {
     "curve_eval": build_curve_eval_suite,
+    "curve_ders": build_curve_ders_suite,
     "layer0_basis": build_layer0_basis_suite,
     "layer0_knot_param": build_layer0_knot_param_suite,
     # Future phases plug in here:
-    # "curve_ders": build_curve_ders_suite,         # Phase 3 (A3.2, A3.4, A4.2)
     # "curve_ops": build_curve_ops_suite,           # Phase 4 (A5.1..A5.11, A12.1)
     # "fitting": build_fitting_suite,               # Phase 6 (A9.1, A9.2, A9.7, ...)
     # "rational_fitting": build_rational_fit_suite, # Phase 7 (LM / VarPro / Rational)

@@ -179,7 +179,7 @@ uv run --no-sync python scripts/generate_assets.py
 - [x] Cargo workspace, `maturin` packaging, zero-copy `PyO3` + `rust-numpy` bridge
 - [x] Binary knot span search (`find_span`, Algorithm A2.1) & Cox-de Boor basis (`basis_funs`, Algorithm A2.2)
 - [x] `NurbsCurve` single & Rayon-parallel batch evaluation (2D/3D/ND, rational & non-rational)
-- [ ] Basis & rational curve derivatives (`ders_basis_funs`, Algorithm A2.3 / A4.2)
+- [x] Basis & rational curve derivatives (`ders_basis_funs`, Algorithm A2.3 / A3.2–A3.4 / A4.2, tangent, curvature, arc length)
 - [ ] Knot insertion, refinement, degree elevation, and curve splitting
 - [ ] Global curve interpolation & least-squares approximation via `faer`
 - [ ] Real-time **Rational NURBS Fitting** (joint control-point & weight optimization)

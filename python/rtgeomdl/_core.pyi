@@ -132,6 +132,39 @@ def deduplicate_consecutive_points(
     tol: float = 0.0,
 ) -> npt.NDArray[np.float64]: ...
 
+def binomial(n: int, k: int) -> float: ...
+
+def horner1(
+    coeffs: npt.NDArray[np.float64],
+    u: float,
+) -> npt.NDArray[np.float64]: ...
+
+def bernstein(i: int, n: int, u: float) -> float: ...
+
+def all_bernstein(n: int, u: float) -> npt.NDArray[np.float64]: ...
+
+def point_on_bezier_curve(
+    ctrlpts: npt.NDArray[np.float64],
+    u: float,
+) -> npt.NDArray[np.float64]: ...
+
+def de_casteljau1(
+    ctrlpts: npt.NDArray[np.float64],
+    u: float,
+) -> npt.NDArray[np.float64]: ...
+
+def horner2(
+    coeffs: npt.NDArray[np.float64],
+    u: float,
+    v: float,
+) -> npt.NDArray[np.float64]: ...
+
+def de_casteljau2(
+    ctrlpts: npt.NDArray[np.float64],
+    u: float,
+    v: float,
+) -> npt.NDArray[np.float64]: ...
+
 class NurbsCurve:
     def __init__(
         self,
@@ -171,3 +204,57 @@ class NurbsCurve:
     def eval(self, u: float) -> npt.NDArray[np.float64]: ...
 
     def eval_batch(self, u: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def eval_ders(
+        self,
+        u: float,
+        order: int,
+        side: SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
+    def eval_ders_batch(
+        self,
+        u: npt.NDArray[np.float64],
+        order: int,
+    ) -> npt.NDArray[np.float64]: ...
+
+    def eval_ders_via_cpts(
+        self,
+        u: float,
+        order: int,
+        side: SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
+    def deriv_ctrlpts(
+        self,
+        order: int,
+        r1: Optional[int] = None,
+        r2: Optional[int] = None,
+    ) -> list[npt.NDArray[np.float64]]: ...
+
+    def derivative_curve(self, order: int) -> NurbsCurve: ...
+
+    def tangent(
+        self,
+        u: float,
+        side: SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
+    def curvature(
+        self,
+        u: float,
+        side: SideLiteral = "right",
+    ) -> float: ...
+
+    def arc_length(
+        self,
+        u0: Optional[float] = None,
+        u1: Optional[float] = None,
+        tol: float = 1e-10,
+    ) -> float: ...
+
+    def param_at_length(
+        self,
+        target_length: float,
+        tol: float = 1e-10,
+    ) -> float: ...

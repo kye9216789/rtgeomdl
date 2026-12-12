@@ -33,14 +33,37 @@ uv run --no-sync python benchmarks/bench_geomdl.py --json benchmarks/results.jso
 RAYON_NUM_THREADS=1 uv run --no-sync python benchmarks/bench_geomdl.py --suite curve_eval
 ```
 
+## Exponential-Scale Industrial Benchmarks & 2D Log-Log Plots
+
+Run `bench_scaling.py` to sweep every implemented algorithm on an exponential grid up to industrial CAD / CAM / robotics problem sizes (`10` → `300,000` points / `316×316` surface grids) and generate per-algorithm 2D log-log latency comparison charts plus a combined dashboard (pure-Python SVG, zero external plotting dependencies):
+
+```bash
+# Full exponential sweep (14 algorithms) -> writes SVGs, JSON, and Markdown summary to benchmarks/charts/
+uv run --no-sync python benchmarks/bench_scaling.py
+
+# Fast power-of-10 sweep
+uv run --no-sync python benchmarks/bench_scaling.py --quick
+
+# Specific suites or algorithms
+uv run --no-sync python benchmarks/bench_scaling.py --suite curve_eval curve_ders
+uv run --no-sync python benchmarks/bench_scaling.py --algo rational_3d_p3_eval param_curve_chord --out-dir benchmarks/charts
+```
+
+Each SVG chart overlays:
+- Median latency curve + shaded `min`–`p95` stability band on log-log axes
+- Industrial real-time reference lines at **1 ms (1 kHz control loop)** and **16.7 ms (60 FPS interactive CAD)**
+- Direct speedup callouts and verified `max_abs_err` numerical parity footer
+- Automatic reference cutoff (`--max-ref-s`) when pure-Python `geomdl` hits multi-second $O(N^2)$ scaling walls, while `rtgeomdl` and `scipy` continue to maximum industrial scale.
+
 ## Suites & Coverage
 
 | Suite | Phase | Scope |
 | :--- | :---: | :--- |
-| `curve_eval` | Phase 1 | 2D/3D rational NURBS & non-rational B-spline `eval_batch` (100 to 100k pts) and single `eval(u)` |
+| `curve_eval` | Phase 1 | 2D/3D rational NURBS & non-rational B-spline `eval_batch` (10 to 300k pts) and single `eval(u)` |
+| `curve_ders` | Phase 3 | 3D rational NURBS (`A4.2`) & non-rational B-spline (`A3.2`) `eval_ders_batch(N, order=3)` (10 to 100k pts) |
 | `layer0_basis` | Phase 2 | `A2.1` `find_span`, `A2.2` `basis_funs`, `A2.3` `ders_basis_funs`, `A2.4` `one_basis_fun`, `A2.5` `ders_one_basis_fun` |
 | `layer0_knot_param` | Phase 2 | Uniform knot generation, Eq. 9.8 knot averaging, chord/centripetal curve parameterization, `A9.3` surface grid parameterization |
-| *(planned)* `curve_ders`, `curve_ops`, `fitting`, `rational_fitting`, `surface_eval` | Phases 3–8 | Registered incrementally in `SUITE_BUILDERS` as each phase completes |
+| *(planned)* `curve_ops`, `fitting`, `rational_fitting`, `surface_eval` | Phases 4–8 | Registered incrementally as each phase completes |
 
 ## Methodology Notes
 

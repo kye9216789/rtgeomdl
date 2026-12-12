@@ -1,0 +1,207 @@
+"""Phase 3 numerical parity & edge-case tests:
+- Ch.1 Bézier / Bernstein / Horner / de Casteljau (A1.1–A1.7)
+- Ch.3 B-spline curve derivatives & hodographs (A3.2, A3.3, A3.4)
+- Ch.4 Rational NURBS curve derivatives, tangent, curvature, arc length, param_at_length (A4.2)
+"""
+
+import math
+
+import numpy as np
+import pytest
+from geomdl import BSpline, NURBS
+from scipy.interpolate import BSpline as ScipyBSpline
+
+import rtgeomdl
+from rtgeomdl import NurbsCurve
+
+
+def test_bezier_and_power_basis_a1_1_to_a1_7():
+    # binomial table (n <= 16) and dynamic fallback (n > 16)
+    assert rtgeomdl.binomial(10, 3) == 120.0
+    assert rtgeomdl.binomial(20, 10) == pytest.approx(184_756.0, rel=1e-12)
+    assert rtgeomdl.binomial(5, 8) == 0.0
+
+    # A1.1 Horner1 vs direct polynomial
+    coeffs = np.array([[1.0, -2.0], [3.0, 0.5], [-1.5, 4.0], [0.25, -1.0]], dtype=np.float64)
+    for u in (-1.5, 0.0, 0.4, 1.0, 2.2):
+        pt = rtgeomdl.horner1(coeffs, u)
+        expected = sum(coeffs[i] * (u**i) for i in range(len(coeffs)))
+        assert np.allclose(pt, expected, atol=1e-13, rtol=0.0)
+
+    # A1.2 Bernstein & A1.3 AllBernstein partition of unity & symmetry
+    for n in (0, 1, 4, 18):
+        for u in (0.0, 0.23, 0.5, 0.87, 1.0):
+            all_b = rtgeomdl.all_bernstein(n, u)
+            assert math.isclose(float(np.sum(all_b)), 1.0, abs_tol=1e-14)
+            for i in range(n + 1):
+                assert math.isclose(rtgeomdl.bernstein(i, n, u), float(all_b[i]), abs_tol=1e-14)
+                assert math.isclose(
+                    rtgeomdl.bernstein(i, n, u),
+                    rtgeomdl.bernstein(n - i, n, 1.0 - u),
+                    abs_tol=1e-14,
+                )
+
+    # A1.4 PointOnBezierCurve == A1.5 deCasteljau1 == NurbsCurve single-span Bézier
+    ctrlpts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 2.0, 0.5], [2.5, 1.5, -1.0], [4.0, 0.0, 2.0]],
+        dtype=np.float64,
+    )
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    crv = NurbsCurve(3, ctrlpts, knots)
+    for u in np.linspace(0.0, 1.0, 11):
+        p_a14 = rtgeomdl.point_on_bezier_curve(ctrlpts, float(u))
+        p_a15 = rtgeomdl.de_casteljau1(ctrlpts, float(u))
+        p_crv = crv.eval(float(u))
+        assert np.allclose(p_a14, p_a15, atol=1e-14, rtol=0.0)
+        assert np.allclose(p_a14, p_crv, atol=1e-14, rtol=0.0)
+
+    # A1.6 Horner2 & A1.7 deCasteljau2
+    surf_coeffs = np.zeros((3, 2, 2), dtype=np.float64)
+    surf_coeffs[0, 0] = [1.0, 2.0]
+    surf_coeffs[1, 0] = [2.0, -1.0]
+    surf_coeffs[0, 1] = [0.5, 3.0]
+    surf_coeffs[2, 1] = [-1.0, 0.25]
+    for u, v in [(0.0, 0.0), (0.3, 0.7), (1.0, 0.5)]:
+        got = rtgeomdl.horner2(surf_coeffs, u, v)
+        exp = np.array(
+            [
+                1.0 + 2.0 * u + 0.5 * v - 1.0 * (u**2) * v,
+                2.0 - 1.0 * u + 3.0 * v + 0.25 * (u**2) * v,
+            ]
+        )
+        assert np.allclose(got, exp, atol=1e-13, rtol=0.0)
+
+    # F-contiguous rejection on Bézier/Horner APIs
+    with pytest.raises(ValueError, match="C-contiguous"):
+        rtgeomdl.point_on_bezier_curve(np.asfortranarray(ctrlpts), 0.5)
+    with pytest.raises(ValueError, match="C-contiguous"):
+        rtgeomdl.de_casteljau2(np.asfortranarray(surf_coeffs), 0.5, 0.5)
+
+
+def test_bspline_curve_ders_a3_2_a3_3_a3_4_parity_geomdl_and_scipy():
+    ctrlpts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.6, 2.1, 0.3],
+            [1.4, -0.8, 1.1],
+            [2.9, 2.7, 1.9],
+            [4.5, 0.4, 2.4],
+            [6.0, -1.5, 3.2],
+        ],
+        dtype=np.float64,
+    )
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 0.1, 0.65, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    p = 3
+    n = len(ctrlpts) - 1
+
+    rt = NurbsCurve(p, ctrlpts, knots)
+    gd = BSpline.Curve()
+    gd.degree = p
+    gd.ctrlpts = ctrlpts.tolist()
+    gd.knotvector = knots.tolist()
+    sp = ScipyBSpline(knots, ctrlpts, p)
+
+    # Verify A3.3 deriv_ctrlpts against SciPy BSpline.derivative(k) (slicing zero-padded .c!)
+    pk = rt.deriv_ctrlpts(p)
+    assert len(pk) == p + 1
+    for k in range(1, p + 1):
+        sp_dk = sp.derivative(k)
+        assert np.allclose(pk[k], sp_dk.c[: n + 1 - k], atol=1e-11, rtol=1e-11)
+
+    # Verify hodograph derivative_curve(1..p-1) & Option A errors for order >= p
+    for k in range(p):
+        hk = rt.derivative_curve(k)
+        assert hk.degree == p - k
+        sp_dk = sp.derivative(k)
+        assert np.allclose(hk.knots, knots[k : len(knots) - k], atol=1e-15)
+        u_test = np.linspace(0.0, 1.0, 25, dtype=np.float64)
+        assert np.allclose(hk.eval_batch(u_test), sp_dk(u_test), atol=1e-10, rtol=1e-10)
+    with pytest.raises(ValueError, match="derivative order"):
+        rt.derivative_curve(p)
+
+    # Verify A3.2 (eval_ders) & A3.4 (eval_ders_via_cpts) vs geomdl & SciPy including order > p
+    order = 5
+    for u in (0.0, 0.04, 0.1, 0.37, 0.65, 0.91, 1.0):
+        d32 = rt.eval_ders(u, order)
+        d34 = rt.eval_ders_via_cpts(u, order)
+        gd_d = np.asarray(gd.derivatives(u, order=order), dtype=np.float64)
+        assert d32.shape == (order + 1, 3)
+        assert np.allclose(d32, gd_d, atol=1e-9, rtol=1e-10)
+        assert np.allclose(d32, d34, atol=1e-10, rtol=1e-11)
+        for k in range(p + 1):
+            assert np.allclose(d32[k], sp.derivative(k)(u), atol=1e-10, rtol=1e-10)
+        # k > p must be identically zero for non-rational B-spline
+        assert np.all(d32[p + 1 :] == 0.0)
+
+    # Batch derivatives (including Rayon path >= 512)
+    u_batch = np.linspace(0.0, 1.0, 600, dtype=np.float64)
+    batch = rt.eval_ders_batch(u_batch, 3)
+    assert batch.shape == (600, 4, 3)
+    for k in range(4):
+        assert np.allclose(batch[:, k, :], sp.derivative(k)(u_batch), atol=1e-10, rtol=1e-10)
+
+
+def test_rational_circle_a4_2_golden_geomdl_fd_curvature_and_arc_length():
+    s = math.sqrt(2.0) / 2.0
+    ctrlpts = np.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+    weights = np.array([1.0, s, 1.0], dtype=np.float64)
+    knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+
+    rt = NurbsCurve(2, ctrlpts, knots, weights)
+    gd = NURBS.Curve()
+    gd.degree = 2
+    gd.ctrlpts = ctrlpts.tolist()
+    gd.weights = weights.tolist()
+    gd.knotvector = knots.tolist()
+
+    # Rational derivative_curve must reject with ValueError (UnsupportedRational)
+    with pytest.raises(ValueError, match="rational"):
+        rt.derivative_curve(1)
+
+    # Parity with geomdl up to order 4 (d > p: rational derivatives remain non-zero!)
+    for u in (0.0, 0.15, 0.3, 0.5, 0.78, 1.0):
+        d_rt = rt.eval_ders(u, 4)
+        d_a34 = rt.eval_ders_via_cpts(u, 4)
+        d_gd = np.asarray(gd.derivatives(u, order=4), dtype=np.float64)
+        assert np.allclose(d_rt, d_gd, atol=1e-10, rtol=1e-10)
+        assert np.allclose(d_rt, d_a34, atol=1e-12, rtol=1e-12)
+        assert np.linalg.norm(d_rt[3]) > 0.1
+        assert np.linalg.norm(d_rt[4]) > 0.1
+
+    # Central finite-difference verification for C' and C''
+    u0, h = 0.37, 1e-5
+    d_u0 = rt.eval_ders(u0, 2)
+    fd_c1 = (rt.eval(u0 + h) - rt.eval(u0 - h)) / (2.0 * h)
+    fd_c2 = (rt.eval(u0 + h) - 2.0 * rt.eval(u0) + rt.eval(u0 - h)) / (h * h)
+    assert np.allclose(d_u0[1], fd_c1, rtol=1e-6, atol=1e-7)
+    assert np.allclose(d_u0[2], fd_c2, rtol=1e-5, atol=1e-5)
+
+    # Exact curvature = 1.0, non-constant speed, exact arc length = pi/2, param_at_length round-trip
+    assert rt.curvature(0.3) == pytest.approx(1.0, abs=1e-12)
+    assert np.linalg.norm(rt.tangent(0.3)) == pytest.approx(1.0, abs=1e-14)
+    total_len = rt.arc_length(tol=1e-12)
+    assert total_len == pytest.approx(math.pi / 2.0, abs=1e-12)
+
+    for target_s in np.linspace(0.0, total_len, 9):
+        u_s = rt.param_at_length(float(target_s), tol=1e-11)
+        assert rt.arc_length(0.0, u_s, tol=1e-12) == pytest.approx(float(target_s), abs=1e-10)
+
+
+def test_discontinuous_interior_knot_left_right_and_arc_length_kink():
+    # Cubic with multiplicity-3 interior knot at u = 0.5 -> C^0 corner
+    ctrlpts = np.array(
+        [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [3.0, 1.0], [3.0, 2.0], [3.0, 3.0]],
+        dtype=np.float64,
+    )
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    rt = NurbsCurve(3, ctrlpts, knots)
+
+    tl = rt.tangent(0.5, side="left")
+    tr = rt.tangent(0.5, side="right")
+    assert np.allclose(tl, [1.0, 0.0], atol=1e-12)
+    assert np.allclose(tr, [0.0, 1.0], atol=1e-12)
+
+    # Exact L-shape length = 3.0 + 3.0 = 6.0 (per-span quadrature handles the C^0 kink cleanly!)
+    assert rt.arc_length(tol=1e-12) == pytest.approx(6.0, abs=1e-11)
+    u_corner = rt.param_at_length(3.0, tol=1e-11)
+    assert u_corner == pytest.approx(0.5, abs=1e-10)

@@ -2,10 +2,11 @@
 
 mod basis_py;
 
-use basis_py::{as_c_slice_1d, as_c_slice_2d, to_py_err};
-use numpy::ndarray::Array2;
+use basis_py::{as_c_slice_1d, as_c_slice_2d, parse_side, to_py_err};
+use numpy::ndarray::{Array2, Array3};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -135,6 +136,128 @@ impl PyNurbsCurve {
         Ok(arr.into_pyarray(py))
     }
 
+    /// Evaluates the curve and its derivatives up to `order` at parameter `u` (A3.2 / A4.2),
+    /// returning a 2D array of shape `(order + 1, dim)`.
+    #[pyo3(signature = (u, order, side = "right"))]
+    fn eval_ders<'py>(
+        &self,
+        py: Python<'py>,
+        u: f64,
+        order: usize,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let s = parse_side(side)?;
+        let flat = self.inner.eval_ders_side(u, order, s).map_err(to_py_err)?;
+        let arr = Array2::from_shape_vec((order + 1, self.inner.dim()), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py))
+    }
+
+    /// Evaluates curve derivatives up to `order` at an array of parameters `u` (GIL-released
+    /// Rayon execution), returning a 3D array of shape `(len(u), order + 1, dim)`.
+    fn eval_ders_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        order: usize,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let u_slice = as_c_slice_1d(&u, "u")?;
+        let n_samples = u_slice.len();
+        let flat = py
+            .detach(|| self.inner.eval_ders_batch(u_slice, order))
+            .map_err(to_py_err)?;
+        let arr = Array3::from_shape_vec((n_samples, order + 1, self.inner.dim()), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py))
+    }
+
+    /// Evaluates curve derivatives up to `order` via derivative control points (Algorithm A3.4),
+    /// returning shape `(order + 1, dim)`.
+    #[pyo3(signature = (u, order, side = "right"))]
+    fn eval_ders_via_cpts<'py>(
+        &self,
+        py: Python<'py>,
+        u: f64,
+        order: usize,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let s = parse_side(side)?;
+        let flat = self
+            .inner
+            .eval_ders_via_cpts_side(u, order, s)
+            .map_err(to_py_err)?;
+        let arr = Array2::from_shape_vec((order + 1, self.inner.dim()), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py))
+    }
+
+    /// Computes derivative control point tables PK[0..=order] on index subrange `[r1, r2]`
+    /// (Algorithm A3.3). For rational curves, rows contain homogeneous `Pw` of width `dim + 1`.
+    #[pyo3(signature = (order, r1 = None, r2 = None))]
+    fn deriv_ctrlpts<'py>(
+        &self,
+        py: Python<'py>,
+        order: usize,
+        r1: Option<usize>,
+        r2: Option<usize>,
+    ) -> PyResult<Vec<Bound<'py, PyArray2<f64>>>> {
+        let lo = r1.unwrap_or(0);
+        let hi = r2.unwrap_or(self.inner.num_ctrlpts() - 1);
+        let ncomp = self.inner.dim() + usize::from(self.inner.is_rational());
+        let rows = self.inner.deriv_ctrlpts(order, lo, hi).map_err(to_py_err)?;
+        rows.into_iter()
+            .map(|flat| {
+                let count = flat.len() / ncomp;
+                let arr = Array2::from_shape_vec((count, ncomp), flat)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                Ok(arr.into_pyarray(py))
+            })
+            .collect()
+    }
+
+    /// Returns the `order`-th hodograph B-spline curve for a non-rational curve (`0 <= order < degree`).
+    fn derivative_curve(&self, order: usize) -> PyResult<Self> {
+        let inner = self.inner.derivative_curve(order).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Unit tangent vector `T(u) = C'(u) / ||C'(u)||`.
+    #[pyo3(signature = (u, side = "right"))]
+    fn tangent<'py>(
+        &self,
+        py: Python<'py>,
+        u: f64,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = parse_side(side)?;
+        let t = self.inner.tangent_side(u, s).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, t))
+    }
+
+    /// Scalar curvature `kappa(u)` (projected ND formula).
+    #[pyo3(signature = (u, side = "right"))]
+    fn curvature(&self, u: f64, side: &str) -> PyResult<f64> {
+        let s = parse_side(side)?;
+        self.inner.curvature_side(u, s).map_err(to_py_err)
+    }
+
+    /// Arc length on `[u0, u1]` (defaults to full domain) via per-span adaptive Gauss-Kronrod G7/K15.
+    #[pyo3(signature = (u0 = None, u1 = None, tol = 1e-10))]
+    fn arc_length(&self, u0: Option<f64>, u1: Option<f64>, tol: f64) -> PyResult<f64> {
+        let (d0, d1) = self.inner.domain();
+        let a = u0.unwrap_or(d0);
+        let b = u1.unwrap_or(d1);
+        self.inner.arc_length(a, b, tol).map_err(to_py_err)
+    }
+
+    /// Parameter `u` whose arc length from `domain[0]` equals `target_length`.
+    #[pyo3(signature = (target_length, tol = 1e-10))]
+    fn param_at_length(&self, target_length: f64, tol: f64) -> PyResult<f64> {
+        self.inner
+            .param_at_length(target_length, tol)
+            .map_err(to_py_err)
+    }
+
     fn __repr__(&self) -> String {
         let (u0, u1) = self.inner.domain();
         format!(
@@ -175,6 +298,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         basis_py::deduplicate_consecutive_points,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(basis_py::binomial, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::horner1, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::bernstein, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::all_bernstein, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::point_on_bezier_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::de_casteljau1, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::horner2, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::de_casteljau2, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

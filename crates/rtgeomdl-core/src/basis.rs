@@ -150,6 +150,62 @@ pub fn find_span_unchecked(n: usize, degree: usize, u: f64, knots: &[f64]) -> us
     low.min(n)
 }
 
+/// Fast unchecked knot span search starting from a caller-provided `hint` span.
+///
+/// For sorted or piecewise-monotonic evaluation batches (e.g. `linspace`, grids, trajectories),
+/// checks `hint` and `hint + 1` in O(1) before falling back to [`find_span_unchecked`].
+///
+/// Caller must guarantee `knots` is finite, non-decreasing, has length `>= n + degree + 2`,
+/// `knots[degree] < knots[n + 1]`, and `knots[degree] <= u <= knots[n + 1]`.
+#[inline]
+pub fn find_span_from_hint(
+    n: usize,
+    degree: usize,
+    u: f64,
+    knots: &[f64],
+    hint: usize,
+) -> usize {
+    if hint >= degree && hint <= n {
+        if u >= knots[hint] && u < knots[hint + 1] {
+            return hint;
+        }
+        let next = hint + 1;
+        if next <= n && u >= knots[next] && u < knots[next + 1] {
+            return next;
+        }
+    }
+    find_span_unchecked(n, degree, u, knots)
+}
+
+/// Fast unchecked Cox-de Boor basis evaluation for pre-validated knot vectors and scratch buffers.
+///
+/// Caller must guarantee `basis.len() > degree`, `left.len() > degree`, `right.len() > degree`,
+/// and `degree <= span` with `span + degree < knots.len()`.
+#[inline]
+pub(crate) fn basis_funs_unchecked(
+    span: usize,
+    u: f64,
+    degree: usize,
+    knots: &[f64],
+    basis: &mut [f64],
+    left: &mut [f64],
+    right: &mut [f64],
+) {
+    basis[0] = 1.0;
+    for j in 1..=degree {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r];
+            let temp = if denom == 0.0 { 0.0 } else { basis[r] / denom };
+            basis[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        basis[j] = saved;
+    }
+}
+
 /// Finds the knot span index with explicit left/right limit convention at knots.
 ///
 /// - [`Side::Right`] is identical to [`find_span`] (`knots[i] <= u < knots[i + 1]`).

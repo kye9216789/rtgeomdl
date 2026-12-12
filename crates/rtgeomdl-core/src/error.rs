@@ -96,4 +96,26 @@ pub enum NurbsError {
 
     #[error("singular or ill-conditioned linear system (rcond = {rcond})")]
     SingularSystem { rcond: f64 },
+
+    #[error("operation '{operation}' is not supported for rational NURBS curves")]
+    UnsupportedRational { operation: &'static str },
+
+    #[error("invalid derivative order {order} (must satisfy {min_order} <= order <= {max_order})")]
+    InvalidDerivativeOrder {
+        order: usize,
+        min_order: usize,
+        max_order: usize,
+    },
+
+    #[error("zero or non-finite tangent vector at u = {u}")]
+    ZeroTangent { u: f64 },
+
+    #[error("invalid range or target value: {reason}")]
+    InvalidRange { reason: &'static str },
+
+    #[error("iterative solver failed to converge after {iterations} iterations: {reason}")]
+    ConvergenceFailure {
+        reason: &'static str,
+        iterations: usize,
+    },
 }

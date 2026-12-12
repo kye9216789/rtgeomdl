@@ -8,20 +8,22 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
-    all_basis_funs as core_all_basis_funs, approx_knots as core_approx_knots,
-    average_knots as core_average_knots,
+    all_basis_funs as core_all_basis_funs, all_bernstein as core_all_bernstein,
+    approx_knots as core_approx_knots, average_knots as core_average_knots,
     average_knots_with_end_ders as core_average_knots_with_end_ders,
-    basis_funs as core_basis_funs,
+    basis_funs as core_basis_funs, bernstein as core_bernstein, binomial as core_binomial,
+    de_casteljau1 as core_de_casteljau1, de_casteljau2 as core_de_casteljau2,
     deduplicate_consecutive_points as core_deduplicate_consecutive_points,
     ders_basis_funs as core_ders_basis_funs, ders_one_basis_fun as core_ders_one_basis_fun,
     find_span as core_find_span, find_span_mult as core_find_span_mult,
     find_span_side as core_find_span_side, generate_periodic as core_generate_periodic,
     generate_uniform as core_generate_uniform, greville_abscissae as core_greville_abscissae,
-    is_clamped as core_is_clamped, merge_close_knots as core_merge_close_knots,
-    multiplicity as core_multiplicity, one_basis_fun as core_one_basis_fun,
+    horner1 as core_horner1, horner2 as core_horner2, is_clamped as core_is_clamped,
+    merge_close_knots as core_merge_close_knots, multiplicity as core_multiplicity,
+    one_basis_fun as core_one_basis_fun,
     parameterize_closed_points as core_parameterize_closed_points,
     parameterize_grid as core_parameterize_grid, parameterize_points as core_parameterize_points,
-    NurbsError, ParamMethod, Side,
+    point_on_bezier_curve as core_point_on_bezier_curve, NurbsError, ParamMethod, Side,
 };
 
 #[inline]
@@ -87,7 +89,7 @@ pub(crate) fn as_c_slice_3d<'a>(
     })
 }
 
-fn parse_side(side: &str) -> PyResult<Side> {
+pub(crate) fn parse_side(side: &str) -> PyResult<Side> {
     match side.to_ascii_lowercase().as_str() {
         "left" => Ok(Side::Left),
         "right" => Ok(Side::Right),
@@ -390,4 +392,96 @@ pub(crate) fn deduplicate_consecutive_points<'py>(
     let arr = Array2::from_shape_vec((kept, dim), flat)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
+}
+
+/// Returns the binomial coefficient C(n, k) as float64.
+#[pyfunction]
+pub(crate) fn binomial(n: usize, k: usize) -> f64 {
+    core_binomial(n, k)
+}
+
+/// Evaluates a power-basis curve `(n + 1, dim)` at `u` via Horner's method (Algorithm A1.1).
+#[pyfunction]
+pub(crate) fn horner1<'py>(
+    py: Python<'py>,
+    coeffs: PyReadonlyArray2<'py, f64>,
+    u: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let dim = coeffs.shape()[1];
+    let slice = as_c_slice_2d(&coeffs, "coeffs")?;
+    let pt = core_horner1(slice, dim, u).map_err(to_py_err)?;
+    Ok(PyArray1::from_vec(py, pt))
+}
+
+/// Evaluates a single Bernstein polynomial B_{i,n}(u) (Algorithm A1.2).
+#[pyfunction]
+pub(crate) fn bernstein(i: usize, n: usize, u: f64) -> PyResult<f64> {
+    core_bernstein(i, n, u).map_err(to_py_err)
+}
+
+/// Evaluates all n + 1 Bernstein polynomials B_{0..=n,n}(u) (Algorithm A1.3).
+#[pyfunction]
+pub(crate) fn all_bernstein<'py>(
+    py: Python<'py>,
+    n: usize,
+    u: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let vals = core_all_bernstein(n, u).map_err(to_py_err)?;
+    Ok(PyArray1::from_vec(py, vals))
+}
+
+/// Evaluates a Bézier curve `(n + 1, dim)` at `u` via Bernstein basis (Algorithm A1.4).
+#[pyfunction]
+pub(crate) fn point_on_bezier_curve<'py>(
+    py: Python<'py>,
+    ctrlpts: PyReadonlyArray2<'py, f64>,
+    u: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let dim = ctrlpts.shape()[1];
+    let slice = as_c_slice_2d(&ctrlpts, "ctrlpts")?;
+    let pt = core_point_on_bezier_curve(slice, dim, u).map_err(to_py_err)?;
+    Ok(PyArray1::from_vec(py, pt))
+}
+
+/// Evaluates a Bézier curve `(n + 1, dim)` at `u` via de Casteljau's algorithm (Algorithm A1.5).
+#[pyfunction]
+pub(crate) fn de_casteljau1<'py>(
+    py: Python<'py>,
+    ctrlpts: PyReadonlyArray2<'py, f64>,
+    u: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let dim = ctrlpts.shape()[1];
+    let slice = as_c_slice_2d(&ctrlpts, "ctrlpts")?;
+    let pt = core_de_casteljau1(slice, dim, u).map_err(to_py_err)?;
+    Ok(PyArray1::from_vec(py, pt))
+}
+
+/// Evaluates a power-basis surface `(nu, nv, dim)` at `(u, v)` via nested Horner (Algorithm A1.6).
+#[pyfunction]
+pub(crate) fn horner2<'py>(
+    py: Python<'py>,
+    coeffs: PyReadonlyArray3<'py, f64>,
+    u: f64,
+    v: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let shape = coeffs.shape();
+    let (nu, nv, dim) = (shape[0], shape[1], shape[2]);
+    let slice = as_c_slice_3d(&coeffs, "coeffs")?;
+    let pt = core_horner2(slice, nu, nv, dim, u, v).map_err(to_py_err)?;
+    Ok(PyArray1::from_vec(py, pt))
+}
+
+/// Evaluates a Bézier surface `(nu, nv, dim)` at `(u, v)` via nested de Casteljau (Algorithm A1.7).
+#[pyfunction]
+pub(crate) fn de_casteljau2<'py>(
+    py: Python<'py>,
+    ctrlpts: PyReadonlyArray3<'py, f64>,
+    u: f64,
+    v: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let shape = ctrlpts.shape();
+    let (nu, nv, dim) = (shape[0], shape[1], shape[2]);
+    let slice = as_c_slice_3d(&ctrlpts, "ctrlpts")?;
+    let pt = core_de_casteljau2(slice, nu, nv, dim, u, v).map_err(to_py_err)?;
+    Ok(PyArray1::from_vec(py, pt))
 }
