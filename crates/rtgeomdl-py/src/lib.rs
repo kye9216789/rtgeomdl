@@ -8,7 +8,7 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use rtgeomdl_core::NurbsCurve as CoreNurbsCurve;
+use rtgeomdl_core::{make_compatible as core_make_compatible, NurbsCurve as CoreNurbsCurve};
 
 type ResampledArc<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
 
@@ -311,6 +311,133 @@ impl PyNurbsCurve {
         Ok((PyArray1::from_vec(py, params), points.into_pyarray(py)))
     }
 
+    #[pyo3(signature = (tol = 1e-12))]
+    fn is_periodic(&self, tol: f64) -> bool {
+        self.inner.is_periodic(tol)
+    }
+
+    #[pyo3(signature = (u, times = 1))]
+    fn insert_knot(&self, u: f64, times: usize) -> PyResult<Self> {
+        let inner = self.inner.insert_knot(u, times).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn eval_corner_cut<'py>(&self, py: Python<'py>, u: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let pt = self.inner.eval_corner_cut(u).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, pt))
+    }
+
+    fn refine_knots(&self, new_knots: PyReadonlyArray1<'_, f64>) -> PyResult<Self> {
+        let knots_slice = as_c_slice_1d(&new_knots, "new_knots")?;
+        let inner = self.inner.refine_knots(knots_slice).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn split(&self, u: f64) -> PyResult<(Self, Self)> {
+        let (left, right) = self.inner.split(u).map_err(to_py_err)?;
+        Ok((Self { inner: left }, Self { inner: right }))
+    }
+
+    fn decompose_bezier(&self) -> PyResult<Vec<Self>> {
+        let segs = self.inner.decompose_bezier().map_err(to_py_err)?;
+        Ok(segs.into_iter().map(|inner| Self { inner }).collect())
+    }
+
+    #[pyo3(signature = (u, num = 1, tol = 1e-10))]
+    fn remove_knot(&self, u: f64, num: usize, tol: f64) -> PyResult<(Self, usize)> {
+        let (inner, removed) = self.inner.remove_knot(u, num, tol).map_err(to_py_err)?;
+        Ok((Self { inner }, removed))
+    }
+
+    #[pyo3(signature = (times = 1))]
+    fn elevate_degree(&self, times: usize) -> PyResult<Self> {
+        let inner = self.inner.elevate_degree(times).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (tol = 1e-10))]
+    fn degree_reduce(&self, tol: f64) -> PyResult<(Self, f64)> {
+        let (inner, err) = self.inner.degree_reduce(tol).map_err(to_py_err)?;
+        Ok((Self { inner }, err))
+    }
+
+    fn clamp(&self) -> PyResult<Self> {
+        let inner = self.inner.clamp().map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn unclamp(&self) -> PyResult<Self> {
+        let inner = self.inner.unclamp().map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn reverse(&self) -> PyResult<Self> {
+        let inner = self.inner.reverse().map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn transform_affine(
+        &self,
+        matrix: PyReadonlyArray2<'_, f64>,
+        translation: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Self> {
+        let shape = matrix.shape();
+        let dim = self.inner.dim();
+        if shape[0] != dim || shape[1] != dim {
+            return Err(PyValueError::new_err(format!(
+                "affine matrix must have shape ({dim}, {dim}), got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let mat_slice = as_c_slice_2d(&matrix, "matrix")?;
+        let trans_slice = as_c_slice_1d(&translation, "translation")?;
+        let inner = self
+            .inner
+            .transform_affine(mat_slice, trans_slice)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn transform_projective(&self, matrix: PyReadonlyArray2<'_, f64>) -> PyResult<Self> {
+        let shape = matrix.shape();
+        let hdim = self.inner.dim() + 1;
+        if shape[0] != hdim || shape[1] != hdim {
+            return Err(PyValueError::new_err(format!(
+                "projective matrix must have shape ({hdim}, {hdim}), got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let mat_slice = as_c_slice_2d(&matrix, "matrix")?;
+        let inner = self
+            .inner
+            .transform_projective(mat_slice)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (s_min = 0.0, s_max = 1.0))]
+    fn reparameterize_linear(&self, s_min: f64, s_max: f64) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .reparameterize_linear(s_min, s_max)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn reparameterize_mobius(
+        &self,
+        alpha: f64,
+        beta: f64,
+        gamma: f64,
+        delta: f64,
+    ) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .reparameterize_mobius(alpha, beta, gamma, delta)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
     fn __repr__(&self) -> String {
         let (u0, u1) = self.inner.domain();
         format!(
@@ -323,9 +450,24 @@ impl PyNurbsCurve {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (curves, knot_tol = 1e-12))]
+fn make_compatible(
+    curves: Vec<PyRef<'_, PyNurbsCurve>>,
+    knot_tol: f64,
+) -> PyResult<Vec<PyNurbsCurve>> {
+    let core_curves: Vec<CoreNurbsCurve> = curves.iter().map(|c| c.inner.clone()).collect();
+    let compat = core_make_compatible(&core_curves, knot_tol).map_err(to_py_err)?;
+    Ok(compat
+        .into_iter()
+        .map(|inner| PyNurbsCurve { inner })
+        .collect())
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNurbsCurve>()?;
+    m.add_function(wrap_pyfunction!(make_compatible, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span_side, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::find_span_mult, m)?)?;
@@ -337,6 +479,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(basis_py::generate_uniform_knots, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::generate_periodic_knots, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::is_clamped, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_py::is_periodic_knots, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::average_knots, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::average_knots_with_end_ders, m)?)?;
     m.add_function(wrap_pyfunction!(basis_py::approx_knots, m)?)?;

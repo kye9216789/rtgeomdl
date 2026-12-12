@@ -17,8 +17,8 @@ use rtgeomdl_core::{
     find_span_side as core_find_span_side, generate_periodic as core_generate_periodic,
     generate_uniform as core_generate_uniform, greville_abscissae as core_greville_abscissae,
     horner1 as core_horner1, horner2 as core_horner2, is_clamped as core_is_clamped,
-    merge_close_knots as core_merge_close_knots, multiplicity as core_multiplicity,
-    one_basis_fun as core_one_basis_fun,
+    is_periodic_knots as core_is_periodic_knots, merge_close_knots as core_merge_close_knots,
+    multiplicity as core_multiplicity, one_basis_fun as core_one_basis_fun,
     parameterize_closed_points as core_parameterize_closed_points,
     parameterize_grid as core_parameterize_grid, parameterize_points as core_parameterize_points,
     point_on_bezier_curve as core_point_on_bezier_curve, NurbsError, ParamMethod, Side,
@@ -233,6 +233,17 @@ pub(crate) fn generate_periodic_knots<'py>(
 pub(crate) fn is_clamped(knots: PyReadonlyArray1<'_, f64>, degree: usize) -> PyResult<bool> {
     let knots_slice = as_c_slice_1d(&knots, "knots")?;
     Ok(core_is_clamped(knots_slice, degree))
+}
+
+#[pyfunction]
+#[pyo3(signature = (knots, degree, tol = 1e-12))]
+pub(crate) fn is_periodic_knots(
+    knots: PyReadonlyArray1<'_, f64>,
+    degree: usize,
+    tol: f64,
+) -> PyResult<bool> {
+    let knots_slice = as_c_slice_1d(&knots, "knots")?;
+    Ok(core_is_periodic_knots(knots_slice, degree, tol))
 }
 
 #[pyfunction]

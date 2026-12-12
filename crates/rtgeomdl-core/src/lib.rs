@@ -3,6 +3,7 @@
 pub mod basis;
 pub mod bezier;
 pub mod curve;
+pub mod curve_ops;
 pub mod error;
 pub mod homog;
 pub mod knot;
@@ -22,13 +23,14 @@ pub use bezier::{
     point_on_bezier_curve_into,
 };
 pub use curve::NurbsCurve;
+pub use curve_ops::{make_compatible, BezierSegment, ChunkMetric, RemovalPlan};
 pub use error::NurbsError;
 pub use homog::{
     lift_strided, project_strided, rat_deriv_quotient_1d, rat_deriv_quotient_2d, HomogCurve,
 };
 pub use knot::{
     approx_knots, average_knots, average_knots_with_end_ders, generate_periodic, generate_uniform,
-    greville_abscissae, is_clamped, merge_close_knots, multiplicity, normalize,
+    greville_abscissae, is_clamped, is_periodic_knots, merge_close_knots, multiplicity, normalize,
     unique_knots_and_mults,
 };
 pub use param::{

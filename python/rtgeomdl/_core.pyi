@@ -81,6 +81,17 @@ def is_clamped(
     degree: int,
 ) -> bool: ...
 
+def is_periodic_knots(
+    knots: npt.NDArray[np.float64],
+    degree: int,
+    tol: float = 1e-12,
+) -> bool: ...
+
+def make_compatible(
+    curves: list[NurbsCurve],
+    knot_tol: float = 1e-12,
+) -> list[NurbsCurve]: ...
+
 def average_knots(
     degree: int,
     params: npt.NDArray[np.float64],
@@ -294,3 +305,57 @@ class NurbsCurve:
         num_samples: int,
         tol: float = 1e-10,
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+    def is_periodic(self, tol: float = 1e-12) -> bool: ...
+
+    def insert_knot(self, u: float, times: int = 1) -> NurbsCurve: ...
+
+    def eval_corner_cut(self, u: float) -> npt.NDArray[np.float64]: ...
+
+    def refine_knots(self, new_knots: npt.NDArray[np.float64]) -> NurbsCurve: ...
+
+    def split(self, u: float) -> tuple[NurbsCurve, NurbsCurve]: ...
+
+    def decompose_bezier(self) -> list[NurbsCurve]: ...
+
+    def remove_knot(
+        self,
+        u: float,
+        num: int = 1,
+        tol: float = 1e-10,
+    ) -> tuple[NurbsCurve, int]: ...
+
+    def elevate_degree(self, times: int = 1) -> NurbsCurve: ...
+
+    def degree_reduce(self, tol: float = 1e-10) -> tuple[NurbsCurve, float]: ...
+
+    def clamp(self) -> NurbsCurve: ...
+
+    def unclamp(self) -> NurbsCurve: ...
+
+    def reverse(self) -> NurbsCurve: ...
+
+    def transform_affine(
+        self,
+        matrix: npt.NDArray[np.float64],
+        translation: npt.NDArray[np.float64],
+    ) -> NurbsCurve: ...
+
+    def transform_projective(
+        self,
+        matrix: npt.NDArray[np.float64],
+    ) -> NurbsCurve: ...
+
+    def reparameterize_linear(
+        self,
+        s_min: float = 0.0,
+        s_max: float = 1.0,
+    ) -> NurbsCurve: ...
+
+    def reparameterize_mobius(
+        self,
+        alpha: float,
+        beta: float,
+        gamma: float,
+        delta: float,
+    ) -> NurbsCurve: ...

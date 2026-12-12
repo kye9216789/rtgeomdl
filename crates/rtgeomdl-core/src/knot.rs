@@ -94,6 +94,33 @@ pub fn is_clamped(knots: &[f64], degree: usize) -> bool {
         && knots[knots.len() - degree - 1..].iter().all(|&u| u == um)
 }
 
+pub fn is_periodic_knots(knots: &[f64], degree: usize, tol: f64) -> bool {
+    if degree == 0 || !tol.is_finite() || tol < 0.0 || knots.len() < 2 * (degree + 1) {
+        return false;
+    }
+    if validate_non_decreasing(knots).is_err() {
+        return false;
+    }
+    let m = knots.len() - 1;
+    let n = m - degree - 1;
+    if knots[degree] >= knots[n + 1] {
+        return false;
+    }
+    for j in 0..degree {
+        let left_outer = knots[degree - j] - knots[degree - j - 1];
+        let right_inner = knots[n + 1 - j] - knots[n - j];
+        if left_outer <= 0.0 || (left_outer - right_inner).abs() > tol {
+            return false;
+        }
+        let right_outer = knots[n + 2 + j] - knots[n + 1 + j];
+        let left_inner = knots[degree + 1 + j] - knots[degree + j];
+        if right_outer <= 0.0 || (right_outer - left_inner).abs() > tol {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn normalize(knots: &mut [f64]) -> Result<(), NurbsError> {
     validate_non_decreasing(knots)?;
     let start = knots[0];
