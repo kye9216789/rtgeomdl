@@ -7,6 +7,9 @@ __version__: str
 SideLiteral = Literal["left", "right"]
 ParamMethodLiteral = Literal["uniform", "chord", "centripetal"]
 TangentMethodLiteral = Literal["bessel", "akima"]
+ConicTypeLiteral = Literal["circle", "ellipse", "parabola", "hyperbola", "line", "degenerate"]
+RationalStrategyLiteral = Literal["auto", "varpro", "full_lm"]
+ReparamModeLiteral = Literal["none", "alternating", "tdm_sdm", "schur_odr"]
 
 def find_span(
     n: int,
@@ -353,6 +356,159 @@ def approx_local_cubic(
     method: TangentMethodLiteral = "akima",
     corner_angle_deg: float = 45.0,
 ) -> FitResult: ...
+
+class ConicBezierArc:
+    @property
+    def p0(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def p1(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def p2(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def w1(self) -> float: ...
+
+    @property
+    def dim(self) -> int: ...
+
+    def eval(self, u: float) -> npt.NDArray[np.float64]: ...
+
+    def split(self) -> tuple[ConicBezierArc, ConicBezierArc]: ...
+
+    def to_nurbs_curve(self) -> NurbsCurve: ...
+
+class ConicFitResult:
+    @property
+    def curve(self) -> NurbsCurve: ...
+
+    @property
+    def conic_type(self) -> ConicTypeLiteral: ...
+
+    @property
+    def implicit_coeffs(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def max_error(self) -> float: ...
+
+    @property
+    def rms_error(self) -> float: ...
+
+    @property
+    def converged(self) -> bool: ...
+
+def make_nurbs_circle(
+    center: npt.NDArray[np.float64],
+    x_axis: npt.NDArray[np.float64],
+    y_axis: npt.NDArray[np.float64],
+    radius: float,
+    theta_start: float = 0.0,
+    theta_end: float = ...,
+) -> NurbsCurve: ...
+
+def make_one_conic_arc(
+    p0: npt.NDArray[np.float64],
+    t0: npt.NDArray[np.float64],
+    p2: npt.NDArray[np.float64],
+    t2: npt.NDArray[np.float64],
+    p: npt.NDArray[np.float64],
+) -> ConicBezierArc: ...
+
+def make_open_conic(
+    p0: npt.NDArray[np.float64],
+    t0: npt.NDArray[np.float64],
+    p2: npt.NDArray[np.float64],
+    t2: npt.NDArray[np.float64],
+    p: npt.NDArray[np.float64],
+) -> NurbsCurve: ...
+
+def conic_shape_factor(w0: float, w1: float, w2: float) -> float: ...
+
+def classify_conic_bezier(
+    p0: npt.NDArray[np.float64],
+    p1: npt.NDArray[np.float64],
+    p2: npt.NDArray[np.float64],
+    w0: float,
+    w1: float,
+    w2: float,
+) -> ConicTypeLiteral: ...
+
+def classify_implicit_conic(
+    coeffs: npt.NDArray[np.float64],
+) -> ConicTypeLiteral: ...
+
+def implicit_to_rational_conic(
+    coeffs: npt.NDArray[np.float64],
+    p0: npt.NDArray[np.float64],
+    p2: npt.NDArray[np.float64],
+    p_mid: npt.NDArray[np.float64],
+) -> NurbsCurve: ...
+
+def rational_conic_to_implicit(
+    curve: NurbsCurve,
+) -> npt.NDArray[np.float64]: ...
+
+def make_higher_order_circle(
+    center: npt.NDArray[np.float64],
+    x_axis: npt.NDArray[np.float64],
+    y_axis: npt.NDArray[np.float64],
+    radius: float,
+    degree: int = 5,
+) -> NurbsCurve: ...
+
+def interp_local_rat_quadratic(
+    points: npt.NDArray[np.float64],
+    method: TangentMethodLiteral = "akima",
+) -> NurbsCurve: ...
+
+def approx_local_rat_quadratic(
+    points: npt.NDArray[np.float64],
+    max_error: float,
+    method: TangentMethodLiteral = "akima",
+    corner_angle_deg: float = 45.0,
+) -> FitResult: ...
+
+def fit_rational_fixed_weights(
+    points: npt.NDArray[np.float64],
+    degree: int,
+    weights: npt.NDArray[np.float64],
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+    method: ParamMethodLiteral = "chord",
+    params: Optional[npt.NDArray[np.float64]] = None,
+    knots: Optional[npt.NDArray[np.float64]] = None,
+) -> FitResult: ...
+
+def rational_curve_jacobians(
+    curve: NurbsCurve,
+    params: npt.NDArray[np.float64],
+    fix_last_weight: bool = False,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+def fit_rational_curve(
+    points: npt.NDArray[np.float64],
+    degree: int,
+    num_ctrlpts: int,
+    method: ParamMethodLiteral = "chord",
+    strategy: RationalStrategyLiteral = "auto",
+    reparam: ReparamModeLiteral = "schur_odr",
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+    weight_reg_lambda: float = 0.0,
+    max_weight_ratio: float = 100.0,
+    max_iter: int = 60,
+    tol: float = 1e-10,
+    use_sk_init: bool = True,
+    params: Optional[npt.NDArray[np.float64]] = None,
+    knots: Optional[npt.NDArray[np.float64]] = None,
+    init_weights: Optional[npt.NDArray[np.float64]] = None,
+) -> FitResult: ...
+
+def fit_conic_arc(
+    points: npt.NDArray[np.float64],
+    refine: bool = True,
+) -> ConicFitResult: ...
 
 class NurbsCurve:
     def __init__(

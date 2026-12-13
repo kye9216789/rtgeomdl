@@ -1,6 +1,7 @@
 pub mod approximate;
 pub mod interpolate;
 pub mod local;
+pub mod rational;
 pub mod reduce;
 
 use crate::curve::NurbsCurve;

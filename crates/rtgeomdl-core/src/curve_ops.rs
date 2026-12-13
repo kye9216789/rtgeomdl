@@ -436,6 +436,7 @@ pub fn refine_knots_kernel(
         }
     }
 
+    let mut knot_cursor = 0usize;
     let mut run_start = 0usize;
     while run_start < new_knots.len() {
         let x = new_knots[run_start];
@@ -444,7 +445,14 @@ pub fn refine_knots_kernel(
             run_end += 1;
         }
         let add_count = run_end - run_start;
-        let existing = knots.iter().filter(|&&kv| kv == x).count();
+        while knot_cursor < knots.len() && knots[knot_cursor] < x {
+            knot_cursor += 1;
+        }
+        let mut hi = knot_cursor;
+        while hi < knots.len() && knots[hi] == x {
+            hi += 1;
+        }
+        let existing = hi - knot_cursor;
         let max_allowed = if x == u_min || x == u_max {
             degree + 1
         } else {
@@ -1598,26 +1606,61 @@ pub fn remove_knot_kernel(
     Ok((out_pw, out_knots, removed))
 }
 
-fn assemble_c0_bezier_segments(
+fn reassemble_with_joint_removal<F>(
     segments: &[BezierSegment],
     ncomp: usize,
-    degree: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    let n_seg = segments.len();
-    let num_ctrlpts = n_seg * degree + 1;
-    let mut pw = Vec::with_capacity(num_ctrlpts * ncomp);
-    let mut knots = Vec::with_capacity(num_ctrlpts + degree + 1);
+    q: usize,
+    mut plan_joint: F,
+) -> Result<(Vec<f64>, Vec<f64>), NurbsError>
+where
+    F: FnMut(usize, &[f64], &[f64], usize, usize) -> Result<Option<RemovalPlan>, NurbsError>,
+{
+    let k_seg = segments.len();
+    let mut out_pw = Vec::with_capacity((k_seg * q + 1) * ncomp);
+    let mut out_kn = Vec::with_capacity(k_seg * q + q + 2);
+    out_pw.extend_from_slice(&segments[0].pw);
+    out_kn.extend(std::iter::repeat_n(segments[0].u0, q + 1));
 
-    knots.extend(std::iter::repeat_n(segments[0].u0, degree + 1));
-    pw.extend_from_slice(&segments[0].pw);
+    let mut wpw = Vec::with_capacity((2 * q + 1) * ncomp);
+    let mut wkn = Vec::with_capacity(3 * q + 2);
 
-    for seg in &segments[1..] {
-        knots.extend(std::iter::repeat_n(seg.u0, degree));
-        pw.extend_from_slice(&seg.pw[ncomp..]);
+    for k in 1..k_seg {
+        let seg = &segments[k];
+        let joint = out_pw.len() / ncomp - 1;
+        let lo = joint - q;
+
+        wpw.clear();
+        wpw.extend_from_slice(&out_pw[lo * ncomp..]);
+        wpw.extend_from_slice(&seg.pw[ncomp..]);
+
+        wkn.clear();
+        wkn.extend_from_slice(&out_kn[lo..]);
+        wkn.extend(std::iter::repeat_n(seg.u0, q));
+        wkn.extend(std::iter::repeat_n(seg.u1, q));
+        wkn.push(if k + 1 < k_seg {
+            segments[k + 1].u1
+        } else {
+            seg.u1
+        });
+
+        match plan_joint(k - 1, &wpw, &wkn, 2 * q, q)? {
+            Some(plan) if plan.removals > 0 => {
+                let t = plan.removals;
+                let (npw, nkn) = removal_commit(plan, ncomp, q);
+                out_pw.truncate(lo * ncomp);
+                out_pw.extend_from_slice(&npw);
+                out_kn.truncate(lo);
+                out_kn.extend_from_slice(&nkn[..=2 * q - t]);
+            }
+            _ => {
+                out_pw.extend_from_slice(&seg.pw[ncomp..]);
+                out_kn.extend(std::iter::repeat_n(seg.u0, q));
+            }
+        }
     }
-    knots.extend(std::iter::repeat_n(segments[n_seg - 1].u1, degree + 1));
 
-    (pw, knots)
+    out_kn.extend(std::iter::repeat_n(segments[k_seg - 1].u1, q + 1));
+    Ok((out_pw, out_kn))
 }
 
 pub fn elevate_degree_kernel(
@@ -1648,12 +1691,6 @@ pub fn elevate_degree_kernel(
     }
 
     let unique = unique_knots_and_mults(knots)?;
-    let interior_mults: Vec<(f64, usize)> = if unique.len() > 2 {
-        unique[1..unique.len() - 1].to_vec()
-    } else {
-        Vec::new()
-    };
-
     let segments = decompose_bezier_kernel(pw, ncomp, knots, degree)?;
     let mut elevated_segments = Vec::with_capacity(segments.len());
     for seg in &segments {
@@ -1677,19 +1714,15 @@ pub fn elevate_degree_kernel(
         });
     }
 
-    let (mut cur_pw, mut cur_knots) = assemble_c0_bezier_segments(&elevated_segments, ncomp, ph);
-
-    for (u_int, orig_mult) in interior_mults {
-        let remove_count = degree.saturating_sub(orig_mult);
+    reassemble_with_joint_removal(&elevated_segments, ncomp, ph, |j, wpw, wkn, r, s| {
+        let remove_count = degree.saturating_sub(unique[j + 1].1);
         if remove_count == 0 {
-            continue;
+            return Ok(None);
         }
-        let n_cur = cur_pw.len() / ncomp - 1;
-        let (r, s) = find_span_mult(n_cur, ph, u_int, &cur_knots)?;
-        let (next_pw, next_knots, removed) = remove_knot_kernel(
-            &cur_pw,
+        let plan = removal_try(
+            wpw,
             ncomp,
-            &cur_knots,
+            wkn,
             ph,
             r,
             s,
@@ -1697,17 +1730,14 @@ pub fn elevate_degree_kernel(
             f64::INFINITY,
             metric,
         )?;
-        if removed != remove_count {
+        if plan.removals != remove_count {
             return Err(NurbsError::ConvergenceFailure {
                 reason: "degree elevation knot re-assembly failed",
-                iterations: removed,
+                iterations: plan.removals,
             });
         }
-        cur_pw = next_pw;
-        cur_knots = next_knots;
-    }
-
-    Ok((cur_pw, cur_knots))
+        Ok(Some(plan))
+    })
 }
 
 pub fn degree_reduce_bezier_kernel(
@@ -1850,11 +1880,6 @@ pub fn degree_reduce_kernel(
 
     let tol_w = metric.homog_tol(tol);
     let unique = unique_knots_and_mults(knots)?;
-    let interior_mults: Vec<(f64, usize)> = if unique.len() > 2 {
-        unique[1..unique.len() - 1].to_vec()
-    } else {
-        Vec::new()
-    };
 
     let segments = decompose_bezier_kernel(pw, ncomp, knots, degree)?;
     let mut reduced_segments = Vec::with_capacity(segments.len());
@@ -1879,37 +1904,33 @@ pub fn degree_reduce_kernel(
     }
 
     let p_new = degree - 1;
-    let (mut cur_pw, mut cur_knots) = assemble_c0_bezier_segments(&reduced_segments, ncomp, p_new);
-
-    for (u_int, orig_mult) in interior_mults {
-        let remove_count = degree.saturating_sub(orig_mult);
-        if remove_count == 0 {
-            continue;
-        }
-        let n_cur = cur_pw.len() / ncomp - 1;
-        let (r, s) = find_span_mult(n_cur, p_new, u_int, &cur_knots)?;
-        let remaining_tol = metric.euclidean_err_bound((tol_w - max_homog_err).max(0.0));
-        let plan = removal_try(
-            &cur_pw,
-            ncomp,
-            &cur_knots,
-            p_new,
-            r,
-            s,
-            remove_count,
-            remaining_tol,
-            metric,
-        )?;
-        if plan.removals > 0 {
-            let new_err = max_homog_err + plan.max_homog_err;
-            if new_err <= tol_w {
-                max_homog_err = new_err;
-                let (next_pw, next_knots) = removal_commit(plan, ncomp, p_new);
-                cur_pw = next_pw;
-                cur_knots = next_knots;
+    let (cur_pw, cur_knots) =
+        reassemble_with_joint_removal(&reduced_segments, ncomp, p_new, |j, wpw, wkn, r, s| {
+            let remove_count = degree.saturating_sub(unique[j + 1].1);
+            if remove_count == 0 {
+                return Ok(None);
             }
-        }
-    }
+            let remaining_tol = metric.euclidean_err_bound((tol_w - max_homog_err).max(0.0));
+            let plan = removal_try(
+                wpw,
+                ncomp,
+                wkn,
+                p_new,
+                r,
+                s,
+                remove_count,
+                remaining_tol,
+                metric,
+            )?;
+            if plan.removals > 0 {
+                let new_err = max_homog_err + plan.max_homog_err;
+                if new_err <= tol_w {
+                    max_homog_err = new_err;
+                    return Ok(Some(plan));
+                }
+            }
+            Ok(None)
+        })?;
 
     Ok((cur_pw, cur_knots, metric.euclidean_err_bound(max_homog_err)))
 }

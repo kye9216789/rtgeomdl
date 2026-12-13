@@ -1,5 +1,6 @@
 mod basis_py;
 mod fitting_py;
+mod rational_py;
 
 use basis_py::{as_c_slice_1d, as_c_slice_2d, parse_side, to_py_err};
 use numpy::ndarray::{Array2, Array3};
@@ -717,8 +718,40 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyProjectionResult>()?;
     m.add_class::<PyBatchProjection>()?;
     m.add_class::<fitting_py::PyFitResult>()?;
+    m.add_class::<rational_py::PyConicBezierArc>()?;
+    m.add_class::<rational_py::PyConicFitResult>()?;
     m.add_function(wrap_pyfunction!(hull_aabb, m)?)?;
     m.add_function(wrap_pyfunction!(make_compatible, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::make_nurbs_circle, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::make_one_conic_arc, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::make_open_conic, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::conic_shape_factor, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::classify_conic_bezier, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::classify_implicit_conic, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        rational_py::implicit_to_rational_conic,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        rational_py::rational_conic_to_implicit,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(rational_py::make_higher_order_circle, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        rational_py::interp_local_rat_quadratic,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        rational_py::approx_local_rat_quadratic,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        rational_py::fit_rational_fixed_weights,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(rational_py::rational_curve_jacobians, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::fit_rational_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_py::fit_conic_arc, m)?)?;
     m.add_function(wrap_pyfunction!(fitting_py::solve_tridiagonal, m)?)?;
     m.add_function(wrap_pyfunction!(fitting_py::interpolate_curve, m)?)?;
     m.add_function(wrap_pyfunction!(

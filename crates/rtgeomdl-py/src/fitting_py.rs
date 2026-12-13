@@ -22,7 +22,7 @@ use rtgeomdl_core::{
     FitResult as CoreFitResult, TangentMethod,
 };
 
-fn parse_tangent_method(method: &str) -> PyResult<TangentMethod> {
+pub(crate) fn parse_tangent_method(method: &str) -> PyResult<TangentMethod> {
     match method.to_ascii_lowercase().as_str() {
         "bessel" => Ok(TangentMethod::Bessel),
         "akima" | "akima5" | "akima_5_point" => Ok(TangentMethod::Akima5Point),
@@ -42,7 +42,7 @@ pub struct PyFitResult {
 }
 
 impl PyFitResult {
-    fn from_core(py: Python<'_>, res: CoreFitResult) -> PyResult<Self> {
+    pub(crate) fn from_core(py: Python<'_>, res: CoreFitResult) -> PyResult<Self> {
         let curve = Py::new(py, PyNurbsCurve::from_core(res.curve))?;
         Ok(Self {
             curve,

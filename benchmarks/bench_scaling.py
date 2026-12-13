@@ -7,12 +7,20 @@ import html
 import json
 import math
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import numpy as np
-from geomdl import fitting as geomdl_fitting, helpers as geomdl_helpers, knotvector as geomdl_kv
+from geomdl import (
+    fitting as geomdl_fitting,
+    helpers as geomdl_helpers,
+    knotvector as geomdl_kv,
+    operations as geomdl_ops,
+)
+from scipy.interpolate import BSpline, make_interp_spline, make_lsq_spline
+from scipy.optimize import least_squares, minimize_scalar
 
 import rtgeomdl
 
@@ -77,7 +85,7 @@ class AlgoSpec:
         tuple[
             str,
             Callable[[], Any],
-            Callable[[], Any],
+            Optional[Callable[[], Any]],
             Optional[Callable[[], Any]],
             Callable[[Any, Any, Any], tuple[Optional[float], Optional[float]]],
         ],
@@ -530,6 +538,471 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
     )
 
+    def make_insert_knot(n_cp: int):
+        rt_c, g_c, _, _ = _make_3d_curve_fixture(3, n_cp, rational=True, seed=201)
+        u_ins = 0.37123
+        kv_list = list(g_c.knotvector)
+        pw_list = list(g_c.ctrlptsw)
+
+        def verify_ins(rt_out: Any, g_out: Any, _: Any) -> tuple[Optional[float], Optional[float]]:
+            if g_out is None:
+                return None, None
+            g_pw = np.asarray(g_out, dtype=np.float64)
+            g_p = g_pw[:, :3] / g_pw[:, 3:4]
+            return _max_abs_err(rt_out.ctrlpts, g_p), None
+
+        return (
+            _fmt_n_short(n_cp),
+            lambda: rt_c.insert_knot(u_ins, 1),
+            lambda: geomdl_helpers.knot_insertion(3, kv_list, pw_list, u_ins, num=1),
+            None,
+            verify_ins,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="a5_1_insert_knot",
+            suite="curve_ops",
+            title="A5.1 Rational Knot Insertion (CurveKnotIns)",
+            subtitle="3D rational cubic NURBS · insert_knot(u, 1) across N control points",
+            x_label="Control Points (N)",
+            sizes=[16, 64, 256, 1_000, 4_000, 16_000],
+            quick_sizes=[16, 256, 4_000, 16_000],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_insert_knot,
+        )
+    )
+
+    def make_refine_knots(n_cp: int):
+        rt_c, g_c, _, _ = _make_3d_curve_fixture(3, n_cp, rational=True, seed=202)
+        kv = rt_c.knots
+        u_mid = 0.5 * (kv[3:-4] + kv[4:-3])
+        x_ins = np.ascontiguousarray(
+            np.sort(np.concatenate([np.repeat(u_mid, 3), np.repeat(kv[4:-4], 2)])),
+            dtype=np.float64,
+        )
+        kv_list = list(g_c.knotvector)
+        pw_list = list(g_c.ctrlptsw)
+
+        def verify_ref(rt_out: Any, g_out: Any, _: Any) -> tuple[Optional[float], Optional[float]]:
+            if g_out is None:
+                return None, None
+            g_cp, g_kv = g_out
+            g_pw = np.asarray(g_cp, dtype=np.float64)
+            g_p = g_pw[:, :3] / g_pw[:, 3:4]
+            return max(_max_abs_err(rt_out.ctrlpts, g_p), _max_abs_err(rt_out.knots, g_kv)), None
+
+        return (
+            _fmt_n_short(n_cp),
+            lambda: rt_c.refine_knots(x_ins),
+            lambda: geomdl_helpers.knot_refinement(3, kv_list, pw_list, density=1),
+            None,
+            verify_ref,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="a5_4_refine_knots",
+            suite="curve_ops",
+            title="A5.4 Rational Knot Refinement (RefineKnotVectCurve)",
+            subtitle="3D rational cubic NURBS · density=1 midpoint + C0 refinement across N ctrlpts",
+            x_label="Control Points (N)",
+            sizes=[16, 64, 256, 1_000, 4_000, 16_000],
+            quick_sizes=[16, 256, 4_000, 16_000],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_refine_knots,
+        )
+    )
+
+    def make_decompose_bezier(n_cp: int):
+        rt_c, g_c, _, _ = _make_3d_curve_fixture(3, n_cp, rational=True, seed=203)
+
+        def verify_dec(rt_out: Any, g_out: Any, _: Any) -> tuple[Optional[float], Optional[float]]:
+            if g_out is None:
+                return None, None
+            if len(rt_out) != len(g_out):
+                return float(abs(len(rt_out) - len(g_out))), None
+            worst = 0.0
+            for idx in (0, len(rt_out) // 2, len(rt_out) - 1):
+                worst = max(worst, _max_abs_err(rt_out[idx].ctrlpts, g_out[idx].ctrlpts))
+            return worst, None
+
+        return (
+            _fmt_n_short(n_cp),
+            lambda: rt_c.decompose_bezier(),
+            lambda: geomdl_ops.decompose_curve(g_c),
+            None,
+            verify_dec,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="a5_6_decompose_bezier",
+            suite="curve_ops",
+            title="A5.6 Bézier Decomposition (DecomposeCurve)",
+            subtitle="3D rational cubic NURBS · split into rational Bézier segments across N ctrlpts",
+            x_label="Control Points (N)",
+            sizes=[16, 64, 256, 1_000, 4_000, 16_000],
+            quick_sizes=[16, 256, 4_000, 16_000],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_decompose_bezier,
+        )
+    )
+
+    def make_elevate_degree(n_cp: int):
+        rt_c, _, _, _ = _make_3d_curve_fixture(3, n_cp, rational=True, seed=204)
+        u_chk = np.linspace(0.0, 1.0, 41, dtype=np.float64)
+        ref_pts = rt_c.eval_batch(u_chk)
+
+        def verify_elev(rt_out: Any, _: Any, __: Any) -> tuple[Optional[float], Optional[float]]:
+            return _max_abs_err(rt_out.eval_batch(u_chk), ref_pts), None
+
+        return (
+            _fmt_n_short(n_cp),
+            lambda: rt_c.elevate_degree(2),
+            None,
+            None,
+            verify_elev,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="a5_9_elevate_degree",
+            suite="curve_ops",
+            title="A5.9 Rational Degree Elevation (p=3 → p=5)",
+            subtitle="3D rational NURBS · geomdl excluded (broken multi-span oracle) · eval invariance verified",
+            x_label="Control Points (N)",
+            sizes=[16, 64, 256, 1_000, 4_000, 16_000],
+            quick_sizes=[16, 256, 4_000, 16_000],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_elevate_degree,
+        )
+    )
+
+    def make_project_points(n_pts: int):
+        rng = np.random.default_rng(301)
+        u_true = rng.uniform(0.02, 0.98, size=n_pts)
+        base = rt_rat3.eval_batch(np.ascontiguousarray(u_true, dtype=np.float64))
+        query_pts = np.ascontiguousarray(base + rng.normal(0.0, 0.03, size=base.shape), dtype=np.float64)
+
+        def scipy_project_all() -> np.ndarray:
+            dists = np.empty(n_pts, dtype=np.float64)
+            u_grid = np.linspace(0.0, 1.0, 257, dtype=np.float64)
+            grid_pts = _eval_scipy_homogeneous(sp_rat3, u_grid)
+            for k in range(n_pts):
+                q = query_pts[k]
+                i0 = int(np.argmin(np.sum((grid_pts - q) ** 2, axis=1)))
+                lo = u_grid[max(0, i0 - 1)]
+                hi = u_grid[min(len(u_grid) - 1, i0 + 1)]
+
+                def obj(u_val: float, q_pt: np.ndarray = q) -> float:
+                    hw = sp_rat3(u_val)
+                    p = hw[:3] / hw[3]
+                    diff = p - q_pt
+                    return float(diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+
+                res = minimize_scalar(obj, bounds=(lo, hi), method="bounded", options={"xatol": 1e-11})
+                dists[k] = math.sqrt(max(0.0, float(res.fun)))
+            return dists
+
+        def verify_proj(rt_out: Any, _: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            if sp_out is None:
+                return None, None
+            excess = np.maximum(0.0, rt_out.distances - sp_out)
+            return None, float(np.max(excess)) if excess.size else 0.0
+
+        return (
+            _fmt_n_short(n_pts),
+            lambda: rt_rat3.project_points_batch(query_pts),
+            None,
+            scipy_project_all,
+            verify_proj,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="s6_1_project_points_batch",
+            suite="query",
+            title="§6.1 Batch Point Projection on 3D Rational NURBS",
+            subtitle="degree=3, 64 ctrlpts · AABB + bracketed Newton + Rayon vs SciPy minimize_scalar",
+            x_label="Query Points (N)",
+            sizes=[10, 30, 100, 300, 1_000, 3_000, 10_000, 30_000],
+            quick_sizes=[10, 100, 1_000, 10_000, 30_000],
+            scipy_label="scipy.minimize_scalar",
+            atol=1e-6,
+            build_case=make_project_points,
+        )
+    )
+
+    def make_interp_curve(n_pts: int):
+        t = np.linspace(0.0, 4.0 * np.pi, n_pts, dtype=np.float64)
+        pts = np.ascontiguousarray(
+            np.column_stack([t, np.sin(t) + 0.25 * np.cos(2.3 * t), np.cos(0.7 * t)]),
+            dtype=np.float64,
+        )
+        pts_list = pts.tolist()
+        u_cent = rtgeomdl.parameterize_points(pts, "centripetal")
+        kv_avg = rtgeomdl.average_knots(3, u_cent)
+        u_eval = np.linspace(0.0, 1.0, 33, dtype=np.float64)
+
+        def verify_interp(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            rt_v = rt_out.eval_batch(u_eval)
+            err_g = _max_abs_err(rt_v, g_out.evaluate_list(u_eval.tolist())) if g_out is not None else None
+            err_sp = _max_abs_err(rt_v, sp_out(u_eval)) if sp_out is not None else None
+            return err_g, err_sp
+
+        return (
+            _fmt_n_short(n_pts),
+            lambda: rtgeomdl.interpolate_curve(pts, 3, method="centripetal"),
+            lambda: geomdl_fitting.interpolate_curve(pts_list, 3, centripetal=True),
+            lambda: make_interp_spline(u_cent, pts, k=3, t=kv_avg),
+            verify_interp,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="a9_1_interpolate_curve",
+            suite="fitting",
+            title="A9.1 Global Cubic B-Spline Interpolation",
+            subtitle="3D curve · banded O(Np²) LU vs geomdl dense O(N³) & scipy.make_interp_spline",
+            x_label="Data Points (N)",
+            sizes=[10, 30, 100, 300, 500, 1_000, 3_000, 10_000, 30_000],
+            quick_sizes=[10, 100, 500, 3_000, 30_000],
+            scipy_label="scipy.make_interp_spline",
+            atol=1e-9,
+            build_case=make_interp_curve,
+        )
+    )
+
+    def make_approx_curve(n_pts: int):
+        rng = np.random.default_rng(402)
+        t = np.linspace(0.0, 6.0 * np.pi, n_pts, dtype=np.float64)
+        pts = np.ascontiguousarray(
+            np.column_stack([t, np.sin(t), np.cos(0.5 * t)]) + rng.normal(0.0, 1e-3, (n_pts, 3)),
+            dtype=np.float64,
+        )
+        pts_list = pts.tolist()
+        ncp = max(12, min(256, n_pts // 10))
+        u_cent = rtgeomdl.parameterize_points(pts, "centripetal")
+        kv = rtgeomdl.approx_knots(3, ncp, u_cent)
+        u_eval = np.linspace(0.0, 1.0, 33, dtype=np.float64)
+
+        def verify_approx(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            rt_v = rt_out.curve.eval_batch(u_eval)
+            err_sp = _max_abs_err(rt_v, sp_out(u_eval)) if sp_out is not None else None
+            err_g = None
+            if g_out is not None:
+                rt_pin = rtgeomdl.approximate_curve(pts, 3, ncp, method="centripetal", pin_endpoints=True)
+                err_g = _max_abs_err(rt_pin.curve.eval_batch(u_eval), g_out.evaluate_list(u_eval.tolist()))
+            return err_g, err_sp
+
+        return (
+            _fmt_n_short(n_pts),
+            lambda: rtgeomdl.approximate_curve(
+                pts, 3, ncp, method="centripetal", pin_endpoints=False, params=u_cent, knots=kv
+            ),
+            lambda: geomdl_fitting.approximate_curve(pts_list, 3, ctrlpts_size=ncp, centripetal=True),
+            lambda: make_lsq_spline(u_cent, pts, kv, k=3),
+            verify_approx,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="s9_4_1_approximate_curve",
+            suite="fitting",
+            title="§9.4.1 Global Cubic Least-Squares Approximation",
+            subtitle="3D noisy points → ncp=min(256, N/10) · banded LLᵀ vs geomdl & scipy.make_lsq_spline",
+            x_label="Data Points (N)",
+            sizes=[50, 200, 1_000, 3_000, 10_000, 30_000, 100_000],
+            quick_sizes=[50, 1_000, 10_000, 100_000],
+            scipy_label="scipy.make_lsq_spline",
+            atol=1e-7,
+            build_case=make_approx_curve,
+        )
+    )
+
+    def make_local_cubic(n_pts: int):
+        t = np.linspace(0.0, 4.0 * np.pi, n_pts, dtype=np.float64)
+        pts = np.ascontiguousarray(
+            np.column_stack([t, np.sin(t), np.cos(0.7 * t)]),
+            dtype=np.float64,
+        )
+
+        def verify_lc(rt_out: Any, _: Any, __: Any) -> tuple[Optional[float], Optional[float]]:
+            return (0.0 if rt_out.max_error <= 1e-3 + 1e-8 else rt_out.max_error), None
+
+        return (
+            _fmt_n_short(n_pts),
+            lambda: rtgeomdl.approx_local_cubic(pts, 1e-3),
+            None,
+            None,
+            verify_lc,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="a9_12_approx_local_cubic",
+            suite="fitting",
+            title="A9.12 Local Cubic Approximation to Tolerance",
+            subtitle="3D curve · O(N) streaming local cubic fit (tol=1e-3) · verified max_error <= tol",
+            x_label="Data Points (N)",
+            sizes=[50, 200, 1_000, 3_000, 10_000, 30_000],
+            quick_sizes=[50, 1_000, 10_000, 30_000],
+            scipy_label=None,
+            atol=1e-6,
+            build_case=make_local_cubic,
+        )
+    )
+
+    def make_fit_rational_curve(n_pts: int):
+        rng = np.random.default_rng(501)
+        ncp = max(8, min(48, n_pts // 20))
+        cp_gt = np.column_stack(
+            [
+                np.linspace(0.0, 6.0, ncp),
+                np.sin(np.linspace(0.0, 4.5, ncp)),
+                np.cos(np.linspace(0.0, 3.5, ncp)),
+            ]
+        )
+        w_gt = np.exp(rng.uniform(-0.8, 0.8, size=ncp))
+        w_gt /= w_gt[0]
+        kv = rtgeomdl.generate_uniform_knots(3, ncp)
+        gt = rtgeomdl.NurbsCurve(3, np.ascontiguousarray(cp_gt, dtype=np.float64), kv, w_gt)
+        u = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
+        pts = np.ascontiguousarray(gt.eval_batch(u) + rng.normal(0.0, 1e-3, (n_pts, 3)), dtype=np.float64)
+
+        b_mat = BSpline.design_matrix(u, kv, 3).toarray()
+        p_init = make_lsq_spline(u, pts, kv, k=3).c
+        x0 = np.concatenate([p_init.ravel(), np.zeros(ncp - 1, dtype=np.float64)])
+
+        def scipy_rat_fit() -> np.ndarray:
+            def resid(theta: np.ndarray) -> np.ndarray:
+                p = theta[: ncp * 3].reshape(ncp, 3)
+                eta = np.empty(ncp, dtype=np.float64)
+                eta[0] = 0.0
+                eta[1:] = np.clip(theta[ncp * 3 :], -4.6, 4.6)
+                w = np.exp(eta)
+                bw = b_mat * w[None, :]
+                denom = np.sum(bw, axis=1, keepdims=True)
+                evals = (bw @ p) / denom
+                return (evals - pts).ravel()
+
+            sol = least_squares(resid, x0, method="trf", max_nfev=25, ftol=1e-10, xtol=1e-10)
+            return sol.fun
+
+        def verify_rat(rt_out: Any, _: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            if sp_out is None:
+                return None, None
+            sp_rms = float(np.sqrt(np.mean(sp_out.reshape(n_pts, 3) ** 2) * 3.0))
+            return None, abs(rt_out.rms_error - sp_rms)
+
+        return (
+            _fmt_n_short(n_pts),
+            lambda: rtgeomdl.fit_rational_curve(
+                pts,
+                3,
+                ncp,
+                strategy="auto",
+                reparam="none",
+                pin_endpoints=False,
+                params=u,
+                knots=kv,
+                max_iter=25,
+            ),
+            None,
+            scipy_rat_fit,
+            verify_rat,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="phase7_fit_rational_curve",
+            suite="rational_fitting",
+            title="Phase 7B Joint Rational NURBS Fitting (P & w)",
+            subtitle="3D cubic rational (ncp=min(48, N/20)) · Auto VarPro/FullLM vs scipy.least_squares",
+            x_label="Data Points (N)",
+            sizes=[50, 150, 500, 1_500, 5_000, 10_000],
+            quick_sizes=[50, 500, 1_500, 5_000],
+            scipy_label="scipy.least_squares (TRF)",
+            atol=1e-2,
+            build_case=make_fit_rational_curve,
+        )
+    )
+
+    def make_fit_conic_arc(n_pts: int):
+        rng = np.random.default_rng(502)
+        ux = np.array([1.0, 1.0, 0.0]) / math.sqrt(2.0)
+        uy = np.array([-1.0, 1.0, 2.0]) / math.sqrt(6.0)
+        ang = np.linspace(0.2, 2.6, n_pts, dtype=np.float64)
+        pts = np.ascontiguousarray(
+            np.array([2.0, -1.0, 3.0])
+            + np.outer(3.0 * np.cos(ang), ux)
+            + np.outer(1.5 * np.sin(ang), uy)
+            + rng.normal(0.0, 2e-3, (n_pts, 3)),
+            dtype=np.float64,
+        )
+
+        def verify_conic(rt_out: Any, _: Any, __: Any) -> tuple[Optional[float], Optional[float]]:
+            return (0.0 if rt_out.rms_error < 1e-2 else rt_out.rms_error), None
+
+        return (
+            _fmt_n_short(n_pts),
+            lambda: rtgeomdl.fit_conic_arc(pts, refine=True),
+            None,
+            None,
+            verify_conic,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="phase7c_fit_conic_arc",
+            suite="rational_fitting",
+            title="Phase 7C 3D Algebraic + ODR Conic Arc Fitting",
+            subtitle="3D noisy ellipse · PCA plane + Hartley-Taubin + TdmSdm ODR refinement",
+            x_label="Data Points (N)",
+            sizes=[20, 100, 500, 2_000, 10_000, 50_000],
+            quick_sizes=[20, 500, 5_000, 50_000],
+            scipy_label=None,
+            atol=1e-2,
+            build_case=make_fit_conic_arc,
+        )
+    )
+
+    def make_local_rat_quad(n_pts: int):
+        th = np.linspace(0.0, 4.0 * np.pi, n_pts, dtype=np.float64)
+        rad = 1.0 + 0.25 * th
+        pts = np.ascontiguousarray(np.column_stack([rad * np.cos(th), rad * np.sin(th)]), dtype=np.float64)
+
+        def verify_rq(rt_out: Any, _: Any, __: Any) -> tuple[Optional[float], Optional[float]]:
+            return (0.0 if rt_out.max_error <= 1e-3 + 1e-8 else rt_out.max_error), None
+
+        return (
+            _fmt_n_short(n_pts),
+            lambda: rtgeomdl.approx_local_rat_quadratic(pts, 1e-3),
+            None,
+            None,
+            verify_rq,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="a9_11_approx_local_rat_quadratic",
+            suite="rational_fitting",
+            title="A9.11 Local Rational-Quadratic Approximation",
+            subtitle="2D Archimedean spiral (tol=1e-3) · adaptive conic arc fitting across N points",
+            x_label="Data Points (N)",
+            sizes=[50, 200, 1_000, 5_000, 20_000],
+            quick_sizes=[50, 1_000, 5_000, 20_000],
+            scipy_label=None,
+            atol=1e-6,
+            build_case=make_local_rat_quad,
+        )
+    )
+
     return specs
 
 
@@ -629,9 +1102,15 @@ def _render_panel_elements(
     else:
         best_g = max((p.speedup_vs_geomdl for p in res.points if p.speedup_vs_geomdl), default=None)
         best_s = max((p.speedup_vs_scipy for p in res.points if p.speedup_vs_scipy), default=None)
-        badge = f"up to {_fmt_speedup(best_g)} vs geomdl"
+        parts: list[str] = []
+        if best_g is not None:
+            parts.append(f"up to {_fmt_speedup(best_g)} vs geomdl")
         if best_s is not None:
-            badge += f" · {_fmt_speedup(best_s)} vs scipy"
+            parts.append(f"up to {_fmt_speedup(best_s)} vs scipy")
+        if not parts:
+            last_pt = res.points[-1]
+            parts.append(f"{_fmt_latency(last_pt.rtgeomdl_ms)} @ N={last_pt.n_label}")
+        badge = " · ".join(parts)
         els.append(
             f'<text x="{px0:.1f}" y="{oy + 34:.1f}" font-size="{sub_fs}" font-weight="600" '
             f'fill="{COLOR_MUTED}">{esc(badge)}</text>'
@@ -766,9 +1245,10 @@ def _render_panel_elements(
             )
 
     if not compact:
-        shared = [p for p in res.points if p.speedup_vs_geomdl is not None]
-        if shared:
-            last = shared[-1]
+        shared_g = [p for p in res.points if p.speedup_vs_geomdl is not None]
+        shared_s = [p for p in res.points if p.speedup_vs_scipy is not None]
+        if shared_g:
+            last = shared_g[-1]
             cx = map_x(float(last.n))
             cy_rt = map_y(last.rtgeomdl_ms)
             cy_g = map_y(last.geomdl_ms or last.rtgeomdl_ms)
@@ -783,6 +1263,23 @@ def _render_panel_elements(
             els.append(
                 f'<text x="{tx:.1f}" y="{mid_y + 3:.1f}" text-anchor="{anchor}" '
                 f'font-size="10.5" font-weight="700" fill="{COLOR_RT}">{esc(lbl)}</text>'
+            )
+        elif shared_s:
+            last = shared_s[-1]
+            cx = map_x(float(last.n))
+            cy_rt = map_y(last.rtgeomdl_ms)
+            cy_s = map_y(last.scipy_ms or last.rtgeomdl_ms)
+            mid_y = 0.5 * (cy_rt + cy_s)
+            els.append(
+                f'<line x1="{cx:.1f}" y1="{cy_s + 5:.1f}" x2="{cx:.1f}" y2="{cy_rt - 5:.1f}" '
+                f'stroke="{COLOR_SCIPY}" stroke-width="1" stroke-dasharray="2,2" opacity="0.55"/>'
+            )
+            lbl = f"{_fmt_speedup(last.speedup_vs_scipy)} vs scipy"
+            tx = cx - 8 if cx > px0 + pw * 0.72 else cx + 8
+            anchor = "end" if cx > px0 + pw * 0.72 else "start"
+            els.append(
+                f'<text x="{tx:.1f}" y="{mid_y + 3:.1f}" text-anchor="{anchor}" '
+                f'font-size="10.5" font-weight="700" fill="{COLOR_SCIPY}">{esc(lbl)}</text>'
             )
 
     els.append(
@@ -941,7 +1438,16 @@ def render_markdown_summary(results: list[AlgoScalingResult], env: dict[str, Any
         else:
             shared_n = "—"
             g_spd = "—"
-        sp_spd = _fmt_speedup(last.speedup_vs_scipy)
+        sp_shared = [p for p in r.points if p.speedup_vs_scipy is not None]
+        if sp_shared:
+            sp_last = sp_shared[-1]
+            sp_spd = (
+                f"**{_fmt_speedup(sp_last.speedup_vs_scipy)}**"
+                if sp_last.n == last.n
+                else f"**{_fmt_speedup(sp_last.speedup_vs_scipy)}** (@ `{sp_last.n_label}`)"
+            )
+        else:
+            sp_spd = "—"
         lines.append(
             f"| `{r.algo_id}` | `{last.n_label}` | `{_fmt_latency(last.rtgeomdl_ms)}` | `{shared_n}` | {g_spd} | {sp_spd} | [`{r.algo_id}.svg`](./{r.algo_id}.svg) |"
         )
@@ -1000,6 +1506,7 @@ def run_scaling(args: argparse.Namespace) -> int:
         print(f"  {'N':>10} {'rtgeomdl':>12} {'geomdl':>14} {'vs geomdl':>11} {'scipy':>12} {'vs scipy':>10} {'max_err':>10}")
 
         geomdl_cutoff_hit = False
+        scipy_cutoff_hit = False
         for raw_size in sizes:
             n_val = raw_size * raw_size if spec.algo_id == "a9_3_param_grid" else raw_size
             n_label, rt_fn, g_fn, sp_fn, verify_fn = spec.build_case(raw_size)
@@ -1007,23 +1514,47 @@ def run_scaling(args: argparse.Namespace) -> int:
             rt_stats = measure(rt_fn, **timing_kwargs)
 
             g_stats = None
+            g_out_cached: Any = None
             g_skip_reason: Optional[str] = None
-            if geomdl_cutoff_hit:
+            if g_fn is None:
+                g_skip_reason = "N/A"
+            elif geomdl_cutoff_hit:
                 g_skip_reason = f"skipped (prev N > {args.max_ref_s:.1f}s)"
             else:
-                g_stats = measure(g_fn, **timing_kwargs)
-                if g_stats.median_ms > args.max_ref_s * 1_000.0:
+                t0_g = time.perf_counter()
+                g_out_cached = g_fn()
+                dt_g_s = time.perf_counter() - t0_g
+                if dt_g_s > args.max_ref_s:
+                    dt_ms = dt_g_s * 1_000.0
+                    g_stats = type("SingleStat", (), {"median_ms": dt_ms, "min_ms": dt_ms, "p95_ms": dt_ms})()
                     geomdl_cutoff_hit = True
+                else:
+                    g_stats = measure(g_fn, **timing_kwargs)
+                    if g_stats.median_ms > args.max_ref_s * 1_000.0:
+                        geomdl_cutoff_hit = True
 
-            sp_stats = measure(sp_fn, **timing_kwargs) if sp_fn is not None else None
+            sp_stats = None
+            sp_out_cached: Any = None
+            if sp_fn is not None and not scipy_cutoff_hit:
+                t0_s = time.perf_counter()
+                sp_out_cached = sp_fn()
+                dt_s_s = time.perf_counter() - t0_s
+                if dt_s_s > args.max_ref_s:
+                    dt_ms = dt_s_s * 1_000.0
+                    sp_stats = type("SingleStat", (), {"median_ms": dt_ms, "min_ms": dt_ms, "p95_ms": dt_ms})()
+                    scipy_cutoff_hit = True
+                else:
+                    sp_stats = measure(sp_fn, **timing_kwargs)
+                    if sp_stats.median_ms > args.max_ref_s * 1_000.0:
+                        scipy_cutoff_hit = True
 
             err_g: Optional[float] = None
             err_sp: Optional[float] = None
             parity_ok = True
             if not args.no_verify:
                 rt_out = rt_fn()
-                g_out = g_fn() if g_stats is not None else None
-                sp_out = sp_fn() if sp_fn is not None else None
+                g_out = g_out_cached if g_stats is not None else None
+                sp_out = sp_out_cached if sp_stats is not None else None
                 err_g, err_sp = verify_fn(rt_out, g_out, sp_out)
                 if err_g is not None and err_g > spec.atol:
                     parity_ok = False
@@ -1056,8 +1587,16 @@ def run_scaling(args: argparse.Namespace) -> int:
             )
             algo_res.points.append(pt)
 
-            g_disp = _fmt_latency(g_stats.median_ms) if g_stats is not None else "cutoff (>ref)"
-            sp_disp = _fmt_latency(sp_stats.median_ms) if sp_stats is not None else "N/A"
+            g_disp = (
+                _fmt_latency(g_stats.median_ms)
+                if g_stats is not None
+                else ("N/A" if g_fn is None else "cutoff (>ref)")
+            )
+            sp_disp = (
+                _fmt_latency(sp_stats.median_ms)
+                if sp_stats is not None
+                else ("N/A" if sp_fn is None else "cutoff (>ref)")
+            )
             worst = max((e for e in (err_g, err_sp) if e is not None), default=None)
             err_disp = f"{worst:.1e}" if worst is not None else "—"
             print(
@@ -1105,7 +1644,17 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--suite",
         nargs="+",
         default=["all"],
-        choices=["all", "curve_eval", "curve_ders", "layer0_basis", "layer0_knot_param"],
+        choices=[
+            "all",
+            "curve_eval",
+            "curve_ders",
+            "layer0_basis",
+            "layer0_knot_param",
+            "curve_ops",
+            "query",
+            "fitting",
+            "rational_fitting",
+        ],
         help="Filter by benchmark suite.",
     )
     parser.add_argument(

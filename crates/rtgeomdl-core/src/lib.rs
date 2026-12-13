@@ -2,6 +2,7 @@
 
 pub mod basis;
 pub mod bezier;
+pub mod conics;
 pub mod curve;
 pub mod curve_ops;
 pub mod error;
@@ -25,6 +26,11 @@ pub use bezier::{
     de_casteljau2, horner1, horner1_into, horner2, point_on_bezier_curve,
     point_on_bezier_curve_into,
 };
+pub use conics::{
+    classify_conic_bezier, classify_implicit_conic, conic_shape_factor, eval_implicit_conic,
+    implicit_to_rational_conic, make_higher_order_circle, make_nurbs_circle, make_one_conic_arc,
+    make_open_conic, rational_conic_to_implicit, ConicBezierArc, ConicType,
+};
 pub use curve::NurbsCurve;
 pub use curve_ops::{make_compatible, BezierSegment, ChunkMetric, RemovalPlan};
 pub use error::NurbsError;
@@ -37,8 +43,12 @@ pub use fitting::interpolate::{
     interpolate_curve_hermite, interpolate_multi,
 };
 pub use fitting::local::{
-    approx_local_cubic, estimate_tangents, interp_local_cubic, interp_local_parabolic,
-    TangentMethod,
+    approx_local_cubic, approx_local_rat_quadratic, estimate_tangents, interp_local_cubic,
+    interp_local_parabolic, interp_local_rat_quadratic, TangentMethod,
+};
+pub use fitting::rational::{
+    fit_conic_arc, fit_rational_curve, fit_rational_fixed_weights, rational_curve_jacobians,
+    ConicFitResult, RationalFitOptions, RationalFitStrategy, ReparamMode,
 };
 pub use fitting::reduce::{
     knot_removal_error_bound, remove_knots_bounded, remove_knots_bounded_with_errors,
@@ -55,7 +65,8 @@ pub use knot::{
 pub use linalg::{
     check_schoenberg_whitney, collocation_banded, fairness_matrix_banded, normal_equations_banded,
     solve_cyclic_banded, solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq, solve_tridiagonal,
-    BandedCholesky, BandedLu, BandedMatrix, BandedPivLu, LinalgPar, SymBandedMatrix,
+    svd_dense, symmetric_eigen_dense, BandedCholesky, BandedLu, BandedMatrix, BandedPivLu,
+    LinalgPar, SvdFactors, SymBandedMatrix,
 };
 pub use param::{
     deduplicate_consecutive_points, parameterize_closed_points, parameterize_grid,

@@ -1,3 +1,4 @@
+use crate::conics::{make_one_conic_arc, ConicBezierArc};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::fitting::{normalize_data, FitResult};
@@ -786,6 +787,710 @@ pub fn approx_local_cubic(
     })
 }
 
+struct RatQuadSeg {
+    r: Vec<f64>,
+    w1: f64,
+    end: Vec<f64>,
+    du: f64,
+    c1_join: bool,
+}
+
+fn assemble_rat_quad_segs(
+    start: &[f64],
+    dim: usize,
+    segs: &[RatQuadSeg],
+) -> Result<NurbsCurve, NurbsError> {
+    if segs.is_empty() {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    let total_u: f64 = segs.iter().map(|s| s.du).sum();
+    let inv_total = if total_u > 0.0 { 1.0 / total_u } else { 1.0 };
+
+    let mut ctrlpts = Vec::new();
+    let mut weights = Vec::new();
+    let mut knots = vec![0.0, 0.0, 0.0];
+
+    ctrlpts.extend_from_slice(start);
+    weights.push(1.0);
+
+    let mut acc_u = 0.0_f64;
+    let last_idx = segs.len() - 1;
+    for (idx, seg) in segs.iter().enumerate() {
+        ctrlpts.extend_from_slice(&seg.r);
+        weights.push(seg.w1);
+        acc_u += seg.du * inv_total;
+        let u_val = if idx == last_idx { 1.0 } else { acc_u };
+        if idx == last_idx {
+            ctrlpts.extend_from_slice(&seg.end);
+            weights.push(1.0);
+            knots.extend_from_slice(&[1.0, 1.0, 1.0]);
+        } else if seg.c1_join {
+            knots.push(u_val);
+        } else {
+            ctrlpts.extend_from_slice(&seg.end);
+            weights.push(1.0);
+            knots.push(u_val);
+            knots.push(u_val);
+        }
+    }
+
+    NurbsCurve::new(2, dim, ctrlpts, knots, Some(weights))
+}
+
+fn split_rat_quad_chord(
+    q0: &[f64],
+    q1: &[f64],
+    t0: &[f64],
+    t1: &[f64],
+    dim: usize,
+    chord_len: f64,
+    segs: &mut Vec<RatQuadSeg>,
+) {
+    let g_fallback = 0.25 * chord_len;
+    let r0: Vec<f64> = (0..dim).map(|d| q0[d] + g_fallback * t0[d]).collect();
+    let r1: Vec<f64> = (0..dim).map(|d| q1[d] - g_fallback * t1[d]).collect();
+    let mid: Vec<f64> = (0..dim).map(|d| 0.5 * (r0[d] + r1[d])).collect();
+    let half_u = 0.5 * chord_len;
+    segs.push(RatQuadSeg {
+        r: r0,
+        w1: 1.0,
+        end: mid,
+        du: half_u,
+        c1_join: true,
+    });
+    segs.push(RatQuadSeg {
+        r: r1,
+        w1: 1.0,
+        end: q1.to_vec(),
+        du: half_u,
+        c1_join: false,
+    });
+}
+
+pub fn interp_local_rat_quadratic(
+    points: &[f64],
+    dim: usize,
+    method: TangentMethod,
+) -> Result<NurbsCurve, NurbsError> {
+    let tangents = estimate_tangents(points, dim, method)?;
+    let num_pts = points.len() / dim;
+    let n = num_pts - 1;
+    let mut segs: Vec<RatQuadSeg> = Vec::with_capacity(n * 2);
+
+    for k in 0..n {
+        let q0 = &points[k * dim..(k + 1) * dim];
+        let q1 = &points[(k + 1) * dim..(k + 2) * dim];
+        let t0 = &tangents[k * dim..(k + 1) * dim];
+        let t1 = &tangents[(k + 1) * dim..(k + 2) * dim];
+
+        let chord: Vec<f64> = (0..dim).map(|d| q1[d] - q0[d]).collect();
+        let chord_len = norm(&chord);
+        let chord_dir: Vec<f64> = chord.iter().map(|&v| v / chord_len).collect();
+
+        let col0 = dot(t0, &chord_dir) > 1.0 - 1e-12;
+        let col1 = dot(t1, &chord_dir) > 1.0 - 1e-12;
+        if col0 && col1 {
+            let mid: Vec<f64> = (0..dim).map(|d| 0.5 * (q0[d] + q1[d])).collect();
+            segs.push(RatQuadSeg {
+                r: mid,
+                w1: 1.0,
+                end: q1.to_vec(),
+                du: chord_len,
+                c1_join: false,
+            });
+            continue;
+        }
+
+        let t01 = dot(t0, t1);
+        let rhs0 = dot(t0, &chord);
+        let rhs1 = dot(t1, &chord);
+        let ray_sol = solve_2x2_closed_form(1.0, t01, t01, 1.0, rhs0, rhs1, 1e-10);
+
+        let mut single_arc = None;
+        if let Some((g0, g1)) = ray_sol {
+            if g0 > 1e-12 * chord_len
+                && g1 > 1e-12 * chord_len
+                && g0 < 5.0 * chord_len
+                && g1 < 5.0 * chord_len
+            {
+                let mut r_a = vec![0.0_f64; dim];
+                let mut r_b = vec![0.0_f64; dim];
+                let mut gap_sq = 0.0_f64;
+                for d in 0..dim {
+                    r_a[d] = q0[d] + g0 * t0[d];
+                    r_b[d] = q1[d] - g1 * t1[d];
+                    let e = r_a[d] - r_b[d];
+                    gap_sq += e * e;
+                }
+                if gap_sq.sqrt() <= 1e-8 * chord_len {
+                    let r: Vec<f64> = (0..dim).map(|d| 0.5 * (r_a[d] + r_b[d])).collect();
+                    let cos_half = (0.5 * (1.0 + t01.clamp(-1.0, 1.0))).sqrt();
+                    let w1 = cos_half.clamp(0.05, 1.0);
+                    single_arc = Some((r, w1));
+                }
+            }
+        }
+
+        if let Some((r, w1)) = single_arc {
+            segs.push(RatQuadSeg {
+                r,
+                w1,
+                end: q1.to_vec(),
+                du: chord_len,
+                c1_join: false,
+            });
+        } else {
+            split_rat_quad_chord(q0, q1, t0, t1, dim, chord_len, &mut segs);
+        }
+    }
+
+    assemble_rat_quad_segs(&points[0..dim], dim, &segs)
+}
+
+fn point_to_segment_dist(pt: &[f64], a: &[f64], b: &[f64]) -> f64 {
+    let dim = pt.len();
+    let ab: Vec<f64> = (0..dim).map(|d| b[d] - a[d]).collect();
+    let ab_sq = norm_sq(&ab);
+    let t = if ab_sq > 0.0 {
+        let ap: Vec<f64> = (0..dim).map(|d| pt[d] - a[d]).collect();
+        (dot(&ap, &ab) / ab_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut dist_sq = 0.0_f64;
+    for d in 0..dim {
+        let diff = pt[d] - (a[d] + t * ab[d]);
+        dist_sq += diff * diff;
+    }
+    dist_sq.sqrt()
+}
+
+fn chord_params_slice(pts: &[f64], dim: usize, ks: usize, ke: usize) -> Vec<f64> {
+    let count = ke - ks + 1;
+    let mut u = vec![0.0_f64; count];
+    let mut total = 0.0_f64;
+    for idx in 1..count {
+        let prev = &pts[(ks + idx - 1) * dim..(ks + idx) * dim];
+        let cur = &pts[(ks + idx) * dim..(ks + idx + 1) * dim];
+        let d: f64 = (0..dim)
+            .map(|c| (cur[c] - prev[c]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        total += d;
+        u[idx] = total;
+    }
+    if total > 0.0 {
+        for slot in &mut u {
+            *slot /= total;
+        }
+        u[count - 1] = 1.0;
+    } else {
+        for (idx, slot) in u.iter_mut().enumerate() {
+            *slot = idx as f64 / (count - 1).max(1) as f64;
+        }
+    }
+    u
+}
+
+fn optimal_rat_quad_weight(
+    pts: &[f64],
+    dim: usize,
+    ks: usize,
+    ke: usize,
+    r: &[f64],
+    u_params: &[f64],
+) -> Option<f64> {
+    let q0 = &pts[ks * dim..(ks + 1) * dim];
+    let q1 = &pts[ke * dim..(ke + 1) * dim];
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for k in (ks + 1)..ke {
+        let u = u_params[k - ks];
+        let b0 = (1.0 - u) * (1.0 - u);
+        let b1 = 2.0 * u * (1.0 - u);
+        let b2 = u * u;
+        let pk = &pts[k * dim..(k + 1) * dim];
+        for d in 0..dim {
+            let a = b1 * (r[d] - pk[d]);
+            let b = b0 * (pk[d] - q0[d]) + b2 * (pk[d] - q1[d]);
+            num += a * b;
+            den += a * a;
+        }
+    }
+    if den <= 1e-24 {
+        return None;
+    }
+    let w = num / den;
+    if w.is_finite() && w > 0.05 && w < 5.0 {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+fn eval_rat_quad_candidate(
+    pts: &[f64],
+    dim: usize,
+    ks: usize,
+    ke: usize,
+    r: &[f64],
+    w1: f64,
+) -> Result<(f64, usize), NurbsError> {
+    let q0 = &pts[ks * dim..(ks + 1) * dim];
+    let q1 = &pts[ke * dim..(ke + 1) * dim];
+    let arc_crv = ConicBezierArc {
+        p0: q0.to_vec(),
+        p1: r.to_vec(),
+        p2: q1.to_vec(),
+        w1,
+        dim,
+    }
+    .to_nurbs_curve()?;
+    let sub_slice = &pts[ks * dim..(ke + 1) * dim];
+    let proj = project_points_batch(&arc_crv, sub_slice, None, None)?;
+    let mut worst_err = 0.0_f64;
+    let mut worst_local = (ke - ks) / 2;
+    for (local_idx, &d) in proj.distances.iter().enumerate() {
+        if d > worst_err {
+            worst_err = d;
+            worst_local = local_idx;
+        }
+    }
+    Ok((worst_err, worst_local))
+}
+
+fn estimate_tangents_for_approx(
+    pts: &[f64],
+    dim: usize,
+    method: TangentMethod,
+    norm_tol: f64,
+) -> Result<Vec<f64>, NurbsError> {
+    let num_pts = pts.len() / dim;
+    if num_pts <= 2 || norm_tol <= 0.0 {
+        return estimate_tangents(pts, dim, method);
+    }
+    let mut cum = vec![0.0_f64; num_pts];
+    for k in 1..num_pts {
+        let a = &pts[(k - 1) * dim..k * dim];
+        let b = &pts[k * dim..(k + 1) * dim];
+        let d: f64 = (0..dim).map(|c| (b[c] - a[c]).powi(2)).sum::<f64>().sqrt();
+        cum[k] = cum[k - 1] + d;
+    }
+    let avg_step = cum[num_pts - 1] / (num_pts - 1) as f64;
+    if avg_step >= 4.0 * norm_tol {
+        return estimate_tangents(pts, dim, method);
+    }
+    let window = 3.0 * norm_tol;
+    let mut tans = vec![0.0_f64; num_pts * dim];
+    for k in 0..num_pts {
+        let mut p_idx = k;
+        while p_idx > 0 && cum[k] - cum[p_idx] < window {
+            p_idx -= 1;
+        }
+        let mut n_idx = k;
+        while n_idx + 1 < num_pts && cum[n_idx] - cum[k] < window {
+            n_idx += 1;
+        }
+        let t_vec: Vec<f64> = if p_idx < k && n_idx > k {
+            let dp = cum[k] - cum[p_idx];
+            let dn = cum[n_idx] - cum[k];
+            let denom = dp + dn;
+            let alpha = if denom > 0.0 { dp / denom } else { 0.5 };
+            (0..dim)
+                .map(|d| {
+                    let vp = (pts[k * dim + d] - pts[p_idx * dim + d]) / dp.max(1e-15);
+                    let vn = (pts[n_idx * dim + d] - pts[k * dim + d]) / dn.max(1e-15);
+                    (1.0 - alpha) * vp + alpha * vn
+                })
+                .collect()
+        } else if n_idx > k {
+            (0..dim)
+                .map(|d| pts[n_idx * dim + d] - pts[k * dim + d])
+                .collect()
+        } else {
+            (0..dim)
+                .map(|d| pts[k * dim + d] - pts[p_idx * dim + d])
+                .collect()
+        };
+        let len = norm(&t_vec);
+        if len > 0.0 {
+            for d in 0..dim {
+                tans[k * dim + d] = t_vec[d] / len;
+            }
+        } else {
+            tans[k * dim] = 1.0;
+        }
+    }
+    Ok(tans)
+}
+
+fn fit_rat_quad_recursive(
+    pts: &[f64],
+    tangents: &[f64],
+    dim: usize,
+    ks: usize,
+    ke: usize,
+    max_error: f64,
+    out: &mut Vec<RatQuadSeg>,
+) -> Result<(), NurbsError> {
+    let q0 = &pts[ks * dim..(ks + 1) * dim];
+    let q1 = &pts[ke * dim..(ke + 1) * dim];
+    let t0 = &tangents[ks * dim..(ks + 1) * dim];
+    let t1 = &tangents[ke * dim..(ke + 1) * dim];
+    let chord: Vec<f64> = (0..dim).map(|d| q1[d] - q0[d]).collect();
+    let chord_len = norm(&chord);
+
+    if chord_len <= 1e-14 {
+        if ke - ks <= 1 {
+            return Ok(());
+        }
+        let mut best_dist = -1.0_f64;
+        let mut split = (ks + ke) / 2;
+        for k in (ks + 1)..ke {
+            let pk = &pts[k * dim..(k + 1) * dim];
+            let d_sq: f64 = (0..dim).map(|c| (pk[c] - q0[c]).powi(2)).sum();
+            if d_sq > best_dist {
+                best_dist = d_sq;
+                split = k;
+            }
+        }
+        fit_rat_quad_recursive(pts, tangents, dim, ks, split, max_error, out)?;
+        fit_rat_quad_recursive(pts, tangents, dim, split, ke, max_error, out)?;
+        return Ok(());
+    }
+
+    let mut max_line_err = 0.0_f64;
+    let mut worst_line_local = (ke - ks) / 2;
+    for k in (ks + 1)..ke {
+        let d = point_to_segment_dist(&pts[k * dim..(k + 1) * dim], q0, q1);
+        if d > max_line_err {
+            max_line_err = d;
+            worst_line_local = k - ks;
+        }
+    }
+    if max_line_err <= max_error {
+        let mid: Vec<f64> = (0..dim).map(|d| 0.5 * (q0[d] + q1[d])).collect();
+        out.push(RatQuadSeg {
+            r: mid,
+            w1: 1.0,
+            end: q1.to_vec(),
+            du: chord_len,
+            c1_join: false,
+        });
+        return Ok(());
+    }
+
+    let u_params = chord_params_slice(pts, dim, ks, ke);
+    let t01 = dot(t0, t1);
+    let rhs0 = dot(t0, &chord);
+    let rhs1 = dot(t1, &chord);
+    let ray_sol = solve_2x2_closed_form(1.0, t01, t01, 1.0, rhs0, rhs1, 1e-10);
+
+    let mut best_err = f64::INFINITY;
+    let mut best_split_local = worst_line_local;
+
+    if let Some((g0, g1)) = ray_sol {
+        if g0 > 1e-12 * chord_len
+            && g1 > 1e-12 * chord_len
+            && g0 < 20.0 * chord_len
+            && g1 < 20.0 * chord_len
+        {
+            let mut r_a = vec![0.0_f64; dim];
+            let mut r_b = vec![0.0_f64; dim];
+            let mut gap_sq = 0.0_f64;
+            for d in 0..dim {
+                r_a[d] = q0[d] + g0 * t0[d];
+                r_b[d] = q1[d] - g1 * t1[d];
+                let e = r_a[d] - r_b[d];
+                gap_sq += e * e;
+            }
+            let gap = gap_sq.sqrt();
+            let gap_tol = (2.0 * max_error).max(1e-6 * chord_len);
+            if gap <= gap_tol {
+                let r: Vec<f64> = (0..dim).map(|d| 0.5 * (r_a[d] + r_b[d])).collect();
+                let mut w_opt: Option<f64> = None;
+                if gap <= 1e-6 * chord_len {
+                    let mut w_sum = 0.0_f64;
+                    let mut w_cnt = 0usize;
+                    let mut valid_all = true;
+                    for k in (ks + 1)..ke {
+                        let pk = &pts[k * dim..(k + 1) * dim];
+                        match make_one_conic_arc(q0, t0, q1, t1, pk) {
+                            Ok(arc) if arc.w1 > 0.05 && arc.w1 < 5.0 && arc.w1.is_finite() => {
+                                w_sum += arc.w1;
+                                w_cnt += 1;
+                            }
+                            _ => {
+                                valid_all = false;
+                            }
+                        }
+                    }
+                    if valid_all && w_cnt > 0 {
+                        w_opt = Some(w_sum / w_cnt as f64);
+                    }
+                }
+                if w_opt.is_none() {
+                    w_opt = optimal_rat_quad_weight(pts, dim, ks, ke, &r, &u_params);
+                }
+                if let Some(w1) = w_opt {
+                    let (worst_err, worst_local) =
+                        eval_rat_quad_candidate(pts, dim, ks, ke, &r, w1)?;
+                    if worst_err <= max_error {
+                        out.push(RatQuadSeg {
+                            r,
+                            w1,
+                            end: q1.to_vec(),
+                            du: chord_len,
+                            c1_join: false,
+                        });
+                        return Ok(());
+                    }
+                    if worst_err < best_err {
+                        best_err = worst_err;
+                        best_split_local = worst_local;
+                    }
+                }
+            }
+        }
+    }
+
+    if ke - ks >= 2 {
+        let mut r_lsq = vec![0.0_f64; dim];
+        let mut b1_sq_sum = 0.0_f64;
+        for k in (ks + 1)..ke {
+            let u = u_params[k - ks];
+            let b0 = (1.0 - u) * (1.0 - u);
+            let b1 = 2.0 * u * (1.0 - u);
+            let b2 = u * u;
+            let pk = &pts[k * dim..(k + 1) * dim];
+            b1_sq_sum += b1 * b1;
+            for d in 0..dim {
+                r_lsq[d] += b1 * (pk[d] - b0 * q0[d] - b2 * q1[d]);
+            }
+        }
+        if b1_sq_sum > 1e-24 {
+            for v in &mut r_lsq {
+                *v /= b1_sq_sum;
+            }
+            let w1_lsq = optimal_rat_quad_weight(pts, dim, ks, ke, &r_lsq, &u_params)
+                .unwrap_or(1.0)
+                .clamp(0.1, 3.0);
+            let (worst_err, worst_local) =
+                eval_rat_quad_candidate(pts, dim, ks, ke, &r_lsq, w1_lsq)?;
+            if worst_err <= max_error {
+                out.push(RatQuadSeg {
+                    r: r_lsq,
+                    w1: w1_lsq,
+                    end: q1.to_vec(),
+                    du: chord_len,
+                    c1_join: false,
+                });
+                return Ok(());
+            }
+            if worst_err < best_err {
+                best_split_local = worst_local;
+            }
+        }
+    }
+
+    if ke - ks <= 1 {
+        let mid: Vec<f64> = (0..dim).map(|d| 0.5 * (q0[d] + q1[d])).collect();
+        out.push(RatQuadSeg {
+            r: mid,
+            w1: 1.0,
+            end: q1.to_vec(),
+            du: chord_len,
+            c1_join: false,
+        });
+        return Ok(());
+    }
+    let split = (ks + best_split_local).clamp(ks + 1, ke - 1);
+    fit_rat_quad_recursive(pts, tangents, dim, ks, split, max_error, out)?;
+    fit_rat_quad_recursive(pts, tangents, dim, split, ke, max_error, out)?;
+    Ok(())
+}
+
+fn detect_corners_and_inflections(
+    pts: &[f64],
+    dim: usize,
+    corner_angle_deg: f64,
+    norm_tol: f64,
+) -> Vec<usize> {
+    let num_pts = pts.len() / dim;
+    let cos_thresh = corner_angle_deg.to_radians().cos();
+    let mut splits = vec![0usize];
+
+    let mut cum = vec![0.0_f64; num_pts];
+    for k in 1..num_pts {
+        let a = &pts[(k - 1) * dim..k * dim];
+        let b = &pts[k * dim..(k + 1) * dim];
+        let d: f64 = (0..dim).map(|c| (b[c] - a[c]).powi(2)).sum::<f64>().sqrt();
+        cum[k] = cum[k - 1] + d;
+    }
+    let window = 4.0 * norm_tol;
+
+    let mut prev_turn_2d = 0.0_f64;
+    let mut prev_binormal_3d: Option<[f64; 3]> = None;
+
+    for k in 1..(num_pts - 1) {
+        let mut pk = k - 1;
+        while pk > 0 && cum[k] - cum[pk] < window {
+            pk -= 1;
+        }
+        let mut nk = k + 1;
+        while nk + 1 < num_pts && cum[nk] - cum[k] < window {
+            nk += 1;
+        }
+        let vp: Vec<f64> = (0..dim)
+            .map(|d| pts[k * dim + d] - pts[pk * dim + d])
+            .collect();
+        let vn: Vec<f64> = (0..dim)
+            .map(|d| pts[nk * dim + d] - pts[k * dim + d])
+            .collect();
+        let lp = norm(&vp);
+        let ln = norm(&vn);
+        if lp <= 0.0 || ln <= 0.0 {
+            continue;
+        }
+        let perp_dev = point_to_segment_dist(
+            &pts[k * dim..(k + 1) * dim],
+            &pts[pk * dim..(pk + 1) * dim],
+            &pts[nk * dim..(nk + 1) * dim],
+        );
+        if norm_tol > 0.0 && perp_dev <= norm_tol {
+            continue;
+        }
+        let cos_a = (dot(&vp, &vn) / (lp * ln)).clamp(-1.0, 1.0);
+        if cos_a < cos_thresh {
+            if *splits.last().unwrap() < k {
+                splits.push(k);
+            }
+            prev_turn_2d = 0.0;
+            prev_binormal_3d = None;
+            continue;
+        }
+        if dim == 2 {
+            let turn = (vp[0] * vn[1] - vp[1] * vn[0]) / (lp * ln);
+            if turn.abs() > 1e-4 {
+                if prev_turn_2d != 0.0 && turn * prev_turn_2d < 0.0 && *splits.last().unwrap() < k {
+                    splits.push(k);
+                }
+                prev_turn_2d = turn;
+            }
+        } else if dim == 3 {
+            let bx = (vp[1] * vn[2] - vp[2] * vn[1]) / (lp * ln);
+            let by = (vp[2] * vn[0] - vp[0] * vn[2]) / (lp * ln);
+            let bz = (vp[0] * vn[1] - vp[1] * vn[0]) / (lp * ln);
+            let bn = (bx * bx + by * by + bz * bz).sqrt();
+            if bn > 1e-4 {
+                let cur = [bx / bn, by / bn, bz / bn];
+                if let Some(prev) = prev_binormal_3d {
+                    let bdot = prev[0] * cur[0] + prev[1] * cur[1] + prev[2] * cur[2];
+                    if bdot < -0.5 && *splits.last().unwrap() < k {
+                        splits.push(k);
+                    }
+                }
+                prev_binormal_3d = Some(cur);
+            }
+        }
+    }
+    if *splits.last().unwrap() != num_pts - 1 {
+        splits.push(num_pts - 1);
+    }
+
+    if splits.len() == 2 && num_pts > 2 {
+        let end_dist: f64 = (0..dim)
+            .map(|d| (pts[(num_pts - 1) * dim + d] - pts[d]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if end_dist <= 1e-12 {
+            let mut best_dist = -1.0_f64;
+            let mut farthest = num_pts / 2;
+            for k in 1..(num_pts - 1) {
+                let d_sq: f64 = (0..dim).map(|c| (pts[k * dim + c] - pts[c]).powi(2)).sum();
+                if d_sq > best_dist {
+                    best_dist = d_sq;
+                    farthest = k;
+                }
+            }
+            splits.insert(1, farthest);
+        }
+    }
+    splits
+}
+
+pub fn approx_local_rat_quadratic(
+    points: &[f64],
+    dim: usize,
+    max_error: f64,
+    method: TangentMethod,
+    corner_angle_deg: f64,
+) -> Result<FitResult, NurbsError> {
+    if !max_error.is_finite() || max_error < 0.0 {
+        return Err(NurbsError::InvalidRange {
+            reason: "max_error must be finite and non-negative",
+        });
+    }
+    if !corner_angle_deg.is_finite() || corner_angle_deg <= 0.0 || corner_angle_deg > 180.0 {
+        return Err(NurbsError::InvalidRange {
+            reason: "corner_angle_deg must be in (0, 180]",
+        });
+    }
+    let raw_norm = normalize_data(points, dim)?;
+    let clean_norm = deduplicate_consecutive_points(&raw_norm.points, dim, 1e-14)?;
+    let num_pts = clean_norm.len() / dim;
+    if num_pts < 2 {
+        return Err(NurbsError::DegenerateData {
+            reason: "at least 2 distinct points are required",
+        });
+    }
+    let norm_tol = max_error / raw_norm.scale;
+
+    let split_indices =
+        detect_corners_and_inflections(&clean_norm, dim, corner_angle_deg, norm_tol);
+    let mut segs: Vec<RatQuadSeg> = Vec::new();
+    for run_idx in 0..(split_indices.len() - 1) {
+        let r_start = split_indices[run_idx];
+        let r_end = split_indices[run_idx + 1];
+        let sub_pts = &clean_norm[r_start * dim..(r_end + 1) * dim];
+        let sub_tans = estimate_tangents_for_approx(sub_pts, dim, method, norm_tol)?;
+        fit_rat_quad_recursive(
+            sub_pts,
+            &sub_tans,
+            dim,
+            0,
+            r_end - r_start,
+            norm_tol,
+            &mut segs,
+        )?;
+    }
+
+    let curve_norm = assemble_rat_quad_segs(&clean_norm[0..dim], dim, &segs)?;
+    let mut ctrlpts = curve_norm.ctrlpts().to_vec();
+    raw_norm.unscale_ctrlpts(&mut ctrlpts);
+    let curve = NurbsCurve::new(
+        2,
+        dim,
+        ctrlpts,
+        curve_norm.knots().to_vec(),
+        curve_norm.weights().map(|w| w.to_vec()),
+    )?;
+
+    let proj = project_points_batch(&curve_norm, &clean_norm, None, None)?;
+    let max_proj = proj.distances.iter().copied().fold(0.0_f64, f64::max) * raw_norm.scale;
+    let rms_proj = (proj.distances.iter().map(|&d| d * d).sum::<f64>() / num_pts as f64).sqrt()
+        * raw_norm.scale;
+    let slack = 1e-12 * raw_norm.scale;
+
+    Ok(FitResult {
+        curve,
+        max_error: max_proj,
+        rms_error: rms_proj,
+        iterations: segs.len(),
+        converged: max_proj <= max_error + slack,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +1581,44 @@ mod tests {
         let t_right = l_res.curve.tangent_side(corner_u, Side::Right).unwrap();
         assert!((t_left[0] - 1.0).abs() < 1e-10 && t_left[1].abs() < 1e-10);
         assert!(t_right[0].abs() < 1e-10 && (t_right[1] - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_s9_3_3_and_a9_11_local_rat_quadratic() {
+        let mut arc_pts = Vec::new();
+        for k in 0..=24 {
+            let theta = 0.5 * std::f64::consts::PI * (k as f64 / 24.0);
+            arc_pts.push(2.0 * theta.cos());
+            arc_pts.push(2.0 * theta.sin());
+        }
+        let rq_interp =
+            interp_local_rat_quadratic(&arc_pts, 2, TangentMethod::Akima5Point).unwrap();
+        assert_eq!(rq_interp.degree(), 2);
+        assert!(rq_interp.is_rational());
+        assert!(rq_interp.weights().unwrap().iter().all(|&w| w > 0.0));
+        let proj_i = project_points_batch(&rq_interp, &arc_pts, None, None).unwrap();
+        for &d in &proj_i.distances {
+            assert!(d < 1e-10);
+        }
+
+        let rq_approx =
+            approx_local_rat_quadratic(&arc_pts, 2, 1e-3, TangentMethod::Akima5Point, 45.0)
+                .unwrap();
+        assert!(rq_approx.converged);
+        assert_eq!(rq_approx.curve.degree(), 2);
+        assert!(rq_approx.max_error <= 1e-3 + 1e-10);
+        assert!(rq_approx.curve.num_ctrlpts() < 25);
+
+        let mut s_curve = Vec::new();
+        for k in 0..=30 {
+            let x = k as f64 * 0.2;
+            s_curve.push(x);
+            s_curve.push((0.5 * std::f64::consts::PI * x / 3.0).sin());
+        }
+        let s_res = approx_local_rat_quadratic(&s_curve, 2, 1e-3, TangentMethod::Akima5Point, 45.0)
+            .unwrap();
+        assert!(s_res.converged);
+        assert!(s_res.curve.weights().unwrap().iter().all(|&w| w > 0.0));
+        assert!(s_res.max_error <= 1e-3 + 1e-10);
     }
 }

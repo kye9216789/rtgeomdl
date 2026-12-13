@@ -1,10 +1,13 @@
-use crate::basis::{basis_funs_into, ders_basis_funs_into, find_span};
+use crate::basis::{basis_funs_unchecked, ders_basis_funs_into, find_span_from_hint};
 use crate::error::NurbsError;
 use crate::quad::gauss_legendre_half_rule;
+use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
+use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
 use faer::linalg::lu::partial_pivoting::{factor as plu_factor, solve as plu_solve};
 use faer::linalg::qr::no_pivoting::{factor as qr_factor, solve as qr_solve};
+use faer::linalg::svd::{svd as faer_svd, svd_scratch, ComputeSvdVectors};
 use faer::{Mat, Par, Spec};
 
 const PIVOT_TOL: f64 = 1e-14;
@@ -1024,6 +1027,180 @@ pub fn solve_dense_qr_lstsq(
     Ok(out)
 }
 
+pub fn symmetric_eigen_dense(
+    a_row_major: &[f64],
+    n: usize,
+    par: LinalgPar,
+) -> Result<(Vec<f64>, Vec<f64>), NurbsError> {
+    if a_row_major.len() != n * n {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: n * n,
+            actual: a_row_major.len(),
+        });
+    }
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let faer_par = par.to_faer()?;
+    let mut mat = Mat::<f64>::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            let v = a_row_major[i * n + j];
+            if !v.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "symmetric_eigen_matrix",
+                    index: i * n + j,
+                    value: v,
+                });
+            }
+            mat[(i, j)] = v;
+        }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let avg = 0.5 * (mat[(i, j)] + mat[(j, i)]);
+            mat[(i, j)] = avg;
+            mat[(j, i)] = avg;
+        }
+    }
+
+    let mut s = Diag::<f64>::zeros(n);
+    let mut u = Mat::<f64>::zeros(n, n);
+    let req =
+        self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, faer_par, Spec::default());
+    let mut mem = MemBuffer::new(req);
+    let stack = MemStack::new(&mut mem);
+    self_adjoint_evd(
+        mat.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        faer_par,
+        stack,
+        Spec::default(),
+    )
+    .map_err(|_| NurbsError::ConvergenceFailure {
+        reason: "symmetric_eigen_dense failed to converge",
+        iterations: 0,
+    })?;
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| s[a].total_cmp(&s[b]));
+
+    let mut eigenvalues = vec![0.0_f64; n];
+    for (dst, &src) in order.iter().enumerate() {
+        eigenvalues[dst] = s[src];
+    }
+    let mut eigenvectors = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for (dst, &src) in order.iter().enumerate() {
+            eigenvectors[i * n + dst] = u[(i, src)];
+        }
+    }
+    Ok((eigenvalues, eigenvectors))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvdFactors {
+    pub u: Vec<f64>,
+    pub s: Vec<f64>,
+    pub v: Vec<f64>,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+}
+
+pub fn svd_dense(
+    a_row_major: &[f64],
+    m: usize,
+    n: usize,
+    par: LinalgPar,
+) -> Result<SvdFactors, NurbsError> {
+    if a_row_major.len() != m * n {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: m * n,
+            actual: a_row_major.len(),
+        });
+    }
+    let k = m.min(n);
+    if k == 0 {
+        return Ok(SvdFactors {
+            u: Vec::new(),
+            s: Vec::new(),
+            v: Vec::new(),
+            m,
+            n,
+            k: 0,
+        });
+    }
+    let faer_par = par.to_faer()?;
+    let mut mat = Mat::<f64>::zeros(m, n);
+    for i in 0..m {
+        for j in 0..n {
+            let v = a_row_major[i * n + j];
+            if !v.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "svd_matrix",
+                    index: i * n + j,
+                    value: v,
+                });
+            }
+            mat[(i, j)] = v;
+        }
+    }
+
+    let mut s = Diag::<f64>::zeros(k);
+    let mut u = Mat::<f64>::zeros(m, k);
+    let mut v = Mat::<f64>::zeros(n, k);
+    let req = svd_scratch::<f64>(
+        m,
+        n,
+        ComputeSvdVectors::Thin,
+        ComputeSvdVectors::Thin,
+        faer_par,
+        Spec::default(),
+    );
+    let mut mem = MemBuffer::new(req);
+    let stack = MemStack::new(&mut mem);
+    faer_svd(
+        mat.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Some(v.as_mut()),
+        faer_par,
+        stack,
+        Spec::default(),
+    )
+    .map_err(|_| NurbsError::ConvergenceFailure {
+        reason: "svd_dense failed to converge",
+        iterations: 0,
+    })?;
+
+    let mut u_out = vec![0.0_f64; m * k];
+    for i in 0..m {
+        for j in 0..k {
+            u_out[i * k + j] = u[(i, j)];
+        }
+    }
+    let mut s_out = vec![0.0_f64; k];
+    for (i, slot) in s_out.iter_mut().enumerate() {
+        *slot = s[i];
+    }
+    let mut v_out = vec![0.0_f64; n * k];
+    for i in 0..n {
+        for j in 0..k {
+            v_out[i * k + j] = v[(i, j)];
+        }
+    }
+    Ok(SvdFactors {
+        u: u_out,
+        s: s_out,
+        v: v_out,
+        m,
+        n,
+        k,
+    })
+}
+
 pub fn solve_cyclic_banded(
     band: &BandedMatrix,
     wrapped_entries: &[(usize, usize, f64)],
@@ -1212,6 +1389,51 @@ pub fn check_schoenberg_whitney(
     Ok(())
 }
 
+fn validate_knots_for_assembly(
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+) -> Result<(f64, f64), NurbsError> {
+    if degree >= num_ctrlpts {
+        return Err(NurbsError::InvalidDegree {
+            degree,
+            num_ctrlpts,
+        });
+    }
+    let expected = num_ctrlpts + degree + 1;
+    if knots.len() != expected {
+        return Err(NurbsError::InvalidKnotVectorLength {
+            expected,
+            actual: knots.len(),
+        });
+    }
+    for (idx, &kv) in knots.iter().enumerate() {
+        if !kv.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "knots",
+                index: idx,
+                value: kv,
+            });
+        }
+        if idx > 0 && kv < knots[idx - 1] {
+            return Err(NurbsError::NonMonotonicKnotVector {
+                index: idx,
+                prev: knots[idx - 1],
+                next: kv,
+            });
+        }
+    }
+    let u_min = knots[degree];
+    let u_max = knots[num_ctrlpts];
+    if u_max <= u_min {
+        return Err(NurbsError::DegenerateDomain {
+            start: u_min,
+            end: u_max,
+        });
+    }
+    Ok((u_min, u_max))
+}
+
 pub fn collocation_banded(
     params: &[f64],
     knots: &[f64],
@@ -1227,12 +1449,22 @@ pub fn collocation_banded(
             actual: params.len(),
         });
     }
+    let (u_min, u_max) = validate_knots_for_assembly(knots, degree, num_ctrlpts)?;
     let n = num_ctrlpts - 1;
     let mut kl = 0usize;
     let mut ku = 0usize;
     let mut spans = Vec::with_capacity(num_ctrlpts);
+    let mut hint = degree;
     for (row, &u) in params.iter().enumerate() {
-        let span = find_span(n, degree, u, knots)?;
+        if !u.is_finite() || u < u_min || u > u_max {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u,
+                start: u_min,
+                end: u_max,
+            });
+        }
+        let span = find_span_from_hint(n, degree, u, knots, hint);
+        hint = span;
         let col_start = span - degree;
         if row > col_start {
             kl = kl.max(row - col_start);
@@ -1248,11 +1480,10 @@ pub fn collocation_banded(
     let mut left = vec![0.0_f64; degree + 1];
     let mut right = vec![0.0_f64; degree + 1];
     for (row, (&u, &span)) in params.iter().zip(spans.iter()).enumerate() {
-        basis_funs_into(span, u, degree, knots, &mut basis, &mut left, &mut right)?;
+        basis_funs_unchecked(span, u, degree, knots, &mut basis, &mut left, &mut right);
         let col_start = span - degree;
-        for (j, &val) in basis.iter().enumerate() {
-            mat.set(row, col_start + j, val)?;
-        }
+        let off = row * mat.width + (col_start + mat.kl - row);
+        mat.data[off..off + degree + 1].copy_from_slice(&basis);
     }
     Ok(mat)
 }
@@ -1275,11 +1506,13 @@ pub fn normal_equations_banded(
             });
         }
     }
+    let (u_min, u_max) = validate_knots_for_assembly(knots, degree, num_ctrlpts)?;
     let n = num_ctrlpts - 1;
     let mut ntn = SymBandedMatrix::new(num_ctrlpts, degree);
     let mut basis = vec![0.0_f64; degree + 1];
     let mut left = vec![0.0_f64; degree + 1];
     let mut right = vec![0.0_f64; degree + 1];
+    let mut hint = degree;
 
     for (k, &u) in params.iter().enumerate() {
         let w = match point_weights {
@@ -1298,15 +1531,23 @@ pub fn normal_equations_banded(
         if w == 0.0 {
             continue;
         }
-        let span = find_span(n, degree, u, knots)?;
-        basis_funs_into(span, u, degree, knots, &mut basis, &mut left, &mut right)?;
+        if !u.is_finite() || u < u_min || u > u_max {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u,
+                start: u_min,
+                end: u_max,
+            });
+        }
+        let span = find_span_from_hint(n, degree, u, knots, hint);
+        hint = span;
+        basis_funs_unchecked(span, u, degree, knots, &mut basis, &mut left, &mut right);
         let col_start = span - degree;
         for a in 0..=degree {
             let row = col_start + a;
             let wa = w * basis[a];
+            let base = row * (ntn.bandwidth + 1);
             for (b, &nb) in basis.iter().enumerate().take(a + 1) {
-                let col = col_start + b;
-                ntn.add_lower(row, col, wa * nb)?;
+                ntn.data[base + (a - b)] += wa * nb;
             }
         }
     }

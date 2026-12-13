@@ -63,7 +63,11 @@ Each SVG chart overlays:
 | `curve_ders` | Phase 3 | 3D rational NURBS (`A4.2`) & non-rational B-spline (`A3.2`) `eval_ders_batch(N, order=3)` (10 to 100k pts) |
 | `layer0_basis` | Phase 2 | `A2.1` `find_span`, `A2.2` `basis_funs`, `A2.3` `ders_basis_funs`, `A2.4` `one_basis_fun`, `A2.5` `ders_one_basis_fun` |
 | `layer0_knot_param` | Phase 2 | Uniform knot generation, Eq. 9.8 knot averaging, chord/centripetal curve parameterization, `A9.3` surface grid parameterization |
-| *(planned)* `curve_ops`, `fitting`, `rational_fitting`, `surface_eval` | Phases 4–8 | Registered incrementally as each phase completes |
+| `curve_ops` | Phase 4 | `A5.1` `insert_knot`, `A5.4` `refine_knots`, `A5.6` `decompose_bezier`, `A5.9` `elevate_degree` (16 to 16k ctrlpts) |
+| `query` | Phase 5 | `§6.1` `project_points_batch` (AABB + bracketed Newton + Rayon) vs `scipy.optimize.minimize_scalar` (10 to 30k pts) |
+| `fitting` | Phase 6 | `A9.1` `interpolate_curve`, `§9.4.1` `approximate_curve` (vs `geomdl` & `scipy`), `A9.12` `approx_local_cubic` (up to 100k pts) |
+| `rational_fitting` | Phase 7 | Flagship `fit_rational_curve` (vs `scipy.optimize.least_squares`), `fit_conic_arc` (PCA + Hartley-Taubin + ODR), `A9.11` `approx_local_rat_quadratic` |
+| *(planned)* `surface_eval`, `surface_ops`, `surface_fitting` | Phase 8 | Registered as surface phases complete |
 
 ## Methodology Notes
 
