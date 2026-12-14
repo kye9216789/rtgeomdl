@@ -2,6 +2,7 @@ use crate::bezier::{bezier_to_power_matrix, horner1, power_to_bezier_matrix};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::knot::is_clamped;
+use crate::surface::NurbsSurface;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerBasisSegment {
@@ -305,6 +306,58 @@ pub fn piecewise_power_to_bspline(
     Ok(curve)
 }
 
+fn snap_unit_knots(knots: &[f64], degree: usize, num_ctrlpts: usize, knot_tol: f64) -> Vec<f64> {
+    let mut out = knots.to_vec();
+    if knot_tol <= 0.0 {
+        return out;
+    }
+    let interior_len = num_ctrlpts.saturating_sub(degree + 1);
+    let mut anchor = out[degree];
+    for k in out.iter_mut().skip(degree + 1).take(interior_len) {
+        if (*k - anchor).abs() <= knot_tol {
+            *k = anchor;
+        } else {
+            anchor = *k;
+        }
+    }
+    for k in out.iter_mut().skip(degree + 1).take(interior_len) {
+        if (1.0 - *k).abs() <= knot_tol {
+            *k = 1.0;
+        }
+    }
+    let mut run_len = 1usize;
+    for idx in 1..out.len() {
+        if out[idx] == out[idx - 1] {
+            run_len += 1;
+            if run_len > degree + 1 {
+                return knots.to_vec();
+            }
+        } else {
+            run_len = 1;
+        }
+    }
+    out
+}
+
+fn normalize_or_strip_weights(ws: &[f64]) -> Option<Vec<f64>> {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = f64::NEG_INFINITY;
+    for &w in ws {
+        if w < w_min {
+            w_min = w;
+        }
+        if w > w_max {
+            w_max = w;
+        }
+    }
+    if (w_max - w_min) <= 1e-12 * w_max {
+        None
+    } else {
+        let w0 = ws[0];
+        Some(ws.iter().map(|&w| w / w0).collect())
+    }
+}
+
 pub fn canonicalize_curve_for_exchange(
     curve: &NurbsCurve,
     knot_tol: f64,
@@ -322,42 +375,43 @@ pub fn canonicalize_curve_for_exchange(
     let unit = clamped.reparameterize_linear(0.0, 1.0)?;
     let p = unit.degree();
     let n_ctrl = unit.num_ctrlpts();
-    let mut knots = unit.knots().to_vec();
-
-    if knot_tol > 0.0 {
-        let mut anchor = knots[p];
-        for k in knots.iter_mut().skip(p + 1).take(n_ctrl - p - 1) {
-            if (*k - anchor).abs() <= knot_tol {
-                *k = anchor;
-            } else {
-                anchor = *k;
-            }
-        }
-        for k in knots.iter_mut().skip(p + 1).take(n_ctrl - p - 1) {
-            if (1.0 - *k).abs() <= knot_tol {
-                *k = 1.0;
-            }
-        }
-        let mut run_len = 1usize;
-        for idx in 1..knots.len() {
-            if knots[idx] == knots[idx - 1] {
-                run_len += 1;
-                if run_len > p + 1 {
-                    knots = unit.knots().to_vec();
-                    break;
-                }
-            } else {
-                run_len = 1;
-            }
-        }
-    }
-
-    let weights = unit.weights().map(|ws| {
-        let w0 = ws[0];
-        ws.iter().map(|&w| w / w0).collect::<Vec<f64>>()
-    });
+    let knots = snap_unit_knots(unit.knots(), p, n_ctrl, knot_tol);
+    let weights = unit.weights().and_then(normalize_or_strip_weights);
 
     NurbsCurve::new(p, unit.dim(), unit.ctrlpts().to_vec(), knots, weights)
+}
+
+pub fn canonicalize_surface_for_exchange(
+    surface: &NurbsSurface,
+    knot_tol: f64,
+) -> Result<NurbsSurface, NurbsError> {
+    if !knot_tol.is_finite() || knot_tol < 0.0 {
+        return Err(NurbsError::InvalidRange {
+            reason: "knot_tol must be finite and non-negative",
+        });
+    }
+    let clamped = surface.clamp()?;
+    let unit_u = clamped.reparameterize_linear_u(0.0, 1.0)?;
+    let unit = unit_u.reparameterize_linear_v(0.0, 1.0)?;
+    let pu = unit.degree_u();
+    let pv = unit.degree_v();
+    let nu = unit.num_ctrlpts_u();
+    let nv = unit.num_ctrlpts_v();
+    let knots_u = snap_unit_knots(unit.knots_u(), pu, nu, knot_tol);
+    let knots_v = snap_unit_knots(unit.knots_v(), pv, nv, knot_tol);
+    let weights = unit.weights().and_then(normalize_or_strip_weights);
+
+    NurbsSurface::new(
+        pu,
+        pv,
+        nu,
+        nv,
+        unit.dim(),
+        unit.ctrlpts().to_vec(),
+        knots_u,
+        knots_v,
+        weights,
+    )
 }
 
 #[cfg(test)]
@@ -456,5 +510,90 @@ mod tests {
             assert!((a[0] - b[0]).abs() < 1e-11);
             assert!((a[1] - b[1]).abs() < 1e-11);
         }
+    }
+
+    #[test]
+    fn test_s12_canonicalize_surface_for_exchange() {
+        let nu = 5usize;
+        let nv = 4usize;
+        let mut ctrlpts = Vec::with_capacity(nu * nv * 3);
+        let mut weights = Vec::with_capacity(nu * nv);
+        for i in 0..nu {
+            for j in 0..nv {
+                let x = i as f64 * 1.1;
+                let y = j as f64 * 0.9;
+                let z = (x * 0.4).sin() + (y * 0.5).cos();
+                ctrlpts.extend_from_slice(&[x, y, z]);
+                weights.push(1.5 + 0.3 * i as f64 + 0.2 * j as f64);
+            }
+        }
+        let knots_u = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let knots_v = vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
+        let unclamped =
+            NurbsSurface::new(2, 2, nu, nv, 3, ctrlpts.clone(), knots_u.clone(), knots_v.clone(), Some(weights))
+                .unwrap();
+
+        let canon = canonicalize_surface_for_exchange(&unclamped, 1e-12).unwrap();
+        assert!(canon.is_clamped_u());
+        assert!(canon.is_clamped_v());
+        assert_eq!(canon.domain_u(), (0.0, 1.0));
+        assert_eq!(canon.domain_v(), (0.0, 1.0));
+        assert!((canon.weights().unwrap()[0] - 1.0).abs() < 1e-15);
+
+        let (u0, u1) = unclamped.domain_u();
+        let (v0, v1) = unclamped.domain_v();
+        for su in 0..=8 {
+            let tu = su as f64 / 8.0;
+            let u = u0 + tu * (u1 - u0);
+            for sv in 0..=8 {
+                let tv = sv as f64 / 8.0;
+                let v = v0 + tv * (v1 - v0);
+                let a = unclamped.eval(u, v).unwrap();
+                let b = canon.eval(tu, tv).unwrap();
+                for d in 0..3 {
+                    assert!((a[d] - b[d]).abs() < 1e-11);
+                }
+            }
+        }
+
+        let const_w = vec![7.5; nu * nv];
+        let srf_const = NurbsSurface::new(
+            2,
+            2,
+            nu,
+            nv,
+            3,
+            ctrlpts.clone(),
+            knots_u.clone(),
+            knots_v.clone(),
+            Some(const_w),
+        )
+        .unwrap();
+        let canon_const = canonicalize_surface_for_exchange(&srf_const, 1e-12).unwrap();
+        assert!(canon_const.weights().is_none());
+        assert!(!canon_const.is_rational());
+
+        let near_w: Vec<f64> = (0..nu * nv)
+            .map(|k| 1000.0 + (k as f64) * 1e-11)
+            .collect();
+        let srf_near = NurbsSurface::new(
+            2,
+            2,
+            nu,
+            nv,
+            3,
+            ctrlpts,
+            knots_u,
+            knots_v,
+            Some(near_w),
+        )
+        .unwrap();
+        let canon_near = canonicalize_surface_for_exchange(&srf_near, 1e-12).unwrap();
+        assert!(canon_near.weights().is_none());
+
+        assert!(matches!(
+            canonicalize_surface_for_exchange(&unclamped, -1.0),
+            Err(NurbsError::InvalidRange { .. })
+        ));
     }
 }

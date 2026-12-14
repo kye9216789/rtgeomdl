@@ -18,6 +18,7 @@ pub mod quad;
 pub mod query;
 pub mod roots;
 pub mod surface;
+pub mod surface_ops;
 
 pub use basis::{
     all_basis_funs, all_basis_funs_into, basis_funs, basis_funs_into, ders_basis_funs,
@@ -38,8 +39,8 @@ pub use curve::NurbsCurve;
 pub use curve_ops::{make_compatible, BezierSegment, ChunkMetric, RemovalPlan};
 pub use error::NurbsError;
 pub use exchange::{
-    bspline_to_piecewise_power, canonicalize_curve_for_exchange, piecewise_power_to_bspline,
-    PowerBasisSegment,
+    bspline_to_piecewise_power, canonicalize_curve_for_exchange, canonicalize_surface_for_exchange,
+    piecewise_power_to_bspline, PowerBasisSegment,
 };
 pub use fitting::approximate::{
     approximate_curve, approximate_curve_constrained, approximate_curve_to_tolerance,

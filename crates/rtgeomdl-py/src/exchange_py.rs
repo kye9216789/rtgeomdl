@@ -2,12 +2,14 @@ use crate::convert::{
     as_c_slice_1d, as_c_slice_2d, opt_c_slice_1d, to_py_err, vec_to_pyarray2,
 };
 use crate::curve_py::PyNurbsCurve;
+use crate::surface_py::PyNurbsSurface;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use rtgeomdl_core::{
     bezier_to_power_matrix as core_bezier_to_power_matrix,
     bspline_to_piecewise_power as core_bspline_to_piecewise_power,
     canonicalize_curve_for_exchange as core_canonicalize_curve_for_exchange,
+    canonicalize_surface_for_exchange as core_canonicalize_surface_for_exchange,
     constrained_modify as core_constrained_modify,
     modify_two_weights as core_modify_two_weights, modify_weight as core_modify_weight,
     piecewise_power_to_bspline as core_piecewise_power_to_bspline,
@@ -177,6 +179,19 @@ fn canonicalize_curve_for_exchange(
 }
 
 #[pyfunction]
+#[pyo3(signature = (surface, knot_tol = 1e-12))]
+fn canonicalize_surface_for_exchange(
+    py: Python<'_>,
+    surface: &PyNurbsSurface,
+    knot_tol: f64,
+) -> PyResult<PyNurbsSurface> {
+    let inner = py
+        .detach(|| core_canonicalize_surface_for_exchange(surface.as_core(), knot_tol))
+        .map_err(to_py_err)?;
+    Ok(PyNurbsSurface::from_core(inner))
+}
+
+#[pyfunction]
 fn reposition_point(
     curve: &PyNurbsCurve,
     u: f64,
@@ -245,6 +260,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bspline_to_piecewise_power, m)?)?;
     m.add_function(wrap_pyfunction!(piecewise_power_to_bspline, m)?)?;
     m.add_function(wrap_pyfunction!(canonicalize_curve_for_exchange, m)?)?;
+    m.add_function(wrap_pyfunction!(canonicalize_surface_for_exchange, m)?)?;
     m.add_function(wrap_pyfunction!(reposition_point, m)?)?;
     m.add_function(wrap_pyfunction!(modify_weight, m)?)?;
     m.add_function(wrap_pyfunction!(modify_two_weights, m)?)?;

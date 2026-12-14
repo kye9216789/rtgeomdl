@@ -1,8 +1,13 @@
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, freeze_array, parse_side, to_py_err,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, opt_c_slice_1d, parse_side, to_py_err,
     vec_to_pyarray2, vec_to_pyarray3,
 };
+use crate::curve_py::PyNurbsCurve;
 use crate::query_py::PyAabb;
+use crate::surface_types_py::{
+    PyBatchSurfaceProjection, PySurfaceCurvature, PySurfaceProjectionResult,
+    PySurfaceTangentInversion,
+};
 use numpy::ndarray::Array4;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyReadonlyArray1, PyReadonlyArray2,
@@ -11,230 +16,22 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
-    BatchSurfaceProjection as CoreBatchSurfaceProjection, NurbsSurface as CoreNurbsSurface,
-    SurfaceCurvature as CoreSurfaceCurvature,
-    SurfaceProjectionOptions as CoreSurfaceProjectionOptions,
-    SurfaceProjectionResult as CoreSurfaceProjectionResult,
-    SurfaceTangentInversion as CoreSurfaceTangentInversion,
+    NurbsSurface as CoreNurbsSurface, SurfaceProjectionOptions as CoreSurfaceProjectionOptions,
 };
-
-#[pyclass(name = "SurfaceCurvature", module = "rtgeomdl._core", frozen)]
-pub struct PySurfaceCurvature {
-    inner: CoreSurfaceCurvature,
-}
-
-#[pymethods]
-impl PySurfaceCurvature {
-    #[getter]
-    fn gaussian(&self) -> f64 {
-        self.inner.gaussian
-    }
-
-    #[getter]
-    fn mean(&self) -> f64 {
-        self.inner.mean
-    }
-
-    #[getter]
-    fn principal_min(&self) -> f64 {
-        self.inner.principal_min
-    }
-
-    #[getter]
-    fn principal_max(&self) -> f64 {
-        self.inner.principal_max
-    }
-
-    #[getter]
-    fn normal<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_slice(py, &self.inner.normal)
-    }
-
-    #[getter]
-    fn degenerate(&self) -> bool {
-        self.inner.degenerate
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "SurfaceCurvature(gaussian={}, mean={}, principal_min={}, principal_max={}, degenerate={})",
-            self.inner.gaussian,
-            self.inner.mean,
-            self.inner.principal_min,
-            self.inner.principal_max,
-            self.inner.degenerate
-        )
-    }
-}
-
-#[pyclass(name = "SurfaceTangentInversion", module = "rtgeomdl._core", frozen)]
-pub struct PySurfaceTangentInversion {
-    inner: CoreSurfaceTangentInversion,
-}
-
-#[pymethods]
-impl PySurfaceTangentInversion {
-    #[getter]
-    fn du(&self) -> f64 {
-        self.inner.du
-    }
-
-    #[getter]
-    fn dv(&self) -> f64 {
-        self.inner.dv
-    }
-
-    #[getter]
-    fn normal_residual(&self) -> f64 {
-        self.inner.normal_residual
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "SurfaceTangentInversion(du={}, dv={}, normal_residual={})",
-            self.inner.du, self.inner.dv, self.inner.normal_residual
-        )
-    }
-}
-
-#[pyclass(name = "SurfaceProjectionResult", module = "rtgeomdl._core", frozen)]
-pub struct PySurfaceProjectionResult {
-    u: f64,
-    v: f64,
-    point: Py<PyArray1<f64>>,
-    distance: f64,
-    iterations: usize,
-    converged: bool,
-}
-
-impl PySurfaceProjectionResult {
-    fn from_core(py: Python<'_>, res: CoreSurfaceProjectionResult) -> PyResult<Self> {
-        Ok(Self {
-            u: res.u,
-            v: res.v,
-            point: freeze_array(PyArray1::from_vec(py, res.point))?,
-            distance: res.distance,
-            iterations: res.iterations,
-            converged: res.converged,
-        })
-    }
-}
-
-#[pymethods]
-impl PySurfaceProjectionResult {
-    #[getter]
-    fn u(&self) -> f64 {
-        self.u
-    }
-
-    #[getter]
-    fn v(&self) -> f64 {
-        self.v
-    }
-
-    #[getter]
-    fn point<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        self.point.bind(py).clone()
-    }
-
-    #[getter]
-    fn distance(&self) -> f64 {
-        self.distance
-    }
-
-    #[getter]
-    fn iterations(&self) -> usize {
-        self.iterations
-    }
-
-    #[getter]
-    fn converged(&self) -> bool {
-        self.converged
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "SurfaceProjectionResult(u={}, v={}, distance={}, iterations={}, converged={})",
-            self.u, self.v, self.distance, self.iterations, self.converged
-        )
-    }
-}
-
-#[pyclass(name = "BatchSurfaceProjection", module = "rtgeomdl._core", frozen)]
-pub struct PyBatchSurfaceProjection {
-    params_u: Py<PyArray1<f64>>,
-    params_v: Py<PyArray1<f64>>,
-    points: Py<PyArray2<f64>>,
-    distances: Py<PyArray1<f64>>,
-    iterations: Py<PyArray1<usize>>,
-    converged: Py<PyArray1<bool>>,
-}
-
-impl PyBatchSurfaceProjection {
-    fn from_core(
-        py: Python<'_>,
-        batch: CoreBatchSurfaceProjection,
-        n_targets: usize,
-    ) -> PyResult<Self> {
-        let points_arr = vec_to_pyarray2(py, n_targets, batch.dim, batch.points)?;
-        Ok(Self {
-            params_u: freeze_array(PyArray1::from_vec(py, batch.params_u))?,
-            params_v: freeze_array(PyArray1::from_vec(py, batch.params_v))?,
-            points: freeze_array(points_arr)?,
-            distances: freeze_array(PyArray1::from_vec(py, batch.distances))?,
-            iterations: freeze_array(PyArray1::from_vec(py, batch.iterations))?,
-            converged: freeze_array(PyArray1::from_vec(py, batch.converged))?,
-        })
-    }
-}
-
-#[pymethods]
-impl PyBatchSurfaceProjection {
-    #[getter]
-    fn params_u<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        self.params_u.bind(py).clone()
-    }
-
-    #[getter]
-    fn params_v<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        self.params_v.bind(py).clone()
-    }
-
-    #[getter]
-    fn points<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        self.points.bind(py).clone()
-    }
-
-    #[getter]
-    fn distances<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        self.distances.bind(py).clone()
-    }
-
-    #[getter]
-    fn iterations<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<usize>> {
-        self.iterations.bind(py).clone()
-    }
-
-    #[getter]
-    fn converged<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
-        self.converged.bind(py).clone()
-    }
-
-    fn __len__(&self, py: Python<'_>) -> usize {
-        self.params_u.bind(py).len()
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> String {
-        format!(
-            "BatchSurfaceProjection(len={})",
-            self.params_u.bind(py).len()
-        )
-    }
-}
 
 #[pyclass(name = "NurbsSurface", module = "rtgeomdl._core", frozen)]
 pub struct PyNurbsSurface {
     inner: CoreNurbsSurface,
+}
+
+impl PyNurbsSurface {
+    pub(crate) fn from_core(inner: CoreNurbsSurface) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn as_core(&self) -> &CoreNurbsSurface {
+        &self.inner
+    }
 }
 
 #[pymethods]
@@ -496,7 +293,7 @@ impl PyNurbsSurface {
 
     fn curvature(&self, u: f64, v: f64) -> PyResult<PySurfaceCurvature> {
         let inner = self.inner.curvature(u, v).map_err(to_py_err)?;
-        Ok(PySurfaceCurvature { inner })
+        Ok(PySurfaceCurvature::from_core(inner))
     }
 
     fn invert_tangent(
@@ -507,7 +304,7 @@ impl PyNurbsSurface {
     ) -> PyResult<PySurfaceTangentInversion> {
         let t_slice = as_c_slice_1d(&tangent, "tangent")?;
         let inner = self.inner.invert_tangent(u, v, t_slice).map_err(to_py_err)?;
-        Ok(PySurfaceTangentInversion { inner })
+        Ok(PySurfaceTangentInversion::from_core(inner))
     }
 
     fn hull_aabb(&self) -> PyResult<PyAabb> {
@@ -583,6 +380,268 @@ impl PyNurbsSurface {
         PyBatchSurfaceProjection::from_core(py, batch, n_targets)
     }
 
+    #[pyo3(signature = (tol = 1e-12))]
+    fn is_periodic_u(&self, tol: f64) -> bool {
+        self.inner.is_periodic_u(tol)
+    }
+
+    #[pyo3(signature = (tol = 1e-12))]
+    fn is_periodic_v(&self, tol: f64) -> bool {
+        self.inner.is_periodic_v(tol)
+    }
+
+    #[pyo3(signature = (u, times = 1))]
+    fn insert_knot_u(&self, py: Python<'_>, u: f64, times: usize) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.insert_knot_u(u, times))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (v, times = 1))]
+    fn insert_knot_v(&self, py: Python<'_>, v: f64, times: usize) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.insert_knot_v(v, times))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn refine_knots_u(
+        &self,
+        py: Python<'_>,
+        new_knots: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Self> {
+        let slice = as_c_slice_1d(&new_knots, "new_knots")?;
+        let inner = py
+            .detach(|| self.inner.refine_knots_u(slice))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn refine_knots_v(
+        &self,
+        py: Python<'_>,
+        new_knots: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Self> {
+        let slice = as_c_slice_1d(&new_knots, "new_knots")?;
+        let inner = py
+            .detach(|| self.inner.refine_knots_v(slice))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (new_knots_u = None, new_knots_v = None))]
+    fn refine_knots(
+        &self,
+        py: Python<'_>,
+        new_knots_u: Option<PyReadonlyArray1<'_, f64>>,
+        new_knots_v: Option<PyReadonlyArray1<'_, f64>>,
+    ) -> PyResult<Self> {
+        let ku = opt_c_slice_1d(new_knots_u.as_ref(), "new_knots_u")?.unwrap_or(&[]);
+        let kv = opt_c_slice_1d(new_knots_v.as_ref(), "new_knots_v")?.unwrap_or(&[]);
+        let inner = py
+            .detach(|| self.inner.refine_knots(ku, kv))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn split_u(&self, py: Python<'_>, u: f64) -> PyResult<(Self, Self)> {
+        let (left, right) = py.detach(|| self.inner.split_u(u)).map_err(to_py_err)?;
+        Ok((Self { inner: left }, Self { inner: right }))
+    }
+
+    fn split_v(&self, py: Python<'_>, v: f64) -> PyResult<(Self, Self)> {
+        let (left, right) = py.detach(|| self.inner.split_v(v)).map_err(to_py_err)?;
+        Ok((Self { inner: left }, Self { inner: right }))
+    }
+
+    fn decompose_bezier(&self, py: Python<'_>) -> PyResult<Vec<Vec<Self>>> {
+        let grid = py
+            .detach(|| self.inner.decompose_bezier())
+            .map_err(to_py_err)?;
+        Ok(grid
+            .into_iter()
+            .map(|row| row.into_iter().map(Self::from_core).collect())
+            .collect())
+    }
+
+    #[pyo3(signature = (u, num = 1, tol = 1e-12))]
+    fn remove_knot_u(
+        &self,
+        py: Python<'_>,
+        u: f64,
+        num: usize,
+        tol: f64,
+    ) -> PyResult<(Self, usize)> {
+        let (inner, removed) = py
+            .detach(|| self.inner.remove_knot_u(u, num, tol))
+            .map_err(to_py_err)?;
+        Ok((Self { inner }, removed))
+    }
+
+    #[pyo3(signature = (v, num = 1, tol = 1e-12))]
+    fn remove_knot_v(
+        &self,
+        py: Python<'_>,
+        v: f64,
+        num: usize,
+        tol: f64,
+    ) -> PyResult<(Self, usize)> {
+        let (inner, removed) = py
+            .detach(|| self.inner.remove_knot_v(v, num, tol))
+            .map_err(to_py_err)?;
+        Ok((Self { inner }, removed))
+    }
+
+    #[pyo3(signature = (times = 1))]
+    fn elevate_degree_u(&self, py: Python<'_>, times: usize) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.elevate_degree_u(times))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (times = 1))]
+    fn elevate_degree_v(&self, py: Python<'_>, times: usize) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.elevate_degree_v(times))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (tol = 1e-9))]
+    fn degree_reduce_u(&self, py: Python<'_>, tol: f64) -> PyResult<(Self, f64)> {
+        let (inner, err) = py
+            .detach(|| self.inner.degree_reduce_u(tol))
+            .map_err(to_py_err)?;
+        Ok((Self { inner }, err))
+    }
+
+    #[pyo3(signature = (tol = 1e-9))]
+    fn degree_reduce_v(&self, py: Python<'_>, tol: f64) -> PyResult<(Self, f64)> {
+        let (inner, err) = py
+            .detach(|| self.inner.degree_reduce_v(tol))
+            .map_err(to_py_err)?;
+        Ok((Self { inner }, err))
+    }
+
+    fn clamp_u(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.clamp_u()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn clamp_v(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.clamp_v()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn clamp(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.clamp()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn unclamp_u(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.unclamp_u()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn unclamp_v(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.unclamp_v()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn unclamp(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.unclamp()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn reverse_u(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.reverse_u()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn reverse_v(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.reverse_v()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn swap_uv(&self, py: Python<'_>) -> PyResult<Self> {
+        let inner = py.detach(|| self.inner.swap_uv()).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (s_min = 0.0, s_max = 1.0))]
+    fn reparameterize_linear_u(&self, py: Python<'_>, s_min: f64, s_max: f64) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.reparameterize_linear_u(s_min, s_max))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (t_min = 0.0, t_max = 1.0))]
+    fn reparameterize_linear_v(&self, py: Python<'_>, t_min: f64, t_max: f64) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.reparameterize_linear_v(t_min, t_max))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn transform_affine(
+        &self,
+        py: Python<'_>,
+        matrix: PyReadonlyArray2<'_, f64>,
+        translation: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Self> {
+        let shape = matrix.shape();
+        let dim = self.inner.dim();
+        if shape[0] != dim || shape[1] != dim {
+            return Err(PyValueError::new_err(format!(
+                "affine matrix must have shape ({dim}, {dim}), got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let mat_slice = as_c_slice_2d(&matrix, "matrix")?;
+        let trans_slice = as_c_slice_1d(&translation, "translation")?;
+        let inner = py
+            .detach(|| self.inner.transform_affine(mat_slice, trans_slice))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn transform_projective(
+        &self,
+        py: Python<'_>,
+        matrix: PyReadonlyArray2<'_, f64>,
+    ) -> PyResult<Self> {
+        let shape = matrix.shape();
+        let hdim = self.inner.dim() + 1;
+        if shape[0] != hdim || shape[1] != hdim {
+            return Err(PyValueError::new_err(format!(
+                "projective matrix must have shape ({hdim}, {hdim}), got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let mat_slice = as_c_slice_2d(&matrix, "matrix")?;
+        let inner = py
+            .detach(|| self.inner.transform_projective(mat_slice))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn extract_iso_u(&self, py: Python<'_>, u: f64) -> PyResult<PyNurbsCurve> {
+        let inner = py
+            .detach(|| self.inner.extract_iso_u(u))
+            .map_err(to_py_err)?;
+        Ok(PyNurbsCurve::from_core(inner))
+    }
+
+    fn extract_iso_v(&self, py: Python<'_>, v: f64) -> PyResult<PyNurbsCurve> {
+        let inner = py
+            .detach(|| self.inner.extract_iso_v(v))
+            .map_err(to_py_err)?;
+        Ok(PyNurbsCurve::from_core(inner))
+    }
+
     fn __repr__(&self) -> String {
         let (u0, u1) = self.inner.domain_u();
         let (v0, v1) = self.inner.domain_v();
@@ -599,10 +658,6 @@ impl PyNurbsSurface {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySurfaceCurvature>()?;
-    m.add_class::<PySurfaceTangentInversion>()?;
-    m.add_class::<PySurfaceProjectionResult>()?;
-    m.add_class::<PyBatchSurfaceProjection>()?;
     m.add_class::<PyNurbsSurface>()?;
     Ok(())
 }
