@@ -3,6 +3,7 @@ pub mod interpolate;
 pub mod local;
 pub mod rational;
 pub mod reduce;
+pub mod surface;
 
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;

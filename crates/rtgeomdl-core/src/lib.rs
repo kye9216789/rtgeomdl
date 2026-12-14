@@ -18,6 +18,7 @@ pub mod quad;
 pub mod query;
 pub mod roots;
 pub mod surface;
+pub mod surface_construct;
 pub mod surface_ops;
 
 pub use basis::{
@@ -61,6 +62,10 @@ pub use fitting::rational::{
 pub use fitting::reduce::{
     knot_removal_error_bound, remove_knots_bounded, remove_knots_bounded_with_errors,
 };
+pub use fitting::surface::{
+    approximate_surface, compute_surface_eval_errors, interpolate_surface,
+    interpolate_surface_with_params, local_interpolate_surface, SurfaceFitResult,
+};
 pub use fitting::{compute_eval_errors, normalize_data, FitOptions, FitResult, NormalizedData};
 pub use homog::{
     lift_strided, project_strided, rat_deriv_quotient_1d, rat_deriv_quotient_2d, HomogCurve,
@@ -76,7 +81,12 @@ pub use linalg::{
     svd_dense, symmetric_eigen_dense, BandedCholesky, BandedLu, BandedMatrix, BandedPivLu,
     LinalgPar, SvdFactors, SymBandedMatrix,
 };
-pub use modify::{constrained_modify, modify_two_weights, modify_weight, reposition_point};
+pub use modify::{
+    bend_curve, bend_surface, constrained_modify, constrained_modify_surface,
+    flatten_curve_to_plane, flatten_surface_to_plane, modify_surface_weight, modify_two_weights,
+    modify_weight, reposition_point, reposition_surface_point, warp_curve, warp_surface,
+    SurfaceConstraint,
+};
 pub use param::{
     deduplicate_consecutive_points, parameterize_closed_points, parameterize_grid,
     parameterize_points, ParamMethod,
@@ -92,4 +102,10 @@ pub use roots::{
 pub use surface::{
     BatchSurfaceProjection, NurbsSurface, SurfaceCurvature, SurfaceProjectionOptions,
     SurfaceProjectionResult, SurfaceTangentInversion,
+};
+pub use surface_construct::{
+    loft_curves, make_bilinear_surface, make_coons_surface, make_extruded_surface,
+    make_gordon_surface, make_revolved_surface, make_ruled_surface, make_spherical_triangle,
+    make_sweep_surface_interp, make_sweep_surface_noninterp, make_sweep_surface_translational,
+    make_swung_surface, scale_surface_nonuniform, CoonsSurfaceResult, SweepFrameMode,
 };
