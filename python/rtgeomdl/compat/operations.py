@@ -114,6 +114,38 @@ def length_curve(obj: BSpline.Curve, tol: float = 1e-10) -> float:
     return float(obj.to_rtgeomdl().arc_length(tol=float(tol)))
 
 
+def _surface_normal_single(
+    srf: rtgeomdl.NurbsSurface,
+    uv: Sequence[float],
+    normalize: bool,
+) -> list[list[float]]:
+    if len(uv) != 2:
+        raise ValueError("param must be a (u, v) pair")
+    u = float(uv[0])
+    v = float(uv[1])
+    if normalize:
+        pt = srf.eval(u, v).tolist()
+        n_vec = srf.normal(u, v).tolist()
+        return [pt, n_vec]
+    ders = srf.eval_ders(u, v, 1)
+    pt = ders[0, 0].tolist()
+    n_vec = np.cross(ders[1, 0], ders[0, 1]).tolist()
+    return [pt, n_vec]
+
+
+def normal(
+    obj: BSpline.Surface,
+    param: Sequence[float] | Sequence[Sequence[float]],
+    normalize: bool = True,
+) -> list[list[float]] | list[list[list[float]]]:
+    srf = obj.to_rtgeomdl()
+    if len(param) == 0:
+        return []
+    if isinstance(param[0], (list, tuple, np.ndarray)):
+        return [_surface_normal_single(srf, uv, normalize) for uv in param]
+    return _surface_normal_single(srf, param, normalize)
+
+
 def translate(
     obj: CurveT,
     vec: Sequence[float],
@@ -133,6 +165,7 @@ __all__ = [
     "elevate_degree",
     "insert_knot",
     "length_curve",
+    "normal",
     "reduce_degree",
     "remove_knot",
     "split_curve",

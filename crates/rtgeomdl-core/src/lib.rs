@@ -17,6 +17,7 @@ pub mod param;
 pub mod quad;
 pub mod query;
 pub mod roots;
+pub mod surface;
 
 pub use basis::{
     all_basis_funs, all_basis_funs_into, basis_funs, basis_funs_into, ders_basis_funs,
@@ -86,4 +87,8 @@ pub use query::{
 };
 pub use roots::{
     safeguarded_newton_1d, safeguarded_newton_2d, solve_2x2_closed_form, RootResult1D, RootResult2D,
+};
+pub use surface::{
+    BatchSurfaceProjection, NurbsSurface, SurfaceCurvature, SurfaceProjectionOptions,
+    SurfaceProjectionResult, SurfaceTangentInversion,
 };

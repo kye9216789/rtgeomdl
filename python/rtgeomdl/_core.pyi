@@ -801,3 +801,212 @@ def constrained_modify(
     point_constraints: Optional[Sequence[tuple[float, npt.NDArray[np.float64]]]] = None,
     deriv_constraints: Optional[Sequence[tuple[float, npt.NDArray[np.float64]]]] = None,
 ) -> NurbsCurve: ...
+
+class SurfaceCurvature:
+    @property
+    def gaussian(self) -> float: ...
+
+    @property
+    def mean(self) -> float: ...
+
+    @property
+    def principal_min(self) -> float: ...
+
+    @property
+    def principal_max(self) -> float: ...
+
+    @property
+    def normal(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def degenerate(self) -> bool: ...
+
+class SurfaceTangentInversion:
+    @property
+    def du(self) -> float: ...
+
+    @property
+    def dv(self) -> float: ...
+
+    @property
+    def normal_residual(self) -> float: ...
+
+class SurfaceProjectionResult:
+    @property
+    def u(self) -> float: ...
+
+    @property
+    def v(self) -> float: ...
+
+    @property
+    def point(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def distance(self) -> float: ...
+
+    @property
+    def iterations(self) -> int: ...
+
+    @property
+    def converged(self) -> bool: ...
+
+class BatchSurfaceProjection:
+    @property
+    def params_u(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def params_v(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def points(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def distances(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def iterations(self) -> npt.NDArray[np.uintp]: ...
+
+    @property
+    def converged(self) -> npt.NDArray[np.bool_]: ...
+
+    def __len__(self) -> int: ...
+
+class NurbsSurface:
+    def __init__(
+        self,
+        degree_u: int,
+        degree_v: int,
+        ctrlpts: npt.NDArray[np.float64],
+        knots_u: npt.NDArray[np.float64],
+        knots_v: npt.NDArray[np.float64],
+        weights: Optional[npt.NDArray[np.float64]] = None,
+    ) -> None: ...
+
+    @property
+    def degree_u(self) -> int: ...
+
+    @property
+    def degree_v(self) -> int: ...
+
+    @property
+    def dim(self) -> int: ...
+
+    @property
+    def num_ctrlpts_u(self) -> int: ...
+
+    @property
+    def num_ctrlpts_v(self) -> int: ...
+
+    @property
+    def is_rational(self) -> bool: ...
+
+    @property
+    def is_clamped_u(self) -> bool: ...
+
+    @property
+    def is_clamped_v(self) -> bool: ...
+
+    @property
+    def domain_u(self) -> tuple[float, float]: ...
+
+    @property
+    def domain_v(self) -> tuple[float, float]: ...
+
+    @property
+    def ctrlpts(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def knots_u(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def knots_v(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+
+    def eval(self, u: float, v: float) -> npt.NDArray[np.float64]: ...
+
+    def eval_batch(
+        self,
+        us: npt.NDArray[np.float64],
+        vs: npt.NDArray[np.float64],
+    ) -> npt.NDArray[np.float64]: ...
+
+    def eval_grid(
+        self,
+        us: npt.NDArray[np.float64],
+        vs: npt.NDArray[np.float64],
+    ) -> npt.NDArray[np.float64]: ...
+
+    def eval_ders(
+        self,
+        u: float,
+        v: float,
+        order: int,
+        side_u: _SideLiteral = "right",
+        side_v: _SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
+    def eval_ders_batch(
+        self,
+        us: npt.NDArray[np.float64],
+        vs: npt.NDArray[np.float64],
+        order: int,
+    ) -> npt.NDArray[np.float64]: ...
+
+    def eval_ders_via_cpts(
+        self,
+        u: float,
+        v: float,
+        order: int,
+        side_u: _SideLiteral = "right",
+        side_v: _SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
+    def normal(
+        self,
+        u: float,
+        v: float,
+        side_u: _SideLiteral = "right",
+        side_v: _SideLiteral = "right",
+    ) -> npt.NDArray[np.float64]: ...
+
+    def normal_batch(
+        self,
+        us: npt.NDArray[np.float64],
+        vs: npt.NDArray[np.float64],
+    ) -> npt.NDArray[np.float64]: ...
+
+    def curvature(self, u: float, v: float) -> SurfaceCurvature: ...
+
+    def invert_tangent(
+        self,
+        u: float,
+        v: float,
+        tangent: npt.NDArray[np.float64],
+    ) -> SurfaceTangentInversion: ...
+
+    def hull_aabb(self) -> Aabb: ...
+
+    def project_point(
+        self,
+        target: npt.NDArray[np.float64],
+        init_uv: Optional[tuple[float, float]] = None,
+        point_tol: float = 1e-12,
+        cosine_tol: float = 1e-12,
+        max_iter: int = 64,
+        samples_per_span_u: int = 0,
+        samples_per_span_v: int = 0,
+        top_k: int = 4,
+    ) -> SurfaceProjectionResult: ...
+
+    def project_points_batch(
+        self,
+        targets: npt.NDArray[np.float64],
+        point_tol: float = 1e-12,
+        cosine_tol: float = 1e-12,
+        max_iter: int = 64,
+        samples_per_span_u: int = 0,
+        samples_per_span_v: int = 0,
+        top_k: int = 4,
+    ) -> BatchSurfaceProjection: ...

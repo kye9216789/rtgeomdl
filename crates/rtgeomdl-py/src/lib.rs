@@ -5,6 +5,7 @@ mod exchange_py;
 mod fitting_py;
 mod query_py;
 mod rational_py;
+mod surface_py;
 
 use pyo3::prelude::*;
 
@@ -17,6 +18,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fitting_py::register(m)?;
     rational_py::register(m)?;
     exchange_py::register(m)?;
+    surface_py::register(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
