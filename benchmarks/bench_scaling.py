@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import html
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -33,8 +35,103 @@ from bench_geomdl import (
     _make_3d_curve_fixture,
     _max_abs_err,
     collect_environment_info,
-    measure,
 )
+
+
+@dataclass
+class InterleavedStats:
+    median_ms: float
+    min_ms: float
+    p95_ms: float
+    max_ms: float
+    rounds: int
+
+
+def _numpy_centripetal_params(pts: np.ndarray) -> np.ndarray:
+    diffs = np.diff(pts, axis=0)
+    seg = np.sqrt(np.linalg.norm(diffs, axis=1))
+    total = float(np.sum(seg))
+    u = np.empty(pts.shape[0], dtype=np.float64)
+    u[0] = 0.0
+    u[1:] = np.cumsum(seg) / total
+    u[-1] = 1.0
+    return u
+
+
+def _numpy_average_knots(p: int, u: np.ndarray) -> np.ndarray:
+    n = u.shape[0]
+    kv = np.empty(n + p + 1, dtype=np.float64)
+    kv[: p + 1] = 0.0
+    kv[n:] = 1.0
+    if n > p + 1:
+        kv[p + 1 : n] = np.convolve(u[1 : n - 1], np.full(p, 1.0 / p), mode="valid")
+    return kv
+
+
+def _numpy_approx_knots(p: int, n_ctrl: int, u: np.ndarray) -> np.ndarray:
+    m = u.shape[0]
+    kv = np.empty(n_ctrl + p + 1, dtype=np.float64)
+    kv[: p + 1] = 0.0
+    kv[n_ctrl:] = 1.0
+    num_internal = n_ctrl - p - 1
+    if num_internal > 0:
+        d = m / float(n_ctrl - p)
+        j = np.arange(1, num_internal + 1, dtype=np.float64)
+        jd = j * d
+        i = np.floor(jd).astype(np.int64)
+        alpha = jd - i
+        kv[p + 1 : n_ctrl] = (1.0 - alpha) * u[i - 1] + alpha * u[i]
+    return kv
+
+
+def _stats_from_samples(samples_s: list[float]) -> InterleavedStats:
+    arr_ms = np.sort(np.asarray(samples_s, dtype=np.float64) * 1_000.0)
+    return InterleavedStats(
+        median_ms=float(np.median(arr_ms)),
+        min_ms=float(arr_ms[0]),
+        p95_ms=float(np.percentile(arr_ms, 95)),
+        max_ms=float(arr_ms[-1]),
+        rounds=int(arr_ms.size),
+    )
+
+
+def _measure_interleaved(
+    fns: dict[str, Callable[[], Any]],
+    warmup: int,
+    min_rounds: int,
+    max_rounds: int,
+    target_total_s: float,
+    max_wall_s: float,
+) -> tuple[dict[str, InterleavedStats], dict[str, Any]]:
+    keys = list(fns.keys())
+    last_outputs: dict[str, Any] = {}
+    for _ in range(warmup):
+        for k in keys:
+            last_outputs[k] = fns[k]()
+
+    samples: dict[str, list[float]] = {k: [] for k in keys}
+    wall_start = time.perf_counter()
+    for r in range(max_rounds):
+        order = keys if (r % 2 == 0) else list(reversed(keys))
+        for k in order:
+            was_enabled = gc.isenabled()
+            gc.disable()
+            try:
+                t0 = time.perf_counter()
+                out = fns[k]()
+                dt = time.perf_counter() - t0
+            finally:
+                if was_enabled:
+                    gc.enable()
+            samples[k].append(dt)
+            last_outputs[k] = out
+        elapsed_wall = time.perf_counter() - wall_start
+        if r + 1 >= min_rounds:
+            rt_total = sum(samples[keys[0]])
+            if rt_total >= target_total_s or elapsed_wall >= max_wall_s:
+                break
+
+    return {k: _stats_from_samples(v) for k, v in samples.items()}, last_outputs
 
 
 @dataclass
@@ -745,9 +842,12 @@ def build_algo_specs() -> list[AlgoSpec]:
             dtype=np.float64,
         )
         pts_list = pts.tolist()
-        u_cent = rtgeomdl.parameterize_points(pts, "centripetal")
-        kv_avg = rtgeomdl.average_knots(3, u_cent)
         u_eval = np.linspace(0.0, 1.0, 33, dtype=np.float64)
+
+        def scipy_interp() -> BSpline:
+            u = _numpy_centripetal_params(pts)
+            kv = _numpy_average_knots(3, u)
+            return make_interp_spline(u, pts, k=3, t=kv)
 
         def verify_interp(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
             rt_v = rt_out.eval_batch(u_eval)
@@ -759,7 +859,7 @@ def build_algo_specs() -> list[AlgoSpec]:
             _fmt_n_short(n_pts),
             lambda: rtgeomdl.interpolate_curve(pts, 3, method="centripetal"),
             lambda: geomdl_fitting.interpolate_curve(pts_list, 3, centripetal=True),
-            lambda: make_interp_spline(u_cent, pts, k=3, t=kv_avg),
+            scipy_interp,
             verify_interp,
         )
 
@@ -768,7 +868,7 @@ def build_algo_specs() -> list[AlgoSpec]:
             algo_id="a9_1_interpolate_curve",
             suite="fitting",
             title="A9.1 Global Cubic B-Spline Interpolation",
-            subtitle="3D curve · banded O(Np²) LU vs geomdl dense O(N³) & scipy.make_interp_spline",
+            subtitle="3D end-to-end (centripetal params + Eq. 9.8 knots + banded solve) across all 3 libraries",
             x_label="Data Points (N)",
             sizes=[10, 30, 100, 300, 500, 1_000, 3_000, 10_000, 30_000],
             quick_sizes=[10, 100, 500, 3_000, 30_000],
@@ -787,9 +887,12 @@ def build_algo_specs() -> list[AlgoSpec]:
         )
         pts_list = pts.tolist()
         ncp = max(12, min(256, n_pts // 10))
-        u_cent = rtgeomdl.parameterize_points(pts, "centripetal")
-        kv = rtgeomdl.approx_knots(3, ncp, u_cent)
         u_eval = np.linspace(0.0, 1.0, 33, dtype=np.float64)
+
+        def scipy_lsq() -> BSpline:
+            u = _numpy_centripetal_params(pts)
+            kv = _numpy_approx_knots(3, ncp, u)
+            return make_lsq_spline(u, pts, kv, k=3)
 
         def verify_approx(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
             rt_v = rt_out.curve.eval_batch(u_eval)
@@ -802,11 +905,9 @@ def build_algo_specs() -> list[AlgoSpec]:
 
         return (
             _fmt_n_short(n_pts),
-            lambda: rtgeomdl.approximate_curve(
-                pts, 3, ncp, method="centripetal", pin_endpoints=False, params=u_cent, knots=kv
-            ),
+            lambda: rtgeomdl.approximate_curve(pts, 3, ncp, method="centripetal", pin_endpoints=False),
             lambda: geomdl_fitting.approximate_curve(pts_list, 3, ctrlpts_size=ncp, centripetal=True),
-            lambda: make_lsq_spline(u_cent, pts, kv, k=3),
+            scipy_lsq,
             verify_approx,
         )
 
@@ -815,7 +916,7 @@ def build_algo_specs() -> list[AlgoSpec]:
             algo_id="s9_4_1_approximate_curve",
             suite="fitting",
             title="§9.4.1 Global Cubic Least-Squares Approximation",
-            subtitle="3D noisy points → ncp=min(256, N/10) · banded LLᵀ vs geomdl & scipy.make_lsq_spline",
+            subtitle="3D end-to-end (params + knots + LSQ, ncp=min(256, N/10)) · unpinned vs SciPy (geomdl pins ends)",
             x_label="Data Points (N)",
             sizes=[50, 200, 1_000, 3_000, 10_000, 30_000, 100_000],
             quick_sizes=[50, 1_000, 10_000, 100_000],
@@ -878,26 +979,54 @@ def build_algo_specs() -> list[AlgoSpec]:
         b_mat = BSpline.design_matrix(u, kv, 3).toarray()
         p_init = make_lsq_spline(u, pts, kv, k=3).c
         x0 = np.concatenate([p_init.ravel(), np.zeros(ncp - 1, dtype=np.float64)])
+        lb = np.concatenate([np.full(ncp * 3, -np.inf), np.full(ncp - 1, -4.6)])
+        ub = np.concatenate([np.full(ncp * 3, np.inf), np.full(ncp - 1, 4.6)])
 
-        def scipy_rat_fit() -> np.ndarray:
-            def resid(theta: np.ndarray) -> np.ndarray:
+        def scipy_rat_fit() -> Any:
+            def eval_state(theta: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                 p = theta[: ncp * 3].reshape(ncp, 3)
                 eta = np.empty(ncp, dtype=np.float64)
                 eta[0] = 0.0
-                eta[1:] = np.clip(theta[ncp * 3 :], -4.6, 4.6)
+                eta[1:] = theta[ncp * 3 :]
                 w = np.exp(eta)
                 bw = b_mat * w[None, :]
                 denom = np.sum(bw, axis=1, keepdims=True)
-                evals = (bw @ p) / denom
+                r_mat = bw / denom
+                evals = r_mat @ p
+                return p, r_mat, evals
+
+            def resid(theta: np.ndarray) -> np.ndarray:
+                _, _, evals = eval_state(theta)
                 return (evals - pts).ravel()
 
-            sol = least_squares(resid, x0, method="trf", max_nfev=25, ftol=1e-10, xtol=1e-10)
-            return sol.fun
+            def jac(theta: np.ndarray) -> np.ndarray:
+                p, r_mat, evals = eval_state(theta)
+                j_mat = np.zeros((n_pts * 3, ncp * 3 + ncp - 1), dtype=np.float64)
+                j_mat[0::3, 0 : ncp * 3 : 3] = r_mat
+                j_mat[1::3, 1 : ncp * 3 : 3] = r_mat
+                j_mat[2::3, 2 : ncp * 3 : 3] = r_mat
+                diff = p[None, 1:, :] - evals[:, None, :]
+                j_eta = np.transpose(r_mat[:, 1:, None] * diff, (0, 2, 1)).reshape(n_pts * 3, ncp - 1)
+                j_mat[:, ncp * 3 :] = j_eta
+                return j_mat
+
+            return least_squares(
+                resid,
+                x0,
+                jac=jac,
+                bounds=(lb, ub),
+                method="trf",
+                max_nfev=50,
+                ftol=1e-10,
+                xtol=1e-10,
+            )
 
         def verify_rat(rt_out: Any, _: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
             if sp_out is None:
                 return None, None
-            sp_rms = float(np.sqrt(np.mean(sp_out.reshape(n_pts, 3) ** 2) * 3.0))
+            sp_rms = float(np.sqrt(np.mean(sp_out.fun.reshape(n_pts, 3) ** 2) * 3.0))
+            if not sp_out.success:
+                return None, float("inf")
             return None, abs(rt_out.rms_error - sp_rms)
 
         return (
@@ -923,12 +1052,12 @@ def build_algo_specs() -> list[AlgoSpec]:
             algo_id="phase7_fit_rational_curve",
             suite="rational_fitting",
             title="Phase 7B Joint Rational NURBS Fitting (P & w)",
-            subtitle="3D cubic rational (ncp=min(48, N/20)) · Auto VarPro/FullLM vs scipy.least_squares",
+            subtitle="3D cubic rational (ncp=min(48, N/20)) · Auto VarPro/FullLM vs SciPy TRF (analytic Jac)",
             x_label="Data Points (N)",
             sizes=[50, 150, 500, 1_500, 5_000, 10_000],
             quick_sizes=[50, 500, 1_500, 5_000],
-            scipy_label="scipy.least_squares (TRF)",
-            atol=1e-2,
+            scipy_label="scipy.least_squares (analytic Jac)",
+            atol=1e-4,
             build_case=make_fit_rational_curve,
         )
     )
@@ -1480,11 +1609,17 @@ def run_scaling(args: argparse.Namespace) -> int:
         timing_kwargs = dict(warmup=2, min_rounds=5, max_rounds=20, target_total_s=0.15, max_wall_s=2.0)
 
     env = collect_environment_info()
+    try:
+        env["load_avg_1m"] = round(os.getloadavg()[0], 2)
+    except OSError:
+        env["load_avg_1m"] = None
+    env["timing_mode"] = "interleaved"
+    env["min_rounds"] = timing_kwargs["min_rounds"]
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"Exponential Industrial Scaling Suite | {env['os']} ({env['cpu_count']} cores) | "
+        f"Exponential Industrial Scaling Suite (Interleaved A/B) | {env['os']} ({env['cpu_count']} cores, load1m={env.get('load_avg_1m')}) | "
         f"rtgeomdl {env['rtgeomdl']} vs geomdl {env['geomdl']} vs scipy {env['scipy']}"
     )
     print("=" * 112)
@@ -1511,10 +1646,7 @@ def run_scaling(args: argparse.Namespace) -> int:
             n_val = raw_size * raw_size if spec.algo_id == "a9_3_param_grid" else raw_size
             n_label, rt_fn, g_fn, sp_fn, verify_fn = spec.build_case(raw_size)
 
-            rt_stats = measure(rt_fn, **timing_kwargs)
-
-            g_stats = None
-            g_out_cached: Any = None
+            active_fns: dict[str, Callable[[], Any]] = {"rt": rt_fn}
             g_skip_reason: Optional[str] = None
             if g_fn is None:
                 g_skip_reason = "N/A"
@@ -1522,39 +1654,39 @@ def run_scaling(args: argparse.Namespace) -> int:
                 g_skip_reason = f"skipped (prev N > {args.max_ref_s:.1f}s)"
             else:
                 t0_g = time.perf_counter()
-                g_out_cached = g_fn()
+                _ = g_fn()
                 dt_g_s = time.perf_counter() - t0_g
                 if dt_g_s > args.max_ref_s:
-                    dt_ms = dt_g_s * 1_000.0
-                    g_stats = type("SingleStat", (), {"median_ms": dt_ms, "min_ms": dt_ms, "p95_ms": dt_ms})()
                     geomdl_cutoff_hit = True
+                    g_skip_reason = f"skipped (probe {dt_g_s:.2f}s > {args.max_ref_s:.1f}s)"
                 else:
-                    g_stats = measure(g_fn, **timing_kwargs)
-                    if g_stats.median_ms > args.max_ref_s * 1_000.0:
-                        geomdl_cutoff_hit = True
+                    active_fns["g"] = g_fn
 
-            sp_stats = None
-            sp_out_cached: Any = None
             if sp_fn is not None and not scipy_cutoff_hit:
                 t0_s = time.perf_counter()
-                sp_out_cached = sp_fn()
+                _ = sp_fn()
                 dt_s_s = time.perf_counter() - t0_s
                 if dt_s_s > args.max_ref_s:
-                    dt_ms = dt_s_s * 1_000.0
-                    sp_stats = type("SingleStat", (), {"median_ms": dt_ms, "min_ms": dt_ms, "p95_ms": dt_ms})()
                     scipy_cutoff_hit = True
                 else:
-                    sp_stats = measure(sp_fn, **timing_kwargs)
-                    if sp_stats.median_ms > args.max_ref_s * 1_000.0:
-                        scipy_cutoff_hit = True
+                    active_fns["sp"] = sp_fn
+
+            stats_map, last_outputs = _measure_interleaved(active_fns, **timing_kwargs)
+            rt_stats = stats_map["rt"]
+            g_stats = stats_map.get("g")
+            sp_stats = stats_map.get("sp")
+            if g_stats is not None and g_stats.median_ms > args.max_ref_s * 1_000.0:
+                geomdl_cutoff_hit = True
+            if sp_stats is not None and sp_stats.median_ms > args.max_ref_s * 1_000.0:
+                scipy_cutoff_hit = True
 
             err_g: Optional[float] = None
             err_sp: Optional[float] = None
             parity_ok = True
             if not args.no_verify:
-                rt_out = rt_fn()
-                g_out = g_out_cached if g_stats is not None else None
-                sp_out = sp_out_cached if sp_stats is not None else None
+                rt_out = last_outputs["rt"]
+                g_out = last_outputs.get("g")
+                sp_out = last_outputs.get("sp")
                 err_g, err_sp = verify_fn(rt_out, g_out, sp_out)
                 if err_g is not None and err_g > spec.atol:
                     parity_ok = False

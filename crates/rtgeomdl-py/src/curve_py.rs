@@ -1,0 +1,563 @@
+use crate::convert::{
+    as_c_slice_1d, as_c_slice_2d, opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2,
+    vec_to_pyarray3,
+};
+use crate::query_py::{
+    project_point as query_project_point, project_points_batch as query_project_points_batch,
+    PyAabb, PyBatchProjection, PyProjectionResult,
+};
+use numpy::{
+    PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use rtgeomdl_core::{
+    make_compatible as core_make_compatible, NurbsCurve as CoreNurbsCurve,
+    NurbsError as CoreNurbsError, Side,
+};
+
+type ResampledArc<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
+
+#[pyclass(name = "NurbsCurve", module = "rtgeomdl._core", frozen)]
+pub struct PyNurbsCurve {
+    inner: CoreNurbsCurve,
+}
+
+impl PyNurbsCurve {
+    pub(crate) fn from_core(inner: CoreNurbsCurve) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn as_core(&self) -> &CoreNurbsCurve {
+        &self.inner
+    }
+}
+
+#[pymethods]
+impl PyNurbsCurve {
+    #[new]
+    #[pyo3(signature = (degree, ctrlpts, knots, weights = None))]
+    fn new(
+        degree: usize,
+        ctrlpts: PyReadonlyArray2<'_, f64>,
+        knots: PyReadonlyArray1<'_, f64>,
+        weights: Option<PyReadonlyArray1<'_, f64>>,
+    ) -> PyResult<Self> {
+        let shape = ctrlpts.shape();
+        let dim = shape[1];
+        let ctrlpts_slice = as_c_slice_2d(&ctrlpts, "ctrlpts")?;
+        let knots_slice = as_c_slice_1d(&knots, "knots")?;
+        let weights_vec = opt_c_slice_1d(weights.as_ref(), "weights")?.map(<[f64]>::to_vec);
+
+        let inner = CoreNurbsCurve::new(
+            degree,
+            dim,
+            ctrlpts_slice.to_vec(),
+            knots_slice.to_vec(),
+            weights_vec,
+        )
+        .map_err(to_py_err)?;
+
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn degree(&self) -> usize {
+        self.inner.degree()
+    }
+
+    #[getter]
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    #[getter]
+    fn num_ctrlpts(&self) -> usize {
+        self.inner.num_ctrlpts()
+    }
+
+    #[getter]
+    fn is_rational(&self) -> bool {
+        self.inner.is_rational()
+    }
+
+    #[getter]
+    fn is_clamped(&self) -> bool {
+        self.inner.is_clamped()
+    }
+
+    #[getter]
+    fn domain(&self) -> (f64, f64) {
+        self.inner.domain()
+    }
+
+    #[getter]
+    fn ctrlpts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec_to_pyarray2(
+            py,
+            self.inner.num_ctrlpts(),
+            self.inner.dim(),
+            self.inner.ctrlpts().to_vec(),
+        )
+    }
+
+    #[getter]
+    fn knots<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.knots())
+    }
+
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.inner.weights().map(|w| PyArray1::from_slice(py, w))
+    }
+
+    fn eval<'py>(&self, py: Python<'py>, u: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let pt = self.inner.eval(u).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, pt))
+    }
+
+    fn eval_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let u_slice = as_c_slice_1d(&u, "u")?;
+        let n_samples = u_slice.len();
+        let flat = py
+            .detach(|| self.inner.eval_batch(u_slice))
+            .map_err(to_py_err)?;
+        vec_to_pyarray2(py, n_samples, self.inner.dim(), flat)
+    }
+
+    #[pyo3(signature = (u, order, side = "right"))]
+    fn eval_ders<'py>(
+        &self,
+        py: Python<'py>,
+        u: f64,
+        order: usize,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let s = parse_side(side)?;
+        let flat = self.inner.eval_ders_side(u, order, s).map_err(to_py_err)?;
+        vec_to_pyarray2(py, order + 1, self.inner.dim(), flat)
+    }
+
+    #[pyo3(signature = (u, order, side = "right"))]
+    fn eval_ders_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        order: usize,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let s = parse_side(side)?;
+        let u_slice = as_c_slice_1d(&u, "u")?;
+        let n_samples = u_slice.len();
+        let dim = self.inner.dim();
+        let flat = py
+            .detach(|| match s {
+                Side::Right => self.inner.eval_ders_batch(u_slice, order),
+                Side::Left => {
+                    let stride = order
+                        .checked_add(1)
+                        .and_then(|rows| rows.checked_mul(dim))
+                        .ok_or(CoreNurbsError::InvalidRange {
+                            reason: "derivative order or output size overflows usize",
+                        })?;
+                    let total = n_samples
+                        .checked_mul(stride)
+                        .ok_or(CoreNurbsError::InvalidRange {
+                            reason: "derivative batch output size overflows usize",
+                        })?;
+                    let mut out = vec![0.0_f64; total];
+                    for (&param, chunk) in u_slice.iter().zip(out.chunks_exact_mut(stride)) {
+                        self.inner
+                            .eval_ders_side_into(param, order, Side::Left, chunk)?;
+                    }
+                    Ok(out)
+                }
+            })
+            .map_err(to_py_err)?;
+        vec_to_pyarray3(py, (n_samples, order + 1, dim), flat)
+    }
+
+    #[pyo3(signature = (u, order, side = "right"))]
+    fn eval_ders_via_cpts<'py>(
+        &self,
+        py: Python<'py>,
+        u: f64,
+        order: usize,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let s = parse_side(side)?;
+        let flat = self
+            .inner
+            .eval_ders_via_cpts_side(u, order, s)
+            .map_err(to_py_err)?;
+        vec_to_pyarray2(py, order + 1, self.inner.dim(), flat)
+    }
+
+    #[pyo3(signature = (order, r1 = None, r2 = None))]
+    fn deriv_ctrlpts<'py>(
+        &self,
+        py: Python<'py>,
+        order: usize,
+        r1: Option<usize>,
+        r2: Option<usize>,
+    ) -> PyResult<Vec<Bound<'py, PyArray2<f64>>>> {
+        let lo = r1.unwrap_or(0);
+        let hi = r2.unwrap_or(self.inner.num_ctrlpts() - 1);
+        let ncomp = self.inner.dim() + usize::from(self.inner.is_rational());
+        let rows = self.inner.deriv_ctrlpts(order, lo, hi).map_err(to_py_err)?;
+        rows.into_iter()
+            .map(|flat| {
+                let count = flat.len() / ncomp;
+                vec_to_pyarray2(py, count, ncomp, flat)
+            })
+            .collect()
+    }
+
+    fn derivative_curve(&self, order: usize) -> PyResult<Self> {
+        let inner = self.inner.derivative_curve(order).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn tangent<'py>(
+        &self,
+        py: Python<'py>,
+        u: f64,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = parse_side(side)?;
+        let t = self.inner.tangent_side(u, s).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, t))
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn tangent_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let s = parse_side(side)?;
+        let params = as_c_slice_1d(&u, "u")?;
+        let n = params.len();
+        let dim = self.inner.dim();
+        let flat = py
+            .detach(|| self.inner.tangent_batch_side(params, s))
+            .map_err(to_py_err)?;
+        vec_to_pyarray2(py, n, dim, flat)
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn curvature(&self, u: f64, side: &str) -> PyResult<f64> {
+        let s = parse_side(side)?;
+        self.inner.curvature_side(u, s).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn curvature_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = parse_side(side)?;
+        let params = as_c_slice_1d(&u, "u")?;
+        let values = py
+            .detach(|| self.inner.curvature_batch_side(params, s))
+            .map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, values))
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn signed_curvature_2d(&self, u: f64, side: &str) -> PyResult<f64> {
+        let s = parse_side(side)?;
+        self.inner.signed_curvature_2d_side(u, s).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (u, side = "right"))]
+    fn signed_curvature_2d_batch<'py>(
+        &self,
+        py: Python<'py>,
+        u: PyReadonlyArray1<'py, f64>,
+        side: &str,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let s = parse_side(side)?;
+        let params = as_c_slice_1d(&u, "u")?;
+        let values = py
+            .detach(|| self.inner.signed_curvature_2d_batch_side(params, s))
+            .map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, values))
+    }
+
+    #[pyo3(signature = (u0 = None, u1 = None, tol = 1e-10))]
+    fn arc_length(
+        &self,
+        py: Python<'_>,
+        u0: Option<f64>,
+        u1: Option<f64>,
+        tol: f64,
+    ) -> PyResult<f64> {
+        let (d0, d1) = self.inner.domain();
+        let a = u0.unwrap_or(d0);
+        let b = u1.unwrap_or(d1);
+        py.detach(|| self.inner.arc_length(a, b, tol))
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (target_length, tol = 1e-10))]
+    fn param_at_length(&self, py: Python<'_>, target_length: f64, tol: f64) -> PyResult<f64> {
+        py.detach(|| self.inner.param_at_length(target_length, tol))
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (num_samples, tol = 1e-10))]
+    fn arc_length_params<'py>(
+        &self,
+        py: Python<'py>,
+        num_samples: usize,
+        tol: f64,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let params = py
+            .detach(|| self.inner.arc_length_params(num_samples, tol))
+            .map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, params))
+    }
+
+    #[pyo3(signature = (num_samples, tol = 1e-10))]
+    fn resample_arc_length<'py>(
+        &self,
+        py: Python<'py>,
+        num_samples: usize,
+        tol: f64,
+    ) -> PyResult<ResampledArc<'py>> {
+        let dim = self.inner.dim();
+        let (params, flat_points) = py
+            .detach(|| self.inner.resample_arc_length(num_samples, tol))
+            .map_err(to_py_err)?;
+        let points = vec_to_pyarray2(py, params.len(), dim, flat_points)?;
+        Ok((PyArray1::from_vec(py, params), points))
+    }
+
+    #[pyo3(signature = (tol = 1e-12))]
+    fn is_periodic(&self, tol: f64) -> bool {
+        self.inner.is_periodic(tol)
+    }
+
+    #[pyo3(signature = (u, times = 1))]
+    fn insert_knot(&self, u: f64, times: usize) -> PyResult<Self> {
+        let inner = self.inner.insert_knot(u, times).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn eval_corner_cut<'py>(&self, py: Python<'py>, u: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let pt = self.inner.eval_corner_cut(u).map_err(to_py_err)?;
+        Ok(PyArray1::from_vec(py, pt))
+    }
+
+    fn refine_knots(&self, new_knots: PyReadonlyArray1<'_, f64>) -> PyResult<Self> {
+        let knots_slice = as_c_slice_1d(&new_knots, "new_knots")?;
+        let inner = self.inner.refine_knots(knots_slice).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn split(&self, u: f64) -> PyResult<(Self, Self)> {
+        let (left, right) = self.inner.split(u).map_err(to_py_err)?;
+        Ok((Self { inner: left }, Self { inner: right }))
+    }
+
+    fn decompose_bezier(&self) -> PyResult<Vec<Self>> {
+        let segs = self.inner.decompose_bezier().map_err(to_py_err)?;
+        Ok(segs.into_iter().map(Self::from_core).collect())
+    }
+
+    #[pyo3(signature = (u, num = 1, tol = 1e-10))]
+    fn remove_knot(&self, u: f64, num: usize, tol: f64) -> PyResult<(Self, usize)> {
+        let (inner, removed) = self.inner.remove_knot(u, num, tol).map_err(to_py_err)?;
+        Ok((Self { inner }, removed))
+    }
+
+    #[pyo3(signature = (times = 1))]
+    fn elevate_degree(&self, times: usize) -> PyResult<Self> {
+        let inner = self.inner.elevate_degree(times).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (tol = 1e-10))]
+    fn degree_reduce(&self, tol: f64) -> PyResult<(Self, f64)> {
+        let (inner, err) = self.inner.degree_reduce(tol).map_err(to_py_err)?;
+        Ok((Self { inner }, err))
+    }
+
+    fn clamp(&self) -> PyResult<Self> {
+        let inner = self.inner.clamp().map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn unclamp(&self) -> PyResult<Self> {
+        let inner = self.inner.unclamp().map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn reverse(&self) -> PyResult<Self> {
+        let inner = self.inner.reverse().map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn transform_affine(
+        &self,
+        matrix: PyReadonlyArray2<'_, f64>,
+        translation: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Self> {
+        let shape = matrix.shape();
+        let dim = self.inner.dim();
+        if shape[0] != dim || shape[1] != dim {
+            return Err(PyValueError::new_err(format!(
+                "affine matrix must have shape ({dim}, {dim}), got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let mat_slice = as_c_slice_2d(&matrix, "matrix")?;
+        let trans_slice = as_c_slice_1d(&translation, "translation")?;
+        let inner = self
+            .inner
+            .transform_affine(mat_slice, trans_slice)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn transform_projective(&self, matrix: PyReadonlyArray2<'_, f64>) -> PyResult<Self> {
+        let shape = matrix.shape();
+        let hdim = self.inner.dim() + 1;
+        if shape[0] != hdim || shape[1] != hdim {
+            return Err(PyValueError::new_err(format!(
+                "projective matrix must have shape ({hdim}, {hdim}), got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let mat_slice = as_c_slice_2d(&matrix, "matrix")?;
+        let inner = self
+            .inner
+            .transform_projective(mat_slice)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (s_min = 0.0, s_max = 1.0))]
+    fn reparameterize_linear(&self, s_min: f64, s_max: f64) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .reparameterize_linear(s_min, s_max)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn reparameterize_mobius(
+        &self,
+        alpha: f64,
+        beta: f64,
+        gamma: f64,
+        delta: f64,
+    ) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .reparameterize_mobius(alpha, beta, gamma, delta)
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    fn hull_aabb(&self) -> PyAabb {
+        PyAabb::from_core(self.inner.hull_aabb())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, init_u = None, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
+    fn project_point(
+        &self,
+        py: Python<'_>,
+        target: PyReadonlyArray1<'_, f64>,
+        init_u: Option<f64>,
+        point_tol: f64,
+        cosine_tol: f64,
+        max_iter: usize,
+        samples_per_span: usize,
+        top_k: usize,
+        periodic: Option<bool>,
+    ) -> PyResult<PyProjectionResult> {
+        query_project_point(
+            py,
+            &self.inner,
+            target,
+            init_u,
+            point_tol,
+            cosine_tol,
+            max_iter,
+            samples_per_span,
+            top_k,
+            periodic,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (targets, init_u = None, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
+    fn project_points_batch(
+        &self,
+        py: Python<'_>,
+        targets: PyReadonlyArray2<'_, f64>,
+        init_u: Option<PyReadonlyArray1<'_, f64>>,
+        point_tol: f64,
+        cosine_tol: f64,
+        max_iter: usize,
+        samples_per_span: usize,
+        top_k: usize,
+        periodic: Option<bool>,
+    ) -> PyResult<PyBatchProjection> {
+        query_project_points_batch(
+            py,
+            &self.inner,
+            targets,
+            init_u,
+            point_tol,
+            cosine_tol,
+            max_iter,
+            samples_per_span,
+            top_k,
+            periodic,
+        )
+    }
+
+    fn __repr__(&self) -> String {
+        let (u0, u1) = self.inner.domain();
+        format!(
+            "NurbsCurve(degree={}, dim={}, num_ctrlpts={}, rational={}, domain=({u0}, {u1}))",
+            self.inner.degree(),
+            self.inner.dim(),
+            self.inner.num_ctrlpts(),
+            self.inner.is_rational(),
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (curves, knot_tol = 1e-12))]
+pub(crate) fn make_compatible(
+    py: Python<'_>,
+    curves: Vec<PyRef<'_, PyNurbsCurve>>,
+    knot_tol: f64,
+) -> PyResult<Vec<PyNurbsCurve>> {
+    let core_curves: Vec<CoreNurbsCurve> = curves.iter().map(|c| c.inner.clone()).collect();
+    drop(curves);
+    let compat = py
+        .detach(|| core_make_compatible(&core_curves, knot_tol))
+        .map_err(to_py_err)?;
+    Ok(compat.into_iter().map(PyNurbsCurve::from_core).collect())
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyNurbsCurve>()?;
+    m.add_function(wrap_pyfunction!(make_compatible, m)?)?;
+    Ok(())
+}

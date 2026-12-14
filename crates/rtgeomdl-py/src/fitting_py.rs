@@ -1,9 +1,9 @@
-use crate::basis_py::{as_c_slice_1d, as_c_slice_2d, parse_param_method, to_py_err};
-use crate::PyNurbsCurve;
-use numpy::ndarray::Array2;
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+use crate::convert::{
+    as_c_slice_1d, as_c_slice_2d, opt_c_slice_1d, parse_param_method, parse_tangent_method,
+    to_py_err, vec_to_pyarray2,
 };
+use crate::curve_py::PyNurbsCurve;
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
@@ -19,18 +19,8 @@ use rtgeomdl_core::{
     knot_removal_error_bound as core_knot_removal_error_bound,
     remove_knots_bounded_with_errors as core_remove_knots_bounded_with_errors,
     solve_tridiagonal as core_solve_tridiagonal, CurveConstraint, FitOptions,
-    FitResult as CoreFitResult, TangentMethod,
+    FitResult as CoreFitResult,
 };
-
-pub(crate) fn parse_tangent_method(method: &str) -> PyResult<TangentMethod> {
-    match method.to_ascii_lowercase().as_str() {
-        "bessel" => Ok(TangentMethod::Bessel),
-        "akima" | "akima5" | "akima_5_point" => Ok(TangentMethod::Akima5Point),
-        _ => Err(PyValueError::new_err(format!(
-            "invalid tangent method '{method}': expected 'bessel' or 'akima'"
-        ))),
-    }
-}
 
 #[pyclass(name = "FitResult", module = "rtgeomdl._core", frozen)]
 pub struct PyFitResult {
@@ -105,14 +95,8 @@ pub(crate) fn interpolate_curve(
     let dim = shape[1];
     let pts_slice = as_c_slice_2d(&points, "points")?;
     let param_method = parse_param_method(method)?;
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
-    let knots_slice = match knots {
-        Some(ref k) => Some(as_c_slice_1d(k, "knots")?),
-        None => None,
-    };
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
+    let knots_slice = opt_c_slice_1d(knots.as_ref(), "knots")?;
     let curve = py
         .detach(|| {
             core_interpolate_curve(
@@ -144,10 +128,7 @@ pub(crate) fn interpolate_cubic_with_tangents(
     let d0_slice = as_c_slice_1d(&d0, "d0")?;
     let dn_slice = as_c_slice_1d(&dn, "dn")?;
     let param_method = parse_param_method(method)?;
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
     let curve = py
         .detach(|| {
             core_interpolate_cubic_with_tangents(
@@ -180,10 +161,7 @@ pub(crate) fn interpolate_curve_end_derivs(
     let d0_slice = as_c_slice_1d(&d0, "d0")?;
     let dn_slice = as_c_slice_1d(&dn, "dn")?;
     let param_method = parse_param_method(method)?;
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
     let curve = py
         .detach(|| {
             core_interpolate_curve_end_derivs(
@@ -222,10 +200,7 @@ pub(crate) fn interpolate_curve_hermite(
     let pts_slice = as_c_slice_2d(&points, "points")?;
     let derivs_slice = as_c_slice_2d(&derivs, "derivs")?;
     let param_method = parse_param_method(method)?;
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
     let curve = py
         .detach(|| {
             core_interpolate_curve_hermite(
@@ -262,10 +237,7 @@ pub(crate) fn remove_knots_bounded<'py>(
     initial_errors: Option<PyReadonlyArray1<'_, f64>>,
 ) -> PyResult<(PyNurbsCurve, Bound<'py, PyArray1<f64>>)> {
     let params_slice = as_c_slice_1d(&params, "params")?;
-    let init_slice = match initial_errors {
-        Some(ref arr) => Some(as_c_slice_1d(arr, "initial_errors")?),
-        None => None,
-    };
+    let init_slice = opt_c_slice_1d(initial_errors.as_ref(), "initial_errors")?;
     let core_curve = curve.as_core();
     let (reduced, errs) = py
         .detach(|| {
@@ -295,14 +267,8 @@ pub(crate) fn approximate_curve(
     let dim = points.shape()[1];
     let pts_slice = as_c_slice_2d(&points, "points")?;
     let param_method = parse_param_method(method)?;
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
-    let knots_slice = match knots {
-        Some(ref k) => Some(as_c_slice_1d(k, "knots")?),
-        None => None,
-    };
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
+    let knots_slice = opt_c_slice_1d(knots.as_ref(), "knots")?;
     let opts = FitOptions {
         param_method,
         pin_endpoints,
@@ -344,18 +310,9 @@ pub(crate) fn approximate_curve_constrained(
     let dim = points.shape()[1];
     let pts_slice = as_c_slice_2d(&points, "points")?;
     let param_method = parse_param_method(method)?;
-    let weights_slice = match point_weights {
-        Some(ref w) => Some(as_c_slice_1d(w, "point_weights")?),
-        None => None,
-    };
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
-    let knots_slice = match knots {
-        Some(ref k) => Some(as_c_slice_1d(k, "knots")?),
-        None => None,
-    };
+    let weights_slice = opt_c_slice_1d(point_weights.as_ref(), "point_weights")?;
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
+    let knots_slice = opt_c_slice_1d(knots.as_ref(), "knots")?;
 
     let mut constraints = Vec::new();
     if let Some(pcs) = point_constraints {
@@ -395,7 +352,8 @@ pub(crate) fn approximate_curve_constrained(
 }
 
 #[pyfunction]
-#[pyo3(signature = (points, degree, max_error, method = "chord", max_iter = 32))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (points, degree, max_error, method = "chord", max_iter = 32, smoothing_lambda = 0.0, param_correct_iters = 2))]
 pub(crate) fn approximate_curve_to_tolerance(
     py: Python<'_>,
     points: PyReadonlyArray2<'_, f64>,
@@ -403,6 +361,8 @@ pub(crate) fn approximate_curve_to_tolerance(
     max_error: f64,
     method: &str,
     max_iter: usize,
+    smoothing_lambda: f64,
+    param_correct_iters: usize,
 ) -> PyResult<PyFitResult> {
     let dim = points.shape()[1];
     let pts_slice = as_c_slice_2d(&points, "points")?;
@@ -410,6 +370,8 @@ pub(crate) fn approximate_curve_to_tolerance(
     let opts = FitOptions {
         param_method,
         max_iter,
+        smoothing_lambda,
+        param_correct_iters,
         ..FitOptions::default()
     };
     let res = py
@@ -435,9 +397,7 @@ pub(crate) fn estimate_tangents<'py>(
     let flat = py
         .detach(|| core_estimate_tangents(pts_slice, dim, t_method))
         .map_err(to_py_err)?;
-    let arr = Array2::from_shape_vec((num_pts, dim), flat)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    vec_to_pyarray2(py, num_pts, dim, flat)
 }
 
 #[pyfunction]
@@ -508,7 +468,24 @@ pub(crate) fn solve_tridiagonal<'py>(
     let flat = py
         .detach(|| core_solve_tridiagonal(sub_slice, diag_slice, sup_slice, rhs_slice, nrhs))
         .map_err(to_py_err)?;
-    let arr = Array2::from_shape_vec((n, nrhs), flat)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    vec_to_pyarray2(py, n, nrhs, flat)
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyFitResult>()?;
+    m.add_function(wrap_pyfunction!(solve_tridiagonal, m)?)?;
+    m.add_function(wrap_pyfunction!(interpolate_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(interpolate_cubic_with_tangents, m)?)?;
+    m.add_function(wrap_pyfunction!(interpolate_curve_end_derivs, m)?)?;
+    m.add_function(wrap_pyfunction!(interpolate_curve_hermite, m)?)?;
+    m.add_function(wrap_pyfunction!(knot_removal_error_bound, m)?)?;
+    m.add_function(wrap_pyfunction!(remove_knots_bounded, m)?)?;
+    m.add_function(wrap_pyfunction!(approximate_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(approximate_curve_constrained, m)?)?;
+    m.add_function(wrap_pyfunction!(approximate_curve_to_tolerance, m)?)?;
+    m.add_function(wrap_pyfunction!(estimate_tangents, m)?)?;
+    m.add_function(wrap_pyfunction!(interp_local_parabolic, m)?)?;
+    m.add_function(wrap_pyfunction!(interp_local_cubic, m)?)?;
+    m.add_function(wrap_pyfunction!(approx_local_cubic, m)?)?;
+    Ok(())
 }

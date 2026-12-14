@@ -7,31 +7,10 @@ use crate::linalg::{
     check_schoenberg_whitney, collocation_banded, solve_cyclic_banded, solve_tridiagonal, BandedLu,
     BandedMatrix, BandedPivLu,
 };
-use crate::param::{parameterize_closed_points, parameterize_points, ParamMethod};
-
-fn validate_strict_params(params: &[f64], expected_len: usize) -> Result<(), NurbsError> {
-    if params.len() != expected_len {
-        return Err(NurbsError::OutputBufferMismatch {
-            expected: expected_len,
-            actual: params.len(),
-        });
-    }
-    for (idx, &u) in params.iter().enumerate() {
-        if !u.is_finite() {
-            return Err(NurbsError::NonFiniteValue {
-                context: "params",
-                index: idx,
-                value: u,
-            });
-        }
-        if idx > 0 && u <= params[idx - 1] {
-            return Err(NurbsError::InvalidParameters {
-                reason: "parameters must be strictly increasing",
-            });
-        }
-    }
-    Ok(())
-}
+use crate::param::{
+    parameterize_closed_points, parameterize_points, validate_params_strict as validate_strict_params,
+    ParamMethod,
+};
 
 pub fn interpolate_multi(
     params: &[f64],

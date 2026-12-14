@@ -1,9 +1,10 @@
-use numpy::ndarray::Array2;
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
-    PyUntypedArrayMethods,
+use crate::convert::{
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, parse_param_method, parse_side, to_py_err,
+    vec_to_pyarray2,
 };
-use pyo3::exceptions::PyValueError;
+use numpy::{
+    PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 use rtgeomdl_core::{
     all_basis_funs as core_all_basis_funs, all_bernstein as core_all_bernstein,
@@ -21,88 +22,10 @@ use rtgeomdl_core::{
     multiplicity as core_multiplicity, one_basis_fun as core_one_basis_fun,
     parameterize_closed_points as core_parameterize_closed_points,
     parameterize_grid as core_parameterize_grid, parameterize_points as core_parameterize_points,
-    point_on_bezier_curve as core_point_on_bezier_curve, NurbsError, ParamMethod, Side,
+    point_on_bezier_curve as core_point_on_bezier_curve,
 };
 
-#[inline]
-pub(crate) fn to_py_err(err: NurbsError) -> PyErr {
-    PyValueError::new_err(err.to_string())
-}
-
-#[inline]
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn as_c_slice_1d<'a>(
-    arr: &'a PyReadonlyArray1<'_, f64>,
-    name: &str,
-) -> PyResult<&'a [f64]> {
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a C-contiguous 1D float64 numpy.ndarray"
-        )));
-    }
-    arr.as_slice().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} must be a C-contiguous 1D float64 numpy.ndarray"
-        ))
-    })
-}
-
-#[inline]
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn as_c_slice_2d<'a>(
-    arr: &'a PyReadonlyArray2<'_, f64>,
-    name: &str,
-) -> PyResult<&'a [f64]> {
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a C-contiguous 2D float64 numpy.ndarray"
-        )));
-    }
-    arr.as_slice().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} must be a C-contiguous 2D float64 numpy.ndarray"
-        ))
-    })
-}
-
-#[inline]
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn as_c_slice_3d<'a>(
-    arr: &'a PyReadonlyArray3<'_, f64>,
-    name: &str,
-) -> PyResult<&'a [f64]> {
-    if !arr.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a C-contiguous 3D float64 numpy.ndarray"
-        )));
-    }
-    arr.as_slice().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{name} must be a C-contiguous 3D float64 numpy.ndarray"
-        ))
-    })
-}
-
-pub(crate) fn parse_side(side: &str) -> PyResult<Side> {
-    match side.to_ascii_lowercase().as_str() {
-        "left" => Ok(Side::Left),
-        "right" => Ok(Side::Right),
-        _ => Err(PyValueError::new_err(format!(
-            "invalid side '{side}': expected 'left' or 'right'"
-        ))),
-    }
-}
-
-pub(crate) fn parse_param_method(method: &str) -> PyResult<ParamMethod> {
-    match method.to_ascii_lowercase().as_str() {
-        "uniform" => Ok(ParamMethod::Uniform),
-        "chord" | "chord_length" | "chordlength" => Ok(ParamMethod::ChordLength),
-        "centripetal" => Ok(ParamMethod::Centripetal),
-        _ => Err(PyValueError::new_err(format!(
-            "invalid parameterization method '{method}': expected 'uniform', 'chord', or 'centripetal'"
-        ))),
-    }
-}
+type PyArray1Pair<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
 
 #[pyfunction]
 pub(crate) fn find_span(
@@ -163,9 +86,7 @@ pub(crate) fn all_basis_funs<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let knots_slice = as_c_slice_1d(&knots, "knots")?;
     let flat = core_all_basis_funs(span, u, degree, knots_slice).map_err(to_py_err)?;
-    let arr = Array2::from_shape_vec((degree + 1, degree + 1), flat)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    vec_to_pyarray2(py, degree + 1, degree + 1, flat)
 }
 
 #[pyfunction]
@@ -179,9 +100,7 @@ pub(crate) fn ders_basis_funs<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let knots_slice = as_c_slice_1d(&knots, "knots")?;
     let flat = core_ders_basis_funs(span, u, degree, order, knots_slice).map_err(to_py_err)?;
-    let arr = Array2::from_shape_vec((order + 1, degree + 1), flat)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    vec_to_pyarray2(py, order + 1, degree + 1, flat)
 }
 
 #[pyfunction]
@@ -338,8 +257,6 @@ pub(crate) fn parameterize_closed_points<'py>(
     Ok(PyArray1::from_vec(py, params))
 }
 
-type PyArray1Pair<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
-
 #[pyfunction]
 #[pyo3(signature = (points, method = "chord"))]
 pub(crate) fn parameterize_grid<'py>(
@@ -351,7 +268,9 @@ pub(crate) fn parameterize_grid<'py>(
     let (nu, nv, dim) = (shape[0], shape[1], shape[2]);
     let slice = as_c_slice_3d(&points, "points")?;
     let m = parse_param_method(method)?;
-    let (uk, vl) = core_parameterize_grid(slice, nu, nv, dim, m).map_err(to_py_err)?;
+    let (uk, vl) = py
+        .detach(|| core_parameterize_grid(slice, nu, nv, dim, m))
+        .map_err(to_py_err)?;
     Ok((PyArray1::from_vec(py, uk), PyArray1::from_vec(py, vl)))
 }
 
@@ -367,9 +286,7 @@ pub(crate) fn deduplicate_consecutive_points<'py>(
     let slice = as_c_slice_2d(&points, "points")?;
     let flat = core_deduplicate_consecutive_points(slice, dim, tol).map_err(to_py_err)?;
     let kept = flat.len() / dim;
-    let arr = Array2::from_shape_vec((kept, dim), flat)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    vec_to_pyarray2(py, kept, dim, flat)
 }
 
 #[pyfunction]
@@ -454,4 +371,38 @@ pub(crate) fn de_casteljau2<'py>(
     let slice = as_c_slice_3d(&ctrlpts, "ctrlpts")?;
     let pt = core_de_casteljau2(slice, nu, nv, dim, u, v).map_err(to_py_err)?;
     Ok(PyArray1::from_vec(py, pt))
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(find_span, m)?)?;
+    m.add_function(wrap_pyfunction!(find_span_side, m)?)?;
+    m.add_function(wrap_pyfunction!(find_span_mult, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_funs, m)?)?;
+    m.add_function(wrap_pyfunction!(all_basis_funs, m)?)?;
+    m.add_function(wrap_pyfunction!(ders_basis_funs, m)?)?;
+    m.add_function(wrap_pyfunction!(one_basis_fun, m)?)?;
+    m.add_function(wrap_pyfunction!(ders_one_basis_fun, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_uniform_knots, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_periodic_knots, m)?)?;
+    m.add_function(wrap_pyfunction!(is_clamped, m)?)?;
+    m.add_function(wrap_pyfunction!(is_periodic_knots, m)?)?;
+    m.add_function(wrap_pyfunction!(average_knots, m)?)?;
+    m.add_function(wrap_pyfunction!(average_knots_with_end_ders, m)?)?;
+    m.add_function(wrap_pyfunction!(approx_knots, m)?)?;
+    m.add_function(wrap_pyfunction!(greville_abscissae, m)?)?;
+    m.add_function(wrap_pyfunction!(knot_multiplicity, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_close_knots, m)?)?;
+    m.add_function(wrap_pyfunction!(parameterize_points, m)?)?;
+    m.add_function(wrap_pyfunction!(parameterize_closed_points, m)?)?;
+    m.add_function(wrap_pyfunction!(parameterize_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(deduplicate_consecutive_points, m)?)?;
+    m.add_function(wrap_pyfunction!(binomial, m)?)?;
+    m.add_function(wrap_pyfunction!(horner1, m)?)?;
+    m.add_function(wrap_pyfunction!(bernstein, m)?)?;
+    m.add_function(wrap_pyfunction!(all_bernstein, m)?)?;
+    m.add_function(wrap_pyfunction!(point_on_bezier_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(de_casteljau1, m)?)?;
+    m.add_function(wrap_pyfunction!(horner2, m)?)?;
+    m.add_function(wrap_pyfunction!(de_casteljau2, m)?)?;
+    Ok(())
 }

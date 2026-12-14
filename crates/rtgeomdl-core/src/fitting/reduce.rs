@@ -91,11 +91,16 @@ pub fn remove_knots_bounded_with_errors(
                 });
             }
             for (idx, &e) in init.iter().enumerate() {
-                if !e.is_finite() || e < 0.0 {
+                if !e.is_finite() {
                     return Err(NurbsError::NonFiniteValue {
                         context: "initial_errors",
                         index: idx,
                         value: e,
+                    });
+                }
+                if e < 0.0 {
+                    return Err(NurbsError::InvalidRange {
+                        reason: "initial_errors must be non-negative",
                     });
                 }
             }

@@ -2,5 +2,6 @@ disallowed-methods = [
     { path = "numpy::borrow::PyReadonlyArray::as_slice", reason = "accepts F-contiguous memory; use as_c_slice_1d / as_c_slice_2d / as_c_slice_3d" },
     { path = "numpy::borrow::PyReadwriteArray::as_slice_mut", reason = "accepts F-contiguous memory; assert is_c_contiguous() in a dedicated guard helper" },
     { path = "numpy::array::PyArrayMethods::as_slice", reason = "accepts F-contiguous memory; use as_c_slice_1d / as_c_slice_2d / as_c_slice_3d" },
+    { path = "numpy::array::PyArrayMethods::as_slice_mut", reason = "accepts F-contiguous memory; assert is_c_contiguous() in a dedicated guard helper" },
     { path = "numpy::array::PyArrayMethods::to_vec", reason = "accepts F-contiguous memory (delegates to as_slice); use as_c_slice_*(..)?.to_vec()" },
 ]

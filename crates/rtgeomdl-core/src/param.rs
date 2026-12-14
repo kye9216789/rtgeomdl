@@ -10,17 +10,42 @@ pub enum ParamMethod {
 }
 
 #[inline]
-fn segment_distance(a: &[f64], b: &[f64]) -> f64 {
-    let mut sum_sq = 0.0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let d = y - x;
-        sum_sq += d * d;
-    }
-    sum_sq.sqrt()
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
 }
 
 #[inline]
-fn validate_points_buffer(points: &[f64], dim: usize, min_pts: usize) -> Result<usize, NurbsError> {
+pub(crate) fn norm_sq(a: &[f64]) -> f64 {
+    a.iter().map(|&x| x * x).sum()
+}
+
+#[inline]
+pub(crate) fn norm(a: &[f64]) -> f64 {
+    norm_sq(a).sqrt()
+}
+
+#[inline]
+pub(crate) fn dist_sq(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum()
+}
+
+#[inline]
+fn segment_distance(a: &[f64], b: &[f64]) -> f64 {
+    dist_sq(a, b).sqrt()
+}
+
+#[inline]
+pub(crate) fn validate_points_buffer(
+    points: &[f64],
+    dim: usize,
+    min_pts: usize,
+) -> Result<usize, NurbsError> {
     if dim == 0 {
         return Err(NurbsError::InvalidDimension { dim });
     }
@@ -45,10 +70,61 @@ fn validate_points_buffer(points: &[f64], dim: usize, min_pts: usize) -> Result<
     let n_pts = points.len() / dim;
     if n_pts < min_pts {
         return Err(NurbsError::DegenerateData {
-            reason: "at least 2 data points are required",
+            reason: "insufficient data points",
         });
     }
     Ok(n_pts)
+}
+
+pub(crate) fn validate_params_strict(params: &[f64], expected: usize) -> Result<(), NurbsError> {
+    if params.len() != expected {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected,
+            actual: params.len(),
+        });
+    }
+    for (idx, &u) in params.iter().enumerate() {
+        if !u.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "params",
+                index: idx,
+                value: u,
+            });
+        }
+        if idx > 0 && u <= params[idx - 1] {
+            return Err(NurbsError::InvalidParameters {
+                reason: "parameters must be strictly increasing",
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_params_nondecreasing(
+    params: &[f64],
+    expected: usize,
+) -> Result<(), NurbsError> {
+    if params.len() != expected {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected,
+            actual: params.len(),
+        });
+    }
+    for (idx, &u) in params.iter().enumerate() {
+        if !u.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "params",
+                index: idx,
+                value: u,
+            });
+        }
+        if idx > 0 && u < params[idx - 1] {
+            return Err(NurbsError::InvalidParameters {
+                reason: "parameters must be non-decreasing",
+            });
+        }
+    }
+    Ok(())
 }
 
 pub fn deduplicate_consecutive_points(

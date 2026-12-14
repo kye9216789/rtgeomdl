@@ -1,0 +1,790 @@
+use super::dense_faer::solve_dense_lu;
+use super::{LinalgPar, PIVOT_TOL};
+use crate::error::NurbsError;
+
+#[inline]
+fn check_rhs_len(rhs: &[f64], n: usize, num_rhs: usize) -> Result<(), NurbsError> {
+    let expected = n * num_rhs;
+    if rhs.len() != expected {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected,
+            actual: rhs.len(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BandedMatrix {
+    n: usize,
+    pub(super) kl: usize,
+    ku: usize,
+    pub(super) width: usize,
+    pub(super) data: Vec<f64>,
+}
+
+impl BandedMatrix {
+    pub fn new(n: usize, kl: usize, ku: usize) -> Self {
+        let width = kl + ku + 1;
+        Self {
+            n,
+            kl,
+            ku,
+            width,
+            data: vec![0.0_f64; n * width],
+        }
+    }
+
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    pub fn kl(&self) -> usize {
+        self.kl
+    }
+
+    #[inline]
+    pub fn ku(&self) -> usize {
+        self.ku
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize, j: usize) -> f64 {
+        if i >= self.n || j >= self.n {
+            return 0.0;
+        }
+        if j + self.kl < i || j > i + self.ku {
+            return 0.0;
+        }
+        self.data[i * self.width + (j + self.kl - i)]
+    }
+
+    #[inline]
+    pub fn set(&mut self, i: usize, j: usize, val: f64) -> Result<(), NurbsError> {
+        if i >= self.n || j >= self.n || j + self.kl < i || j > i + self.ku {
+            return Err(NurbsError::InvalidRange {
+                reason: "banded matrix index out of band bounds",
+            });
+        }
+        self.data[i * self.width + (j + self.kl - i)] = val;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn add_assign(&mut self, i: usize, j: usize, val: f64) -> Result<(), NurbsError> {
+        if i >= self.n || j >= self.n || j + self.kl < i || j > i + self.ku {
+            return Err(NurbsError::InvalidRange {
+                reason: "banded matrix index out of band bounds",
+            });
+        }
+        self.data[i * self.width + (j + self.kl - i)] += val;
+        Ok(())
+    }
+
+    pub fn matvec(&self, x: &[f64], num_rhs: usize) -> Result<Vec<f64>, NurbsError> {
+        check_rhs_len(x, self.n, num_rhs)?;
+        let mut out = vec![0.0_f64; self.n * num_rhs];
+        for i in 0..self.n {
+            let j_start = i.saturating_sub(self.kl);
+            let j_end = (i + self.ku + 1).min(self.n);
+            for j in j_start..j_end {
+                let aij = self.get(i, j);
+                if aij != 0.0 {
+                    for c in 0..num_rhs {
+                        out[i * num_rhs + c] += aij * x[j * num_rhs + c];
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymBandedMatrix {
+    n: usize,
+    pub(super) bandwidth: usize,
+    pub(super) data: Vec<f64>,
+}
+
+impl SymBandedMatrix {
+    pub fn new(n: usize, bandwidth: usize) -> Self {
+        Self {
+            n,
+            bandwidth,
+            data: vec![0.0_f64; n * (bandwidth + 1)],
+        }
+    }
+
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    pub fn bandwidth(&self) -> usize {
+        self.bandwidth
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize, j: usize) -> f64 {
+        if i >= self.n || j >= self.n {
+            return 0.0;
+        }
+        let (row, col) = if i >= j { (i, j) } else { (j, i) };
+        let diff = row - col;
+        if diff > self.bandwidth {
+            0.0
+        } else {
+            self.data[row * (self.bandwidth + 1) + diff]
+        }
+    }
+
+    #[inline]
+    pub fn add_lower(&mut self, row: usize, col: usize, val: f64) -> Result<(), NurbsError> {
+        if row >= self.n || col > row || row - col > self.bandwidth {
+            return Err(NurbsError::InvalidRange {
+                reason: "symmetric banded index out of lower band bounds",
+            });
+        }
+        self.data[row * (self.bandwidth + 1) + (row - col)] += val;
+        Ok(())
+    }
+
+    pub fn add_scaled_inplace(
+        &mut self,
+        other: &SymBandedMatrix,
+        scale: f64,
+    ) -> Result<(), NurbsError> {
+        if self.n != other.n {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: self.n,
+                actual: other.n,
+            });
+        }
+        if other.bandwidth > self.bandwidth {
+            return Err(NurbsError::InvalidRange {
+                reason: "source symmetric banded matrix exceeds target bandwidth",
+            });
+        }
+        let stride_dst = self.bandwidth + 1;
+        let stride_src = other.bandwidth + 1;
+        for row in 0..self.n {
+            for diff in 0..=other.bandwidth {
+                self.data[row * stride_dst + diff] += scale * other.data[row * stride_src + diff];
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matvec(&self, x: &[f64], num_rhs: usize) -> Result<Vec<f64>, NurbsError> {
+        check_rhs_len(x, self.n, num_rhs)?;
+        let mut out = vec![0.0_f64; self.n * num_rhs];
+        for i in 0..self.n {
+            let j_start = i.saturating_sub(self.bandwidth);
+            let j_end = (i + self.bandwidth + 1).min(self.n);
+            for j in j_start..j_end {
+                let aij = self.get(i, j);
+                if aij != 0.0 {
+                    for c in 0..num_rhs {
+                        out[i * num_rhs + c] += aij * x[j * num_rhs + c];
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn solve_tridiagonal(
+    sub: &[f64],
+    diag: &[f64],
+    sup: &[f64],
+    rhs: &[f64],
+    num_rhs: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let n = diag.len();
+    if n == 0 {
+        if rhs.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: 0,
+            actual: rhs.len(),
+        });
+    }
+    if num_rhs == 0 {
+        return Err(NurbsError::InvalidDimension { dim: 0 });
+    }
+    let expected_off = n.saturating_sub(1);
+    if sub.len() != expected_off {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: expected_off,
+            actual: sub.len(),
+        });
+    }
+    if sup.len() != expected_off {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: expected_off,
+            actual: sup.len(),
+        });
+    }
+    check_rhs_len(rhs, n, num_rhs)?;
+
+    let mut scale = 0.0_f64;
+    for &v in diag.iter().chain(sub.iter()).chain(sup.iter()) {
+        if !v.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "tridiagonal_matrix",
+                index: 0,
+                value: v,
+            });
+        }
+        scale = scale.max(v.abs());
+    }
+    if scale == 0.0 {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
+    }
+    let pivot_eps = PIVOT_TOL * scale;
+
+    let mut c_prime = vec![0.0_f64; n];
+    let mut x = rhs.to_vec();
+
+    let mut beta = diag[0];
+    if beta.abs() <= pivot_eps {
+        return Err(NurbsError::SingularSystem {
+            rcond: beta.abs() / scale,
+        });
+    }
+    for val in x.iter_mut().take(num_rhs) {
+        *val /= beta;
+    }
+
+    for i in 1..n {
+        c_prime[i - 1] = sup[i - 1] / beta;
+        beta = diag[i] - sub[i - 1] * c_prime[i - 1];
+        if !beta.is_finite() || beta.abs() <= pivot_eps {
+            return Err(NurbsError::SingularSystem {
+                rcond: beta.abs() / scale,
+            });
+        }
+        let inv_beta = 1.0 / beta;
+        let a_i = sub[i - 1];
+        for c in 0..num_rhs {
+            let prev = x[(i - 1) * num_rhs + c];
+            let cur = x[i * num_rhs + c];
+            x[i * num_rhs + c] = (cur - a_i * prev) * inv_beta;
+        }
+    }
+
+    for i in (0..n.saturating_sub(1)).rev() {
+        let cp = c_prime[i];
+        for c in 0..num_rhs {
+            let next = x[(i + 1) * num_rhs + c];
+            x[i * num_rhs + c] -= cp * next;
+        }
+    }
+
+    Ok(x)
+}
+
+#[derive(Debug, Clone)]
+pub struct BandedLu {
+    n: usize,
+    kl: usize,
+    ku: usize,
+    width: usize,
+    lu: Vec<f64>,
+}
+
+impl BandedLu {
+    pub fn factor(matrix: &BandedMatrix) -> Result<Self, NurbsError> {
+        let n = matrix.n;
+        let kl = matrix.kl;
+        let ku = matrix.ku;
+        let width = matrix.width;
+        let mut lu = matrix.data.clone();
+        if n == 0 {
+            return Ok(Self {
+                n,
+                kl,
+                ku,
+                width,
+                lu,
+            });
+        }
+
+        let mut max_entry = 0.0_f64;
+        for (idx, &v) in lu.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "banded_lu",
+                    index: idx,
+                    value: v,
+                });
+            }
+            max_entry = max_entry.max(v.abs());
+        }
+        if max_entry == 0.0 {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+        let pivot_eps = PIVOT_TOL * max_entry;
+
+        for k in 0..n {
+            let pivot = lu[k * width + kl];
+            if !pivot.is_finite() || pivot.abs() <= pivot_eps {
+                return Err(NurbsError::SingularSystem {
+                    rcond: pivot.abs() / max_entry,
+                });
+            }
+            let inv_pivot = 1.0 / pivot;
+            let i_end = (k + kl + 1).min(n);
+            let j_end = (k + ku + 1).min(n);
+            for i in (k + 1)..i_end {
+                let mult = lu[i * width + (k + kl - i)] * inv_pivot;
+                lu[i * width + (k + kl - i)] = mult;
+                if mult != 0.0 {
+                    for j in (k + 1)..j_end {
+                        let u_kj = lu[k * width + (j + kl - k)];
+                        lu[i * width + (j + kl - i)] -= mult * u_kj;
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            n,
+            kl,
+            ku,
+            width,
+            lu,
+        })
+    }
+
+    pub fn solve_multi(&self, rhs: &[f64], num_rhs: usize) -> Result<Vec<f64>, NurbsError> {
+        check_rhs_len(rhs, self.n, num_rhs)?;
+        if self.n == 0 || num_rhs == 0 {
+            return Ok(Vec::new());
+        }
+        let mut x = rhs.to_vec();
+
+        for i in 0..self.n {
+            let k_start = i.saturating_sub(self.kl);
+            for k in k_start..i {
+                let l_ik = self.lu[i * self.width + (k + self.kl - i)];
+                if l_ik != 0.0 {
+                    for c in 0..num_rhs {
+                        let xk = x[k * num_rhs + c];
+                        x[i * num_rhs + c] -= l_ik * xk;
+                    }
+                }
+            }
+        }
+
+        for i in (0..self.n).rev() {
+            let j_end = (i + self.ku + 1).min(self.n);
+            for j in (i + 1)..j_end {
+                let u_ij = self.lu[i * self.width + (j + self.kl - i)];
+                if u_ij != 0.0 {
+                    for c in 0..num_rhs {
+                        let xj = x[j * num_rhs + c];
+                        x[i * num_rhs + c] -= u_ij * xj;
+                    }
+                }
+            }
+            let inv_diag = 1.0 / self.lu[i * self.width + self.kl];
+            for c in 0..num_rhs {
+                x[i * num_rhs + c] *= inv_diag;
+            }
+        }
+
+        Ok(x)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BandedPivLu {
+    n: usize,
+    kl: usize,
+    u_width: usize,
+    u_data: Vec<f64>,
+    l_data: Vec<f64>,
+    piv: Vec<usize>,
+}
+
+impl BandedPivLu {
+    pub fn factor(matrix: &BandedMatrix) -> Result<Self, NurbsError> {
+        let n = matrix.n;
+        let kl = matrix.kl;
+        let ku = matrix.ku;
+        let u_width = kl + ku + 1;
+        let mut u_data = vec![0.0_f64; n * u_width];
+        let mut l_data = vec![0.0_f64; n * kl];
+        let mut piv = vec![0usize; n];
+        if n == 0 {
+            return Ok(Self {
+                n,
+                kl,
+                u_width,
+                u_data,
+                l_data,
+                piv,
+            });
+        }
+
+        let mut max_entry = 0.0_f64;
+        for i in 0..n {
+            let j_start = i.saturating_sub(kl);
+            let j_end = (i + ku + 1).min(n);
+            for j in j_start..j_end {
+                let v = matrix.get(i, j);
+                if !v.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "banded_piv_lu",
+                        index: i,
+                        value: v,
+                    });
+                }
+                max_entry = max_entry.max(v.abs());
+            }
+        }
+        if max_entry == 0.0 {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+        let pivot_eps = PIVOT_TOL * max_entry;
+
+        let work_width = 2 * kl + ku + 1;
+        let mut work = vec![0.0_f64; n * work_width];
+        for i in 0..n {
+            let j_start = i.saturating_sub(kl);
+            let j_end = (i + ku + 1).min(n);
+            for j in j_start..j_end {
+                let col_off = j + kl - i;
+                work[i * work_width + col_off] = matrix.get(i, j);
+            }
+        }
+
+        for k in 0..n {
+            let i_end = (k + kl + 1).min(n);
+            let mut p_row = k;
+            let mut p_val = work[k * work_width + kl].abs();
+            for i in (k + 1)..i_end {
+                let v = work[i * work_width + (k + kl - i)].abs();
+                if v > p_val {
+                    p_val = v;
+                    p_row = i;
+                }
+            }
+            if !p_val.is_finite() || p_val <= pivot_eps {
+                return Err(NurbsError::SingularSystem {
+                    rcond: p_val / max_entry,
+                });
+            }
+            piv[k] = p_row;
+
+            let j_limit = (k + kl + ku + 1).min(n);
+            if p_row != k {
+                for j in k..j_limit {
+                    let off_k = j + kl - k;
+                    let off_p = j + kl - p_row;
+                    let vk = work[k * work_width + off_k];
+                    let vp = work[p_row * work_width + off_p];
+                    work[k * work_width + off_k] = vp;
+                    work[p_row * work_width + off_p] = vk;
+                }
+            }
+
+            let pivot = work[k * work_width + kl];
+            let inv_pivot = 1.0 / pivot;
+            for j in k..j_limit {
+                u_data[k * u_width + (j - k)] = work[k * work_width + (j + kl - k)];
+            }
+
+            for i in (k + 1)..i_end {
+                let mult = work[i * work_width + (k + kl - i)] * inv_pivot;
+                l_data[k * kl + (i - k - 1)] = mult;
+                work[i * work_width + (k + kl - i)] = 0.0;
+                if mult != 0.0 {
+                    for j in (k + 1)..j_limit {
+                        let u_kj = u_data[k * u_width + (j - k)];
+                        work[i * work_width + (j + kl - i)] -= mult * u_kj;
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            n,
+            kl,
+            u_width,
+            u_data,
+            l_data,
+            piv,
+        })
+    }
+
+    pub fn solve_multi(&self, rhs: &[f64], num_rhs: usize) -> Result<Vec<f64>, NurbsError> {
+        check_rhs_len(rhs, self.n, num_rhs)?;
+        if self.n == 0 || num_rhs == 0 {
+            return Ok(Vec::new());
+        }
+        let mut x = rhs.to_vec();
+
+        for k in 0..self.n {
+            let p_row = self.piv[k];
+            if p_row != k {
+                for c in 0..num_rhs {
+                    x.swap(k * num_rhs + c, p_row * num_rhs + c);
+                }
+            }
+            let i_end = (k + self.kl + 1).min(self.n);
+            for i in (k + 1)..i_end {
+                let mult = self.l_data[k * self.kl + (i - k - 1)];
+                if mult != 0.0 {
+                    for c in 0..num_rhs {
+                        let xk = x[k * num_rhs + c];
+                        x[i * num_rhs + c] -= mult * xk;
+                    }
+                }
+            }
+        }
+
+        for i in (0..self.n).rev() {
+            let max_off = self.u_width.min(self.n - i);
+            for off in 1..max_off {
+                let u_ij = self.u_data[i * self.u_width + off];
+                if u_ij != 0.0 {
+                    let j = i + off;
+                    for c in 0..num_rhs {
+                        let xj = x[j * num_rhs + c];
+                        x[i * num_rhs + c] -= u_ij * xj;
+                    }
+                }
+            }
+            let inv_diag = 1.0 / self.u_data[i * self.u_width];
+            for c in 0..num_rhs {
+                x[i * num_rhs + c] *= inv_diag;
+            }
+        }
+
+        Ok(x)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BandedCholesky {
+    n: usize,
+    bandwidth: usize,
+    l: Vec<f64>,
+}
+
+impl BandedCholesky {
+    pub fn factor(matrix: &SymBandedMatrix) -> Result<Self, NurbsError> {
+        let n = matrix.n;
+        let k = matrix.bandwidth;
+        let stride = k + 1;
+        let mut l = vec![0.0_f64; n * stride];
+        if n == 0 {
+            return Ok(Self { n, bandwidth: k, l });
+        }
+
+        let mut max_diag = 0.0_f64;
+        for i in 0..n {
+            let d = matrix.data[i * stride];
+            if !d.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "banded_cholesky",
+                    index: i,
+                    value: d,
+                });
+            }
+            max_diag = max_diag.max(d.abs());
+        }
+        if max_diag == 0.0 {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+        let pivot_eps = PIVOT_TOL * max_diag;
+
+        for j in 0..n {
+            let mut sum = matrix.data[j * stride];
+            let m_start = j.saturating_sub(k);
+            for m in m_start..j {
+                let l_jm = l[j * stride + (j - m)];
+                sum -= l_jm * l_jm;
+            }
+            if !sum.is_finite() || sum <= pivot_eps {
+                return Err(NurbsError::SingularSystem {
+                    rcond: (sum.max(0.0) / max_diag).sqrt(),
+                });
+            }
+            let l_jj = sum.sqrt();
+            l[j * stride] = l_jj;
+            let inv_jj = 1.0 / l_jj;
+
+            let i_end = (j + k + 1).min(n);
+            for i in (j + 1)..i_end {
+                let mut s = matrix.data[i * stride + (i - j)];
+                let m0 = i.saturating_sub(k);
+                for m in m0..j {
+                    s -= l[i * stride + (i - m)] * l[j * stride + (j - m)];
+                }
+                l[i * stride + (i - j)] = s * inv_jj;
+            }
+        }
+
+        Ok(Self { n, bandwidth: k, l })
+    }
+
+    pub fn solve_multi(&self, rhs: &[f64], num_rhs: usize) -> Result<Vec<f64>, NurbsError> {
+        check_rhs_len(rhs, self.n, num_rhs)?;
+        if self.n == 0 || num_rhs == 0 {
+            return Ok(Vec::new());
+        }
+        let stride = self.bandwidth + 1;
+        let mut x = rhs.to_vec();
+
+        for i in 0..self.n {
+            let j_start = i.saturating_sub(self.bandwidth);
+            for j in j_start..i {
+                let l_ij = self.l[i * stride + (i - j)];
+                if l_ij != 0.0 {
+                    for c in 0..num_rhs {
+                        let xj = x[j * num_rhs + c];
+                        x[i * num_rhs + c] -= l_ij * xj;
+                    }
+                }
+            }
+            let inv_diag = 1.0 / self.l[i * stride];
+            for c in 0..num_rhs {
+                x[i * num_rhs + c] *= inv_diag;
+            }
+        }
+
+        for i in (0..self.n).rev() {
+            let j_end = (i + self.bandwidth + 1).min(self.n);
+            for j in (i + 1)..j_end {
+                let l_ji = self.l[j * stride + (j - i)];
+                if l_ji != 0.0 {
+                    for c in 0..num_rhs {
+                        let xj = x[j * num_rhs + c];
+                        x[i * num_rhs + c] -= l_ji * xj;
+                    }
+                }
+            }
+            let inv_diag = 1.0 / self.l[i * stride];
+            for c in 0..num_rhs {
+                x[i * num_rhs + c] *= inv_diag;
+            }
+        }
+
+        Ok(x)
+    }
+}
+
+pub fn solve_cyclic_banded(
+    band: &BandedMatrix,
+    wrapped_entries: &[(usize, usize, f64)],
+    rhs: &[f64],
+    num_rhs: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let n = band.dim();
+    check_rhs_len(rhs, n, num_rhs)?;
+    if n == 0 || num_rhs == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut cols: Vec<usize> = Vec::new();
+    for &(row, col, val) in wrapped_entries {
+        if row >= n || col >= n {
+            return Err(NurbsError::InvalidRange {
+                reason: "wrapped cyclic entry index out of bounds",
+            });
+        }
+        if !val.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "cyclic_wrapped_entry",
+                index: row * n + col,
+                value: val,
+            });
+        }
+        if val != 0.0 {
+            cols.push(col);
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    let r = cols.len();
+
+    if r == 0 {
+        return match BandedLu::factor(band) {
+            Ok(lu) => lu.solve_multi(rhs, num_rhs),
+            Err(_) => BandedPivLu::factor(band)?.solve_multi(rhs, num_rhs),
+        };
+    }
+
+    if n <= 2 * r + 4 {
+        let mut dense = vec![0.0_f64; n * n];
+        for i in 0..n {
+            let j_start = i.saturating_sub(band.kl);
+            let j_end = (i + band.ku + 1).min(n);
+            for j in j_start..j_end {
+                dense[i * n + j] = band.get(i, j);
+            }
+        }
+        for &(row, col, val) in wrapped_entries {
+            dense[row * n + col] += val;
+        }
+        return solve_dense_lu(&dense, n, rhs, num_rhs, LinalgPar::Seq);
+    }
+
+    let mut u_mat = vec![0.0_f64; n * r];
+    for &(row, col, val) in wrapped_entries {
+        if val == 0.0 {
+            continue;
+        }
+        let k = cols.binary_search(&col).unwrap();
+        u_mat[row * r + k] += val;
+    }
+
+    let (y_mat, z_mat) = match BandedLu::factor(band) {
+        Ok(lu) => (lu.solve_multi(&u_mat, r)?, lu.solve_multi(rhs, num_rhs)?),
+        Err(_) => {
+            let plu = BandedPivLu::factor(band)?;
+            (plu.solve_multi(&u_mat, r)?, plu.solve_multi(rhs, num_rhs)?)
+        }
+    };
+
+    let mut cap = vec![0.0_f64; r * r];
+    for a in 0..r {
+        let row_idx = cols[a];
+        for b in 0..r {
+            cap[a * r + b] = y_mat[row_idx * r + b];
+        }
+        cap[a * r + a] += 1.0;
+    }
+
+    let mut et_z = vec![0.0_f64; r * num_rhs];
+    for a in 0..r {
+        let row_idx = cols[a];
+        et_z[a * num_rhs..(a + 1) * num_rhs]
+            .copy_from_slice(&z_mat[row_idx * num_rhs..(row_idx + 1) * num_rhs]);
+    }
+
+    let w_mat = solve_dense_lu(&cap, r, &et_z, num_rhs, LinalgPar::Seq)?;
+
+    let mut x_out = z_mat;
+    for i in 0..n {
+        for k in 0..r {
+            let y_ik = y_mat[i * r + k];
+            if y_ik == 0.0 {
+                continue;
+            }
+            for d in 0..num_rhs {
+                x_out[i * num_rhs + d] -= y_ik * w_mat[k * num_rhs + d];
+            }
+        }
+    }
+    Ok(x_out)
+}

@@ -4,12 +4,14 @@ use crate::error::NurbsError;
 use crate::fitting::interpolate::interpolate_curve;
 use crate::fitting::reduce::remove_knots_bounded_with_errors;
 use crate::fitting::{compute_eval_errors, normalize_data, FitOptions, FitResult};
-use crate::knot::{approx_knots, is_clamped, unique_knots_and_mults};
+use crate::knot::{approx_knots, is_clamped, unique_knots_and_mults, validate_knot_vector};
 use crate::linalg::{
     check_schoenberg_whitney, fairness_matrix_banded, normal_equations_banded, solve_dense_llt,
     solve_dense_lu, solve_dense_qr_lstsq, BandedCholesky, LinalgPar, SymBandedMatrix,
 };
-use crate::param::{deduplicate_consecutive_points, parameterize_points};
+use crate::param::{
+    deduplicate_consecutive_points, parameterize_points, validate_params_nondecreasing,
+};
 use crate::query::{project_points_batch, ProjectionOptions};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,59 +45,7 @@ fn validate_custom_knots(
     degree: usize,
     num_ctrlpts: usize,
 ) -> Result<(), NurbsError> {
-    let expected = num_ctrlpts + degree + 1;
-    if knots.len() != expected {
-        return Err(NurbsError::InvalidKnotVectorLength {
-            expected,
-            actual: knots.len(),
-        });
-    }
-    for (idx, &k) in knots.iter().enumerate() {
-        if !k.is_finite() {
-            return Err(NurbsError::NonFiniteValue {
-                context: "knots",
-                index: idx,
-                value: k,
-            });
-        }
-        if idx > 0 && k < knots[idx - 1] {
-            return Err(NurbsError::NonMonotonicKnotVector {
-                index: idx,
-                prev: knots[idx - 1],
-                next: k,
-            });
-        }
-    }
-    if knots[num_ctrlpts] <= knots[degree] {
-        return Err(NurbsError::DegenerateDomain {
-            start: knots[degree],
-            end: knots[num_ctrlpts],
-        });
-    }
-    Ok(())
-}
-
-fn validate_params_nondecreasing(params: &[f64], expected: usize) -> Result<(), NurbsError> {
-    if params.len() != expected {
-        return Err(NurbsError::OutputBufferMismatch {
-            expected,
-            actual: params.len(),
-        });
-    }
-    for (idx, &u) in params.iter().enumerate() {
-        if !u.is_finite() {
-            return Err(NurbsError::NonFiniteValue {
-                context: "params",
-                index: idx,
-                value: u,
-            });
-        }
-        if idx > 0 && u < params[idx - 1] {
-            return Err(NurbsError::InvalidParameters {
-                reason: "parameters must be non-decreasing",
-            });
-        }
-    }
+    validate_knot_vector(knots, degree, num_ctrlpts, false, true)?;
     Ok(())
 }
 

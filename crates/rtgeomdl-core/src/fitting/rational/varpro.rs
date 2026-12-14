@@ -1,0 +1,716 @@
+use super::lm_common::{
+    add_weight_reg_hessian, check_reparam_convergence, compute_point_metric_vectors,
+    eval_objective, free_weight_indices, init_log_weights, lm_predicted_reduction,
+    lm_rejected_converged, lm_step_converged, lm_update_damping, projected_grad_norm,
+    reparam_trial_cache, solve_q_metric_given_weights, update_params_projected,
+};
+use super::{
+    eval_curve_from_cache, q_to_ctrlpts, solve_q_given_weights, BasisRowCache, RationalFitOptions,
+    ReparamMode,
+};
+use crate::curve::NurbsCurve;
+use crate::error::NurbsError;
+use crate::linalg::{solve_dense_llt, LinalgPar, SymBandedMatrix};
+
+#[allow(clippy::too_many_arguments)]
+fn subtract_fairness_coupling(
+    rhs_mat: &mut [f64],
+    fairness: Option<(&SymBandedMatrix, f64)>,
+    free_eta: &[usize],
+    weights: &[f64],
+    ctrlpts: &[f64],
+    dim: usize,
+    degree: usize,
+    num_ctrlpts: usize,
+    pin_direct: bool,
+) {
+    let Some((e_mat, lam)) = fairness else {
+        return;
+    };
+    if lam <= 0.0 {
+        return;
+    }
+    let n_eta = free_eta.len();
+    for (ec, &l_idx) in free_eta.iter().enumerate() {
+        if pin_direct && (l_idx == 0 || l_idx == num_ctrlpts - 1) {
+            continue;
+        }
+        let i_start = l_idx.saturating_sub(degree);
+        let i_end = (l_idx + degree + 1).min(num_ctrlpts);
+        for (i, &wi) in weights.iter().enumerate().take(i_end).skip(i_start) {
+            if pin_direct && (i == 0 || i == num_ctrlpts - 1) {
+                continue;
+            }
+            let e_il = e_mat.get(i, l_idx);
+            if e_il == 0.0 {
+                continue;
+            }
+            let q_row = if pin_direct { i - 1 } else { i };
+            let coeff = lam * e_il / wi;
+            for d in 0..dim {
+                rhs_mat[(q_row * dim + d) * n_eta + ec] -= coeff * ctrlpts[l_idx * dim + d];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subtract_projected_q_jacobian(
+    j_eta_raw: &mut [f64],
+    z_mat: &[f64],
+    cache: &BasisRowCache,
+    w_vals: &[f64],
+    dim: usize,
+    n_eta: usize,
+    num_ctrlpts: usize,
+    pin_direct: bool,
+) {
+    let rhs_cols = dim * n_eta;
+    for (k, &wk) in w_vals.iter().enumerate() {
+        let (col_start, basis) = cache.row(k);
+        let inv_w = 1.0 / wk;
+        for (j, &nb) in basis.iter().enumerate() {
+            let i = col_start + j;
+            if pin_direct && (i == 0 || i == num_ctrlpts - 1) {
+                continue;
+            }
+            let q_row = if pin_direct { i - 1 } else { i };
+            let phi_i = nb * inv_w;
+            for d in 0..dim {
+                for ec in 0..n_eta {
+                    j_eta_raw[(k * dim + d) * n_eta + ec] -=
+                        phi_i * z_mat[q_row * rhs_cols + d * n_eta + ec];
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn optimize_varpro(
+    points: &[f64],
+    dim: usize,
+    degree: usize,
+    num_ctrlpts: usize,
+    knots: &[f64],
+    params: &mut [f64],
+    init_weights: &[f64],
+    opts: &RationalFitOptions,
+    pin_direct: bool,
+    fix_last_weight: bool,
+    fairness: Option<(&SymBandedMatrix, f64)>,
+) -> Result<(Vec<f64>, Vec<f64>, usize, bool), NurbsError> {
+    let m = params.len();
+    let free_eta = free_weight_indices(num_ctrlpts, fix_last_weight);
+    let n_eta = free_eta.len();
+    let eta_bound = opts.max_weight_ratio.ln();
+
+    let (mut eta, mut weights) =
+        init_log_weights(init_weights, num_ctrlpts, fix_last_weight, eta_bound);
+    let mut cache = BasisRowCache::build(params, knots, degree, num_ctrlpts)?;
+    let (mut cur_q, mut chol, mut w_vals) = solve_q_given_weights(
+        &cache,
+        points,
+        dim,
+        degree,
+        num_ctrlpts,
+        &weights,
+        fairness,
+        pin_direct,
+    )?;
+    let mut ctrlpts = q_to_ctrlpts(&cur_q, &weights, dim);
+
+    if opts.reparam != ReparamMode::None {
+        let (new_params, new_cache) = reparam_trial_cache(
+            degree, dim, &ctrlpts, knots, &weights, points, params, pin_direct,
+        )?;
+        params.copy_from_slice(&new_params);
+        cache = new_cache;
+        let (q_p, ch_p, w_p) = solve_q_given_weights(
+            &cache,
+            points,
+            dim,
+            degree,
+            num_ctrlpts,
+            &weights,
+            fairness,
+            pin_direct,
+        )?;
+        cur_q = q_p;
+        chol = ch_p;
+        w_vals = w_p;
+        ctrlpts = q_to_ctrlpts(&cur_q, &weights, dim);
+    }
+
+    let (mut evals, _) = eval_curve_from_cache(&cache, &ctrlpts, &weights, dim);
+    let mut cur_cost = eval_objective(
+        &evals,
+        points,
+        &ctrlpts,
+        &eta,
+        dim,
+        fairness,
+        opts.weight_reg_lambda,
+    );
+
+    if n_eta == 0 && opts.reparam == ReparamMode::None {
+        return Ok((ctrlpts, weights, 1, true));
+    }
+
+    let mut mu = 1e-3_f64;
+    let mut converged = false;
+    let mut iterations = 0usize;
+
+    let mut eta_col_of = vec![None; num_ctrlpts];
+    for (col, &idx) in free_eta.iter().enumerate() {
+        eta_col_of[idx] = Some(col);
+    }
+
+    let mut rk_buf = vec![0.0_f64; dim];
+    let mut pr_buf = vec![0.0_f64; dim];
+    let mut mj_buf = vec![0.0_f64; dim];
+    let mut pj_buf = vec![0.0_f64; dim * n_eta.max(1)];
+
+    for iter in 0..opts.max_iter {
+        iterations = iter + 1;
+        let cur_curve = NurbsCurve::new(
+            degree,
+            dim,
+            ctrlpts.clone(),
+            knots.to_vec(),
+            Some(weights.clone()),
+        )?;
+
+        if n_eta == 0 {
+            let prev_cost = cur_cost;
+            update_params_projected(&cur_curve, points, params, pin_direct)?;
+            cache = BasisRowCache::build(params, knots, degree, num_ctrlpts)?;
+            let (q_new, chol_new, w_new) = solve_q_given_weights(
+                &cache,
+                points,
+                dim,
+                degree,
+                num_ctrlpts,
+                &weights,
+                fairness,
+                pin_direct,
+            )?;
+            let c_new = q_to_ctrlpts(&q_new, &weights, dim);
+            let (ev_new, _) = eval_curve_from_cache(&cache, &c_new, &weights, dim);
+            let next_cost = eval_objective(
+                &ev_new,
+                points,
+                &c_new,
+                &eta,
+                dim,
+                fairness,
+                opts.weight_reg_lambda,
+            );
+            cur_q = q_new;
+            chol = chol_new;
+            w_vals = w_new;
+            ctrlpts = c_new;
+            evals = ev_new;
+            cur_cost = next_cost;
+            if (prev_cost - cur_cost).abs() <= opts.tol * (1.0 + prev_cost) {
+                converged = true;
+                break;
+            }
+            continue;
+        }
+
+        let metric =
+            compute_point_metric_vectors(&cur_curve, params, points, opts.reparam, pin_direct)?;
+
+        let mut j_eta_raw = vec![0.0_f64; m * dim * n_eta];
+        for k in 0..m {
+            let (col_start, basis) = cache.row(k);
+            let inv_w = 1.0 / w_vals[k];
+            let ck = &evals[k * dim..(k + 1) * dim];
+            for (j, &nb) in basis.iter().enumerate() {
+                let i = col_start + j;
+                if let Some(ec) = eta_col_of[i] {
+                    let r_i = nb * weights[i] * inv_w;
+                    let is_pinned_last = pin_direct && i == num_ctrlpts - 1;
+                    for d in 0..dim {
+                        j_eta_raw[(k * dim + d) * n_eta + ec] = if is_pinned_last {
+                            r_i * (ctrlpts[i * dim + d] - ck[d])
+                        } else {
+                            -r_i * ck[d]
+                        };
+                    }
+                }
+            }
+        }
+
+        let use_metric = matches!(opts.reparam, ReparamMode::SchurOdr | ReparamMode::TdmSdm);
+        let mut z_saved: Option<Vec<f64>> = None;
+        let n_free_q = if pin_direct {
+            num_ctrlpts.saturating_sub(2)
+        } else {
+            num_ctrlpts
+        };
+        if n_free_q > 0 {
+            if use_metric {
+                let stab_damp = (mu * 1e-2).clamp(1e-10, 1e-4);
+                if let Ok((_, m_chol, _)) = solve_q_metric_given_weights(
+                    &cache,
+                    points,
+                    dim,
+                    degree,
+                    num_ctrlpts,
+                    &weights,
+                    &metric,
+                    fairness,
+                    pin_direct,
+                    Some((&cur_q, stab_damp)),
+                ) {
+                    let mut phi_m_j = vec![0.0_f64; n_free_q * dim * n_eta];
+                    for k in 0..m {
+                        let (col_start, basis) = cache.row(k);
+                        let inv_w = 1.0 / w_vals[k];
+                        let active_m = metric[k].1 > 0.0;
+                        let (t_unit, pf) = if active_m {
+                            (metric[k].0.as_slice(), metric[k].2)
+                        } else {
+                            (&[][..], 0.0)
+                        };
+                        for ec in 0..n_eta {
+                            for d in 0..dim {
+                                mj_buf[d] = j_eta_raw[(k * dim + d) * n_eta + ec];
+                            }
+                            if active_m {
+                                let jt: f64 =
+                                    mj_buf.iter().zip(t_unit.iter()).map(|(&a, &b)| a * b).sum();
+                                for d in 0..dim {
+                                    mj_buf[d] -= pf * jt * t_unit[d];
+                                }
+                            }
+                            for (j, &nb) in basis.iter().enumerate() {
+                                let i = col_start + j;
+                                if pin_direct && (i == 0 || i == num_ctrlpts - 1) {
+                                    continue;
+                                }
+                                let q_row = if pin_direct { i - 1 } else { i };
+                                let phi_i = nb * inv_w;
+                                for d in 0..dim {
+                                    phi_m_j[(q_row * dim + d) * n_eta + ec] += phi_i * mj_buf[d];
+                                }
+                            }
+                        }
+                    }
+                    subtract_fairness_coupling(
+                        &mut phi_m_j,
+                        fairness,
+                        &free_eta,
+                        &weights,
+                        &ctrlpts,
+                        dim,
+                        degree,
+                        num_ctrlpts,
+                        pin_direct,
+                    );
+                    if let Ok(z_mat) = m_chol.solve_multi(&phi_m_j, n_eta) {
+                        subtract_projected_q_jacobian(
+                            &mut j_eta_raw,
+                            &z_mat,
+                            &cache,
+                            &w_vals,
+                            dim,
+                            n_eta,
+                            num_ctrlpts,
+                            pin_direct,
+                        );
+                        z_saved = Some(z_mat);
+                    }
+                }
+            } else {
+                let rhs_cols = dim * n_eta;
+                let mut phi_t_j = vec![0.0_f64; n_free_q * rhs_cols];
+                for k in 0..m {
+                    let (col_start, basis) = cache.row(k);
+                    let inv_w = 1.0 / w_vals[k];
+                    for (j, &nb) in basis.iter().enumerate() {
+                        let i = col_start + j;
+                        if pin_direct && (i == 0 || i == num_ctrlpts - 1) {
+                            continue;
+                        }
+                        let q_row = if pin_direct { i - 1 } else { i };
+                        let phi_i = nb * inv_w;
+                        for d in 0..dim {
+                            for ec in 0..n_eta {
+                                phi_t_j[q_row * rhs_cols + d * n_eta + ec] +=
+                                    phi_i * j_eta_raw[(k * dim + d) * n_eta + ec];
+                            }
+                        }
+                    }
+                }
+                subtract_fairness_coupling(
+                    &mut phi_t_j,
+                    fairness,
+                    &free_eta,
+                    &weights,
+                    &ctrlpts,
+                    dim,
+                    degree,
+                    num_ctrlpts,
+                    pin_direct,
+                );
+                if let Ok(z_mat) = chol.solve_multi(&phi_t_j, rhs_cols) {
+                    subtract_projected_q_jacobian(
+                        &mut j_eta_raw,
+                        &z_mat,
+                        &cache,
+                        &w_vals,
+                        dim,
+                        n_eta,
+                        num_ctrlpts,
+                        pin_direct,
+                    );
+                    z_saved = Some(z_mat);
+                }
+            }
+        }
+
+        let mut h_mat = vec![0.0_f64; n_eta * n_eta];
+        let mut grad = vec![0.0_f64; n_eta];
+
+        for k in 0..m {
+            for d in 0..dim {
+                rk_buf[d] = evals[k * dim + d] - points[k * dim + d];
+            }
+            if !metric.is_empty() && metric[k].1 > 0.0 {
+                let (ref t_unit, _speed, pf) = metric[k];
+                let r_dot_t: f64 = rk_buf.iter().zip(t_unit.iter()).map(|(&a, &b)| a * b).sum();
+                for d in 0..dim {
+                    pr_buf[d] = rk_buf[d] - pf * r_dot_t * t_unit[d];
+                }
+                for ec in 0..n_eta {
+                    let mut jt = 0.0_f64;
+                    for d in 0..dim {
+                        jt += j_eta_raw[(k * dim + d) * n_eta + ec] * t_unit[d];
+                    }
+                    for d in 0..dim {
+                        pj_buf[d * n_eta + ec] =
+                            j_eta_raw[(k * dim + d) * n_eta + ec] - pf * jt * t_unit[d];
+                    }
+                }
+                for a in 0..n_eta {
+                    let mut ga = 0.0_f64;
+                    for d in 0..dim {
+                        ga += pj_buf[d * n_eta + a] * pr_buf[d];
+                    }
+                    grad[a] += ga;
+                    for b in 0..=a {
+                        let mut hab = 0.0_f64;
+                        for d in 0..dim {
+                            hab += j_eta_raw[(k * dim + d) * n_eta + a] * pj_buf[d * n_eta + b];
+                        }
+                        h_mat[a * n_eta + b] += hab;
+                    }
+                }
+            } else {
+                for a in 0..n_eta {
+                    let mut ga = 0.0_f64;
+                    for d in 0..dim {
+                        ga += j_eta_raw[(k * dim + d) * n_eta + a] * rk_buf[d];
+                    }
+                    grad[a] += ga;
+                    for b in 0..=a {
+                        let mut hab = 0.0_f64;
+                        for d in 0..dim {
+                            hab += j_eta_raw[(k * dim + d) * n_eta + a]
+                                * j_eta_raw[(k * dim + d) * n_eta + b];
+                        }
+                        h_mat[a * n_eta + b] += hab;
+                    }
+                }
+            }
+        }
+
+        if let Some((e_mat, lam)) = fairness {
+            if lam > 0.0 && n_free_q > 0 {
+                let ep = e_mat.matvec(&ctrlpts, dim)?;
+                let rhs_cols = dim * n_eta;
+                let mut v_full = vec![0.0_f64; num_ctrlpts * rhs_cols];
+                if let Some(ref z_mat) = z_saved {
+                    for q_row in 0..n_free_q {
+                        let i = if pin_direct { q_row + 1 } else { q_row };
+                        let inv_wi = 1.0 / weights[i];
+                        for d in 0..dim {
+                            for a in 0..n_eta {
+                                v_full[i * rhs_cols + d * n_eta + a] =
+                                    -inv_wi * z_mat[q_row * rhs_cols + d * n_eta + a];
+                            }
+                        }
+                    }
+                }
+                for (a, &l_idx) in free_eta.iter().enumerate() {
+                    if !(pin_direct && (l_idx == 0 || l_idx == num_ctrlpts - 1)) {
+                        for d in 0..dim {
+                            v_full[l_idx * rhs_cols + d * n_eta + a] -= ctrlpts[l_idx * dim + d];
+                        }
+                    }
+                }
+                let ev = e_mat.matvec(&v_full, rhs_cols)?;
+                for i in 0..num_ctrlpts {
+                    for d in 0..dim {
+                        let ep_id = ep[i * dim + d];
+                        for a in 0..n_eta {
+                            let v_ia = v_full[i * rhs_cols + d * n_eta + a];
+                            grad[a] += lam * v_ia * ep_id;
+                            for b in 0..=a {
+                                h_mat[a * n_eta + b] +=
+                                    lam * v_ia * ev[i * rhs_cols + d * n_eta + b];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        add_weight_reg_hessian(
+            &eta,
+            &eta_col_of,
+            opts.weight_reg_lambda,
+            &mut grad,
+            |r, c, v| {
+                h_mat[r * n_eta + c] += v;
+                Ok(())
+            },
+        )?;
+
+        for a in 0..n_eta {
+            for b in 0..a {
+                h_mat[b * n_eta + a] = h_mat[a * n_eta + b];
+            }
+        }
+
+        let pgrad_norm = projected_grad_norm(&grad, &eta, &eta_col_of, eta_bound);
+        if pgrad_norm <= 1e-2 * opts.tol * (1.0 + cur_cost) {
+            if opts.reparam != ReparamMode::None {
+                if check_reparam_convergence(&cur_curve, points, params, pin_direct, opts.tol)? {
+                    converged = true;
+                    break;
+                }
+                cache = BasisRowCache::build(params, knots, degree, num_ctrlpts)?;
+                let (q_new, chol_new, w_new) = solve_q_given_weights(
+                    &cache,
+                    points,
+                    dim,
+                    degree,
+                    num_ctrlpts,
+                    &weights,
+                    fairness,
+                    pin_direct,
+                )?;
+                cur_q = q_new;
+                chol = chol_new;
+                w_vals = w_new;
+                ctrlpts = q_to_ctrlpts(&cur_q, &weights, dim);
+                let (ev_new, _) = eval_curve_from_cache(&cache, &ctrlpts, &weights, dim);
+                evals = ev_new;
+                cur_cost = eval_objective(
+                    &evals,
+                    points,
+                    &ctrlpts,
+                    &eta,
+                    dim,
+                    fairness,
+                    opts.weight_reg_lambda,
+                );
+                continue;
+            }
+            converged = true;
+            break;
+        }
+
+        let mut accepted = false;
+        let neg_grad: Vec<f64> = grad.iter().map(|&v| -v).collect();
+        let diag_scales: Vec<f64> = (0..n_eta).map(|a| h_mat[a * n_eta + a].max(1e-6)).collect();
+        let eta_norm = eta.iter().map(|&v| v * v).sum::<f64>().sqrt();
+
+        for _lm_try in 0..18 {
+            let mut h_damp = h_mat.clone();
+            for a in 0..n_eta {
+                h_damp[a * n_eta + a] += mu * diag_scales[a];
+            }
+            let delta = match solve_dense_llt(&h_damp, n_eta, &neg_grad, 1, LinalgPar::Seq) {
+                Ok(d) => d,
+                Err(_) => {
+                    mu = (mu * 8.0).clamp(1e-7, 1e12);
+                    continue;
+                }
+            };
+
+            let mut cand_eta = eta.clone();
+            for (ec, &idx) in free_eta.iter().enumerate() {
+                cand_eta[idx] = (eta[idx] + delta[ec]).clamp(-eta_bound, eta_bound);
+            }
+            let cand_w: Vec<f64> = cand_eta.iter().map(|&v| v.exp()).collect();
+
+            let (cand_q, cand_chol, cand_wvals) = if use_metric {
+                let damp_q = (mu * 1e-2).clamp(1e-6, 1e4);
+                match solve_q_metric_given_weights(
+                    &cache,
+                    points,
+                    dim,
+                    degree,
+                    num_ctrlpts,
+                    &cand_w,
+                    &metric,
+                    fairness,
+                    pin_direct,
+                    Some((&cur_q, damp_q)),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        mu = (mu * 8.0).clamp(1e-7, 1e12);
+                        continue;
+                    }
+                }
+            } else {
+                match solve_q_given_weights(
+                    &cache,
+                    points,
+                    dim,
+                    degree,
+                    num_ctrlpts,
+                    &cand_w,
+                    fairness,
+                    pin_direct,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        mu = (mu * 8.0).clamp(1e-7, 1e12);
+                        continue;
+                    }
+                }
+            };
+            let mut cand_ctrl = q_to_ctrlpts(&cand_q, &cand_w, dim);
+            let mut cand_q_final = cand_q;
+            let mut cand_chol_final = cand_chol;
+            let mut cand_wvals_final = cand_wvals;
+            let mut cand_reparam: Option<(Vec<f64>, BasisRowCache)> = None;
+
+            let (cand_ev, cand_cost) = if opts.reparam != ReparamMode::None {
+                let (cand_params, cand_cache) = reparam_trial_cache(
+                    degree, dim, &cand_ctrl, knots, &cand_w, points, params, pin_direct,
+                )?;
+                let (mut ev_best, wv_proj) =
+                    eval_curve_from_cache(&cand_cache, &cand_ctrl, &cand_w, dim);
+                let mut cost_best = eval_objective(
+                    &ev_best,
+                    points,
+                    &cand_ctrl,
+                    &cand_eta,
+                    dim,
+                    fairness,
+                    opts.weight_reg_lambda,
+                );
+                cand_wvals_final = wv_proj;
+                if let Ok((q_ref, chol_ref, wv_ref)) = solve_q_given_weights(
+                    &cand_cache,
+                    points,
+                    dim,
+                    degree,
+                    num_ctrlpts,
+                    &cand_w,
+                    fairness,
+                    pin_direct,
+                ) {
+                    let ctrl_ref = q_to_ctrlpts(&q_ref, &cand_w, dim);
+                    let (ev_ref, _) = eval_curve_from_cache(&cand_cache, &ctrl_ref, &cand_w, dim);
+                    let cost_ref = eval_objective(
+                        &ev_ref,
+                        points,
+                        &ctrl_ref,
+                        &cand_eta,
+                        dim,
+                        fairness,
+                        opts.weight_reg_lambda,
+                    );
+                    if !use_metric || cost_ref <= cost_best {
+                        cand_q_final = q_ref;
+                        cand_chol_final = chol_ref;
+                        cand_wvals_final = wv_ref;
+                        cand_ctrl = ctrl_ref;
+                        ev_best = ev_ref;
+                        cost_best = cost_ref;
+                    }
+                }
+                cand_reparam = Some((cand_params, cand_cache));
+                (ev_best, cost_best)
+            } else {
+                let (ev, _) = eval_curve_from_cache(&cache, &cand_ctrl, &cand_w, dim);
+                let cost = eval_objective(
+                    &ev,
+                    points,
+                    &cand_ctrl,
+                    &cand_eta,
+                    dim,
+                    fairness,
+                    opts.weight_reg_lambda,
+                );
+                (ev, cost)
+            };
+
+            if cand_cost < cur_cost {
+                let prev_cost = cur_cost;
+                let actual_red = prev_cost - cand_cost;
+                let pred_red = lm_predicted_reduction(&delta, &diag_scales, &grad, mu);
+                let step_norm = (0..n_eta)
+                    .map(|ec| {
+                        let idx = free_eta[ec];
+                        (cand_eta[idx] - eta[idx]).powi(2)
+                    })
+                    .sum::<f64>()
+                    .sqrt();
+                let cp_step = cand_ctrl
+                    .iter()
+                    .zip(ctrlpts.iter())
+                    .map(|(&a, &b)| (a - b) * (a - b))
+                    .sum::<f64>()
+                    .sqrt();
+                let total_step = (step_norm * step_norm + cp_step * cp_step).sqrt();
+                let cp_norm = ctrlpts.iter().map(|&v| v * v).sum::<f64>().sqrt();
+                let param_norm = (eta_norm * eta_norm + cp_norm * cp_norm).sqrt();
+
+                eta = cand_eta;
+                weights = cand_w;
+                cur_q = cand_q_final;
+                if let Some((cand_params, cand_cache)) = cand_reparam {
+                    params.copy_from_slice(&cand_params);
+                    cache = cand_cache;
+                }
+                chol = cand_chol_final;
+                w_vals = cand_wvals_final;
+                ctrlpts = cand_ctrl;
+                evals = cand_ev;
+                cur_cost = cand_cost;
+
+                mu = lm_update_damping(mu, actual_red, pred_red);
+                accepted = true;
+                if lm_step_converged(
+                    total_step, param_norm, prev_cost, cand_cost, pred_red, opts.tol,
+                ) {
+                    converged = true;
+                }
+                break;
+            }
+            mu = (mu * 8.0).clamp(1e-7, 1e12);
+            if mu >= 1e12 {
+                break;
+            }
+        }
+
+        if converged || !accepted {
+            if !accepted && lm_rejected_converged(pgrad_norm, cur_cost, opts.tol) {
+                converged = true;
+            }
+            break;
+        }
+    }
+
+    Ok((ctrlpts, weights, iterations, converged))
+}

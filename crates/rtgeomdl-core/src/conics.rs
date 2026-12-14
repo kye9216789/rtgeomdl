@@ -1,5 +1,6 @@
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
+use crate::param::{dot, norm, norm_sq};
 use crate::roots::solve_2x2_closed_form;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
@@ -20,21 +21,6 @@ pub struct ConicBezierArc {
     pub p2: Vec<f64>,
     pub w1: f64,
     pub dim: usize,
-}
-
-#[inline]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
-
-#[inline]
-fn norm_sq(a: &[f64]) -> f64 {
-    a.iter().map(|&x| x * x).sum()
-}
-
-#[inline]
-fn norm(a: &[f64]) -> f64 {
-    norm_sq(a).sqrt()
 }
 
 fn validate_finite_slice(vals: &[f64], context: &'static str) -> Result<(), NurbsError> {
@@ -637,7 +623,7 @@ pub fn classify_conic_bezier(
     }
 }
 
-fn normalize_implicit_coeffs(mut coeffs: [f64; 6]) -> Result<[f64; 6], NurbsError> {
+pub(crate) fn normalize_implicit_coeffs(mut coeffs: [f64; 6]) -> Result<[f64; 6], NurbsError> {
     let n = norm(&coeffs);
     if !n.is_finite() || n == 0.0 {
         return Err(NurbsError::DegenerateData {
@@ -676,7 +662,7 @@ fn transform_implicit_to_normalized(
     normalize_implicit_coeffs([an, bn, cn, dn, en, fn_val])
 }
 
-fn transform_implicit_from_normalized(
+pub(crate) fn transform_implicit_from_normalized(
     coeffs_n: [f64; 6],
     cx: f64,
     cy: f64,

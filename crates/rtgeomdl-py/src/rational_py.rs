@@ -1,10 +1,10 @@
-use crate::basis_py::{as_c_slice_1d, as_c_slice_2d, parse_param_method, to_py_err};
-use crate::fitting_py::{parse_tangent_method, PyFitResult};
-use crate::PyNurbsCurve;
-use numpy::ndarray::Array2;
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+use crate::convert::{
+    as_c_slice_1d, as_c_slice_2d, opt_c_slice_1d, parse_param_method, parse_rational_strategy,
+    parse_reparam_mode, parse_tangent_method, to_py_err, vec_to_pyarray2,
 };
+use crate::curve_py::PyNurbsCurve;
+use crate::fitting_py::PyFitResult;
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
@@ -22,7 +22,7 @@ use rtgeomdl_core::{
     rational_conic_to_implicit as core_rational_conic_to_implicit,
     rational_curve_jacobians as core_rational_curve_jacobians,
     ConicBezierArc as CoreConicBezierArc, ConicFitResult as CoreConicFitResult, ConicType,
-    RationalFitOptions, RationalFitStrategy, ReparamMode,
+    RationalFitOptions,
 };
 use std::f64::consts::PI;
 
@@ -34,29 +34,6 @@ fn conic_type_to_str(kind: ConicType) -> &'static str {
         ConicType::Hyperbola => "hyperbola",
         ConicType::Line => "line",
         ConicType::Degenerate => "degenerate",
-    }
-}
-
-fn parse_strategy(strategy: &str) -> PyResult<RationalFitStrategy> {
-    match strategy.to_ascii_lowercase().as_str() {
-        "auto" => Ok(RationalFitStrategy::Auto),
-        "varpro" | "var_pro" => Ok(RationalFitStrategy::VarPro),
-        "full_lm" | "fulllm" | "lm" => Ok(RationalFitStrategy::FullLm),
-        _ => Err(PyValueError::new_err(format!(
-            "invalid strategy '{strategy}': expected 'auto', 'varpro', or 'full_lm'"
-        ))),
-    }
-}
-
-fn parse_reparam(reparam: &str) -> PyResult<ReparamMode> {
-    match reparam.to_ascii_lowercase().as_str() {
-        "none" | "fixed" => Ok(ReparamMode::None),
-        "alternating" | "alt" => Ok(ReparamMode::Alternating),
-        "tdm_sdm" | "tdm" | "sdm" => Ok(ReparamMode::TdmSdm),
-        "schur_odr" | "odr" | "schur" => Ok(ReparamMode::SchurOdr),
-        _ => Err(PyValueError::new_err(format!(
-            "invalid reparam mode '{reparam}': expected 'none', 'alternating', 'tdm_sdm', or 'schur_odr'"
-        ))),
     }
 }
 
@@ -373,14 +350,8 @@ pub(crate) fn fit_rational_fixed_weights(
     let pts = as_c_slice_2d(&points, "points")?;
     let w_slice = as_c_slice_1d(&weights, "weights")?;
     let param_method = parse_param_method(method)?;
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
-    let knots_slice = match knots {
-        Some(ref k) => Some(as_c_slice_1d(k, "knots")?),
-        None => None,
-    };
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
+    let knots_slice = opt_c_slice_1d(knots.as_ref(), "knots")?;
     let res = py
         .detach(|| {
             core_fit_rational_fixed_weights(
@@ -423,11 +394,9 @@ pub(crate) fn rational_curve_jacobians<'py>(
     let (jp, je) = py
         .detach(|| core_rational_curve_jacobians(core_curve, p_slice, fix_last_weight))
         .map_err(to_py_err)?;
-    let jp_arr = Array2::from_shape_vec((m * dim, n_p), jp)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let je_arr = Array2::from_shape_vec((m * dim, n_e), je)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok((jp_arr.into_pyarray(py), je_arr.into_pyarray(py)))
+    let jp_arr = vec_to_pyarray2(py, m * dim, n_p, jp)?;
+    let je_arr = vec_to_pyarray2(py, m * dim, n_e, je)?;
+    Ok((jp_arr, je_arr))
 }
 
 #[pyfunction]
@@ -456,8 +425,8 @@ pub(crate) fn fit_rational_curve(
     let pts = as_c_slice_2d(&points, "points")?;
     let opts = RationalFitOptions {
         param_method: parse_param_method(method)?,
-        strategy: parse_strategy(strategy)?,
-        reparam: parse_reparam(reparam)?,
+        strategy: parse_rational_strategy(strategy)?,
+        reparam: parse_reparam_mode(reparam)?,
         pin_endpoints,
         smoothing_lambda,
         weight_reg_lambda,
@@ -466,18 +435,9 @@ pub(crate) fn fit_rational_curve(
         tol,
         use_sk_init,
     };
-    let params_slice = match params {
-        Some(ref p) => Some(as_c_slice_1d(p, "params")?),
-        None => None,
-    };
-    let knots_slice = match knots {
-        Some(ref k) => Some(as_c_slice_1d(k, "knots")?),
-        None => None,
-    };
-    let weights_slice = match init_weights {
-        Some(ref w) => Some(as_c_slice_1d(w, "init_weights")?),
-        None => None,
-    };
+    let params_slice = opt_c_slice_1d(params.as_ref(), "params")?;
+    let knots_slice = opt_c_slice_1d(knots.as_ref(), "knots")?;
+    let weights_slice = opt_c_slice_1d(init_weights.as_ref(), "init_weights")?;
     let res = py
         .detach(|| {
             core_fit_rational_curve(
@@ -508,4 +468,25 @@ pub(crate) fn fit_conic_arc(
         .detach(|| core_fit_conic_arc(pts, dim, refine))
         .map_err(to_py_err)?;
     PyConicFitResult::from_core(py, res)
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyConicBezierArc>()?;
+    m.add_class::<PyConicFitResult>()?;
+    m.add_function(wrap_pyfunction!(make_nurbs_circle, m)?)?;
+    m.add_function(wrap_pyfunction!(make_one_conic_arc, m)?)?;
+    m.add_function(wrap_pyfunction!(make_open_conic, m)?)?;
+    m.add_function(wrap_pyfunction!(conic_shape_factor, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_conic_bezier, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_implicit_conic, m)?)?;
+    m.add_function(wrap_pyfunction!(implicit_to_rational_conic, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_conic_to_implicit, m)?)?;
+    m.add_function(wrap_pyfunction!(make_higher_order_circle, m)?)?;
+    m.add_function(wrap_pyfunction!(interp_local_rat_quadratic, m)?)?;
+    m.add_function(wrap_pyfunction!(approx_local_rat_quadratic, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_rational_fixed_weights, m)?)?;
+    m.add_function(wrap_pyfunction!(rational_curve_jacobians, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_rational_curve, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_conic_arc, m)?)?;
+    Ok(())
 }

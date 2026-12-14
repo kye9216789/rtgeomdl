@@ -1,15 +1,22 @@
+from collections.abc import Sequence
 from typing import Literal, Optional
 import numpy as np
 import numpy.typing as npt
 
 __version__: str
 
-SideLiteral = Literal["left", "right"]
-ParamMethodLiteral = Literal["uniform", "chord", "centripetal"]
-TangentMethodLiteral = Literal["bessel", "akima"]
-ConicTypeLiteral = Literal["circle", "ellipse", "parabola", "hyperbola", "line", "degenerate"]
-RationalStrategyLiteral = Literal["auto", "varpro", "full_lm"]
-ReparamModeLiteral = Literal["none", "alternating", "tdm_sdm", "schur_odr"]
+_SideLiteral = Literal["left", "right"]
+_ParamMethodLiteral = Literal["uniform", "chord", "centripetal"]
+_TangentMethodLiteral = Literal["bessel", "akima"]
+_ConicTypeLiteral = Literal["circle", "ellipse", "parabola", "hyperbola", "line", "degenerate"]
+_RationalStrategyLiteral = Literal["auto", "varpro", "full_lm"]
+_ReparamModeLiteral = Literal["none", "alternating", "tdm_sdm", "schur_odr"]
+
+class NurbsError(ValueError): ...
+class DomainError(NurbsError): ...
+class SingularSystemError(NurbsError): ...
+class ConvergenceError(NurbsError): ...
+class UnsupportedRationalError(NurbsError): ...
 
 def find_span(
     n: int,
@@ -23,7 +30,7 @@ def find_span_side(
     degree: int,
     u: float,
     knots: npt.NDArray[np.float64],
-    side: SideLiteral = "right",
+    side: _SideLiteral = "right",
 ) -> int: ...
 
 def find_span_mult(
@@ -92,7 +99,7 @@ def is_periodic_knots(
 ) -> bool: ...
 
 def make_compatible(
-    curves: list[NurbsCurve],
+    curves: Sequence[NurbsCurve],
     knot_tol: float = 1e-12,
 ) -> list[NurbsCurve]: ...
 
@@ -129,17 +136,17 @@ def merge_close_knots(
 
 def parameterize_points(
     points: npt.NDArray[np.float64],
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
 ) -> npt.NDArray[np.float64]: ...
 
 def parameterize_closed_points(
     points: npt.NDArray[np.float64],
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
 ) -> npt.NDArray[np.float64]: ...
 
 def parameterize_grid(
     points: npt.NDArray[np.float64],
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
 
 def deduplicate_consecutive_points(
@@ -260,7 +267,7 @@ def solve_tridiagonal(
 def interpolate_curve(
     points: npt.NDArray[np.float64],
     degree: int,
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
     periodic: bool = False,
     params: Optional[npt.NDArray[np.float64]] = None,
     knots: Optional[npt.NDArray[np.float64]] = None,
@@ -270,7 +277,7 @@ def interpolate_cubic_with_tangents(
     points: npt.NDArray[np.float64],
     d0: npt.NDArray[np.float64],
     dn: npt.NDArray[np.float64],
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
     params: Optional[npt.NDArray[np.float64]] = None,
 ) -> NurbsCurve: ...
 
@@ -279,7 +286,7 @@ def interpolate_curve_end_derivs(
     degree: int,
     d0: npt.NDArray[np.float64],
     dn: npt.NDArray[np.float64],
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
     params: Optional[npt.NDArray[np.float64]] = None,
 ) -> NurbsCurve: ...
 
@@ -287,7 +294,7 @@ def interpolate_curve_hermite(
     points: npt.NDArray[np.float64],
     derivs: npt.NDArray[np.float64],
     degree: int = 3,
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
     params: Optional[npt.NDArray[np.float64]] = None,
 ) -> NurbsCurve: ...
 
@@ -307,7 +314,7 @@ def approximate_curve(
     points: npt.NDArray[np.float64],
     degree: int,
     num_ctrlpts: int,
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
     params: Optional[npt.NDArray[np.float64]] = None,
@@ -319,9 +326,9 @@ def approximate_curve_constrained(
     degree: int,
     num_ctrlpts: int,
     point_weights: Optional[npt.NDArray[np.float64]] = None,
-    point_constraints: Optional[list[tuple[float, npt.NDArray[np.float64]]]] = None,
-    deriv_constraints: Optional[list[tuple[float, npt.NDArray[np.float64]]]] = None,
-    method: ParamMethodLiteral = "chord",
+    point_constraints: Optional[Sequence[tuple[float, npt.NDArray[np.float64]]]] = None,
+    deriv_constraints: Optional[Sequence[tuple[float, npt.NDArray[np.float64]]]] = None,
+    method: _ParamMethodLiteral = "chord",
     smoothing_lambda: float = 0.0,
     params: Optional[npt.NDArray[np.float64]] = None,
     knots: Optional[npt.NDArray[np.float64]] = None,
@@ -331,29 +338,31 @@ def approximate_curve_to_tolerance(
     points: npt.NDArray[np.float64],
     degree: int,
     max_error: float,
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
     max_iter: int = 32,
+    smoothing_lambda: float = 0.0,
+    param_correct_iters: int = 2,
 ) -> FitResult: ...
 
 def estimate_tangents(
     points: npt.NDArray[np.float64],
-    method: TangentMethodLiteral = "akima",
+    method: _TangentMethodLiteral = "akima",
 ) -> npt.NDArray[np.float64]: ...
 
 def interp_local_parabolic(
     points: npt.NDArray[np.float64],
-    method: TangentMethodLiteral = "akima",
+    method: _TangentMethodLiteral = "akima",
 ) -> NurbsCurve: ...
 
 def interp_local_cubic(
     points: npt.NDArray[np.float64],
-    method: TangentMethodLiteral = "akima",
+    method: _TangentMethodLiteral = "akima",
 ) -> NurbsCurve: ...
 
 def approx_local_cubic(
     points: npt.NDArray[np.float64],
     max_error: float,
-    method: TangentMethodLiteral = "akima",
+    method: _TangentMethodLiteral = "akima",
     corner_angle_deg: float = 45.0,
 ) -> FitResult: ...
 
@@ -384,7 +393,7 @@ class ConicFitResult:
     def curve(self) -> NurbsCurve: ...
 
     @property
-    def conic_type(self) -> ConicTypeLiteral: ...
+    def conic_type(self) -> _ConicTypeLiteral: ...
 
     @property
     def implicit_coeffs(self) -> npt.NDArray[np.float64]: ...
@@ -432,11 +441,11 @@ def classify_conic_bezier(
     w0: float,
     w1: float,
     w2: float,
-) -> ConicTypeLiteral: ...
+) -> _ConicTypeLiteral: ...
 
 def classify_implicit_conic(
     coeffs: npt.NDArray[np.float64],
-) -> ConicTypeLiteral: ...
+) -> _ConicTypeLiteral: ...
 
 def implicit_to_rational_conic(
     coeffs: npt.NDArray[np.float64],
@@ -459,13 +468,13 @@ def make_higher_order_circle(
 
 def interp_local_rat_quadratic(
     points: npt.NDArray[np.float64],
-    method: TangentMethodLiteral = "akima",
+    method: _TangentMethodLiteral = "akima",
 ) -> NurbsCurve: ...
 
 def approx_local_rat_quadratic(
     points: npt.NDArray[np.float64],
     max_error: float,
-    method: TangentMethodLiteral = "akima",
+    method: _TangentMethodLiteral = "akima",
     corner_angle_deg: float = 45.0,
 ) -> FitResult: ...
 
@@ -475,7 +484,7 @@ def fit_rational_fixed_weights(
     weights: npt.NDArray[np.float64],
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
-    method: ParamMethodLiteral = "chord",
+    method: _ParamMethodLiteral = "chord",
     params: Optional[npt.NDArray[np.float64]] = None,
     knots: Optional[npt.NDArray[np.float64]] = None,
 ) -> FitResult: ...
@@ -490,9 +499,9 @@ def fit_rational_curve(
     points: npt.NDArray[np.float64],
     degree: int,
     num_ctrlpts: int,
-    method: ParamMethodLiteral = "chord",
-    strategy: RationalStrategyLiteral = "auto",
-    reparam: ReparamModeLiteral = "schur_odr",
+    method: _ParamMethodLiteral = "chord",
+    strategy: _RationalStrategyLiteral = "auto",
+    reparam: _ReparamModeLiteral = "schur_odr",
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
     weight_reg_lambda: float = 0.0,
@@ -554,20 +563,21 @@ class NurbsCurve:
         self,
         u: float,
         order: int,
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
     def eval_ders_batch(
         self,
         u: npt.NDArray[np.float64],
         order: int,
+        side: _SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
     def eval_ders_via_cpts(
         self,
         u: float,
         order: int,
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
     def deriv_ctrlpts(
@@ -582,37 +592,37 @@ class NurbsCurve:
     def tangent(
         self,
         u: float,
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
     def tangent_batch(
         self,
         u: npt.NDArray[np.float64],
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
     def curvature(
         self,
         u: float,
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> float: ...
 
     def curvature_batch(
         self,
         u: npt.NDArray[np.float64],
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
     def signed_curvature_2d(
         self,
         u: float,
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> float: ...
 
     def signed_curvature_2d_batch(
         self,
         u: npt.NDArray[np.float64],
-        side: SideLiteral = "right",
+        side: _SideLiteral = "right",
     ) -> npt.NDArray[np.float64]: ...
 
     def arc_length(

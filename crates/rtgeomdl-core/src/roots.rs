@@ -197,9 +197,26 @@ where
 {
     let (u_min, u_max) = u_bounds;
     let (v_min, v_max) = v_bounds;
-    if u_min > u_max || v_min > v_max {
+    if !u_min.is_finite()
+        || !u_max.is_finite()
+        || !v_min.is_finite()
+        || !v_max.is_finite()
+        || u_min > u_max
+        || v_min > v_max
+    {
         return Err(NurbsError::InvalidRange {
-            reason: "2D solver bounds must satisfy min <= max",
+            reason: "2D solver bounds must be finite and satisfy min <= max",
+        });
+    }
+    if !u0.is_finite()
+        || !v0.is_finite()
+        || !tol_step.is_finite()
+        || tol_step < 0.0
+        || !tol_res.is_finite()
+        || tol_res < 0.0
+    {
+        return Err(NurbsError::InvalidRange {
+            reason: "2D solver initial point and tolerances must be finite and non-negative",
         });
     }
 
@@ -238,7 +255,7 @@ where
             let nres = nf0.hypot(nf1);
             let step_norm = (nu - u).hypot(nv - v);
 
-            if nres < res || step_norm <= tol_step {
+            if nres < res {
                 u = nu;
                 v = nv;
                 f0 = nf0;
@@ -246,16 +263,34 @@ where
                 j = nj;
                 res = nres;
                 accepted = true;
-                if step_norm <= tol_step || res <= tol_res {
+                if res <= tol_res {
                     return Ok(RootResult2D {
                         u,
                         v,
                         residual: res,
                         iterations: iter,
-                        converged: res <= tol_res || step_norm <= tol_step,
+                        converged: true,
+                    });
+                }
+                if step_norm <= tol_step {
+                    return Ok(RootResult2D {
+                        u,
+                        v,
+                        residual: res,
+                        iterations: iter,
+                        converged: false,
                     });
                 }
                 break;
+            }
+            if step_norm <= tol_step {
+                return Ok(RootResult2D {
+                    u,
+                    v,
+                    residual: res,
+                    iterations: iter,
+                    converged: res <= tol_res,
+                });
             }
             alpha *= 0.5;
         }
@@ -345,5 +380,34 @@ mod tests {
         let expected = std::f64::consts::FRAC_1_SQRT_2;
         assert!((r.u - expected).abs() < 1e-12);
         assert!((r.v - expected).abs() < 1e-12);
+
+        assert!(matches!(
+            safeguarded_newton_2d(
+                |u, v| Ok(((u, v), (1.0, 0.0, 0.0, 1.0))),
+                (f64::NAN, 1.0),
+                (0.0, 1.0),
+                0.5,
+                0.5,
+                1e-12,
+                1e-12,
+                10,
+            ),
+            Err(NurbsError::InvalidRange { .. })
+        ));
+
+        let r_bound = safeguarded_newton_2d(
+            |u, v| Ok(((u - 1.0, v - 1.0), (1.0, 0.0, 0.0, 1.0))),
+            (0.0, 0.5),
+            (0.0, 0.5),
+            0.25,
+            0.25,
+            1e-12,
+            1e-12,
+            16,
+        )
+        .unwrap();
+        assert!(!r_bound.converged);
+        assert!((r_bound.u - 0.5).abs() < 1e-14);
+        assert!((r_bound.v - 0.5).abs() < 1e-14);
     }
 }

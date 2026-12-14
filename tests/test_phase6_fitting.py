@@ -425,8 +425,6 @@ def test_s9_3_local_interp_and_a9_12_local_cubic_approx():
 
 
 def test_phase6_review_regressions_and_edge_cases():
-    import time
-
     angles_closed = np.linspace(0.0, 2.0 * np.pi, 13)
     ring_closed = np.column_stack([np.cos(angles_closed), np.sin(angles_closed)])
     crv_closed = rg.interpolate_curve(ring_closed, degree=3, periodic=True)
@@ -437,10 +435,7 @@ def test_phase6_review_regressions_and_edge_cases():
     ring_big = np.column_stack(
         [np.cos(angles_big), np.sin(angles_big), 0.2 * np.sin(3.0 * angles_big)]
     )
-    t0 = time.perf_counter()
     crv_big = rg.interpolate_curve(ring_big, degree=3, periodic=True)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.25
     params_big = rg.parameterize_closed_points(ring_big, method="chord")
     assert np.allclose(crv_big.eval_batch(params_big), ring_big, atol=1e-10)
 

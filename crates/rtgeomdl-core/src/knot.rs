@@ -26,6 +26,55 @@ pub(crate) fn validate_non_decreasing(knots: &[f64]) -> Result<(), NurbsError> {
     Ok(())
 }
 
+pub(crate) fn validate_knot_vector(
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+    allow_degree_zero: bool,
+    check_multiplicity: bool,
+) -> Result<(f64, f64), NurbsError> {
+    if (!allow_degree_zero && degree == 0) || degree >= num_ctrlpts {
+        return Err(NurbsError::InvalidDegree {
+            degree,
+            num_ctrlpts,
+        });
+    }
+    let expected = num_ctrlpts + degree + 1;
+    if knots.len() != expected {
+        return Err(NurbsError::InvalidKnotVectorLength {
+            expected,
+            actual: knots.len(),
+        });
+    }
+    validate_non_decreasing(knots)?;
+    let u_min = knots[degree];
+    let u_max = knots[num_ctrlpts];
+    if u_min >= u_max {
+        return Err(NurbsError::DegenerateDomain {
+            start: u_min,
+            end: u_max,
+        });
+    }
+    if check_multiplicity {
+        let mut run_len = 1usize;
+        for idx in 1..knots.len() {
+            if knots[idx] == knots[idx - 1] {
+                run_len += 1;
+                if run_len > degree + 1 {
+                    return Err(NurbsError::KnotMultiplicityTooHigh {
+                        knot: knots[idx],
+                        multiplicity: run_len,
+                        max_allowed: degree + 1,
+                    });
+                }
+            } else {
+                run_len = 1;
+            }
+        }
+    }
+    Ok((u_min, u_max))
+}
+
 fn validate_params(params: &[f64]) -> Result<(), NurbsError> {
     if params.len() < 2 {
         return Err(NurbsError::InvalidParameters {
