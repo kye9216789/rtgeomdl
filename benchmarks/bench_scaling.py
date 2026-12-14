@@ -16,13 +16,15 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 from geomdl import (
+    BSpline as G_BSpline,
+    NURBS as G_NURBS,
     fitting as geomdl_fitting,
     helpers as geomdl_helpers,
     knotvector as geomdl_kv,
     operations as geomdl_ops,
 )
-from scipy.interpolate import BSpline, make_interp_spline, make_lsq_spline
-from scipy.optimize import least_squares, minimize_scalar
+from scipy.interpolate import BSpline, NdBSpline, make_interp_spline, make_lsq_spline
+from scipy.optimize import least_squares, minimize, minimize_scalar
 
 import rtgeomdl
 
@@ -82,6 +84,69 @@ def _numpy_approx_knots(p: int, n_ctrl: int, u: np.ndarray) -> np.ndarray:
         alpha = jd - i
         kv[p + 1 : n_ctrl] = (1.0 - alpha) * u[i - 1] + alpha * u[i]
     return kv
+
+
+def _numpy_surface_centripetal_params(grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    nu, nv, _ = grid.shape
+    du_seg = np.sqrt(np.linalg.norm(np.diff(grid, axis=0), axis=-1))
+    du_tot = np.sum(du_seg, axis=0)
+    u_cols = np.zeros((nu, nv), dtype=np.float64)
+    u_cols[1:] = np.cumsum(du_seg, axis=0) / du_tot[None, :]
+    u_cols[-1] = 1.0
+    uk = np.mean(u_cols, axis=1)
+    uk[0] = 0.0
+    uk[-1] = 1.0
+
+    dv_seg = np.sqrt(np.linalg.norm(np.diff(grid, axis=1), axis=-1))
+    dv_tot = np.sum(dv_seg, axis=1)
+    v_rows = np.zeros((nu, nv), dtype=np.float64)
+    v_rows[:, 1:] = np.cumsum(dv_seg, axis=1) / dv_tot[:, None]
+    v_rows[:, -1] = 1.0
+    vl = np.mean(v_rows, axis=0)
+    vl[0] = 0.0
+    vl[-1] = 1.0
+    return uk, vl
+
+
+def _make_3d_surface_fixture(
+    degree_u: int,
+    degree_v: int,
+    nu: int,
+    nv: int,
+    *,
+    rational: bool,
+    seed: int = 801,
+) -> tuple[rtgeomdl.NurbsSurface, Any, np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    u_lin = np.linspace(0.0, 4.0, nu, dtype=np.float64)
+    v_lin = np.linspace(0.0, 4.0, nv, dtype=np.float64)
+    uu, vv = np.meshgrid(u_lin, v_lin, indexing="ij")
+    z = np.sin(uu) * np.cos(vv) + 0.15 * np.sin(2.0 * uu + vv) + rng.normal(0.0, 0.02, (nu, nv))
+    cp = np.ascontiguousarray(np.stack([uu, vv, z], axis=-1), dtype=np.float64)
+    kv_u = rtgeomdl.generate_uniform_knots(degree_u, nu)
+    kv_v = rtgeomdl.generate_uniform_knots(degree_v, nv)
+    if rational:
+        w = np.ascontiguousarray(1.0 + 0.35 * np.sin(uu + 0.7 * vv) + 0.1 * rng.uniform(-1.0, 1.0, (nu, nv)), dtype=np.float64)
+        rt_srf = rtgeomdl.NurbsSurface(degree_u, degree_v, cp, kv_u, kv_v, w)
+        g_srf = G_NURBS.Surface()
+        g_srf.degree_u = degree_u
+        g_srf.degree_v = degree_v
+        g_srf.ctrlpts_size_u = nu
+        g_srf.ctrlpts_size_v = nv
+        cpw = np.concatenate([cp * w[..., None], w[..., None]], axis=-1)
+        g_srf.ctrlptsw = cpw.reshape(-1, 4).tolist()
+        g_srf.knotvector_u = kv_u.tolist()
+        g_srf.knotvector_v = kv_v.tolist()
+        return rt_srf, g_srf, cp, w, kv_u, kv_v
+
+    rt_srf = rtgeomdl.NurbsSurface(degree_u, degree_v, cp, kv_u, kv_v)
+    g_srf = G_BSpline.Surface()
+    g_srf.degree_u = degree_u
+    g_srf.degree_v = degree_v
+    g_srf.set_ctrlpts(cp.reshape(-1, 3).tolist(), nu, nv)
+    g_srf.knotvector_u = kv_u.tolist()
+    g_srf.knotvector_v = kv_v.tolist()
+    return rt_srf, g_srf, cp, None, kv_u, kv_v
 
 
 def _stats_from_samples(samples_s: list[float]) -> InterleavedStats:
@@ -187,6 +252,7 @@ class AlgoSpec:
             Callable[[Any, Any, Any], tuple[Optional[float], Optional[float]]],
         ],
     ]
+    grid_square: bool = False
 
 
 def _fmt_n_short(n: int) -> str:
@@ -632,6 +698,7 @@ def build_algo_specs() -> list[AlgoSpec]:
             scipy_label=None,
             atol=1e-9,
             build_case=make_param_grid,
+            grid_square=True,
         )
     )
 
@@ -1129,6 +1196,492 @@ def build_algo_specs() -> list[AlgoSpec]:
             scipy_label=None,
             atol=1e-6,
             build_case=make_local_rat_quad,
+        )
+    )
+
+    rt_srf_bs3, g_srf_bs3, cp_bs3, _, kvu_bs3, kvv_bs3 = _make_3d_surface_fixture(
+        3, 3, 12, 12, rational=False, seed=811
+    )
+    rt_srf_rat3, g_srf_rat3, cp_rat3, w_rat3, kvu_rat3, kvv_rat3 = _make_3d_surface_fixture(
+        3, 3, 12, 12, rational=True, seed=812
+    )
+    assert w_rat3 is not None
+    cpw_rat3 = np.ascontiguousarray(
+        np.concatenate([cp_rat3 * w_rat3[..., None], w_rat3[..., None]], axis=-1),
+        dtype=np.float64,
+    )
+    ndb_rat3 = NdBSpline((kvu_rat3, kvv_rat3), cpw_rat3, (3, 3))
+
+    def make_srf_bspline_grid(side: int):
+        us = np.linspace(0.0, 1.0, side, dtype=np.float64)
+        vs = np.linspace(0.0, 1.0, side, dtype=np.float64)
+        uv_pairs = [[float(u), float(v)] for u in us for v in vs]
+
+        def scipy_sep_grid() -> np.ndarray:
+            su = BSpline(kvu_bs3, cp_bs3, 3, axis=0)(us)
+            return BSpline(kvv_bs3, su, 3, axis=1)(vs)
+
+        def verify_srf_grid(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            err_g = _max_abs_err(rt_out.reshape(-1, 3), g_out) if g_out is not None else None
+            err_sp = _max_abs_err(rt_out, sp_out) if sp_out is not None else None
+            return err_g, err_sp
+
+        return (
+            f"{side}×{side}",
+            lambda: rt_srf_bs3.eval_grid(us, vs),
+            lambda: g_srf_bs3.evaluate_list(uv_pairs),
+            scipy_sep_grid,
+            verify_srf_grid,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_bspline_3d_eval_grid",
+            suite="surface_eval",
+            title="A3.5 3D Bicubic B-Spline Surface Grid Eval",
+            subtitle="degree=(3,3), 12×12 ctrlpts, non-rational · eval_grid(s×s) vs geomdl & separable SciPy",
+            x_label="Grid Points (N = s × s)",
+            sizes=[8, 16, 32, 64, 128, 256, 512],
+            quick_sizes=[8, 32, 128, 512],
+            scipy_label="scipy.BSpline (separable)",
+            atol=1e-9,
+            build_case=make_srf_bspline_grid,
+            grid_square=True,
+        )
+    )
+
+    def make_srf_rational_grid(side: int):
+        us = np.linspace(0.0, 1.0, side, dtype=np.float64)
+        vs = np.linspace(0.0, 1.0, side, dtype=np.float64)
+        uv_pairs = [[float(u), float(v)] for u in us for v in vs]
+
+        def scipy_sep_rat_grid() -> np.ndarray:
+            su = BSpline(kvu_rat3, cpw_rat3, 3, axis=0)(us)
+            hw = BSpline(kvv_rat3, su, 3, axis=1)(vs)
+            return hw[..., :3] / hw[..., 3:4]
+
+        def verify_srf_grid(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            err_g = _max_abs_err(rt_out.reshape(-1, 3), g_out) if g_out is not None else None
+            err_sp = _max_abs_err(rt_out, sp_out) if sp_out is not None else None
+            return err_g, err_sp
+
+        return (
+            f"{side}×{side}",
+            lambda: rt_srf_rat3.eval_grid(us, vs),
+            lambda: g_srf_rat3.evaluate_list(uv_pairs),
+            scipy_sep_rat_grid,
+            verify_srf_grid,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_rational_3d_eval_grid",
+            suite="surface_eval",
+            title="A4.3 3D Rational NURBS Surface Grid Eval",
+            subtitle="degree=(3,3), 12×12 ctrlpts, rational · eval_grid(s×s) vs geomdl & separable SciPy homog*",
+            x_label="Grid Points (N = s × s)",
+            sizes=[8, 16, 32, 64, 128, 256, 512],
+            quick_sizes=[8, 32, 128, 512],
+            scipy_label="scipy.BSpline sep homog*",
+            atol=1e-9,
+            build_case=make_srf_rational_grid,
+            grid_square=True,
+        )
+    )
+
+    def make_srf_rational_batch(n: int):
+        rng = np.random.default_rng(813)
+        us = np.ascontiguousarray(rng.uniform(0.0, 1.0, n), dtype=np.float64)
+        vs = np.ascontiguousarray(rng.uniform(0.0, 1.0, n), dtype=np.float64)
+        uv_arr = np.ascontiguousarray(np.column_stack([us, vs]), dtype=np.float64)
+        uv_pairs = uv_arr.tolist()
+
+        def scipy_ndb_rat() -> np.ndarray:
+            hw = ndb_rat3(uv_arr)
+            return hw[:, :3] / hw[:, 3:4]
+
+        return (
+            _fmt_n_short(n),
+            lambda: rt_srf_rat3.eval_batch(us, vs),
+            lambda: g_srf_rat3.evaluate_list(uv_pairs),
+            scipy_ndb_rat,
+            _verify_std,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_rational_3d_eval_batch",
+            suite="surface_eval",
+            title="A4.3 3D Rational Surface Scattered Eval",
+            subtitle="degree=(3,3), 12×12 ctrlpts, scattered (u_i, v_i) · eval_batch vs geomdl & SciPy NdBSpline*",
+            x_label="Evaluation Points (N)",
+            sizes=[10, 30, 100, 300, 1_000, 3_000, 10_000, 30_000, 100_000],
+            quick_sizes=[10, 100, 1_000, 10_000, 100_000],
+            scipy_label="scipy.NdBSpline homog*",
+            atol=1e-9,
+            build_case=make_srf_rational_batch,
+        )
+    )
+
+    def make_srf_rational_ders2(n: int):
+        rng = np.random.default_rng(814)
+        us = np.ascontiguousarray(rng.uniform(0.02, 0.98, n), dtype=np.float64)
+        vs = np.ascontiguousarray(rng.uniform(0.02, 0.98, n), dtype=np.float64)
+        uv_pairs = list(zip(us.tolist(), vs.tolist()))
+
+        def verify_srf_ders(rt_out: Any, g_out: Any, _: Any) -> tuple[Optional[float], Optional[float]]:
+            if g_out is None:
+                return None, None
+            g_arr = np.asarray(g_out, dtype=np.float64)
+            worst = 0.0
+            for k in range(3):
+                for l in range(3 - k):
+                    worst = max(worst, _max_abs_err(rt_out[:, k, l, :], g_arr[:, k, l, :]))
+            return worst, None
+
+        return (
+            _fmt_n_short(n),
+            lambda: rt_srf_rat3.eval_ders_batch(us, vs, 2),
+            lambda: [g_srf_rat3.derivatives(u, v, order=2) for u, v in uv_pairs],
+            None,
+            verify_srf_ders,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_rational_3d_ders2",
+            suite="surface_eval",
+            title="A4.4 3D Rational Surface Derivatives (order=2)",
+            subtitle="degree=(3,3), 12×12 ctrlpts · eval_ders_batch(N, 2) vs geomdl (verified k+l <= 2)",
+            x_label="Evaluation Points (N)",
+            sizes=[10, 30, 100, 300, 1_000, 3_000, 10_000, 30_000],
+            quick_sizes=[10, 100, 1_000, 10_000],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_srf_rational_ders2,
+        )
+    )
+
+    def make_srf_project_batch(n: int):
+        rng = np.random.default_rng(815)
+        u_true = rng.uniform(0.05, 0.95, n)
+        v_true = rng.uniform(0.05, 0.95, n)
+        targets = np.ascontiguousarray(
+            rt_srf_rat3.eval_batch(u_true, v_true) + rng.normal(0.0, 0.02, (n, 3)),
+            dtype=np.float64,
+        )
+
+        g_u = np.linspace(0.0, 1.0, 20, dtype=np.float64)
+        g_v = np.linspace(0.0, 1.0, 20, dtype=np.float64)
+        su = BSpline(kvu_rat3, cpw_rat3, 3, axis=0)(g_u)
+        grid_w = BSpline(kvv_rat3, su, 3, axis=1)(g_v)
+        grid_pts = (grid_w[..., :3] / grid_w[..., 3:4]).reshape(-1, 3)
+        gu_m, gv_m = np.meshgrid(g_u, g_v, indexing="ij")
+        gu_f = gu_m.ravel()
+        gv_f = gv_m.ravel()
+
+        def scipy_srf_proj() -> np.ndarray:
+            dists = np.empty(n, dtype=np.float64)
+            for i in range(n):
+                q = targets[i]
+                idx = int(np.argmin(np.sum((grid_pts - q) ** 2, axis=1)))
+                x0 = np.array([gu_f[idx], gv_f[idx]], dtype=np.float64)
+
+                def obj(uv: np.ndarray) -> float:
+                    hw = ndb_rat3(uv)
+                    p = hw[:3] / hw[3]
+                    d = p - q
+                    return float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+
+                res = minimize(
+                    obj,
+                    x0,
+                    method="L-BFGS-B",
+                    bounds=[(0.0, 1.0), (0.0, 1.0)],
+                    options={"ftol": 1e-15, "gtol": 1e-10},
+                )
+                dists[i] = math.sqrt(max(float(res.fun), 0.0))
+            return dists
+
+        def verify_srf_proj(rt_out: Any, _: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            err_sp = _max_abs_err(rt_out.distances, sp_out) if sp_out is not None else None
+            return None, err_sp
+
+        return (
+            _fmt_n_short(n),
+            lambda: rt_srf_rat3.project_points_batch(targets),
+            None,
+            scipy_srf_proj,
+            verify_srf_proj,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_project_points_batch",
+            suite="surface_eval",
+            title="§6.1 3D Rational Surface Point Projection",
+            subtitle="degree=(3,3), 12×12 ctrlpts · 2D safeguarded Newton + Rayon vs SciPy L-BFGS-B*",
+            x_label="Target Points (N)",
+            sizes=[10, 30, 100, 300, 1_000, 3_000, 10_000],
+            quick_sizes=[10, 100, 1_000, 10_000],
+            scipy_label="scipy.minimize L-BFGS-B*",
+            atol=1e-6,
+            build_case=make_srf_project_batch,
+        )
+    )
+
+    def make_srf_refine_knots(side: int):
+        rt_s, g_s, _, _, kvu, kvv = _make_3d_surface_fixture(3, 3, side, side, rational=True, seed=821)
+        n_ins = max(2, side // 2)
+        ins_u = np.ascontiguousarray(np.linspace(0.03, 0.97, n_ins), dtype=np.float64)
+        ins_v = np.ascontiguousarray(np.linspace(0.04, 0.96, n_ins), dtype=np.float64)
+        ins_u_list = ins_u.tolist()
+        ins_v_list = ins_v.tolist()
+        cpw_list = list(g_s.ctrlptsw)
+        kvu_list = list(kvu)
+        kvv_list = list(kvv)
+
+        def geomdl_srf_refine() -> Any:
+            s = G_NURBS.Surface()
+            s.degree_u = 3
+            s.degree_v = 3
+            s.ctrlpts_size_u = side
+            s.ctrlpts_size_v = side
+            s.ctrlptsw = [list(p) for p in cpw_list]
+            s.knotvector_u = list(kvu_list)
+            s.knotvector_v = list(kvv_list)
+            for u_val in ins_u_list:
+                geomdl_ops.insert_knot(s, [u_val, None], [1, 0])
+            for v_val in ins_v_list:
+                geomdl_ops.insert_knot(s, [None, v_val], [0, 1])
+            return s
+
+        def verify_srf_ref(rt_out: Any, g_out: Any, _: Any) -> tuple[Optional[float], Optional[float]]:
+            u_chk = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+            v_chk = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+            err_self = _max_abs_err(rt_out.eval_grid(u_chk, v_chk), rt_s.eval_grid(u_chk, v_chk))
+            if g_out is None:
+                return err_self, None
+            uv_chk = [[float(u), float(v)] for u in u_chk for v in v_chk]
+            err_g = _max_abs_err(rt_out.eval_grid(u_chk, v_chk).reshape(-1, 3), g_out.evaluate_list(uv_chk))
+            return max(err_self, err_g), None
+
+        return (
+            f"{side}×{side}",
+            lambda: rt_s.refine_knots(ins_u, ins_v),
+            geomdl_srf_refine,
+            None,
+            verify_srf_ref,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_a5_5_refine_knots",
+            suite="surface_ops",
+            title="A5.5 Rational Surface Knot Refinement (U + V)",
+            subtitle="degree=(3,3), s×s ctrlpts · inserting s/2 knots per axis vs geomdl insert_knot",
+            x_label="Control Net Size (N = s × s)",
+            sizes=[8, 16, 32, 64, 128],
+            quick_sizes=[8, 16, 32, 64, 128],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_srf_refine_knots,
+            grid_square=True,
+        )
+    )
+
+    def make_srf_decompose_bezier(side: int):
+        rt_s, g_s, _, _, _, _ = _make_3d_surface_fixture(3, 3, side, side, rational=False, seed=822)
+
+        def verify_dec(rt_out: Any, g_out: Any, _: Any) -> tuple[Optional[float], Optional[float]]:
+            n_rt = sum(len(row) for row in rt_out)
+            if g_out is not None and len(g_out) != n_rt:
+                return float("inf"), None
+            u0, u1 = rt_out[0][0].domain_u
+            v0, v1 = rt_out[0][0].domain_v
+            u_mid = 0.5 * (u0 + u1)
+            v_mid = 0.5 * (v0 + v1)
+            p_rt = rt_out[0][0].eval(u_mid, v_mid)
+            p_orig = rt_s.eval(u_mid, v_mid)
+            err = _max_abs_err(p_rt, p_orig)
+            if g_out is not None:
+                err = max(err, _max_abs_err(p_rt, g_out[0].evaluate_single((0.5, 0.5))))
+            return err, None
+
+        return (
+            f"{side}×{side}",
+            lambda: rt_s.decompose_bezier(),
+            lambda: geomdl_ops.decompose_surface(g_s),
+            None,
+            verify_dec,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_a5_7_decompose_bezier",
+            suite="surface_ops",
+            title="A5.7 Surface Bezier Decomposition",
+            subtitle="degree=(3,3), s×s ctrlpts -> (s-3)² bicubic Bezier patches vs geomdl",
+            x_label="Control Net Size (N = s × s)",
+            sizes=[8, 16, 32, 64],
+            quick_sizes=[8, 16, 32, 64],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_srf_decompose_bezier,
+            grid_square=True,
+        )
+    )
+
+    def make_srf_interp(side: int):
+        u_lin = np.linspace(0.0, 4.0, side, dtype=np.float64)
+        v_lin = np.linspace(0.0, 4.0, side, dtype=np.float64)
+        uu, vv = np.meshgrid(u_lin, v_lin, indexing="ij")
+        grid = np.ascontiguousarray(
+            np.stack([uu, vv, np.sin(uu) * np.cos(vv) + 0.1 * np.sin(2.0 * uu + vv)], axis=-1),
+            dtype=np.float64,
+        )
+        grid_list = grid.reshape(-1, 3).tolist()
+
+        def scipy_srf_interp() -> np.ndarray:
+            uk, vl = _numpy_surface_centripetal_params(grid)
+            kvu = _numpy_average_knots(3, uk)
+            kvv = _numpy_average_knots(3, vl)
+            tmp = make_interp_spline(uk, grid, k=3, t=kvu, axis=0).c
+            sp_v = make_interp_spline(vl, tmp, k=3, t=kvv, axis=1)
+            return np.moveaxis(sp_v.c, 0, 1)
+
+        def verify_srf_interp(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            err_sp = _max_abs_err(rt_out.ctrlpts, sp_out) if sp_out is not None else None
+            err_g = None
+            if g_out is not None:
+                u_chk = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+                v_chk = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+                uv_chk = [[float(u), float(v)] for u in u_chk for v in v_chk]
+                err_g = _max_abs_err(rt_out.eval_grid(u_chk, v_chk).reshape(-1, 3), g_out.evaluate_list(uv_chk))
+            return err_g, err_sp
+
+        return (
+            f"{side}×{side}",
+            lambda: rtgeomdl.interpolate_surface(grid, 3, 3, method="centripetal"),
+            lambda: geomdl_fitting.interpolate_surface(grid_list, side, side, 3, 3, centripetal=True),
+            scipy_srf_interp,
+            verify_srf_interp,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_a9_4_interpolate",
+            suite="surface_fitting",
+            title="A9.4 Global Bicubic Surface Interpolation",
+            subtitle="3D s×s grid · end-to-end (A9.3 params + knots + banded LU) vs geomdl & separable SciPy",
+            x_label="Grid Data Points (N = s × s)",
+            sizes=[8, 16, 32, 64, 128, 256],
+            quick_sizes=[8, 32, 128, 256],
+            scipy_label="scipy.make_interp_spline (sep)",
+            atol=1e-8,
+            build_case=make_srf_interp,
+            grid_square=True,
+        )
+    )
+
+    def make_srf_approx(side: int):
+        k_cp = max(6, min(32, side // 2))
+        u_lin = np.linspace(0.0, 4.0, side, dtype=np.float64)
+        v_lin = np.linspace(0.0, 4.0, side, dtype=np.float64)
+        uu, vv = np.meshgrid(u_lin, v_lin, indexing="ij")
+        rng = np.random.default_rng(831)
+        z = np.sin(uu) * np.cos(vv) + rng.normal(0.0, 0.01, (side, side))
+        grid = np.ascontiguousarray(np.stack([uu, vv, z], axis=-1), dtype=np.float64)
+        grid_list = grid.reshape(-1, 3).tolist()
+
+        def scipy_srf_approx() -> np.ndarray:
+            uk, vl = _numpy_surface_centripetal_params(grid)
+            kvu = _numpy_approx_knots(3, k_cp, uk)
+            kvv = _numpy_approx_knots(3, k_cp, vl)
+            tmp = make_lsq_spline(uk, grid, t=kvu, k=3, axis=0).c
+            sp_v = make_lsq_spline(vl, tmp, t=kvv, k=3, axis=1)
+            return np.moveaxis(sp_v.c, 0, 1)
+
+        def verify_srf_approx(rt_out: Any, g_out: Any, sp_out: Any) -> tuple[Optional[float], Optional[float]]:
+            err_sp = _max_abs_err(rt_out.surface.ctrlpts, sp_out) if sp_out is not None else None
+            err_g = None
+            if g_out is not None:
+                rt_pin = rtgeomdl.approximate_surface(grid, 3, 3, k_cp, k_cp, method="centripetal", pin_endpoints=True)
+                u_chk = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+                v_chk = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+                uv_chk = [[float(u), float(v)] for u in u_chk for v in v_chk]
+                err_g = _max_abs_err(
+                    rt_pin.surface.eval_grid(u_chk, v_chk).reshape(-1, 3),
+                    g_out.evaluate_list(uv_chk),
+                )
+            return err_g, err_sp
+
+        return (
+            f"{side}×{side}",
+            lambda: rtgeomdl.approximate_surface(grid, 3, 3, k_cp, k_cp, method="centripetal", pin_endpoints=False),
+            lambda: geomdl_fitting.approximate_surface(
+                grid_list, side, side, 3, 3, ctrlpts_size_u=k_cp, ctrlpts_size_v=k_cp, centripetal=True
+            ),
+            scipy_srf_approx,
+            verify_srf_approx,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_a9_7_approximate",
+            suite="surface_fitting",
+            title="A9.7 Global Bicubic Surface Approximation",
+            subtitle="3D s×s -> K×K (K=min(32, s/2)) · unpinned vs separable SciPy (geomdl pins boundaries)",
+            x_label="Grid Data Points (N = s × s)",
+            sizes=[12, 24, 48, 96, 192, 320],
+            quick_sizes=[12, 48, 192, 320],
+            scipy_label="scipy.make_lsq_spline (sep)",
+            atol=1e-7,
+            build_case=make_srf_approx,
+            grid_square=True,
+        )
+    )
+
+    def make_srf_loft(n_sec: int):
+        kv_sec = rtgeomdl.generate_uniform_knots(3, 16)
+        u_c = np.linspace(0.0, 2.0 * math.pi, 16, dtype=np.float64)
+        sections: list[rtgeomdl.NurbsCurve] = []
+        for k in range(n_sec):
+            z_val = 5.0 * k / max(1, n_sec - 1)
+            r = 1.0 + 0.25 * math.sin(z_val)
+            cp = np.ascontiguousarray(
+                np.column_stack([r * np.cos(u_c), r * np.sin(u_c), np.full(16, z_val)]),
+                dtype=np.float64,
+            )
+            sections.append(rtgeomdl.NurbsCurve(3, cp, kv_sec))
+
+        def verify_loft(rt_out: Any, _: Any, __: Any) -> tuple[Optional[float], Optional[float]]:
+            err = max(
+                _max_abs_err(rt_out.eval(0.5, 0.0), sections[0].eval(0.5)),
+                _max_abs_err(rt_out.eval(0.5, 1.0), sections[-1].eval(0.5)),
+            )
+            return err, None
+
+        return (
+            _fmt_n_short(n_sec),
+            lambda: rtgeomdl.loft_curves(sections, degree_v=3),
+            None,
+            None,
+            verify_loft,
+        )
+
+    specs.append(
+        AlgoSpec(
+            algo_id="surface_loft_curves",
+            suite="surface_fitting",
+            title="§10.3 Surface Skinning / Lofting (loft_curves)",
+            subtitle="N 3D cubic cross-sections (16 ctrlpts each) · compatibility + v-axis interpolation",
+            x_label="Section Curves (N)",
+            sizes=[8, 20, 50, 150, 500, 1_500],
+            quick_sizes=[8, 50, 500, 1_500],
+            scipy_label=None,
+            atol=1e-9,
+            build_case=make_srf_loft,
         )
     )
 
@@ -1643,7 +2196,7 @@ def run_scaling(args: argparse.Namespace) -> int:
         geomdl_cutoff_hit = False
         scipy_cutoff_hit = False
         for raw_size in sizes:
-            n_val = raw_size * raw_size if spec.algo_id == "a9_3_param_grid" else raw_size
+            n_val = raw_size * raw_size if spec.grid_square else raw_size
             n_label, rt_fn, g_fn, sp_fn, verify_fn = spec.build_case(raw_size)
 
             active_fns: dict[str, Callable[[], Any]] = {"rt": rt_fn}
@@ -1786,6 +2339,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             "query",
             "fitting",
             "rational_fitting",
+            "surface_eval",
+            "surface_ops",
+            "surface_fitting",
         ],
         help="Filter by benchmark suite.",
     )

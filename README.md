@@ -35,7 +35,7 @@
 > [!NOTE]
 > Inspired by `geomdl`. This is an independent Rust reimplementation and is not affiliated with or endorsed by the original `geomdl` authors.
 
-`rtgeomdl` is built to replace pure-Python NURBS evaluation bottlenecks and bring real-time **rational NURBS fitting** — a capability missing from `scipy.interpolate` — to Python and Rust with zero external BLAS/LAPACK dependencies and zero-copy NumPy interop.
+`rtgeomdl` is a complete pure-Rust NURBS curve and tensor-product surface engine with zero-copy Python (`PyO3` + `rust-numpy`) bindings. Built to eliminate pure-Python evaluation and fitting bottlenecks — and to bring real-time **rational NURBS fitting** missing from `scipy.interpolate` — it ships with zero external BLAS/LAPACK dependencies and full *The NURBS Book* (Piegl & Tiller, 2nd Ed.) algorithm coverage.
 
 ---
 
@@ -44,11 +44,12 @@
 | Capability | `rtgeomdl` | `geomdl` | `scipy.interpolate` |
 | :--- | :---: | :---: | :---: |
 | **Core Engine** | Pure Rust (`rtgeomdl-core`) | Pure Python | Fortran / C (`FITPACK`) |
-| **Rational NURBS Evaluation** | Yes | Yes | No *(non-rational B-splines only)* |
-| **Rational NURBS Fitting** | Yes *(VarPro / LM + Schur ODR)* | Limited | No |
+| **Rational NURBS Curves & Surfaces** | Yes *(full Ch. 1–12)* | Yes | No *(non-rational B-splines only)* |
+| **Rational NURBS Fitting** | Yes *(VarPro / LM + Schur ODR + Conics)* | Limited | No |
+| **CAD Surface Construction & Modification** | Yes *(Revolved, Loft, Sweep, Gordon, Coons, Ch. 11)* | Partial | No |
 | **Zero-Copy NumPy (`f64`, C-contiguous)** | Yes (`PyO3` + `rust-numpy`) | No (`list[tuple]`) | Yes |
-| **Multi-Threaded Batch Evaluation** | Yes (`rayon`) | No | No |
-| **Pure-Rust Linear Algebra (No BLAS/LAPACK)** | Yes (`faer`) | N/A | No |
+| **Multi-Threaded Batch & Grid Evaluation** | Yes (`rayon`, work-adaptive) | No | No |
+| **Pure-Rust Linear Algebra (No BLAS/LAPACK)** | Yes (`faer` + banded solvers) | N/A | No |
 | **Memory Safety (`#![forbid(unsafe_code)]`)** | Enforced in core | N/A | No |
 | **Numerical Verification** | `atol=1e-9` vs `geomdl` & `scipy` | Reference | Reference |
 
@@ -108,6 +109,35 @@ result = fit_rational_curve(samples, degree=2, num_ctrlpts=3)
 print(f"max_error={result.max_error:.2e}, weights={result.curve.weights}")
 ```
 
+### Tensor-Product NURBS Surfaces
+
+```python
+import math
+import numpy as np
+from rtgeomdl import NurbsCurve, generate_uniform_knots, interpolate_surface, make_revolved_surface
+
+# Exact 360-degree rational revolved surface from a 3D cubic profile curve
+profile_pts = np.array(
+    [[1.0, 0.0, 0.0], [1.4, 0.0, 0.8], [1.1, 0.0, 1.8], [0.9, 0.0, 3.0]],
+    dtype=np.float64,
+)
+profile = NurbsCurve(3, profile_pts, generate_uniform_knots(3, len(profile_pts)))
+surface = make_revolved_surface(
+    profile,
+    axis_origin=np.array([0.0, 0.0, 0.0]),
+    axis_dir=np.array([0.0, 0.0, 1.0]),
+    angle=2.0 * math.pi,
+)
+
+# Separable grid evaluation (262,144 points in ~1.1 ms)
+u = np.linspace(0.0, 1.0, 128, dtype=np.float64)
+v = np.linspace(0.0, 1.0, 128, dtype=np.float64)
+grid = surface.eval_grid(u, v)  # shape: (128, 128, 3), dtype: float64
+
+# Global bicubic surface interpolation (A9.4)
+fitted = interpolate_surface(grid, degree_u=3, degree_v=3, method="centripetal")
+```
+
 ### `geomdl` Migration Layer (`rtgeomdl.compat`)
 
 ```python
@@ -151,23 +181,44 @@ fn main() -> Result<(), rtgeomdl_core::NurbsError> {
 
 ## Fair Benchmark Highlights
 
-Measured on Darwin arm64 (10-core) comparing `rtgeomdl 0.1.0`, `geomdl 5.5.1`, and `scipy 1.18.1` using A/B interleaved steady-state rounds with built-in numerical parity verification (`max_err <= 1e-9` / `1e-14`; see [`benchmarks/README.md`](benchmarks/README.md) for methodology and full scaling plots).
+Measured on Darwin arm64 (10-core) comparing `rtgeomdl 0.1.0`, `geomdl 5.5.1`, and `scipy 1.18.1` across **35 algorithms in 11 suites** using A/B interleaved steady-state rounds with built-in numerical parity verification (`max_err <= 1e-9` / `1e-14`; see [`benchmarks/README.md`](benchmarks/README.md) for methodology, honest small-`N` crossovers, and full scaling plots).
+
+### Curves
 
 | Benchmark | Scale | `rtgeomdl` | `geomdl` | `scipy` | Notes |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| `eval_batch` 3D Rational `p=3` | `N=10K` | `191 µs` | `59 ms` *(311×)* | `408 µs` *(2.14×)* | Homogeneous lift + perspective div for SciPy |
-| `eval_batch` 3D Rational `p=3` | `N=300K` | `1.6 ms` | — | `12 ms` *(7.31×)* | Rayon work-stealing across 10 cores |
-| `eval_batch` 3D B-Spline `p=3` | `N=1K` | `32 µs` | — | `35 µs` *(1.07×)* | Single-thread tie at small batch |
-| `eval_batch` 3D B-Spline `p=3` | `N=300K` | `1.4 ms` | — | `8.7 ms` *(6.02×)* | Parallel batch speedup at CAD scale |
-| `eval_ders_batch` 3D B-Spline `order=3` | `N=1K` | `158 µs` | — | `99 µs` *(0.63×)* | SciPy faster with precomputed `derivative(0..3)` |
-| `eval_ders_batch` 3D B-Spline `order=3` | `N=100K` | `2.7 ms` | — | `8.2 ms` *(3.05×)* | Rayon pulls ahead at `N >= 3K` |
-| `interpolate_curve` (A9.1) | `N=300` | `41 µs` | `430 ms` *(10,514×)* | `224 µs` *(5.49×)* | Includes parameterization & knot averaging |
-| `interpolate_curve` (A9.1) | `N=30K` | `2.8 ms` | — | `4.1 ms` *(1.47×)* | Banded LU without dense fill-in |
-| `approximate_curve` (§9.4.1) | `N=1K` | `145 µs` | `617 ms` *(4,259×)* | `625 µs` *(4.32×)* | Banded normal equations + Cholesky |
-| `approximate_curve` (§9.4.1) | `N=100K` | `10 ms` | — | `104 ms` *(10.1×)* | Scales cleanly to 100K samples |
-| `project_points_batch` (§6.1) | `N=10K` | `5.7 ms` | — | `685 ms` *(121×)* | AABB pruning + safeguarded Newton + Rayon |
-| `fit_rational_curve` (Phase 7B) | `N=500` | `8.8 ms` | — | `148 ms` *(16.9×)* | vs `scipy.least_squares` analytic Jac (`max_err = 3.6e-14`) |
+| `eval_batch` 3D Rational `p=3` | `N=10K` | `201 µs` | `59 ms` *(293×)* | `419 µs` *(2.08×)* | Homogeneous lift + perspective div for SciPy |
+| `eval_batch` 3D Rational `p=3` | `N=300K` | `1.7 ms` | — | `11 ms` *(6.88×)* | Rayon work-stealing across 10 cores |
+| `eval_batch` 3D B-Spline `p=3` | `N=1K` | `34 µs` | `5.1 ms` *(152×)* | `35 µs` *(1.04×)* | Single-thread tie at small batch |
+| `eval_batch` 3D B-Spline `p=3` | `N=300K` | `1.5 ms` | — | `8.6 ms` *(5.88×)* | Parallel batch speedup at CAD scale |
+| `eval_ders_batch` 3D B-Spline `order=3` | `N=1K` | `144 µs` | `14 ms` *(94.8×)* | `130 µs` *(0.91×)* | SciPy slightly faster with precomputed `derivative(0..3)` |
+| `eval_ders_batch` 3D B-Spline `order=3` | `N=100K` | `2.7 ms` | — | `8.3 ms` *(3.04×)* | Rayon pulls ahead at `N >= 3K` |
+| `interpolate_curve` (`A9.1`) | `N=300` | `42 µs` | `438 ms` *(10,355×)* | `232 µs` *(5.49×)* | Includes parameterization & knot averaging |
+| `interpolate_curve` (`A9.1`) | `N=30K` | `2.8 ms` | — | `4.0 ms` *(1.45×)* | Banded LU without dense fill-in |
+| `approximate_curve` (`§9.4.1`) | `N=1K` | `146 µs` | `627 ms` *(4,312×)* | `638 µs` *(4.38×)* | Banded normal equations + Cholesky |
+| `approximate_curve` (`§9.4.1`) | `N=100K` | `10 ms` | — | `103 ms` *(9.92×)* | Scales cleanly to 100K samples |
+| `project_points_batch` (`§6.1`) | `N=10K` | `5.9 ms` | — | `677 ms` *(115×)* | AABB pruning + safeguarded Newton + Rayon |
+| `fit_rational_curve` (Phase 7B) | `N=500` | `8.8 ms` | — | `150 ms` *(17.1×)* | vs `scipy.least_squares` analytic Jac (`max_err = 3.6e-14`) |
 | `fit_rational_curve` (Phase 7B) | `N=10K` | `191 ms` | — | `>1.0 s` | VarPro / LM with banded solves |
+
+### Tensor-Product Surfaces
+
+| Benchmark | Scale | `rtgeomdl` | `geomdl` | `scipy` | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `eval_grid` 3D B-Spline `(3,3)` (`A3.5`) | `128×128` | `209 µs` | `205 ms` *(979×)* | `208 µs` *(0.99×)* | Tie vs separable `BSpline(axis=0/1)` at 16K pts |
+| `eval_grid` 3D B-Spline `(3,3)` (`A3.5`) | `512×512` | `959 µs` | — | `1.6 ms` *(1.71×)* | 262K surface pts under 1 ms (`max_err = 2.2e-15`) |
+| `eval_grid` 3D Rational `(3,3)` (`A4.3`) | `128×128` | `222 µs` | `234 ms` *(1,056×)* | `421 µs` *(1.90×)* | Separable SciPy homogeneous lift + div* |
+| `eval_grid` 3D Rational `(3,3)` (`A4.3`) | `512×512` | `1.1 ms` | — | `4.2 ms` *(3.67×)* | 262K rational pts (`max_err = 2.7e-15`) |
+| `eval_batch` 3D Rational scattered (`A4.3`) | `N=100K` | `1.6 ms` | — | `17 ms` *(10.3×)* | vs `scipy.NdBSpline` homog* (`767×` vs `geomdl` @ 30K) |
+| `eval_ders_batch` 3D Rational `order=2` (`A4.4`) | `N=3K` | `596 µs` | `238 ms` *(399×)* | — | Verified `k + l <= 2` (`3.7 ms` @ `30K`) |
+| `project_points_batch` Surface (`§6.1`) | `N=300` | `3.5 ms` | — | `252 ms` *(72.8×)* | vs warm-started `scipy.minimize(L-BFGS-B)` (`max_err = 2.5e-12`) |
+| `refine_knots` U+V Rational (`A5.5`) | `64×64` | `230 µs` | `228 ms` *(990×)* | — | `128×128` control net refined in `754 µs` |
+| `decompose_bezier` Surface (`A5.7`) | `32×32` | `323 µs` | `220 ms` *(680×)* | — | `64×64` (`3,721` patches) in `1.2 ms` |
+| `interpolate_surface` (`A9.4`) | `64×64` | `204 µs` | `571 ms` *(2,801×)* | `632 µs` *(3.10×)* | End-to-end `A9.3` + banded LU vs separable SciPy |
+| `interpolate_surface` (`A9.4`) | `256×256` | `2.6 ms` | — | `7.8 ms` *(3.02×)* | 65,536 grid pts interpolated (`max_err = 9.8e-15`) |
+| `approximate_surface` (`A9.7`) | `96×96` | `454 µs` | `410 ms` *(903×)* | `814 µs` *(1.79×)* | Single banded factorization per axis vs separable SciPy |
+| `approximate_surface` (`A9.7`) | `320×320` | `2.9 ms` | — | `5.6 ms` *(1.92×)* | 102,400 grid pts → `32×32` (`max_err = 1.5e-14`) |
+| `loft_curves` (`§10.3`) | `1.5K` sec | `1.4 ms` | — | — | 1,500 3D cubic cross-sections skinned (`max_err = 5.5e-15`) |
 
 ---
 
@@ -239,8 +290,8 @@ uv run --no-sync python benchmarks/bench_scaling.py --quick
 - [x] **Phase 5:** Geometric queries — convex-hull AABB and parallel safeguarded point projection (`project_points_batch`)
 - [x] **Phase 6:** Global & local curve interpolation, least-squares & constrained approximation, and bounded knot removal
 - [x] **Phase 7:** Real-time **Rational NURBS Fitting** — conic construction & fitting, fixed-weight rational LSQ, analytic Jacobians, and joint control-point & weight optimization (VarPro / Full-LM with Schur ODR)
-- [ ] **Phase 8:** Tensor-product `NurbsSurface` evaluation, manipulation, construction, and fitting
-- [x] **Phase 9:** Power-basis & CAD exchange, Ch. 11 curve shape modification, `rtgeomdl.compat` `geomdl` migration layer, GitHub Actions CI, and reproducible Criterion & Python benchmark suites
+- [x] **Phase 8:** Tensor-product `NurbsSurface` evaluation (`A3.5`–`A3.8`, `A4.3`–`A4.4`), normals/curvatures & point projection (`§6.1`–`§6.2`), manipulation (`A5.3`/`A5.5`/`A5.7`/`A5.10`, `§5.4`/`§5.6`/`§6.3`–`§6.5`/`§12.2`), construction (bilinear, extruded, ruled, revolved `A8.1`, spherical triangle `A8.2`, swung, lofted, swept `A10.1`–`A10.2`, Gordon `A10.3`, Coons `A10.4`), fitting (`A9.4`/`A9.5`/`A9.7`), and Ch. 11 surface shape modification (reposition, weight, constrained, warp, flatten, bend)
+- [x] **Phase 9:** Power-basis & CAD exchange (`canonicalize_*_for_exchange`), Ch. 11 curve shape modification, `rtgeomdl.compat` `geomdl` migration layer, GitHub Actions CI, and reproducible Criterion & Python benchmark suites (35 algorithms across 11 suites)
 
 ---
 
