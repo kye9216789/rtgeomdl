@@ -11,6 +11,7 @@ _TangentMethodLiteral = Literal["bessel", "akima"]
 _ConicTypeLiteral = Literal["circle", "ellipse", "parabola", "hyperbola", "line", "degenerate"]
 _RationalStrategyLiteral = Literal["auto", "varpro", "full_lm"]
 _ReparamModeLiteral = Literal["none", "alternating", "tdm_sdm", "schur_odr"]
+_SweepFrameModeLiteral = Literal["rmf", "rotation_minimizing", "frenet"]
 
 class NurbsError(ValueError): ...
 class DomainError(NurbsError): ...
@@ -1106,3 +1107,213 @@ class NurbsSurface:
     def extract_iso_u(self, u: float) -> NurbsCurve: ...
 
     def extract_iso_v(self, v: float) -> NurbsCurve: ...
+
+class SurfaceFitResult:
+    @property
+    def surface(self) -> NurbsSurface: ...
+
+    @property
+    def max_error(self) -> float: ...
+
+    @property
+    def rms_error(self) -> float: ...
+
+def interpolate_surface(
+    grid: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    method: _ParamMethodLiteral = "chord",
+) -> NurbsSurface: ...
+
+def local_interpolate_surface(
+    grid: npt.NDArray[np.float64],
+    tangent_method: _TangentMethodLiteral = "bessel",
+) -> NurbsSurface: ...
+
+def approximate_surface(
+    grid: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    num_ctrlpts_u: int,
+    num_ctrlpts_v: int,
+    method: _ParamMethodLiteral = "chord",
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+) -> SurfaceFitResult: ...
+
+class CoonsSurfaceResult:
+    @property
+    def surface(self) -> NurbsSurface: ...
+
+    @property
+    def max_corner_twist_mismatch(self) -> float: ...
+
+def make_bilinear_surface(
+    p00: npt.NDArray[np.float64],
+    p10: npt.NDArray[np.float64],
+    p01: npt.NDArray[np.float64],
+    p11: npt.NDArray[np.float64],
+) -> NurbsSurface: ...
+
+def make_extruded_surface(
+    profile: NurbsCurve,
+    direction: npt.NDArray[np.float64],
+    distance: float = 1.0,
+) -> NurbsSurface: ...
+
+def make_ruled_surface(
+    curve0: NurbsCurve,
+    curve1: NurbsCurve,
+) -> NurbsSurface: ...
+
+def make_revolved_surface(
+    profile: NurbsCurve,
+    axis_origin: npt.NDArray[np.float64],
+    axis_dir: npt.NDArray[np.float64],
+    angle: float = ...,
+) -> NurbsSurface: ...
+
+def make_spherical_triangle(
+    center: npt.NDArray[np.float64],
+    radius: float,
+    dir_a: npt.NDArray[np.float64],
+    dir_b: npt.NDArray[np.float64],
+    dir_c: npt.NDArray[np.float64],
+) -> NurbsSurface: ...
+
+def scale_surface_nonuniform(
+    surface: NurbsSurface,
+    center: npt.NDArray[np.float64],
+    scales: npt.NDArray[np.float64],
+    frame: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsSurface: ...
+
+def make_swung_surface(
+    profile: NurbsCurve,
+    trajectory: NurbsCurve,
+    alpha: float = 1.0,
+) -> NurbsSurface: ...
+
+def loft_curves(
+    sections: Sequence[NurbsCurve],
+    degree_v: int = 3,
+    v_params: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsSurface: ...
+
+def make_sweep_surface_interp(
+    section: NurbsCurve,
+    trajectory: NurbsCurve,
+    num_sections: int = 16,
+    degree_v: int = 3,
+    frame_mode: _SweepFrameModeLiteral = "rmf",
+    scales: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsSurface: ...
+
+def make_sweep_surface_translational(
+    section: NurbsCurve,
+    trajectory: NurbsCurve,
+    ref_point: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsSurface: ...
+
+def make_sweep_surface_noninterp(
+    section: NurbsCurve,
+    trajectory: NurbsCurve,
+    num_frames: int = 16,
+    frame_mode: _SweepFrameModeLiteral = "rmf",
+    scales: Optional[npt.NDArray[np.float64]] = None,
+) -> NurbsSurface: ...
+
+def make_coons_surface(
+    c0: NurbsCurve,
+    c1: NurbsCurve,
+    d0: NurbsCurve,
+    d1: NurbsCurve,
+    corner_tol: float = 1e-9,
+) -> CoonsSurfaceResult: ...
+
+def make_gordon_surface(
+    u_curves: Sequence[NurbsCurve],
+    v_curves: Sequence[NurbsCurve],
+    u_params: npt.NDArray[np.float64],
+    v_params: npt.NDArray[np.float64],
+    tol: float = 1e-9,
+) -> NurbsSurface: ...
+
+def reposition_surface_point(
+    surface: NurbsSurface,
+    u: float,
+    v: float,
+    idx_u: int,
+    idx_v: int,
+    target: npt.NDArray[np.float64],
+) -> NurbsSurface: ...
+
+def modify_surface_weight(
+    surface: NurbsSurface,
+    u: float,
+    v: float,
+    idx_u: int,
+    idx_v: int,
+    alpha: float,
+) -> NurbsSurface: ...
+
+def constrained_modify_surface(
+    surface: NurbsSurface,
+    constraints: Sequence[tuple[float, float, int, int, npt.NDArray[np.float64]]],
+) -> NurbsSurface: ...
+
+def warp_curve(
+    curve: NurbsCurve,
+    u_start: float,
+    u_end: float,
+    direction: npt.NDArray[np.float64],
+    distance: float,
+    refine_knots_count: int = 0,
+) -> NurbsCurve: ...
+
+def warp_surface(
+    surface: NurbsSurface,
+    u_range: tuple[float, float],
+    v_range: tuple[float, float],
+    direction: npt.NDArray[np.float64],
+    distance: float,
+    refine_u: int = 0,
+    refine_v: int = 0,
+) -> NurbsSurface: ...
+
+def flatten_curve_to_plane(
+    curve: NurbsCurve,
+    u_start: float,
+    u_end: float,
+    plane_origin: npt.NDArray[np.float64],
+    plane_normal: npt.NDArray[np.float64],
+    auto_refine: bool = True,
+) -> NurbsCurve: ...
+
+def flatten_surface_to_plane(
+    surface: NurbsSurface,
+    u_range: tuple[float, float],
+    v_range: tuple[float, float],
+    plane_origin: npt.NDArray[np.float64],
+    plane_normal: npt.NDArray[np.float64],
+    auto_refine: bool = True,
+) -> NurbsSurface: ...
+
+def bend_curve(
+    curve: NurbsCurve,
+    u_start: float,
+    u_end: float,
+    attractor: npt.NDArray[np.float64],
+    factor: float,
+    refine_knots_count: int = 0,
+) -> NurbsCurve: ...
+
+def bend_surface(
+    surface: NurbsSurface,
+    u_range: tuple[float, float],
+    v_range: tuple[float, float],
+    attractor: npt.NDArray[np.float64],
+    factor: float,
+    refine_u: int = 0,
+    refine_v: int = 0,
+) -> NurbsSurface: ...

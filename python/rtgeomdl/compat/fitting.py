@@ -13,6 +13,21 @@ def _points_to_array(points: Sequence[Sequence[float]]) -> np.ndarray:
     return arr
 
 
+def _surface_points_to_grid(
+    points: Sequence[Sequence[float]],
+    size_u: int,
+    size_v: int,
+) -> np.ndarray:
+    su = int(size_u)
+    sv = int(size_v)
+    if su <= 0 or sv <= 0:
+        raise ValueError("size_u and size_v must be strictly positive")
+    pts = _points_to_array(points)
+    if pts.shape[0] != su * sv:
+        raise ValueError("points length must equal size_u * size_v")
+    return np.ascontiguousarray(pts.reshape(su, sv, pts.shape[1]), dtype=np.float64)
+
+
 def compute_params_curve(
     points: Sequence[Sequence[float]],
     centripetal: bool = False,
@@ -20,6 +35,18 @@ def compute_params_curve(
     pts = _points_to_array(points)
     method = "centripetal" if centripetal else "chord"
     return rtgeomdl.parameterize_points(pts, method=method).tolist()
+
+
+def compute_params_surface(
+    points: Sequence[Sequence[float]],
+    size_u: int,
+    size_v: int,
+    centripetal: bool = False,
+) -> tuple[list[float], list[float]]:
+    grid = _surface_points_to_grid(points, size_u, size_v)
+    method = "centripetal" if centripetal else "chord"
+    uk, vl = rtgeomdl.parameterize_grid(grid, method=method)
+    return (uk.tolist(), vl.tolist())
 
 
 def compute_knot_vector(
@@ -69,9 +96,56 @@ def approximate_curve(
     return BSpline.Curve.from_rtgeomdl(res.curve)
 
 
+def interpolate_surface(
+    points: Sequence[Sequence[float]],
+    size_u: int,
+    size_v: int,
+    degree_u: int,
+    degree_v: int,
+    centripetal: bool = False,
+) -> BSpline.Surface:
+    grid = _surface_points_to_grid(points, size_u, size_v)
+    method = "centripetal" if centripetal else "chord"
+    srf = rtgeomdl.interpolate_surface(grid, int(degree_u), int(degree_v), method=method)
+    return BSpline.Surface.from_rtgeomdl(srf)
+
+
+def approximate_surface(
+    points: Sequence[Sequence[float]],
+    size_u: int,
+    size_v: int,
+    degree_u: int,
+    degree_v: int,
+    ctrlpts_size_u: int | None = None,
+    ctrlpts_size_v: int | None = None,
+    centripetal: bool = False,
+) -> BSpline.Surface:
+    grid = _surface_points_to_grid(points, size_u, size_v)
+    su = int(size_u)
+    sv = int(size_v)
+    du = int(degree_u)
+    dv = int(degree_v)
+    num_u = min(su, max(du + 1, su - 1)) if ctrlpts_size_u is None else int(ctrlpts_size_u)
+    num_v = min(sv, max(dv + 1, sv - 1)) if ctrlpts_size_v is None else int(ctrlpts_size_v)
+    method = "centripetal" if centripetal else "chord"
+    res = rtgeomdl.approximate_surface(
+        grid,
+        du,
+        dv,
+        num_u,
+        num_v,
+        method=method,
+        pin_endpoints=True,
+    )
+    return BSpline.Surface.from_rtgeomdl(res.surface)
+
+
 __all__ = [
     "approximate_curve",
+    "approximate_surface",
     "compute_knot_vector",
     "compute_params_curve",
+    "compute_params_surface",
     "interpolate_curve",
+    "interpolate_surface",
 ]

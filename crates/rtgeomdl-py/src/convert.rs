@@ -108,6 +108,14 @@ pub(crate) fn opt_c_slice_1d<'a>(
     arr.map(|a| as_c_slice_1d(a, name)).transpose()
 }
 
+#[inline]
+pub(crate) fn opt_c_slice_2d<'a>(
+    arr: Option<&'a PyReadonlyArray2<'_, f64>>,
+    name: &str,
+) -> PyResult<Option<&'a [f64]>> {
+    arr.map(|a| as_c_slice_2d(a, name)).transpose()
+}
+
 pub(crate) fn vec_to_pyarray2<'py>(
     py: Python<'py>,
     rows: usize,
