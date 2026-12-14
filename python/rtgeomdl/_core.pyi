@@ -729,3 +729,75 @@ class NurbsCurve:
         top_k: int = 4,
         periodic: Optional[bool] = None,
     ) -> BatchProjection: ...
+
+class PowerBasisSegment:
+    def __init__(
+        self,
+        degree: int,
+        u_start: float,
+        u_end: float,
+        coeffs: npt.NDArray[np.float64],
+        weight_coeffs: Optional[npt.NDArray[np.float64]] = None,
+        local_domain: bool = True,
+    ) -> None: ...
+    @property
+    def degree(self) -> int: ...
+    @property
+    def dim(self) -> int: ...
+    @property
+    def u_start(self) -> float: ...
+    @property
+    def u_end(self) -> float: ...
+    @property
+    def local_domain(self) -> bool: ...
+    @property
+    def coeffs(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def weight_coeffs(self) -> Optional[npt.NDArray[np.float64]]: ...
+    def eval(self, u: float) -> npt.NDArray[np.float64]: ...
+
+def bezier_to_power_matrix(degree: int) -> npt.NDArray[np.float64]: ...
+
+def power_to_bezier_matrix(degree: int) -> npt.NDArray[np.float64]: ...
+
+def bspline_to_piecewise_power(
+    curve: NurbsCurve,
+    local_domain: bool = True,
+) -> list[PowerBasisSegment]: ...
+
+def piecewise_power_to_bspline(
+    segments: Sequence[PowerBasisSegment],
+    remove_tol: float = 1e-10,
+) -> NurbsCurve: ...
+
+def canonicalize_curve_for_exchange(
+    curve: NurbsCurve,
+    knot_tol: float = 1e-12,
+) -> NurbsCurve: ...
+
+def reposition_point(
+    curve: NurbsCurve,
+    u: float,
+    ctrlpt_index: int,
+    target: npt.NDArray[np.float64],
+) -> NurbsCurve: ...
+
+def modify_weight(
+    curve: NurbsCurve,
+    u: float,
+    ctrlpt_index: int,
+    alpha: float,
+) -> NurbsCurve: ...
+
+def modify_two_weights(
+    curve: NurbsCurve,
+    u: float,
+    first_index: int,
+    beta: float,
+) -> NurbsCurve: ...
+
+def constrained_modify(
+    curve: NurbsCurve,
+    point_constraints: Optional[Sequence[tuple[float, npt.NDArray[np.float64]]]] = None,
+    deriv_constraints: Optional[Sequence[tuple[float, npt.NDArray[np.float64]]]] = None,
+) -> NurbsCurve: ...

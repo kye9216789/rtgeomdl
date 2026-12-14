@@ -335,6 +335,30 @@ pub fn de_casteljau2(
     de_casteljau1(&u_ctrlpts, dim, u)
 }
 
+pub fn bezier_to_power_matrix(degree: usize) -> Vec<f64> {
+    let n = degree + 1;
+    let mut mat = vec![0.0_f64; n * n];
+    for i in 0..n {
+        let bin_p_i = binomial(degree, i);
+        for j in 0..=i {
+            let sign = if (i - j) % 2 == 0 { 1.0 } else { -1.0 };
+            mat[i * n + j] = sign * bin_p_i * binomial(i, j);
+        }
+    }
+    mat
+}
+
+pub fn power_to_bezier_matrix(degree: usize) -> Vec<f64> {
+    let n = degree + 1;
+    let mut mat = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            mat[i * n + j] = binomial(i, j) / binomial(degree, j);
+        }
+    }
+    mat
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +448,56 @@ mod tests {
                 assert!((s[0] - 2.0 * u).abs() < 1e-14);
                 assert!((s[1] - v).abs() < 1e-14);
                 assert!((s[2] - (2.0 * u * (1.0 - u) + 0.5 * v)).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn test_a6_1_and_a6_2_bezier_power_matrices() {
+        assert_eq!(bezier_to_power_matrix(0), vec![1.0]);
+        assert_eq!(power_to_bezier_matrix(0), vec![1.0]);
+        assert_eq!(bezier_to_power_matrix(1), vec![1.0, 0.0, -1.0, 1.0]);
+        assert_eq!(power_to_bezier_matrix(1), vec![1.0, 0.0, 1.0, 1.0]);
+
+        let m3 = bezier_to_power_matrix(3);
+        let expected_m3 = [
+            1.0, 0.0, 0.0, 0.0, -3.0, 3.0, 0.0, 0.0, 3.0, -6.0, 3.0, 0.0, -1.0, 3.0, -3.0, 1.0,
+        ];
+        assert_eq!(m3, expected_m3);
+
+        for p in 0..=8 {
+            let n = p + 1;
+            let m = bezier_to_power_matrix(p);
+            let minv = power_to_bezier_matrix(p);
+            for i in 0..n {
+                assert!((minv[i * n] - 1.0).abs() < 1e-14);
+                assert!((minv[p * n + i] - 1.0).abs() < 1e-14);
+                for j in 0..n {
+                    let mut acc = 0.0;
+                    for k in 0..n {
+                        acc += m[i * n + k] * minv[k * n + j];
+                    }
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    assert!((acc - target).abs() < 1e-12);
+                }
+            }
+        }
+
+        let ctrlpts = [0.0, 1.0, 1.0, 3.0, 2.5, -1.0, 4.0, 2.0];
+        let mut power_coeffs = vec![0.0; 8];
+        for i in 0..4 {
+            for j in 0..4 {
+                let mij = m3[i * 4 + j];
+                for d in 0..2 {
+                    power_coeffs[i * 2 + d] += mij * ctrlpts[j * 2 + d];
+                }
+            }
+        }
+        for &u in &[0.0, 0.2, 0.5, 0.85, 1.0] {
+            let p_horner = horner1(&power_coeffs, 2, u).unwrap();
+            let p_bezier = point_on_bezier_curve(&ctrlpts, 2, u).unwrap();
+            for d in 0..2 {
+                assert!((p_horner[d] - p_bezier[d]).abs() < 1e-13);
             }
         }
     }

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rtgeomdl"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Real-time pure Rust NURBS evaluation and rational fitting library with Python bindings. Inspired by geomdl; this is an independent Rust reimplementation and is not affiliated with or endorsed by the original geomdl authors."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
@@ -35,16 +36,6 @@ Repository = "https://github.com/kye9216789/rtgeomdl"
 dev = [
     "geomdl>=5.3",
     "maturin>=1.7,<2.0",
-    "numpy>=1.26",
-    "pytest>=8.0",
-    "scipy>=1.13",
-]
-
-[tool.uv]
-dev-dependencies = [
-    "geomdl>=5.3",
-    "maturin>=1.7,<2.0",
-    "numpy>=1.26",
     "pytest>=8.0",
     "scipy>=1.13",
 ]

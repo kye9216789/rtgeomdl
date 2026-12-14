@@ -1,6 +1,7 @@
 mod basis_py;
 mod convert;
 mod curve_py;
+mod exchange_py;
 mod fitting_py;
 mod query_py;
 mod rational_py;
@@ -15,6 +16,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     basis_py::register(m)?;
     fitting_py::register(m)?;
     rational_py::register(m)?;
+    exchange_py::register(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

@@ -6,10 +6,12 @@ pub mod conics;
 pub mod curve;
 pub mod curve_ops;
 pub mod error;
+pub mod exchange;
 pub mod fitting;
 pub mod homog;
 pub mod knot;
 pub mod linalg;
+pub mod modify;
 pub(crate) mod parallel;
 pub mod param;
 pub mod quad;
@@ -22,9 +24,9 @@ pub use basis::{
     find_span_side, find_span_unchecked, one_basis_fun, Side,
 };
 pub use bezier::{
-    all_bernstein, all_bernstein_into, bernstein, binomial, de_casteljau1, de_casteljau1_into,
-    de_casteljau2, horner1, horner1_into, horner2, point_on_bezier_curve,
-    point_on_bezier_curve_into,
+    all_bernstein, all_bernstein_into, bernstein, bezier_to_power_matrix, binomial, de_casteljau1,
+    de_casteljau1_into, de_casteljau2, horner1, horner1_into, horner2, point_on_bezier_curve,
+    point_on_bezier_curve_into, power_to_bezier_matrix,
 };
 pub use conics::{
     classify_conic_bezier, classify_implicit_conic, conic_shape_factor, eval_implicit_conic,
@@ -34,6 +36,10 @@ pub use conics::{
 pub use curve::NurbsCurve;
 pub use curve_ops::{make_compatible, BezierSegment, ChunkMetric, RemovalPlan};
 pub use error::NurbsError;
+pub use exchange::{
+    bspline_to_piecewise_power, canonicalize_curve_for_exchange, piecewise_power_to_bspline,
+    PowerBasisSegment,
+};
 pub use fitting::approximate::{
     approximate_curve, approximate_curve_constrained, approximate_curve_to_tolerance,
     CurveConstraint,
@@ -68,6 +74,7 @@ pub use linalg::{
     svd_dense, symmetric_eigen_dense, BandedCholesky, BandedLu, BandedMatrix, BandedPivLu,
     LinalgPar, SvdFactors, SymBandedMatrix,
 };
+pub use modify::{constrained_modify, modify_two_weights, modify_weight, reposition_point};
 pub use param::{
     deduplicate_consecutive_points, parameterize_closed_points, parameterize_grid,
     parameterize_points, ParamMethod,

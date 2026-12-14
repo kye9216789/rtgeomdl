@@ -1,0 +1,460 @@
+use crate::bezier::{bezier_to_power_matrix, horner1, power_to_bezier_matrix};
+use crate::curve::NurbsCurve;
+use crate::error::NurbsError;
+use crate::knot::is_clamped;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerBasisSegment {
+    pub degree: usize,
+    pub dim: usize,
+    pub u_start: f64,
+    pub u_end: f64,
+    pub local_domain: bool,
+    pub coeffs: Vec<f64>,
+    pub weight_coeffs: Option<Vec<f64>>,
+}
+
+impl PowerBasisSegment {
+    pub fn eval(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
+        if !u.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "u",
+                index: 0,
+                value: u,
+            });
+        }
+        let span = self.u_end - self.u_start;
+        if !span.is_finite() || span <= 0.0 {
+            return Err(NurbsError::DegenerateDomain {
+                start: self.u_start,
+                end: self.u_end,
+            });
+        }
+        let t = if self.local_domain {
+            (u - self.u_start) / span
+        } else {
+            u - self.u_start
+        };
+        let mut pt = horner1(&self.coeffs, self.dim, t)?;
+        if let Some(ref wc) = self.weight_coeffs {
+            let w_vec = horner1(wc, 1, t)?;
+            let w = w_vec[0];
+            if !w.is_finite() || w == 0.0 {
+                return Err(NurbsError::ZeroRationalDenominator { u });
+            }
+            for v in &mut pt {
+                *v /= w;
+            }
+        }
+        Ok(pt)
+    }
+}
+
+pub fn bspline_to_piecewise_power(
+    curve: &NurbsCurve,
+    local_domain: bool,
+) -> Result<Vec<PowerBasisSegment>, NurbsError> {
+    let clamped = if is_clamped(curve.knots(), curve.degree()) {
+        curve.clone()
+    } else {
+        curve.clamp()?
+    };
+    let p = clamped.degree();
+    let dim = clamped.dim();
+    let n = p + 1;
+    let m_mat = bezier_to_power_matrix(p);
+    let segments = clamped.decompose_bezier()?;
+    let mut out = Vec::with_capacity(segments.len());
+
+    for seg in segments {
+        let (u_start, u_end) = seg.domain();
+        let span = u_end - u_start;
+        if !span.is_finite() || span <= 0.0 {
+            return Err(NurbsError::DegenerateDomain {
+                start: u_start,
+                end: u_end,
+            });
+        }
+        let mut coeffs = vec![0.0_f64; n * dim];
+        let mut weight_coeffs = seg.weights().map(|_| vec![0.0_f64; n]);
+
+        for i in 0..n {
+            let scale = if local_domain {
+                1.0
+            } else {
+                span.powi(-(i as i32))
+            };
+            for j in 0..=i {
+                let mij = m_mat[i * n + j] * scale;
+                let wj = seg.weights().map_or(1.0, |ws| ws[j]);
+                for d in 0..dim {
+                    coeffs[i * dim + d] += mij * seg.ctrlpts()[j * dim + d] * wj;
+                }
+                if let Some(ref mut wc) = weight_coeffs {
+                    wc[i] += mij * wj;
+                }
+            }
+        }
+
+        out.push(PowerBasisSegment {
+            degree: p,
+            dim,
+            u_start,
+            u_end,
+            local_domain,
+            coeffs,
+            weight_coeffs,
+        });
+    }
+
+    Ok(out)
+}
+
+pub fn piecewise_power_to_bspline(
+    segments: &[PowerBasisSegment],
+    remove_tol: f64,
+) -> Result<NurbsCurve, NurbsError> {
+    if segments.is_empty() {
+        return Err(NurbsError::DegenerateData {
+            reason: "at least one power-basis segment is required",
+        });
+    }
+    if !remove_tol.is_finite() {
+        return Err(NurbsError::NonFiniteValue {
+            context: "remove_tol",
+            index: 0,
+            value: remove_tol,
+        });
+    }
+
+    let p = segments[0].degree;
+    let dim = segments[0].dim;
+    let rational = segments[0].weight_coeffs.is_some();
+    if dim == 0 {
+        return Err(NurbsError::InvalidDimension { dim });
+    }
+    if p == 0 {
+        return Err(NurbsError::InvalidDegree {
+            degree: 0,
+            num_ctrlpts: 1,
+        });
+    }
+
+    let n = p + 1;
+    let m_inv = power_to_bezier_matrix(p);
+    let nb = segments.len();
+
+    let mut seg_pw: Vec<Vec<f64>> = Vec::with_capacity(nb);
+    let mut seg_w: Vec<Vec<f64>> = Vec::with_capacity(nb);
+    let mut coord_scale = 1.0_f64;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.degree != p || seg.dim != dim {
+            return Err(NurbsError::InvalidParameters {
+                reason: "all power-basis segments must share degree and dim",
+            });
+        }
+        if seg.weight_coeffs.is_some() != rational {
+            return Err(NurbsError::InvalidParameters {
+                reason: "all power-basis segments must consistently be rational or non-rational",
+            });
+        }
+        if seg.coeffs.len() != n * dim {
+            return Err(NurbsError::ControlPointsShapeMismatch {
+                dim,
+                actual: seg.coeffs.len(),
+            });
+        }
+        if let Some(ref wc) = seg.weight_coeffs {
+            if wc.len() != n {
+                return Err(NurbsError::InvalidWeightsLength {
+                    expected: n,
+                    actual: wc.len(),
+                });
+            }
+        }
+        if !seg.u_start.is_finite() || !seg.u_end.is_finite() || seg.u_end <= seg.u_start {
+            return Err(NurbsError::DegenerateDomain {
+                start: seg.u_start,
+                end: seg.u_end,
+            });
+        }
+        if idx > 0 {
+            let prev_end = segments[idx - 1].u_end;
+            let gap = (seg.u_start - prev_end).abs();
+            let scale = prev_end.abs().max(seg.u_start.abs()).max(1.0);
+            if gap > 1e-9 * scale {
+                return Err(NurbsError::InvalidParameters {
+                    reason: "power-basis segments must have contiguous parameter domains",
+                });
+            }
+        }
+
+        let span = seg.u_end - seg.u_start;
+        let mut pw = vec![0.0_f64; n * dim];
+        let mut ws = vec![0.0_f64; n];
+        for i in 0..n {
+            for j in 0..=i {
+                let scale = if seg.local_domain {
+                    1.0
+                } else {
+                    span.powi(j as i32)
+                };
+                let coeff = m_inv[i * n + j] * scale;
+                for d in 0..dim {
+                    pw[i * dim + d] += coeff * seg.coeffs[j * dim + d];
+                }
+                if let Some(ref wc) = seg.weight_coeffs {
+                    ws[i] += coeff * wc[j];
+                } else {
+                    ws[i] = 1.0;
+                }
+            }
+            if rational && (!ws[i].is_finite() || ws[i] <= 0.0) {
+                return Err(NurbsError::NonPositiveWeight {
+                    index: i,
+                    weight: ws[i],
+                });
+            }
+            for d in 0..dim {
+                let euclid = pw[i * dim + d] / ws[i];
+                coord_scale = coord_scale.max(euclid.abs());
+            }
+        }
+        seg_pw.push(pw);
+        seg_w.push(ws);
+    }
+
+    let join_tol = remove_tol.max(1e-9) * coord_scale;
+    let total_ctrl = nb * p + 1;
+    let mut ctrlpts = Vec::with_capacity(total_ctrl * dim);
+    let mut weights = if rational {
+        Some(Vec::with_capacity(total_ctrl))
+    } else {
+        None
+    };
+
+    for s in 0..nb {
+        if s == 0 {
+            for i in 0..n {
+                let w = seg_w[s][i];
+                for d in 0..dim {
+                    ctrlpts.push(seg_pw[s][i * dim + d] / w);
+                }
+                if let Some(ref mut ws) = weights {
+                    ws.push(w);
+                }
+            }
+        } else {
+            let prev_last_base = (ctrlpts.len() / dim - 1) * dim;
+            let w_prev = weights.as_ref().map_or(1.0, |ws| *ws.last().unwrap());
+            let w_curr = seg_w[s][0];
+            let mut max_diff = 0.0_f64;
+            for d in 0..dim {
+                let p_prev = ctrlpts[prev_last_base + d];
+                let p_curr = seg_pw[s][d] / w_curr;
+                max_diff = max_diff.max((p_prev - p_curr).abs());
+            }
+            if max_diff > join_tol {
+                return Err(NurbsError::DegenerateData {
+                    reason: "adjacent power-basis segments are discontinuous at shared knot",
+                });
+            }
+            let ratio = w_prev / w_curr;
+            for d in 0..dim {
+                let p_prev = ctrlpts[prev_last_base + d];
+                let p_curr = seg_pw[s][d] / w_curr;
+                ctrlpts[prev_last_base + d] = 0.5 * (p_prev + p_curr);
+            }
+            for i in 1..n {
+                let w = seg_w[s][i] * ratio;
+                let w_orig = seg_w[s][i];
+                for d in 0..dim {
+                    ctrlpts.push(seg_pw[s][i * dim + d] / w_orig);
+                }
+                if let Some(ref mut ws) = weights {
+                    ws.push(w);
+                }
+            }
+        }
+    }
+
+    let mut knots = Vec::with_capacity(total_ctrl + p + 1);
+    for _ in 0..=p {
+        knots.push(segments[0].u_start);
+    }
+    let mut interior_joints = Vec::with_capacity(nb.saturating_sub(1));
+    for seg in segments.iter().take(nb.saturating_sub(1)) {
+        let u_joint = seg.u_end;
+        interior_joints.push(u_joint);
+        for _ in 0..p {
+            knots.push(u_joint);
+        }
+    }
+    for _ in 0..=p {
+        knots.push(segments[nb - 1].u_end);
+    }
+
+    let mut curve = NurbsCurve::new(p, dim, ctrlpts, knots, weights)?;
+    if remove_tol >= 0.0 {
+        for &u_joint in &interior_joints {
+            let (reduced, _) = curve.remove_knot(u_joint, p, remove_tol)?;
+            curve = reduced;
+        }
+    }
+    Ok(curve)
+}
+
+pub fn canonicalize_curve_for_exchange(
+    curve: &NurbsCurve,
+    knot_tol: f64,
+) -> Result<NurbsCurve, NurbsError> {
+    if !knot_tol.is_finite() || knot_tol < 0.0 {
+        return Err(NurbsError::InvalidRange {
+            reason: "knot_tol must be finite and non-negative",
+        });
+    }
+    let clamped = if is_clamped(curve.knots(), curve.degree()) {
+        curve.clone()
+    } else {
+        curve.clamp()?
+    };
+    let unit = clamped.reparameterize_linear(0.0, 1.0)?;
+    let p = unit.degree();
+    let n_ctrl = unit.num_ctrlpts();
+    let mut knots = unit.knots().to_vec();
+
+    if knot_tol > 0.0 {
+        let mut anchor = knots[p];
+        for k in knots.iter_mut().skip(p + 1).take(n_ctrl - p - 1) {
+            if (*k - anchor).abs() <= knot_tol {
+                *k = anchor;
+            } else {
+                anchor = *k;
+            }
+        }
+        for k in knots.iter_mut().skip(p + 1).take(n_ctrl - p - 1) {
+            if (1.0 - *k).abs() <= knot_tol {
+                *k = 1.0;
+            }
+        }
+        let mut run_len = 1usize;
+        for idx in 1..knots.len() {
+            if knots[idx] == knots[idx - 1] {
+                run_len += 1;
+                if run_len > p + 1 {
+                    knots = unit.knots().to_vec();
+                    break;
+                }
+            } else {
+                run_len = 1;
+            }
+        }
+    }
+
+    let weights = unit.weights().map(|ws| {
+        let w0 = ws[0];
+        ws.iter().map(|&w| w / w0).collect::<Vec<f64>>()
+    });
+
+    NurbsCurve::new(p, unit.dim(), unit.ctrlpts().to_vec(), knots, weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conics::make_nurbs_circle;
+
+    #[test]
+    fn test_s6_6_bspline_power_roundtrip_c2_and_rational_and_c0_kink() {
+        let ctrlpts = vec![
+            0.0, 0.0, 0.0, 1.0, 2.0, 0.5, 2.5, 2.5, -0.3, 4.0, 1.0, 0.8, 5.5, 2.2, 0.1, 7.0, 0.0,
+            -0.4,
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.35, 0.72, 1.0, 1.0, 1.0, 1.0];
+        let crv = NurbsCurve::new(3, 3, ctrlpts, knots, None).unwrap();
+
+        for local_domain in [true, false] {
+            let segs = bspline_to_piecewise_power(&crv, local_domain).unwrap();
+            assert_eq!(segs.len(), 3);
+            for seg in &segs {
+                for step in 0..=8 {
+                    let u = seg.u_start + (seg.u_end - seg.u_start) * (step as f64 / 8.0);
+                    let p_pow = seg.eval(u).unwrap();
+                    let p_bs = crv.eval(u).unwrap();
+                    for d in 0..3 {
+                        assert!((p_pow[d] - p_bs[d]).abs() < 1e-12);
+                    }
+                }
+            }
+            let recovered = piecewise_power_to_bspline(&segs, 1e-10).unwrap();
+            assert_eq!(recovered.knots().len(), crv.knots().len());
+            for step in 0..=20 {
+                let u = step as f64 / 20.0;
+                let a = crv.eval(u).unwrap();
+                let b = recovered.eval(u).unwrap();
+                for d in 0..3 {
+                    assert!((a[d] - b[d]).abs() < 1e-10);
+                }
+            }
+        }
+
+        let circle = make_nurbs_circle(
+            &[0.0, 0.0, 0.0],
+            &[1.0, 0.0, 0.0],
+            &[0.0, 1.0, 0.0],
+            2.0,
+            0.0,
+            std::f64::consts::PI,
+        )
+        .unwrap();
+        let rat_segs = bspline_to_piecewise_power(&circle, false).unwrap();
+        for seg in &rat_segs {
+            let u = 0.5 * (seg.u_start + seg.u_end);
+            let a = seg.eval(u).unwrap();
+            let b = circle.eval(u).unwrap();
+            for d in 0..3 {
+                assert!((a[d] - b[d]).abs() < 1e-12);
+            }
+        }
+        let rec_circle = piecewise_power_to_bspline(&rat_segs, 1e-10).unwrap();
+        for step in 0..=20 {
+            let u = step as f64 / 20.0;
+            let a = circle.eval(u).unwrap();
+            let b = rec_circle.eval(u).unwrap();
+            for d in 0..3 {
+                assert!((a[d] - b[d]).abs() < 1e-10);
+            }
+        }
+
+        let kink_cp = vec![0.0, 0.0, 1.0, 2.0, 2.0, 0.0, 3.0, 2.0, 4.0, 0.0];
+        let kink_kv = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let kink_crv = NurbsCurve::new(2, 2, kink_cp, kink_kv, None).unwrap();
+        let kink_segs = bspline_to_piecewise_power(&kink_crv, true).unwrap();
+        let rec_kink = piecewise_power_to_bspline(&kink_segs, 1e-10).unwrap();
+        assert_eq!(rec_kink.knots().len(), kink_crv.knots().len());
+    }
+
+    #[test]
+    fn test_s12_canonicalize_curve_for_exchange() {
+        let ctrlpts = vec![0.0, 0.0, 1.0, 2.0, 2.0, 1.0, 3.0, 0.0, 4.0, 1.5];
+        let knots = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let weights = vec![2.5, 3.0, 1.5, 4.0, 2.0];
+        let unclamped = NurbsCurve::new(2, 2, ctrlpts, knots, Some(weights)).unwrap();
+
+        let canon = canonicalize_curve_for_exchange(&unclamped, 1e-12).unwrap();
+        assert!(is_clamped(canon.knots(), canon.degree()));
+        assert_eq!(canon.domain(), (0.0, 1.0));
+        assert!((canon.weights().unwrap()[0] - 1.0).abs() < 1e-15);
+
+        let (u0, u1) = unclamped.domain();
+        for step in 0..=16 {
+            let t = step as f64 / 16.0;
+            let u = u0 + t * (u1 - u0);
+            let a = unclamped.eval(u).unwrap();
+            let b = canon.eval(t).unwrap();
+            assert!((a[0] - b[0]).abs() < 1e-11);
+            assert!((a[1] - b[1]).abs() < 1e-11);
+        }
+    }
+}

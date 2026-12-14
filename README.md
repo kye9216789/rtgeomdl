@@ -21,6 +21,7 @@
 <p>
   <a href="#why-rtgeomdl">Why rtgeomdl</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#fair-benchmark-highlights">Benchmarks</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#under-the-hood">Under the Hood</a> ·
   <a href="#roadmap">Roadmap</a> ·
@@ -44,7 +45,7 @@
 | :--- | :---: | :---: | :---: |
 | **Core Engine** | Pure Rust (`rtgeomdl-core`) | Pure Python | Fortran / C (`FITPACK`) |
 | **Rational NURBS Evaluation** | Yes | Yes | No *(non-rational B-splines only)* |
-| **Rational NURBS Fitting** | Planned *(core goal)* | Limited | No |
+| **Rational NURBS Fitting** | Yes *(VarPro / LM + Schur ODR)* | Limited | No |
 | **Zero-Copy NumPy (`f64`, C-contiguous)** | Yes (`PyO3` + `rust-numpy`) | No (`list[tuple]`) | Yes |
 | **Multi-Threaded Batch Evaluation** | Yes (`rayon`) | No | No |
 | **Pure-Rust Linear Algebra (No BLAS/LAPACK)** | Yes (`faer`) | N/A | No |
@@ -93,6 +94,35 @@ u = np.linspace(0.0, 1.0, 10_000, dtype=np.float64)
 pts = curve.eval_batch(u)  # shape: (10000, 2), dtype: float64
 ```
 
+### Rational NURBS Fitting
+
+```python
+import numpy as np
+from rtgeomdl import fit_rational_curve
+
+theta = np.linspace(0.0, np.pi / 2.0, 100, dtype=np.float64)
+samples = np.column_stack([np.cos(theta), np.sin(theta)])
+
+result = fit_rational_curve(samples, degree=2, num_ctrlpts=3)
+# result.curve holds optimized control points and weights
+print(f"max_error={result.max_error:.2e}, weights={result.curve.weights}")
+```
+
+### `geomdl` Migration Layer (`rtgeomdl.compat`)
+
+```python
+import math
+from rtgeomdl.compat import NURBS
+
+curve = NURBS.Curve()
+curve.degree = 2
+curve.ctrlpts = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+curve.weights = [1.0, math.sqrt(2.0) / 2.0, 1.0]
+curve.knotvector = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+
+pt = curve.evaluate_single(0.5)
+```
+
 <details>
 <summary><strong>Pure Rust (<code>rtgeomdl-core</code>, no Python dependency)</strong></summary>
 
@@ -119,6 +149,28 @@ fn main() -> Result<(), rtgeomdl_core::NurbsError> {
 
 ---
 
+## Fair Benchmark Highlights
+
+Measured on Darwin arm64 (10-core) comparing `rtgeomdl 0.1.0`, `geomdl 5.5.1`, and `scipy 1.18.1` using A/B interleaved steady-state rounds with built-in numerical parity verification (`max_err <= 1e-9` / `1e-14`; see [`benchmarks/README.md`](benchmarks/README.md) for methodology and full scaling plots).
+
+| Benchmark | Scale | `rtgeomdl` | `geomdl` | `scipy` | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `eval_batch` 3D Rational `p=3` | `N=10K` | `191 µs` | `59 ms` *(311×)* | `408 µs` *(2.14×)* | Homogeneous lift + perspective div for SciPy |
+| `eval_batch` 3D Rational `p=3` | `N=300K` | `1.6 ms` | — | `12 ms` *(7.31×)* | Rayon work-stealing across 10 cores |
+| `eval_batch` 3D B-Spline `p=3` | `N=1K` | `32 µs` | — | `35 µs` *(1.07×)* | Single-thread tie at small batch |
+| `eval_batch` 3D B-Spline `p=3` | `N=300K` | `1.4 ms` | — | `8.7 ms` *(6.02×)* | Parallel batch speedup at CAD scale |
+| `eval_ders_batch` 3D B-Spline `order=3` | `N=1K` | `158 µs` | — | `99 µs` *(0.63×)* | SciPy faster with precomputed `derivative(0..3)` |
+| `eval_ders_batch` 3D B-Spline `order=3` | `N=100K` | `2.7 ms` | — | `8.2 ms` *(3.05×)* | Rayon pulls ahead at `N >= 3K` |
+| `interpolate_curve` (A9.1) | `N=300` | `41 µs` | `430 ms` *(10,514×)* | `224 µs` *(5.49×)* | Includes parameterization & knot averaging |
+| `interpolate_curve` (A9.1) | `N=30K` | `2.8 ms` | — | `4.1 ms` *(1.47×)* | Banded LU without dense fill-in |
+| `approximate_curve` (§9.4.1) | `N=1K` | `145 µs` | `617 ms` *(4,259×)* | `625 µs` *(4.32×)* | Banded normal equations + Cholesky |
+| `approximate_curve` (§9.4.1) | `N=100K` | `10 ms` | — | `104 ms` *(10.1×)* | Scales cleanly to 100K samples |
+| `project_points_batch` (§6.1) | `N=10K` | `5.7 ms` | — | `685 ms` *(121×)* | AABB pruning + safeguarded Newton + Rayon |
+| `fit_rational_curve` (Phase 7B) | `N=500` | `8.8 ms` | — | `148 ms` *(16.9×)* | vs `scipy.least_squares` analytic Jac (`max_err = 3.6e-14`) |
+| `fit_rational_curve` (Phase 7B) | `N=10K` | `191 ms` | — | `>1.0 s` | VarPro / LM with banded solves |
+
+---
+
 ## Architecture
 
 `rtgeomdl` is organized as a Cargo workspace with strict separation between geometry kernels and Python bindings:
@@ -126,7 +178,7 @@ fn main() -> Result<(), rtgeomdl_core::NurbsError> {
 ```mermaid
 flowchart LR
     Py["Python / NumPy (C-contiguous float64)"]
-    Wrap["python/rtgeomdl (Pythonic API & Stubs)"]
+    Wrap["python/rtgeomdl (Pythonic API, compat & Stubs)"]
     Bind["crates/rtgeomdl-py (PyO3 + rust-numpy)"]
     Core["crates/rtgeomdl-core (Pure Rust · faer · Rayon)"]
 
@@ -137,9 +189,9 @@ flowchart LR
 | :--- | :--- |
 | [`crates/rtgeomdl-core`](crates/rtgeomdl-core) | Standalone pure-Rust NURBS math and fitting engine (no Python dependency, `#![forbid(unsafe_code)]`). |
 | [`crates/rtgeomdl-py`](crates/rtgeomdl-py) | `PyO3` + `rust-numpy` extension module (`rtgeomdl._core`) built with `maturin`. |
-| [`python/rtgeomdl`](python/rtgeomdl) | Python wrapper, type stubs (`.pyi`), and `geomdl`-ergonomic layer. |
+| [`python/rtgeomdl`](python/rtgeomdl) | Python wrapper, type stubs (`.pyi`), and `rtgeomdl.compat` `geomdl` migration layer. |
 | [`tests/`](tests) | Numerical verification suite validated against `geomdl` and `scipy.interpolate` (`atol=1e-9`). |
-| [`benchmarks/`](benchmarks) | Performance and precision benchmark suite *(to be finalized once core fitting milestones complete)*. |
+| [`benchmarks/`](benchmarks) | Reproducible A/B performance and numerical parity suite (`bench_geomdl.py`, `bench_scaling.py`) with 2D log-log SVG charts. |
 
 ---
 
@@ -147,9 +199,9 @@ flowchart LR
 
 - **Zero per-point heap allocation**: For all practical degrees (`p <= 16`), Cox-de Boor basis evaluation uses stack-allocated scratch buffers via `basis_funs_into`.
 - **Cache-friendly memory layout**: Control points are stored in contiguous row-major `Vec<f64>` buffers (`num_ctrlpts * dim`), matching C-contiguous NumPy arrays directly.
-- **Adaptive Rayon parallelism**: `eval_batch` automatically switches from sequential evaluation to chunked Rayon work-stealing above a batch threshold, avoiding thread-dispatch overhead on small calls.
-- **Zero-copy Python boundary**: Input arrays are borrowed directly as `&[f64]` slices via `PyReadonlyArray` (rejecting non-contiguous views explicitly), and output buffers transfer ownership from Rust `Vec<f64>` into NumPy via `Array2::into_pyarray`.
-- **Pure-Rust linear algebra**: Built on [`faer`](https://github.com/sarah-quinones/faer-rs) so wheels remain self-contained without Fortran, OpenBLAS, or LAPACK linkage issues.
+- **Adaptive Rayon parallelism**: Batch evaluation and projection automatically switch from sequential loops to chunked Rayon work-stealing above a work threshold, avoiding thread-dispatch overhead on small calls.
+- **Zero-copy Python boundary**: Input arrays are borrowed directly as `&[f64]` slices via `PyReadonlyArray` (rejecting non-contiguous views explicitly), and output buffers transfer ownership from Rust `Vec<f64>` into NumPy via `into_pyarray`.
+- **Pure-Rust linear algebra**: Built on [`faer`](https://github.com/sarah-quinones/faer-rs) and custom banded LU/Cholesky solvers so wheels remain self-contained without Fortran, OpenBLAS, or LAPACK linkage issues.
 
 ---
 
@@ -157,40 +209,44 @@ flowchart LR
 
 ```bash
 # 1. Sync virtual environment and development dependencies
-uv sync --no-install-project
+uv sync --no-install-project --extra dev
 
 # 2. Build and install the native extension in release mode
 uv run --no-sync maturin develop --release
 
-# 3. Run pure-Rust unit tests
-cargo test -p rtgeomdl-core
+# 3. Check Rust lints
+cargo clippy --workspace --all-targets -- -D warnings
 
-# 4. Run Python numerical parity tests against geomdl & scipy (atol=1e-9)
+# 4. Run pure-Rust unit tests and Criterion microbenchmarks
+cargo test -p rtgeomdl-core
+cargo bench -p rtgeomdl-core
+
+# 5. Run Python numerical parity tests against geomdl & scipy (atol=1e-9)
 uv run --no-sync pytest -v
 
-# 5. Regenerate SVG assets using rtgeomdl itself
-uv run --no-sync python scripts/generate_assets.py
+# 6. Run reproducible Python scaling benchmarks
+uv run --no-sync python benchmarks/bench_scaling.py --quick
 ```
 
 ---
 
 ## Roadmap
 
-- [x] Cargo workspace, `maturin` packaging, zero-copy `PyO3` + `rust-numpy` bridge
-- [x] Binary knot span search (`find_span`, Algorithm A2.1) & Cox-de Boor basis (`basis_funs`, Algorithm A2.2)
-- [x] `NurbsCurve` single & Rayon-parallel batch evaluation (2D/3D/ND, rational & non-rational)
-- [x] Basis & rational curve derivatives (`ders_basis_funs`, Algorithm A2.3 / A3.2–A3.4 / A4.2, tangent, curvature, arc length)
-- [ ] Knot insertion, refinement, degree elevation, and curve splitting
-- [ ] Global curve interpolation & least-squares approximation via `faer`
-- [ ] Real-time **Rational NURBS Fitting** (joint control-point & weight optimization)
-- [ ] Tensor-product `NurbsSurface` evaluation & fitting
-- [ ] Reproducible benchmark suite comparing `rtgeomdl`, `geomdl`, and `scipy.interpolate`
+- [x] **Phase 1:** Cargo workspace, `maturin` packaging, zero-copy `PyO3` + `rust-numpy` bridge, and `NurbsCurve` evaluation
+- [x] **Phase 2:** Basis functions (`A2.1`–`A2.5`), Bernstein/Bezier primitives, knot vectors, parameterization, quadrature, root finding, and `faer` + banded linear algebra
+- [x] **Phase 3:** Exact B-spline & rational curve derivatives (`A3.2`–`A3.4`, `A4.2`), tangent, curvature, and adaptive arc length
+- [x] **Phase 4:** Curve manipulation — knot insertion/refinement/removal, degree elevation/reduction, splitting, Bezier decomposition, clamping, reparameterization, and compatibility
+- [x] **Phase 5:** Geometric queries — convex-hull AABB and parallel safeguarded point projection (`project_points_batch`)
+- [x] **Phase 6:** Global & local curve interpolation, least-squares & constrained approximation, and bounded knot removal
+- [x] **Phase 7:** Real-time **Rational NURBS Fitting** — conic construction & fitting, fixed-weight rational LSQ, analytic Jacobians, and joint control-point & weight optimization (VarPro / Full-LM with Schur ODR)
+- [ ] **Phase 8:** Tensor-product `NurbsSurface` evaluation, manipulation, construction, and fitting
+- [x] **Phase 9:** Power-basis & CAD exchange, Ch. 11 curve shape modification, `rtgeomdl.compat` `geomdl` migration layer, GitHub Actions CI, and reproducible Criterion & Python benchmark suites
 
 ---
 
 ## Clean-Room Implementation & Acknowledgements
 
-All geometric algorithms in `rtgeomdl-core` are implemented independently from first principles following ***The NURBS Book*** (Les Piegl & Wayne Tiller, 2nd Edition, Springer) in idiomatic Rust. `geomdl` is never translated line-by-line; it is used strictly as an API ergonomics reference and numerical oracle in `pytest` and future benchmarks.
+All geometric algorithms in `rtgeomdl-core` are implemented independently from first principles following ***The NURBS Book*** (Les Piegl & Wayne Tiller, 2nd Edition, Springer) in idiomatic Rust. `geomdl` is never translated line-by-line; it is used strictly as an API ergonomics reference and numerical oracle in `pytest` and benchmarks.
 
 ### Acknowledgements
 

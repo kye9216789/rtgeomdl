@@ -22,3 +22,7 @@ criterion.workspace = true
 [[bench]]
 name = "curve_eval"
 harness = false
+
+[[bench]]
+name = "core_suite"
+harness = false
