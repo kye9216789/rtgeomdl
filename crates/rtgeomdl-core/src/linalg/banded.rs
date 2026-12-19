@@ -145,6 +145,7 @@ impl SymBandedMatrix {
 
     #[inline(always)]
     pub(crate) fn add_lower_unchecked(&mut self, row: usize, col: usize, val: f64) {
+        debug_assert!(row < self.n && col <= row && row - col <= self.bandwidth);
         self.data[row * (self.bandwidth + 1) + (row - col)] += val;
     }
 

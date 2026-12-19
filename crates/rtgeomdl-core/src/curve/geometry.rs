@@ -471,6 +471,7 @@ impl NurbsCurve {
         u1: f64,
         tol: f64,
     ) -> Result<f64, NurbsError> {
+        prep.validate_curve(self)?;
         if prep.max_order() < 1 {
             return self.arc_length(u0, u1, tol);
         }
@@ -791,21 +792,12 @@ impl NurbsCurve {
                     params[num_samples - 1] = u_max;
                     let interior = &mut params[1..num_samples - 1];
                     try_for_each_chunk_1(&tasks, interior, 1, resample_work, |t_chunk, out_chunk| {
-                        let mut prev_seg = usize::MAX;
-                        let mut prev_u = 0.0_f64;
-                        let mut prev_local = 0.0_f64;
                         for (&(seg_idx, a, b, seg_len, local_target), dst) in
                             t_chunk.iter().zip(out_chunk.iter_mut())
                         {
-                            let u0 = if seg_idx == prev_seg {
-                                let rem_len = (seg_len - prev_local).max(f64::MIN_POSITIVE);
-                                let frac = ((local_target - prev_local) / rem_len).clamp(0.0, 1.0);
-                                prev_u + (b - prev_u) * frac
-                            } else {
-                                let frac = (local_target / seg_len.max(f64::MIN_POSITIVE))
-                                    .clamp(0.0, 1.0);
-                                a + (b - a) * frac
-                            };
+                            let frac = (local_target / seg_len.max(f64::MIN_POSITIVE))
+                                .clamp(0.0, 1.0);
+                            let u0 = a + (b - a) * frac;
                             let u = Self::solve_span_arc_length_prepared(
                                 prep,
                                 seg_idx,
@@ -816,9 +808,6 @@ impl NurbsCurve {
                                 quad_tol,
                             )?;
                             *dst = u;
-                            prev_seg = seg_idx;
-                            prev_u = u;
-                            prev_local = local_target;
                         }
                         Ok::<(), NurbsError>(())
                     })?;
@@ -831,8 +820,6 @@ impl NurbsCurve {
 
             let mut seg_idx = 0usize;
             let mut cum_len = 0.0_f64;
-            let mut prev_u = prep.segment_bounds(0).0;
-            let mut prev_local = 0.0_f64;
             let denom = (num_samples - 1) as f64;
 
             for k in 1..(num_samples - 1) {
@@ -840,16 +827,13 @@ impl NurbsCurve {
                 while seg_idx + 1 < num_segs && cum_len + span_lens[seg_idx] < target {
                     cum_len += span_lens[seg_idx];
                     seg_idx += 1;
-                    prev_u = prep.segment_bounds(seg_idx).0;
-                    prev_local = 0.0;
                 }
 
                 let (a, b) = prep.segment_bounds(seg_idx);
                 let seg_len = span_lens[seg_idx];
                 let local_target = (target - cum_len).clamp(0.0, seg_len);
-                let rem_len = (seg_len - prev_local).max(f64::MIN_POSITIVE);
-                let frac = ((local_target - prev_local) / rem_len).clamp(0.0, 1.0);
-                let u0 = prev_u + (b - prev_u) * frac;
+                let frac = (local_target / seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+                let u0 = a + (b - a) * frac;
 
                 let u = Self::solve_span_arc_length_prepared(
                     prep,
@@ -861,8 +845,6 @@ impl NurbsCurve {
                     quad_tol,
                 )?;
                 params.push(u);
-                prev_u = u;
-                prev_local = local_target;
             }
 
             params.push(u_max);
@@ -940,6 +922,7 @@ impl NurbsCurve {
         num_samples: usize,
         tol: f64,
     ) -> Result<(Vec<f64>, Vec<f64>), NurbsError> {
+        prep.validate_curve(self)?;
         if prep.max_order() < 1 {
             return self.resample_arc_length(num_samples, tol);
         }

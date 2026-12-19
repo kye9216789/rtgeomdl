@@ -6,7 +6,7 @@
 
 ## Four Core Verbs
 
-1. **Evaluate:** SIMD-accelerated (`pulp` NEON / AVX2 / AVX-512F) curve & tensor-product surface evaluation, arbitrary-order derivatives, curvature, arc-length resampling, and uniform/adaptive untrimmed tessellation (`TriangleMesh`).
+1. **Evaluate:** SIMD-accelerated (`pulp` ARM64 NEON / x86_64 AVX2+FMA) curve & tensor-product surface evaluation, arbitrary-order derivatives, curvature, arc-length resampling, and uniform/adaptive untrimmed tessellation (`TriangleMesh`).
 2. **Project:** Top-K AABB + safeguarded Newton foot-point projection onto curves and surfaces (`project_point`, `project_points_batch`).
 3. **Fit:** Global/local B-spline interpolation & approximation (`A9.1`–`A9.12`) plus joint nonlinear **rational NURBS fitting** (VarPro / banded Levenberg–Marquardt + Schur ODR & conic fitting).
 4. **Interoperate:** Sparse CSR `basis_matrix` export (direct SciPy / future PyTorch & JAX bridge), `scipy.interpolate` `BSpline`/`NdBSpline` converters, `rtgeomdl.compat` (`geomdl` API + JSON exchange), and thin `trimesh`/`PyVista`/`meshio` adapters.

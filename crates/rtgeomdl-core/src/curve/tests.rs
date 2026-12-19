@@ -912,3 +912,74 @@ fn test_prepared_curve_matches_cox_de_boor_across_degrees_dims_weights_and_sides
         }
     }
 }
+
+#[test]
+fn test_prepared_curve_rejects_mismatched_curve_across_all_entry_points() {
+    let kv = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let a2 = NurbsCurve::from_points(
+        3,
+        &[[0.0, 0.0], [1.0, 1.0], [2.0, -1.0], [3.0, 0.0]],
+        kv.clone(),
+        None,
+    )
+    .unwrap();
+    let b2 = NurbsCurve::from_points(
+        3,
+        &[[0.0, 0.0], [100.0, 100.0], [200.0, -100.0], [300.0, 0.0]],
+        kv.clone(),
+        None,
+    )
+    .unwrap();
+    let b3 = NurbsCurve::from_points(
+        3,
+        &[
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [2.0, -1.0, 0.5],
+            [3.0, 0.0, 0.0],
+        ],
+        kv,
+        None,
+    )
+    .unwrap();
+
+    let prep_b2 = b2.prepare(3).unwrap();
+    let prep_b3 = b3.prepare(3).unwrap();
+    let params = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let mut out_eval = vec![0.0; params.len() * 2];
+    let mut out_ders = vec![0.0; params.len() * 4 * 2];
+
+    for bad_prep in [&prep_b2, &prep_b3] {
+        assert!(matches!(
+            a2.eval_batch_with_prepared_into(bad_prep, &params, &mut out_eval),
+            Err(NurbsError::InvalidParameters { .. })
+        ));
+        assert!(matches!(
+            a2.eval_ders_batch_with_prepared_into(bad_prep, &params, 3, &mut out_ders),
+            Err(NurbsError::InvalidParameters { .. })
+        ));
+        assert!(matches!(
+            a2.arc_length_with_prepared(bad_prep, 0.0, 1.0, 1e-10),
+            Err(NurbsError::InvalidParameters { .. })
+        ));
+        assert!(matches!(
+            a2.resample_arc_length_with_prepared(bad_prep, 10, 1e-10),
+            Err(NurbsError::InvalidParameters { .. })
+        ));
+    }
+
+    let prep_a2 = a2.prepare(3).unwrap();
+    assert!(a2.eval_batch_with_prepared_into(&prep_a2, &params, &mut out_eval).is_ok());
+    assert!(a2.eval_ders_batch_with_prepared_into(&prep_a2, &params, 3, &mut out_ders).is_ok());
+    assert!(a2.arc_length_with_prepared(&prep_a2, 0.0, 1.0, 1e-10).is_ok());
+    assert!(a2.resample_arc_length_with_prepared(&prep_a2, 10, 1e-10).is_ok());
+
+    #[cfg(feature = "parallel")]
+    {
+        let pool_1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool_4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let rs1 = pool_1.install(|| b3.resample_arc_length(500, 1e-10).unwrap());
+        let rs4 = pool_4.install(|| b3.resample_arc_length(500, 1e-10).unwrap());
+        assert_eq!(rs1, rs4);
+    }
+}

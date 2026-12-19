@@ -30,11 +30,20 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/kye9216789/rtgeomdl"
+Documentation = "https://kye9216789.github.io/rtgeomdl/"
 Repository = "https://github.com/kye9216789/rtgeomdl"
 Issues = "https://github.com/kye9216789/rtgeomdl/issues"
+Changelog = "https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md"
 Scope = "https://github.com/kye9216789/rtgeomdl/blob/main/SCOPE.md"
 
 [project.optional-dependencies]
+scipy = [
+    "scipy>=1.13",
+]
+mesh = [
+    "meshio>=5.3",
+    "trimesh>=4.0",
+]
 dev = [
     "geomdl>=5.3",
     "maturin>=1.7,<2.0",

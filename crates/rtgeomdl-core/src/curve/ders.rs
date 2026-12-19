@@ -156,6 +156,7 @@ impl NurbsCurve {
         order: usize,
         out: &mut [f64],
     ) -> Result<(), NurbsError> {
+        prep.validate_curve(self)?;
         if order.min(self.degree) > prep.max_order() {
             return self.eval_ders_batch_into(params, order, out);
         }

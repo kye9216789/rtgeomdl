@@ -13,6 +13,39 @@ use crate::knot::validate_knot_vector;
 
 pub(super) const STACK_DEGREE_LIMIT: usize = 16;
 
+fn compute_curve_fingerprint(
+    degree: usize,
+    dim: usize,
+    ctrlpts: &[f64],
+    knots: &[f64],
+    weights: Option<&[f64]>,
+) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut h = FNV_OFFSET;
+    let mix = |state: &mut u64, v: u64| {
+        *state ^= v;
+        *state = state.wrapping_mul(FNV_PRIME);
+    };
+    mix(&mut h, degree as u64);
+    mix(&mut h, dim as u64);
+    mix(&mut h, ctrlpts.len() as u64);
+    mix(&mut h, knots.len() as u64);
+    mix(&mut h, u64::from(weights.is_some()));
+    for &v in ctrlpts {
+        mix(&mut h, if v == 0.0 { 0 } else { v.to_bits() });
+    }
+    for &k in knots {
+        mix(&mut h, if k == 0.0 { 0 } else { k.to_bits() });
+    }
+    if let Some(ws) = weights {
+        for &w in ws {
+            mix(&mut h, if w == 0.0 { 0 } else { w.to_bits() });
+        }
+    }
+    h
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NurbsCurve {
     degree: usize,
@@ -20,6 +53,7 @@ pub struct NurbsCurve {
     ctrlpts: Vec<f64>,
     knots: Vec<f64>,
     weights: Option<Vec<f64>>,
+    fingerprint: u64,
 }
 
 pub(crate) struct CurveDersScratch {
@@ -79,12 +113,16 @@ impl NurbsCurve {
             }
         }
 
+        let fingerprint =
+            compute_curve_fingerprint(degree, dim, &ctrlpts, &knots, weights.as_deref());
+
         Ok(Self {
             degree,
             dim,
             ctrlpts,
             knots,
             weights,
+            fingerprint,
         })
     }
 
@@ -160,5 +198,10 @@ impl NurbsCurve {
     #[inline]
     pub fn weights(&self) -> Option<&[f64]> {
         self.weights.as_deref()
+    }
+
+    #[inline]
+    pub(super) fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 }

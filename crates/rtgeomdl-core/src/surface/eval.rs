@@ -421,7 +421,12 @@ impl NurbsSurface {
             return Ok(());
         }
 
-        if us.len() >= 256 && self.degree_u <= 3 && self.degree_v <= 3 && self.dim == 3 {
+        if us.len() >= 256
+            && us.len() <= u32::MAX as usize
+            && self.degree_u <= 3
+            && self.degree_v <= 3
+            && self.dim == 3
+        {
             let n_su = self.num_ctrlpts_u - self.degree_u;
             let n_sv = self.num_ctrlpts_v - self.degree_v;
             if n_su.saturating_mul(n_sv) <= 4096 {

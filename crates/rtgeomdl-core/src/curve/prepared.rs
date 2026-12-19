@@ -20,6 +20,8 @@ fn fmadd(a: f64, b: f64, c: f64) -> f64 {
 }
 
 pub struct PreparedCurve {
+    curve_fingerprint: u64,
+    num_ctrlpts: usize,
     degree: usize,
     dim: usize,
     rational: bool,
@@ -177,6 +179,8 @@ impl PreparedCurve {
 
         let (dom_a, dom_b) = curve.domain();
         Some(Self {
+            curve_fingerprint: curve.fingerprint(),
+            num_ctrlpts: curve.num_ctrlpts(),
             degree: p,
             dim,
             rational,
@@ -191,6 +195,22 @@ impl PreparedCurve {
             seg_stride,
             coeffs,
         })
+    }
+
+    #[inline]
+    pub(super) fn validate_curve(&self, curve: &NurbsCurve) -> Result<(), NurbsError> {
+        if self.curve_fingerprint == curve.fingerprint()
+            && self.degree == curve.degree()
+            && self.dim == curve.dim()
+            && self.rational == curve.is_rational()
+            && self.num_ctrlpts == curve.num_ctrlpts()
+        {
+            Ok(())
+        } else {
+            Err(NurbsError::InvalidParameters {
+                reason: "PreparedCurve does not belong to the target NurbsCurve",
+            })
+        }
     }
 
     #[inline]

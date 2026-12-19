@@ -188,6 +188,7 @@ impl NurbsCurve {
         params: &[f64],
         out: &mut [f64],
     ) -> Result<(), NurbsError> {
+        prep.validate_curve(self)?;
         let expected = params.len() * self.dim;
         if out.len() != expected {
             return Err(NurbsError::OutputBufferMismatch {
