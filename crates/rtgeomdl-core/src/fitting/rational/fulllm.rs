@@ -1,8 +1,8 @@
 use super::lm_common::{
     add_weight_reg_hessian, apply_point_metric, check_reparam_convergence,
-    compute_effective_residual_m2, compute_point_metric_vectors, eval_objective,
-    fill_point_metric_matrix, init_log_weights, lm_predicted_reduction, lm_rejected_converged,
-    lm_step_converged, lm_update_damping, projected_grad_norm, reparam_trial_cache,
+    compute_point_metric_vectors, eval_objective, fill_point_metric_matrix, init_log_weights,
+    lm_predicted_reduction, lm_rejected_converged, lm_step_converged, lm_update_damping,
+    projected_grad_norm, reparam_trial_cache,
 };
 use super::{
     eval_curve_from_cache, q_to_ctrlpts, solve_q_given_weights, BasisRowCache, RationalFitOptions,
@@ -383,7 +383,7 @@ pub(super) fn optimize_full_lm(
                 } else {
                     (&[][..], 0.0)
                 };
-                compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
+                apply_point_metric(&rk_buf, t_unit, pf, &mut r_eff_buf);
                 if use_m {
                     fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
                 }
@@ -555,7 +555,7 @@ pub(super) fn optimize_full_lm(
                 } else {
                     (&[][..], 0.0)
                 };
-                compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
+                apply_point_metric(&rk_buf, t_unit, pf, &mut r_eff_buf);
                 if use_m {
                     fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
                 }

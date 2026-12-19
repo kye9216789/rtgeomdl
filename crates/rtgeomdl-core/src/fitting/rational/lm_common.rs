@@ -21,27 +21,6 @@ pub(super) fn apply_point_metric(v: &[f64], t_unit: &[f64], pf: f64, out: &mut [
 }
 
 #[inline]
-pub(super) fn compute_effective_residual_m2(
-    r: &[f64],
-    t_unit: &[f64],
-    pf: f64,
-    out_m2r: &mut [f64],
-) {
-    if pf == 0.0 || t_unit.is_empty() {
-        out_m2r.copy_from_slice(r);
-        return;
-    }
-    let mut dot_rt = 0.0_f64;
-    for (&ri, &ti) in r.iter().zip(t_unit.iter()) {
-        dot_rt += ri * ti;
-    }
-    let m2_factor = pf * (2.0 - pf) * dot_rt;
-    for ((dst, &ri), &ti) in out_m2r.iter_mut().zip(r.iter()).zip(t_unit.iter()) {
-        *dst = ri - m2_factor * ti;
-    }
-}
-
-#[inline]
 pub(super) fn fill_point_metric_matrix(t_unit: &[f64], pf: f64, dim: usize, m_mat: &mut [f64]) {
     for da in 0..dim {
         let ta = pf * t_unit[da];

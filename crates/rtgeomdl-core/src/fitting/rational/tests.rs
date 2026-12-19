@@ -348,3 +348,128 @@ fn test_varpro_4term_gram_identity_and_conditioning_guard() {
     let (_, ok_cancel) = varpro_4term_hessian(&h0_c, &b0_c, &gz, &z, n_q, n_eta);
     assert!(!ok_cancel);
 }
+
+#[test]
+fn test_tdm_sdm_gradient_matches_sdm_quadratic_model_fd() {
+    use super::lm_common::apply_point_metric;
+    use super::varpro::assemble_varpro_explicit;
+    use super::{eval_curve_from_cache, q_to_ctrlpts, BasisRowCache};
+
+    let arc = make_nurbs_circle(
+        &[0.0, 0.0],
+        &[1.0, 0.0],
+        &[0.0, 1.0],
+        2.0,
+        0.0,
+        0.75 * std::f64::consts::PI,
+    )
+    .unwrap();
+    let dim = arc.dim();
+    let deg = arc.degree();
+    let num_cp = arc.num_ctrlpts();
+    let knots = arc.knots();
+    let base_cp = arc.ctrlpts();
+    let base_w = arc.weights().unwrap();
+    let mut base_q = vec![0.0_f64; num_cp * dim];
+    for i in 0..num_cp {
+        for d in 0..dim {
+            base_q[i * dim + d] = base_cp[i * dim + d] * base_w[i];
+        }
+    }
+
+    let m = 15usize;
+    let params: Vec<f64> = (0..m).map(|k| (k as f64 + 0.5) / (m as f64)).collect();
+    let mut pts = Vec::with_capacity(m * dim);
+    for (k, &u) in params.iter().enumerate() {
+        let p = arc.eval(u).unwrap();
+        let d1 = arc.eval_ders(u, 1).unwrap();
+        let tn = (d1[2] * d1[2] + d1[3] * d1[3]).sqrt();
+        let shift_t = 0.2 * ((k as f64) * 0.7).sin();
+        pts.push(1.35 * p[0] + shift_t * d1[2] / tn);
+        pts.push(1.35 * p[1] + shift_t * d1[3] / tn);
+    }
+
+    let metric = compute_point_metric_vectors(&arc, &params, &pts, ReparamMode::TdmSdm, false)
+        .unwrap();
+    let has_strict_sdm = (0..m)
+        .any(|k| metric.active(k) && metric.proj_factor(k) > 0.05 && metric.proj_factor(k) < 0.95);
+    assert!(has_strict_sdm);
+
+    let cache = BasisRowCache::build(&params, knots, deg, num_cp).unwrap();
+    let (evals, w_vals) = eval_curve_from_cache(&cache, base_cp, base_w, dim);
+    let eta_col_of: Vec<Option<usize>> = (0..num_cp)
+        .map(|i| if i == 0 { None } else { Some(i - 1) })
+        .collect();
+    let n_eta = num_cp - 1;
+    let z_zero = vec![0.0_f64; num_cp * dim * n_eta];
+
+    let (_, grad) = assemble_varpro_explicit(
+        &cache,
+        &pts,
+        &evals,
+        &w_vals,
+        base_cp,
+        base_w,
+        &metric,
+        &eta_col_of,
+        &z_zero,
+        dim,
+        n_eta,
+        num_cp,
+        false,
+    );
+
+    let sdm_energy = |weights: &[f64]| -> f64 {
+        let cp = q_to_ctrlpts(&base_q, weights, dim);
+        let (ev, _) = eval_curve_from_cache(&cache, &cp, weights, dim);
+        let mut total = 0.0_f64;
+        let mut rk = vec![0.0_f64; dim];
+        let mut mrk = vec![0.0_f64; dim];
+        for k in 0..m {
+            for d in 0..dim {
+                rk[d] = ev[k * dim + d] - pts[k * dim + d];
+            }
+            if metric.active(k) {
+                apply_point_metric(&rk, metric.t_unit(k), metric.proj_factor(k), &mut mrk);
+            } else {
+                mrk.copy_from_slice(&rk);
+            }
+            for d in 0..dim {
+                total += 0.5 * rk[d] * mrk[d];
+            }
+        }
+        total
+    };
+
+    let eps = 1e-7_f64;
+    for a in 0..n_eta {
+        let mut w_plus = base_w.to_vec();
+        let mut w_minus = base_w.to_vec();
+        w_plus[a + 1] = base_w[a + 1] * eps.exp();
+        w_minus[a + 1] = base_w[a + 1] * (-eps).exp();
+        let fd = (sdm_energy(&w_plus) - sdm_energy(&w_minus)) / (2.0 * eps);
+        assert!(
+            (grad[a] - fd).abs() <= 1e-6 * fd.abs().max(1.0),
+            "SDM gradient mismatch at eta[{a}]: grad={} fd={fd}",
+            grad[a]
+        );
+    }
+
+    let theta: Vec<f64> = (0..40)
+        .map(|k| (k as f64) / 39.0 * 0.75 * std::f64::consts::PI)
+        .collect();
+    let mut arc_pts = Vec::with_capacity(theta.len() * 2);
+    for &t in &theta {
+        arc_pts.push(2.0 * t.cos());
+        arc_pts.push(2.0 * t.sin());
+    }
+    for strat in [RationalFitStrategy::VarPro, RationalFitStrategy::FullLm] {
+        let opts = RationalFitOptions {
+            strategy: strat,
+            reparam: ReparamMode::TdmSdm,
+            ..RationalFitOptions::default()
+        };
+        let res = fit_rational_curve(&arc_pts, 2, 2, 5, Some(opts), None, None, None).unwrap();
+        assert!(res.rms_error < 1e-6, "strat={strat:?} rms={}", res.rms_error);
+    }
+}

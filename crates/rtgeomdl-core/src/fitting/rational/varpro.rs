@@ -1,9 +1,9 @@
 use super::lm_common::{
     add_weight_reg_hessian, apply_point_metric, check_reparam_convergence,
-    compute_effective_residual_m2, compute_point_metric_vectors, eval_objective,
-    fill_point_metric_matrix, free_weight_indices, init_log_weights, lm_predicted_reduction,
-    lm_rejected_converged, lm_step_converged, lm_update_damping, projected_grad_norm,
-    reparam_trial_cache, solve_q_metric_given_weights, update_params_projected, PointMetricTable,
+    compute_point_metric_vectors, eval_objective, fill_point_metric_matrix, free_weight_indices,
+    init_log_weights, lm_predicted_reduction, lm_rejected_converged, lm_step_converged,
+    lm_update_damping, projected_grad_norm, reparam_trial_cache, solve_q_metric_given_weights,
+    update_params_projected, PointMetricTable,
 };
 use super::{
     eval_curve_from_cache, q_to_ctrlpts, solve_q_given_weights, BasisRowCache, RationalFitOptions,
@@ -77,7 +77,7 @@ pub(super) fn varpro_4term_hessian(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assemble_varpro_explicit(
+pub(super) fn assemble_varpro_explicit(
     cache: &BasisRowCache,
     points: &[f64],
     evals: &[f64],
@@ -152,7 +152,7 @@ fn assemble_varpro_explicit(
             for a in 0..n_eta {
                 let mut ga = 0.0_f64;
                 for d in 0..dim {
-                    ga += pj_buf[d * n_eta + a] * pr_buf[d];
+                    ga += j_eta_raw[(k * dim + d) * n_eta + a] * pr_buf[d];
                 }
                 grad[a] += ga;
                 for b in 0..=a {
@@ -583,7 +583,7 @@ pub(super) fn optimize_varpro(
                 } else {
                     (&[][..], 0.0)
                 };
-                compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
+                apply_point_metric(&rk_buf, t_unit, pf, &mut r_eff_buf);
                 apply_point_metric(&neg_ck_buf, t_unit, pf, &mut m_neg_ck_buf);
                 if active_m {
                     fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
