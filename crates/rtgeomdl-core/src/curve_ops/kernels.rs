@@ -95,14 +95,13 @@ pub fn insert_knot_kernel(
     }
 
     let (k, s) = locate_knot_for_insertion(n, degree, u, knots)?;
-    let max_allowed = if u == u_min || u == u_max {
-        degree + 1
-    } else {
-        degree
-    };
-    if s + times > max_allowed {
+    let new_mult = s.checked_add(times).ok_or(NurbsError::InvalidMultiplicity {
+        multiplicity: usize::MAX,
+        reason: "knot insertion would exceed allowed multiplicity",
+    })?;
+    if new_mult > degree {
         return Err(NurbsError::InvalidMultiplicity {
-            multiplicity: s + times,
+            multiplicity: new_mult,
             reason: "knot insertion would exceed allowed multiplicity",
         });
     }
@@ -285,9 +284,15 @@ pub fn refine_knots_kernel(
         } else {
             degree
         };
-        if existing + add_count > max_allowed {
+        let new_mult = existing
+            .checked_add(add_count)
+            .ok_or(NurbsError::InvalidMultiplicity {
+                multiplicity: usize::MAX,
+                reason: "knot refinement would exceed allowed multiplicity",
+            })?;
+        if new_mult > max_allowed {
             return Err(NurbsError::InvalidMultiplicity {
-                multiplicity: existing + add_count,
+                multiplicity: new_mult,
                 reason: "knot refinement would exceed allowed multiplicity",
             });
         }

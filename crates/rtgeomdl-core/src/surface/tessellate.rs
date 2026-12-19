@@ -2,9 +2,11 @@ use super::{NurbsSurface, TriangleMesh};
 use crate::error::NurbsError;
 use crate::knot::unique_knots_and_mults;
 
-const DEGENERATE_AREA_EPS_SQ: f64 = 1e-28;
+const DEGENERATE_AREA_REL_SQ: f64 = 1e-28;
+const DEGENERATE_ANGLE_SIN_SQ: f64 = 1e-24;
+const MAX_TESSELLATION_VERTS: usize = 16_777_216;
 
-fn tri_area_sq_3d(a: &[f64], b: &[f64], c: &[f64]) -> f64 {
+fn tri_nondegenerate_3d(a: &[f64], b: &[f64], c: &[f64], area_floor_sq: f64) -> bool {
     let abx = b[0] - a[0];
     let aby = b[1] - a[1];
     let abz = b[2] - a[2];
@@ -14,7 +16,61 @@ fn tri_area_sq_3d(a: &[f64], b: &[f64], c: &[f64]) -> f64 {
     let cx = aby * acz - abz * acy;
     let cy = abz * acx - abx * acz;
     let cz = abx * acy - aby * acx;
-    cx * cx + cy * cy + cz * cz
+    let cross_sq = cx * cx + cy * cy + cz * cz;
+    if !cross_sq.is_finite() || cross_sq <= area_floor_sq {
+        return false;
+    }
+    let ab_sq = abx * abx + aby * aby + abz * abz;
+    let ac_sq = acx * acx + acy * acy + acz * acz;
+    cross_sq > DEGENERATE_ANGLE_SIN_SQ * (ab_sq * ac_sq)
+}
+
+fn vertices_bbox_diag_sq(vertices: &[f64]) -> f64 {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for p in vertices.chunks_exact(3) {
+        for d in 0..3 {
+            if p[d] < min[d] {
+                min[d] = p[d];
+            }
+            if p[d] > max[d] {
+                max[d] = p[d];
+            }
+        }
+    }
+    let dx = max[0] - min[0];
+    let dy = max[1] - min[1];
+    let dz = max[2] - min[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn validate_grid_counts(nu: usize, nv: usize) -> Result<(usize, usize, usize), NurbsError> {
+    if nu < 2 || nv < 2 {
+        return Err(NurbsError::InvalidParameters {
+            reason: "tessellation grid requires nu >= 2 and nv >= 2",
+        });
+    }
+    let n_verts = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
+        reason: "tessellation vertex count overflows usize",
+    })?;
+    if n_verts > u32::MAX as usize || n_verts > MAX_TESSELLATION_VERTS {
+        return Err(NurbsError::InvalidRange {
+            reason: "tessellation vertex count exceeds supported limit",
+        });
+    }
+    let uv_len = n_verts.checked_mul(2).ok_or(NurbsError::InvalidRange {
+        reason: "tessellation UV buffer size overflows usize",
+    })?;
+    let _vert_len = n_verts.checked_mul(3).ok_or(NurbsError::InvalidRange {
+        reason: "tessellation vertex buffer size overflows usize",
+    })?;
+    let face_idx_len = (nu - 1)
+        .checked_mul(nv - 1)
+        .and_then(|quads| quads.checked_mul(6))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "tessellation face buffer size overflows usize",
+        })?;
+    Ok((n_verts, uv_len, face_idx_len))
 }
 
 fn dist_sq_midpoint(p0: &[f64], p1: &[f64], mid: &[f64]) -> f64 {
@@ -49,25 +105,26 @@ fn linspace_domain(start: f64, end: f64, count: usize) -> Vec<f64> {
 fn initial_span_grid(knots: &[f64], degree: usize, num_ctrlpts: usize) -> Result<Vec<f64>, NurbsError> {
     let u_min = knots[degree];
     let u_max = knots[num_ctrlpts];
+    let knot_tol = 1e-12 * (u_max - u_min);
     let uniq = unique_knots_and_mults(knots)?;
     let mut base: Vec<f64> = uniq
         .into_iter()
         .map(|(k, _)| k)
-        .filter(|&k| k >= u_min - 1e-12 && k <= u_max + 1e-12)
+        .filter(|&k| k >= u_min - knot_tol && k <= u_max + knot_tol)
         .map(|k| k.clamp(u_min, u_max))
         .collect();
-    if base.is_empty() || (base[0] - u_min).abs() > 1e-12 {
+    if base.is_empty() || (base[0] - u_min).abs() > knot_tol {
         base.insert(0, u_min);
     } else {
         base[0] = u_min;
     }
-    if (base[base.len() - 1] - u_max).abs() > 1e-12 {
+    if (base[base.len() - 1] - u_max).abs() > knot_tol {
         base.push(u_max);
     } else {
         let last = base.len() - 1;
         base[last] = u_max;
     }
-    base.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    base.dedup_by(|a, b| (*a - *b).abs() <= knot_tol);
 
     let mut out = Vec::with_capacity(base.len() * 2);
     for w in base.windows(2) {
@@ -82,19 +139,26 @@ impl NurbsSurface {
     fn tessellate_from_grid(&self, us: &[f64], vs: &[f64]) -> Result<TriangleMesh, NurbsError> {
         let nu = us.len();
         let nv = vs.len();
-        let n_verts = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
-            reason: "tessellation vertex count overflows usize",
+        let (n_verts, uv_len, face_idx_len) = validate_grid_counts(nu, nv)?;
+
+        let mut u_flat = Vec::new();
+        let mut v_flat = Vec::new();
+        let mut uvs = Vec::new();
+        let mut faces = Vec::new();
+        u_flat.try_reserve_exact(n_verts).map_err(|_| NurbsError::InvalidRange {
+            reason: "tessellation allocation exceeds available capacity",
         })?;
-        if n_verts > u32::MAX as usize {
-            return Err(NurbsError::InvalidRange {
-                reason: "tessellation vertex count exceeds u32::MAX",
-            });
-        }
+        v_flat.try_reserve_exact(n_verts).map_err(|_| NurbsError::InvalidRange {
+            reason: "tessellation allocation exceeds available capacity",
+        })?;
+        uvs.try_reserve_exact(uv_len).map_err(|_| NurbsError::InvalidRange {
+            reason: "tessellation allocation exceeds available capacity",
+        })?;
+        faces.try_reserve_exact(face_idx_len).map_err(|_| NurbsError::InvalidRange {
+            reason: "tessellation allocation exceeds available capacity",
+        })?;
 
         let vertices = self.eval_grid(us, vs)?;
-        let mut u_flat = Vec::with_capacity(n_verts);
-        let mut v_flat = Vec::with_capacity(n_verts);
-        let mut uvs = Vec::with_capacity(n_verts * 2);
         for &u in us {
             for &v in vs {
                 u_flat.push(u);
@@ -105,7 +169,8 @@ impl NurbsSurface {
         }
         let normals = self.normal_batch(&u_flat, &v_flat)?;
 
-        let mut faces = Vec::with_capacity((nu - 1) * (nv - 1) * 6);
+        let diag_sq = vertices_bbox_diag_sq(&vertices);
+        let area_floor_sq = DEGENERATE_AREA_REL_SQ * (diag_sq * diag_sq);
         for i in 0..(nu - 1) {
             for j in 0..(nv - 1) {
                 let i00 = i * nv + j;
@@ -118,12 +183,12 @@ impl NurbsSurface {
                 let p10 = &vertices[i10 * 3..i10 * 3 + 3];
                 let p11 = &vertices[i11 * 3..i11 * 3 + 3];
 
-                if tri_area_sq_3d(p00, p10, p11) > DEGENERATE_AREA_EPS_SQ {
+                if tri_nondegenerate_3d(p00, p10, p11, area_floor_sq) {
                     faces.push(i00 as u32);
                     faces.push(i10 as u32);
                     faces.push(i11 as u32);
                 }
-                if tri_area_sq_3d(p00, p11, p01) > DEGENERATE_AREA_EPS_SQ {
+                if tri_nondegenerate_3d(p00, p11, p01, area_floor_sq) {
                     faces.push(i00 as u32);
                     faces.push(i11 as u32);
                     faces.push(i01 as u32);
@@ -144,11 +209,7 @@ impl NurbsSurface {
         if self.dim != 3 {
             return Err(NurbsError::InvalidDimension { dim: self.dim });
         }
-        if nu < 2 || nv < 2 {
-            return Err(NurbsError::InvalidParameters {
-                reason: "tessellate_uniform requires nu >= 2 and nv >= 2",
-            });
-        }
+        validate_grid_counts(nu, nv)?;
         let (u0, u1) = self.domain_u();
         let (v0, v1) = self.domain_v();
         let us = linspace_domain(u0, u1, nu);
@@ -182,6 +243,7 @@ impl NurbsSurface {
         for _ in 0..max_depth {
             let nu = us.len();
             let nv = vs.len();
+            validate_grid_counts(nu, nv)?;
             let grid = self.eval_grid(&us, &vs)?;
 
             let mid_u: Vec<f64> = us.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();

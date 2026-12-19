@@ -77,7 +77,8 @@ def test_extreme_scale_and_translation_invariance_sweep(scale: float, offset_mag
         np.array([0.0, 1.0, 0.0]),
         math.pi * 0.5,
     )
-    mesh = surf.tessellate_uniform(nu=12, nv=12)
+    mesh = surf.tessellate_uniform(nu=20, nv=20)
+    assert len(mesh.faces) > 0
     assert np.all(np.isfinite(mesh.vertices))
     assert np.all(np.isfinite(mesh.normals))
 
@@ -293,3 +294,25 @@ def test_geomdl_cookbook_corpus_compat_parity():
                 g_rsurf.derivatives(ui, vi, order=2),
                 atol=1e-11,
             )
+
+
+def test_tessellation_nanoscale_and_tiny_knot_domain_invariance():
+    scale = 1e-15
+    plane_cp = np.ascontiguousarray(
+        np.array(
+            [
+                [[0.0, 0.0, 0.0], [0.0, scale, 0.0]],
+                [[scale, 0.0, 0.0], [scale, scale, 0.0]],
+            ],
+            dtype=np.float64,
+        )
+    )
+    kv = np.array([0.0, 0.0, 1e-13, 1e-13], dtype=np.float64)
+    nano_plane = rg.NurbsSurface(1, 1, plane_cp, kv, kv)
+
+    u_mesh = nano_plane.tessellate_uniform(5, 5)
+    assert len(u_mesh.faces) == 2 * 4 * 4
+    a_mesh = nano_plane.tessellate_adaptive(chord_tol=1e-3 * scale, max_depth=4)
+    assert len(a_mesh.faces) > 0
+    assert np.all(np.isfinite(a_mesh.vertices))
+    assert np.all(np.isfinite(a_mesh.normals))

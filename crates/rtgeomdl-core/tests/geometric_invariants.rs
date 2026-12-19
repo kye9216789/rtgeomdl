@@ -438,6 +438,20 @@ fn test_zero_panic_adversarial_fuzz_torture() {
         assert!(res.is_ok(), "panic detected on adversarial fit_rational_curve input");
     }
 
+    let unclamped_boundary_mult_p = NurbsCurve::new(
+        3,
+        1,
+        vec![0.0, 1.0, 2.0, 3.0],
+        vec![-1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0],
+        Some(vec![1.0, 1.0, 1.0, 1.0]),
+    )
+    .expect("valid unclamped curve with boundary multiplicity p");
+    assert!(unclamped_boundary_mult_p.insert_knot(0.0, 1).is_err());
+    assert!(unclamped_boundary_mult_p.insert_knot(1.0, 1).is_ok());
+    let _ = unclamped_boundary_mult_p.refine_knots(&[0.0]);
+    let _ = unclamped_boundary_mult_p.clamp();
+    let _ = unclamped_boundary_mult_p.remove_knot(0.0, 1, 1e-6);
+
     let valid_kv = generate_uniform(2, 3).unwrap();
     let valid_surf = NurbsSurface::new(
         2,

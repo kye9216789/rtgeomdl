@@ -189,6 +189,10 @@ def test_ffi_overflow_and_empty_arrays_never_panic():
     with pytest.raises((rg.NurbsError, ValueError, OverflowError)):
         surf.tessellate_uniform(1 << 32, 2)
     with pytest.raises((rg.NurbsError, ValueError, OverflowError)):
+        surf.tessellate_uniform(1 << 40, 2)
+    with pytest.raises((rg.NurbsError, ValueError, OverflowError)):
+        surf.tessellate_uniform(1 << 16, (1 << 16) - 1)
+    with pytest.raises((rg.NurbsError, ValueError, OverflowError)):
         surf.tessellate_adaptive(1e-2, 999)
 
 
