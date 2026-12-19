@@ -22,6 +22,9 @@ python/rtgeomdl/_core*.pyd
 !README.md
 !**/README.md
 !SCOPE.md
+!CHANGELOG.md
+!CONTRIBUTING.md
+!docs/**/*.md
 benchmarks/charts/*.json
 
 # IDE / OS

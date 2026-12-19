@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "rtgeomdl: Real-Time Pure Rust NURBS Engine and Rational Fitting Library"
 message: "If you use rtgeomdl in academic work or engineering software, please cite it using the metadata below."
 type: software
-version: "0.1.2"
-date-released: "2026-12-19"
+version: "0.2.0"
+date-released: "2026-12-20"
 license: MIT
 repository-code: "https://github.com/kye9216789/rtgeomdl"
 url: "https://github.com/kye9216789/rtgeomdl"

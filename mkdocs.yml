@@ -1,0 +1,16 @@
+site_name: rtgeomdl
+site_description: Real-time pure Rust NURBS math kernel and rational fitting library with Python bindings
+repo_url: https://github.com/kye9216789/rtgeomdl
+repo_name: kye9216789/rtgeomdl
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+
+nav:
+  - Home: index.md
+  - Migrating from geomdl: migration-geomdl.md
+  - Upgrading from SciPy: migration-scipy.md
+  - Showcases & Mesh Adapters: showcases.md

@@ -50,7 +50,7 @@ def _make_rational_surface() -> rg.NurbsSurface:
 
 
 def test_version_and_repr():
-    assert rg.__version__ == "0.1.2"
+    assert rg.__version__ == "0.2.0"
 
     c_bs = _make_nonrational_curve()
     c_rat = _make_rational_curve()
@@ -147,5 +147,5 @@ def test_scope_and_citation_files_exist():
     assert "Oracle-First" in scope_text
 
     citation_text = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    for required_key in ("cff-version: 1.2.0", "title:", "version: \"0.1.2\"", "license: MIT", "repository-code:"):
+    for required_key in ("cff-version: 1.2.0", "title:", "version: \"0.2.0\"", "license: MIT", "repository-code:"):
         assert required_key in citation_text
