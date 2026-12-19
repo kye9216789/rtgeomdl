@@ -65,7 +65,7 @@ jobs:
           enable-cache: true
       - name: Create venv and install minimal test deps
         run: |
-          uv venv --python 3.14t
+          uv venv --clear --python 3.14t
           uv pip install numpy pytest "maturin>=1.7,<2.0"
       - name: Build release extension
         run: uv run --no-sync maturin develop --release
