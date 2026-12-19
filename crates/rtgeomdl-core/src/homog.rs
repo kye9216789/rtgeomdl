@@ -172,6 +172,128 @@ pub fn project_strided(
     Ok(())
 }
 
+const PASCAL: [[f64; 5]; 5] = [
+    [1.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0, 0.0],
+    [1.0, 2.0, 1.0, 0.0, 0.0],
+    [1.0, 3.0, 3.0, 1.0, 0.0],
+    [1.0, 4.0, 6.0, 4.0, 1.0],
+];
+
+#[inline(always)]
+fn rat_deriv_quotient_1d_fixed<const D: usize, const R: usize>(
+    ad_flat: &[f64],
+    wd: &[f64],
+    inv_w0: f64,
+    out: &mut [f64],
+) {
+    for (k, pascal_row) in PASCAL.iter().enumerate().take(R) {
+        let row_k = k * D;
+        let mut acc: [f64; D] = std::array::from_fn(|d| ad_flat[row_k + d]);
+        for (i_m1, &wi) in wd[1..=k].iter().enumerate() {
+            let i = i_m1 + 1;
+            let coeff = pascal_row[i] * wi;
+            let prev = (k - i) * D;
+            for d in 0..D {
+                acc[d] -= coeff * out[prev + d];
+            }
+        }
+        for d in 0..D {
+            out[row_k + d] = acc[d] * inv_w0;
+        }
+    }
+}
+
+#[inline(always)]
+fn rat_deriv_quotient_2d_fixed<const D: usize, const NU: usize, const NV: usize>(
+    ad_flat: &[f64],
+    wd_flat: &[f64],
+    inv_w00: f64,
+    out: &mut [f64],
+) {
+    for (k, pascal_k) in PASCAL.iter().enumerate().take(NU) {
+        for (l, pascal_l) in PASCAL.iter().enumerate().take(NV) {
+            let dst = (k * NV + l) * D;
+            let mut acc: [f64; D] = std::array::from_fn(|d| ad_flat[dst + d]);
+            for (j_m1, &w0j) in wd_flat[1..=l].iter().enumerate() {
+                let j = j_m1 + 1;
+                let coeff = pascal_l[j] * w0j;
+                let prev = (k * NV + (l - j)) * D;
+                for d in 0..D {
+                    acc[d] -= coeff * out[prev + d];
+                }
+            }
+            for i in 1..=k {
+                let c_ki = pascal_k[i];
+                let coeff0 = c_ki * wd_flat[i * NV];
+                let prev0 = ((k - i) * NV + l) * D;
+                for d in 0..D {
+                    acc[d] -= coeff0 * out[prev0 + d];
+                }
+                for j in 1..=l {
+                    let coeff = c_ki * pascal_l[j] * wd_flat[i * NV + j];
+                    let prev = ((k - i) * NV + (l - j)) * D;
+                    for d in 0..D {
+                        acc[d] -= coeff * out[prev + d];
+                    }
+                }
+            }
+            for d in 0..D {
+                out[dst + d] = acc[d] * inv_w00;
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn rat_deriv_quotient_1d_unchecked(
+    ad_flat: &[f64],
+    wd: &[f64],
+    dim: usize,
+    order: usize,
+    u: f64,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    let w0 = wd[0];
+    if !w0.is_finite() || w0 == 0.0 {
+        return Err(NurbsError::ZeroRationalDenominator { u });
+    }
+    let inv_w0 = 1.0 / w0;
+
+    match (dim, order) {
+        (3, 0) => rat_deriv_quotient_1d_fixed::<3, 1>(ad_flat, wd, inv_w0, out),
+        (3, 1) => rat_deriv_quotient_1d_fixed::<3, 2>(ad_flat, wd, inv_w0, out),
+        (3, 2) => rat_deriv_quotient_1d_fixed::<3, 3>(ad_flat, wd, inv_w0, out),
+        (3, 3) => rat_deriv_quotient_1d_fixed::<3, 4>(ad_flat, wd, inv_w0, out),
+        (2, 0) => rat_deriv_quotient_1d_fixed::<2, 1>(ad_flat, wd, inv_w0, out),
+        (2, 1) => rat_deriv_quotient_1d_fixed::<2, 2>(ad_flat, wd, inv_w0, out),
+        (2, 2) => rat_deriv_quotient_1d_fixed::<2, 3>(ad_flat, wd, inv_w0, out),
+        (2, 3) => rat_deriv_quotient_1d_fixed::<2, 4>(ad_flat, wd, inv_w0, out),
+        _ => {
+            for k in 0..=order {
+                let row_k = k * dim;
+                out[row_k..row_k + dim].copy_from_slice(&ad_flat[row_k..row_k + dim]);
+                for (i_m1, &wi) in wd[1..=k].iter().enumerate() {
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    let i = i_m1 + 1;
+                    let coeff = binomial(k, i) * wi;
+                    let row_prev = (k - i) * dim;
+                    for d in 0..dim {
+                        out[row_k + d] -= coeff * out[row_prev + d];
+                    }
+                }
+                for d in 0..dim {
+                    out[row_k + d] *= inv_w0;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
 pub fn rat_deriv_quotient_1d(
     ad_flat: &[f64],
     wd: &[f64],
@@ -203,34 +325,87 @@ pub fn rat_deriv_quotient_1d(
             actual: out.len(),
         });
     }
+    rat_deriv_quotient_1d_unchecked(ad_flat, wd, dim, order, u, out)
+}
 
-    let w0 = wd[0];
-    if !w0.is_finite() || w0 == 0.0 {
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rat_deriv_quotient_2d_unchecked(
+    ad_flat: &[f64],
+    wd_flat: &[f64],
+    dim: usize,
+    d_u: usize,
+    d_v: usize,
+    u: f64,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    let w00 = wd_flat[0];
+    if !w00.is_finite() || w00 == 0.0 {
         return Err(NurbsError::ZeroRationalDenominator { u });
     }
-    let inv_w0 = 1.0 / w0;
+    let inv_w00 = 1.0 / w00;
 
-    for k in 0..=order {
-        let row_k = k * dim;
-        out[row_k..row_k + dim].copy_from_slice(&ad_flat[row_k..row_k + dim]);
-        for (i, &wi) in wd.iter().enumerate().take(k + 1).skip(1) {
-            if wi == 0.0 {
-                continue;
+    match (dim, d_u, d_v) {
+        (3, 0, 0) => rat_deriv_quotient_2d_fixed::<3, 1, 1>(ad_flat, wd_flat, inv_w00, out),
+        (3, 1, 1) => rat_deriv_quotient_2d_fixed::<3, 2, 2>(ad_flat, wd_flat, inv_w00, out),
+        (3, 2, 2) => rat_deriv_quotient_2d_fixed::<3, 3, 3>(ad_flat, wd_flat, inv_w00, out),
+        (2, 0, 0) => rat_deriv_quotient_2d_fixed::<2, 1, 1>(ad_flat, wd_flat, inv_w00, out),
+        (2, 1, 1) => rat_deriv_quotient_2d_fixed::<2, 2, 2>(ad_flat, wd_flat, inv_w00, out),
+        (2, 2, 2) => rat_deriv_quotient_2d_fixed::<2, 3, 3>(ad_flat, wd_flat, inv_w00, out),
+        _ => {
+            let nv = d_v + 1;
+            for k in 0..=d_u {
+                for l in 0..=d_v {
+                    let dst = (k * nv + l) * dim;
+                    out[dst..dst + dim].copy_from_slice(&ad_flat[dst..dst + dim]);
+
+                    for (j_m1, &w0j) in wd_flat[1..=l].iter().enumerate() {
+                        if w0j == 0.0 {
+                            continue;
+                        }
+                        let j = j_m1 + 1;
+                        let coeff = binomial(l, j) * w0j;
+                        let prev = (k * nv + (l - j)) * dim;
+                        for d in 0..dim {
+                            out[dst + d] -= coeff * out[prev + d];
+                        }
+                    }
+
+                    for i in 1..=k {
+                        let c_ki = binomial(k, i);
+                        let wi0 = wd_flat[i * nv];
+                        if wi0 != 0.0 {
+                            let coeff = c_ki * wi0;
+                            let prev = ((k - i) * nv + l) * dim;
+                            for d in 0..dim {
+                                out[dst + d] -= coeff * out[prev + d];
+                            }
+                        }
+                        for j in 1..=l {
+                            let wij = wd_flat[i * nv + j];
+                            if wij == 0.0 {
+                                continue;
+                            }
+                            let coeff = c_ki * binomial(l, j) * wij;
+                            let prev = ((k - i) * nv + (l - j)) * dim;
+                            for d in 0..dim {
+                                out[dst + d] -= coeff * out[prev + d];
+                            }
+                        }
+                    }
+
+                    for d in 0..dim {
+                        out[dst + d] *= inv_w00;
+                    }
+                }
             }
-            let coeff = binomial(k, i) * wi;
-            let row_prev = (k - i) * dim;
-            for d in 0..dim {
-                out[row_k + d] -= coeff * out[row_prev + d];
-            }
-        }
-        for d in 0..dim {
-            out[row_k + d] *= inv_w0;
         }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub fn rat_deriv_quotient_2d(
     ad_flat: &[f64],
     wd_flat: &[f64],
@@ -263,58 +438,7 @@ pub fn rat_deriv_quotient_2d(
             actual: wd_flat.len(),
         });
     }
-
-    let w00 = wd_flat[0];
-    if !w00.is_finite() || w00 == 0.0 {
-        return Err(NurbsError::ZeroRationalDenominator { u });
-    }
-    let inv_w00 = 1.0 / w00;
-
-    for k in 0..=d_u {
-        for l in 0..=d_v {
-            let dst = (k * nv + l) * dim;
-            out[dst..dst + dim].copy_from_slice(&ad_flat[dst..dst + dim]);
-
-            for (j, &w0j) in wd_flat.iter().enumerate().take(l + 1).skip(1) {
-                if w0j == 0.0 {
-                    continue;
-                }
-                let coeff = binomial(l, j) * w0j;
-                let prev = (k * nv + (l - j)) * dim;
-                for d in 0..dim {
-                    out[dst + d] -= coeff * out[prev + d];
-                }
-            }
-
-            for i in 1..=k {
-                let c_ki = binomial(k, i);
-                let wi0 = wd_flat[i * nv];
-                if wi0 != 0.0 {
-                    let coeff = c_ki * wi0;
-                    let prev = ((k - i) * nv + l) * dim;
-                    for d in 0..dim {
-                        out[dst + d] -= coeff * out[prev + d];
-                    }
-                }
-                for j in 1..=l {
-                    let wij = wd_flat[i * nv + j];
-                    if wij == 0.0 {
-                        continue;
-                    }
-                    let coeff = c_ki * binomial(l, j) * wij;
-                    let prev = ((k - i) * nv + (l - j)) * dim;
-                    for d in 0..dim {
-                        out[dst + d] -= coeff * out[prev + d];
-                    }
-                }
-            }
-
-            for d in 0..dim {
-                out[dst + d] *= inv_w00;
-            }
-        }
-    }
-    Ok(())
+    rat_deriv_quotient_2d_unchecked(ad_flat, wd_flat, dim, d_u, d_v, u, out)
 }
 
 #[cfg(test)]

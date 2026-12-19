@@ -1,6 +1,6 @@
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, opt_c_slice_1d, parse_side, to_py_err,
-    vec_to_pyarray2, vec_to_pyarray3,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_mut_2d, as_c_slice_mut_3d,
+    opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3,
 };
 use crate::curve_py::PyNurbsCurve;
 use crate::query_py::PyAabb;
@@ -10,8 +10,8 @@ use crate::surface_types_py::{
 };
 use numpy::ndarray::Array4;
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyReadonlyArray1, PyReadonlyArray2,
-    PyReadonlyArray3, PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray1,
+    PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -213,35 +213,61 @@ impl PyNurbsSurface {
         Ok(PyArray1::from_vec(py, pt))
     }
 
+    #[pyo3(signature = (us, vs, out = None))]
     fn eval_batch<'py>(
         &self,
         py: Python<'py>,
         us: PyReadonlyArray1<'py, f64>,
         vs: PyReadonlyArray1<'py, f64>,
+        out: Option<Bound<'py, PyArray2<f64>>>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let u_slice = as_c_slice_1d(&us, "us")?;
         let v_slice = as_c_slice_1d(&vs, "vs")?;
         let n_samples = u_slice.len();
+        let dim = self.inner.dim();
+        if let Some(out_arr) = out {
+            let mut rw = out_arr
+                .try_readwrite()
+                .map_err(|e| PyValueError::new_err(format!("out must be writeable: {e}")))?;
+            let out_slice = as_c_slice_mut_2d(&mut rw, [n_samples, dim], "out")?;
+            py.detach(|| self.inner.eval_batch_into(u_slice, v_slice, out_slice))
+                .map_err(to_py_err)?;
+            drop(rw);
+            return Ok(out_arr);
+        }
         let flat = py
             .detach(|| self.inner.eval_batch(u_slice, v_slice))
             .map_err(to_py_err)?;
-        vec_to_pyarray2(py, n_samples, self.inner.dim(), flat)
+        vec_to_pyarray2(py, n_samples, dim, flat)
     }
 
+    #[pyo3(signature = (us, vs, out = None))]
     fn eval_grid<'py>(
         &self,
         py: Python<'py>,
         us: PyReadonlyArray1<'py, f64>,
         vs: PyReadonlyArray1<'py, f64>,
+        out: Option<Bound<'py, PyArray3<f64>>>,
     ) -> PyResult<Bound<'py, PyArray3<f64>>> {
         let u_slice = as_c_slice_1d(&us, "us")?;
         let v_slice = as_c_slice_1d(&vs, "vs")?;
         let nu = u_slice.len();
         let nv = v_slice.len();
+        let dim = self.inner.dim();
+        if let Some(out_arr) = out {
+            let mut rw = out_arr
+                .try_readwrite()
+                .map_err(|e| PyValueError::new_err(format!("out must be writeable: {e}")))?;
+            let out_slice = as_c_slice_mut_3d(&mut rw, [nu, nv, dim], "out")?;
+            py.detach(|| self.inner.eval_grid_into(u_slice, v_slice, out_slice))
+                .map_err(to_py_err)?;
+            drop(rw);
+            return Ok(out_arr);
+        }
         let flat = py
             .detach(|| self.inner.eval_grid(u_slice, v_slice))
             .map_err(to_py_err)?;
-        vec_to_pyarray3(py, (nu, nv, self.inner.dim()), flat)
+        vec_to_pyarray3(py, (nu, nv, dim), flat)
     }
 
     #[pyo3(signature = (u, v, order, side_u = "right", side_v = "right"))]

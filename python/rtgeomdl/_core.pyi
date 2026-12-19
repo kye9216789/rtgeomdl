@@ -562,7 +562,11 @@ class NurbsCurve:
 
     def eval(self, u: float) -> npt.NDArray[np.float64]: ...
 
-    def eval_batch(self, u: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+    def eval_batch(
+        self,
+        u: npt.NDArray[np.float64],
+        out: Optional[npt.NDArray[np.float64]] = None,
+    ) -> npt.NDArray[np.float64]: ...
 
     def eval_ders(
         self,
@@ -576,6 +580,7 @@ class NurbsCurve:
         u: npt.NDArray[np.float64],
         order: int,
         side: _SideLiteral = "right",
+        out: Optional[npt.NDArray[np.float64]] = None,
     ) -> npt.NDArray[np.float64]: ...
 
     def eval_ders_via_cpts(
@@ -944,12 +949,14 @@ class NurbsSurface:
         self,
         us: npt.NDArray[np.float64],
         vs: npt.NDArray[np.float64],
+        out: Optional[npt.NDArray[np.float64]] = None,
     ) -> npt.NDArray[np.float64]: ...
 
     def eval_grid(
         self,
         us: npt.NDArray[np.float64],
         vs: npt.NDArray[np.float64],
+        out: Optional[npt.NDArray[np.float64]] = None,
     ) -> npt.NDArray[np.float64]: ...
 
     def eval_ders(

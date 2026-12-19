@@ -117,115 +117,531 @@ pub(super) fn optimize_full_lm(
 
     for iter in 0..opts.max_iter {
         iterations = iter + 1;
-        let cur_curve = NurbsCurve::new(
-            degree,
-            dim,
-            ctrlpts.clone(),
-            knots.to_vec(),
-            Some(weights.clone()),
-        )?;
-        let metric =
-            compute_point_metric_vectors(&cur_curve, params, points, opts.reparam, pin_direct)?;
+        let cur_curve = if opts.reparam != ReparamMode::None {
+            Some(NurbsCurve::new(
+                degree,
+                dim,
+                ctrlpts.clone(),
+                knots.to_vec(),
+                Some(weights.clone()),
+            )?)
+        } else {
+            None
+        };
+        let metric = if let Some(ref crv) = cur_curve {
+            compute_point_metric_vectors(crv, params, points, opts.reparam, pin_direct)?
+        } else {
+            super::lm_common::PointMetricTable::empty(dim)
+        };
 
         let mut h = SymBandedMatrix::new(n_vars, bw);
         let mut grad = vec![0.0_f64; n_vars];
 
-        for k in 0..m {
-            let (col_start, basis) = cache.row(k);
-            let inv_w = 1.0 / w_vals[k];
-            let ck = &evals[k * dim..(k + 1) * dim];
-            for d in 0..dim {
-                rk_buf[d] = ck[d] - points[k * dim + d];
-            }
+        if p1 == 4 && dim == 3 && opts.reparam == ReparamMode::None {
+            let mut cur_col_start = usize::MAX;
+            let mut loc_n = 0usize;
+            let mut loc_vars = [0usize; 16];
+            let mut loc_p = [None::<usize>; 4];
+            let mut loc_e = [None::<usize>; 4];
+            let mut loc_h = [[0.0_f64; 16]; 16];
+            let mut loc_g = [0.0_f64; 16];
+            let mut all_free_span = false;
 
-            let use_m = !metric.is_empty() && metric[k].1 > 0.0;
-            let (t_unit, pf) = if use_m {
-                (metric[k].0.as_slice(), metric[k].2)
-            } else {
-                (&[][..], 0.0)
+            let flush_span = |h_mat: &mut SymBandedMatrix,
+                              g_vec: &mut [f64],
+                              n_loc: usize,
+                              vars: &[usize; 16],
+                              lh: &mut [[f64; 16]; 16],
+                              lg: &mut [f64; 16]| {
+                for r in 0..n_loc {
+                    let vr = vars[r];
+                    g_vec[vr] += lg[r];
+                    lg[r] = 0.0;
+                    for (c, &vc) in vars[..=r].iter().enumerate() {
+                        let v = lh[r][c];
+                        if v != 0.0 {
+                            h_mat.add_lower_unchecked(vr, vc, v);
+                            lh[r][c] = 0.0;
+                        }
+                    }
+                }
             };
-            compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
-            if use_m {
-                fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
-            }
 
-            for (j, &nb) in basis.iter().enumerate() {
-                let i = col_start + j;
-                let r_j = nb * weights[i] * inv_w;
-                r_vals[j] = r_j;
-                if let Some(vp0) = var_of_p[i * dim] {
-                    for d in 0..dim {
-                        grad[vp0 + d] += r_j * r_eff_buf[d];
+            for (k, &wk) in w_vals.iter().enumerate() {
+                let (col_start, basis) = cache.row(k);
+                if col_start != cur_col_start {
+                    if cur_col_start != usize::MAX {
+                        flush_span(&mut h, &mut grad, loc_n, &loc_vars, &mut loc_h, &mut loc_g);
+                    }
+                    cur_col_start = col_start;
+                    loc_n = 0;
+                    all_free_span = true;
+                    for j in 0..4 {
+                        let i = col_start + j;
+                        if let Some(vp0) = var_of_p[i * 3] {
+                            loc_p[j] = Some(loc_n);
+                            loc_vars[loc_n] = vp0;
+                            loc_vars[loc_n + 1] = vp0 + 1;
+                            loc_vars[loc_n + 2] = vp0 + 2;
+                            loc_n += 3;
+                        } else {
+                            loc_p[j] = None;
+                            all_free_span = false;
+                        }
+                        if let Some(ve) = var_of_eta[i] {
+                            loc_e[j] = Some(loc_n);
+                            loc_vars[loc_n] = ve;
+                            loc_n += 1;
+                        } else {
+                            loc_e[j] = None;
+                            all_free_span = false;
+                        }
                     }
                 }
-                if let Some(ve) = var_of_eta[i] {
-                    let g_off = j * dim;
-                    let mut g_dot_r = 0.0_f64;
-                    for d in 0..dim {
-                        let gv = ctrlpts[i * dim + d] - ck[d];
-                        g_vecs[g_off + d] = gv;
-                        g_dot_r += gv * r_eff_buf[d];
+
+                let inv_w = 1.0 / wk;
+                let k3 = k * 3;
+                let (cx, cy, cz) = (evals[k3], evals[k3 + 1], evals[k3 + 2]);
+                let (rx, ry, rz) = (cx - points[k3], cy - points[k3 + 1], cz - points[k3 + 2]);
+                let mut rv = [0.0_f64; 4];
+                let mut gv = [[0.0_f64; 3]; 4];
+
+                if all_free_span {
+                    for j in 0..4 {
+                        let i = col_start + j;
+                        let r_j = basis[j] * weights[i] * inv_w;
+                        rv[j] = r_j;
+                        let lp = j * 4;
+                        loc_g[lp] += r_j * rx;
+                        loc_g[lp + 1] += r_j * ry;
+                        loc_g[lp + 2] += r_j * rz;
+                        let i3 = i * 3;
+                        let gx = ctrlpts[i3] - cx;
+                        let gy = ctrlpts[i3 + 1] - cy;
+                        let gz = ctrlpts[i3 + 2] - cz;
+                        gv[j] = [gx, gy, gz];
+                        loc_g[lp + 3] += r_j * (gx * rx + gy * ry + gz * rz);
                     }
-                    grad[ve] += r_j * g_dot_r;
-                    apply_point_metric(
-                        &g_vecs[g_off..g_off + dim],
-                        t_unit,
-                        pf,
-                        &mut mg_vecs[g_off..g_off + dim],
-                    );
-                }
-            }
 
-            for a in 0..p1 {
-                let ia = col_start + a;
-                let r_a = r_vals[a];
-                let vp_a = var_of_p[ia * dim];
-                let ve_a = var_of_eta[ia];
-                let ga_off = a * dim;
+                    for a in 0..4 {
+                        let r_a = rv[a];
+                        let lpa = a * 4;
+                        let lea = lpa + 3;
+                        let [gax, gay, gaz] = gv[a];
+                        for b in 0..=a {
+                            let r_ab = r_a * rv[b];
+                            let lpb = b * 4;
+                            let leb = lpb + 3;
+                            let [gbx, gby, gbz] = gv[b];
 
-                for (b, &r_b) in r_vals.iter().enumerate().take(a + 1) {
-                    let ib = col_start + b;
-                    let r_ab = r_a * r_b;
-                    let vp_b = var_of_p[ib * dim];
-                    let ve_b = var_of_eta[ib];
-                    let gb_off = b * dim;
+                            loc_h[lpa][lpb] += r_ab;
+                            loc_h[lpa + 1][lpb + 1] += r_ab;
+                            loc_h[lpa + 2][lpb + 2] += r_ab;
 
-                    if let (Some(vpa0), Some(vpb0)) = (vp_a, vp_b) {
-                        if use_m {
-                            for da in 0..dim {
-                                let db_end = if a == b { da + 1 } else { dim };
-                                let m_row = da * dim;
-                                for db in 0..db_end {
-                                    h.add_lower(vpa0 + da, vpb0 + db, r_ab * m_mat_buf[m_row + db])?;
+                            loc_h[lea][lpb] += r_ab * gax;
+                            loc_h[lea][lpb + 1] += r_ab * gay;
+                            loc_h[lea][lpb + 2] += r_ab * gaz;
+
+                            if a > b {
+                                loc_h[lpa][leb] += r_ab * gbx;
+                                loc_h[lpa + 1][leb] += r_ab * gby;
+                                loc_h[lpa + 2][leb] += r_ab * gbz;
+                            }
+
+                            loc_h[lea][leb] += r_ab * (gax * gbx + gay * gby + gaz * gbz);
+                        }
+                    }
+                } else {
+                    for j in 0..4 {
+                        let i = col_start + j;
+                        let r_j = basis[j] * weights[i] * inv_w;
+                        rv[j] = r_j;
+                        if let Some(lp) = loc_p[j] {
+                            loc_g[lp] += r_j * rx;
+                            loc_g[lp + 1] += r_j * ry;
+                            loc_g[lp + 2] += r_j * rz;
+                        }
+                        if let Some(le) = loc_e[j] {
+                            let i3 = i * 3;
+                            let gx = ctrlpts[i3] - cx;
+                            let gy = ctrlpts[i3 + 1] - cy;
+                            let gz = ctrlpts[i3 + 2] - cz;
+                            gv[j] = [gx, gy, gz];
+                            loc_g[le] += r_j * (gx * rx + gy * ry + gz * rz);
+                        }
+                    }
+
+                    for a in 0..4 {
+                        let r_a = rv[a];
+                        let lpa = loc_p[a];
+                        let lea = loc_e[a];
+                        let [gax, gay, gaz] = gv[a];
+                        for b in 0..=a {
+                            let r_ab = r_a * rv[b];
+                            let lpb = loc_p[b];
+                            let leb = loc_e[b];
+                            let [gbx, gby, gbz] = gv[b];
+                            if let (Some(pa), Some(pb)) = (lpa, lpb) {
+                                loc_h[pa][pb] += r_ab;
+                                loc_h[pa + 1][pb + 1] += r_ab;
+                                loc_h[pa + 2][pb + 2] += r_ab;
+                            }
+                            if let (Some(ea), Some(pb)) = (lea, lpb) {
+                                loc_h[ea][pb] += r_ab * gax;
+                                loc_h[ea][pb + 1] += r_ab * gay;
+                                loc_h[ea][pb + 2] += r_ab * gaz;
+                            }
+                            if a > b {
+                                if let (Some(pa), Some(eb)) = (lpa, leb) {
+                                    loc_h[pa][eb] += r_ab * gbx;
+                                    loc_h[pa + 1][eb] += r_ab * gby;
+                                    loc_h[pa + 2][eb] += r_ab * gbz;
                                 }
                             }
-                        } else {
+                            if let (Some(ea), Some(eb)) = (lea, leb) {
+                                loc_h[ea][eb] += r_ab * (gax * gbx + gay * gby + gaz * gbz);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cur_col_start != usize::MAX {
+                flush_span(&mut h, &mut grad, loc_n, &loc_vars, &mut loc_h, &mut loc_g);
+            }
+        } else if p1 * (dim + 1) <= 16 {
+            let mut cur_col_start = usize::MAX;
+            let mut loc_n = 0usize;
+            let mut loc_vars = [0usize; 16];
+            let mut loc_p = [None::<usize>; 8];
+            let mut loc_e = [None::<usize>; 8];
+            let mut loc_h = [[0.0_f64; 16]; 16];
+            let mut loc_g = [0.0_f64; 16];
+            let mut all_free_span = false;
+
+            let flush_span = |h_mat: &mut SymBandedMatrix,
+                              g_vec: &mut [f64],
+                              n_loc: usize,
+                              vars: &[usize; 16],
+                              lh: &mut [[f64; 16]; 16],
+                              lg: &mut [f64; 16]| {
+                for r in 0..n_loc {
+                    let vr = vars[r];
+                    g_vec[vr] += lg[r];
+                    lg[r] = 0.0;
+                    for (c, &vc) in vars[..=r].iter().enumerate() {
+                        let v = lh[r][c];
+                        if v != 0.0 {
+                            h_mat.add_lower_unchecked(vr, vc, v);
+                            lh[r][c] = 0.0;
+                        }
+                    }
+                }
+            };
+
+            for k in 0..m {
+                let (col_start, basis) = cache.row(k);
+                if col_start != cur_col_start {
+                    if cur_col_start != usize::MAX {
+                        flush_span(&mut h, &mut grad, loc_n, &loc_vars, &mut loc_h, &mut loc_g);
+                    }
+                    cur_col_start = col_start;
+                    loc_n = 0;
+                    all_free_span = true;
+                    for j in 0..p1 {
+                        let i = col_start + j;
+                        if let Some(vp0) = var_of_p[i * dim] {
+                            loc_p[j] = Some(loc_n);
                             for d in 0..dim {
-                                h.add_lower(vpa0 + d, vpb0 + d, r_ab)?;
+                                loc_vars[loc_n + d] = vp0 + d;
                             }
+                            loc_n += dim;
+                        } else {
+                            loc_p[j] = None;
+                            all_free_span = false;
+                        }
+                        if let Some(ve) = var_of_eta[i] {
+                            loc_e[j] = Some(loc_n);
+                            loc_vars[loc_n] = ve;
+                            loc_n += 1;
+                        } else {
+                            loc_e[j] = None;
+                            all_free_span = false;
                         }
                     }
+                }
 
-                    if let (Some(vea), Some(vpb0)) = (ve_a, vp_b) {
-                        for db in 0..dim {
-                            h.add_lower(vea, vpb0 + db, r_ab * mg_vecs[ga_off + db])?;
-                        }
-                    }
+                let inv_w = 1.0 / w_vals[k];
+                let ck = &evals[k * dim..(k + 1) * dim];
+                for d in 0..dim {
+                    rk_buf[d] = ck[d] - points[k * dim + d];
+                }
 
-                    if a > b {
-                        if let (Some(vpa0), Some(veb)) = (vp_a, ve_b) {
-                            for da in 0..dim {
-                                h.add_lower(vpa0 + da, veb, r_ab * mg_vecs[gb_off + da])?;
-                            }
-                        }
-                    }
+                let use_m = metric.active(k);
+                let (t_unit, pf) = if use_m {
+                    (metric.t_unit(k), metric.proj_factor(k))
+                } else {
+                    (&[][..], 0.0)
+                };
+                compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
+                if use_m {
+                    fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
+                }
 
-                    if let (Some(vea), Some(veb)) = (ve_a, ve_b) {
-                        let mut g_dot_mg = 0.0_f64;
+                if all_free_span {
+                    let stride_cp = dim + 1;
+                    for (j, &nb) in basis.iter().enumerate() {
+                        let i = col_start + j;
+                        let r_j = nb * weights[i] * inv_w;
+                        r_vals[j] = r_j;
+                        let lp = j * stride_cp;
+                        let le = lp + dim;
+                        let g_off = j * dim;
+                        let mut g_dot_r = 0.0_f64;
                         for d in 0..dim {
-                            g_dot_mg += g_vecs[ga_off + d] * mg_vecs[gb_off + d];
+                            loc_g[lp + d] += r_j * r_eff_buf[d];
+                            let gv = ctrlpts[i * dim + d] - ck[d];
+                            g_vecs[g_off + d] = gv;
+                            g_dot_r += gv * r_eff_buf[d];
                         }
-                        h.add_lower(vea, veb, r_ab * g_dot_mg)?;
+                        loc_g[le] += r_j * g_dot_r;
+                        apply_point_metric(
+                            &g_vecs[g_off..g_off + dim],
+                            t_unit,
+                            pf,
+                            &mut mg_vecs[g_off..g_off + dim],
+                        );
+                    }
+
+                    for a in 0..p1 {
+                        let r_a = r_vals[a];
+                        let lpa = a * stride_cp;
+                        let lea = lpa + dim;
+                        let ga_off = a * dim;
+                        for (b, &r_b) in r_vals.iter().enumerate().take(a + 1) {
+                            let r_ab = r_a * r_b;
+                            let lpb = b * stride_cp;
+                            let leb = lpb + dim;
+                            let gb_off = b * dim;
+
+                            if use_m {
+                                for da in 0..dim {
+                                    let db_end = if a == b { da + 1 } else { dim };
+                                    let m_row = da * dim;
+                                    for db in 0..db_end {
+                                        loc_h[lpa + da][lpb + db] += r_ab * m_mat_buf[m_row + db];
+                                    }
+                                }
+                            } else {
+                                for d in 0..dim {
+                                    loc_h[lpa + d][lpb + d] += r_ab;
+                                }
+                            }
+
+                            for db in 0..dim {
+                                loc_h[lea][lpb + db] += r_ab * mg_vecs[ga_off + db];
+                            }
+
+                            if a > b {
+                                for da in 0..dim {
+                                    loc_h[lpa + da][leb] += r_ab * mg_vecs[gb_off + da];
+                                }
+                            }
+
+                            let mut g_dot_mg = 0.0_f64;
+                            for d in 0..dim {
+                                g_dot_mg += g_vecs[ga_off + d] * mg_vecs[gb_off + d];
+                            }
+                            loc_h[lea][leb] += r_ab * g_dot_mg;
+                        }
+                    }
+                } else {
+                    for (j, &nb) in basis.iter().enumerate() {
+                        let i = col_start + j;
+                        let r_j = nb * weights[i] * inv_w;
+                        r_vals[j] = r_j;
+                        if let Some(lp) = loc_p[j] {
+                            for d in 0..dim {
+                                loc_g[lp + d] += r_j * r_eff_buf[d];
+                            }
+                        }
+                        if let Some(le) = loc_e[j] {
+                            let g_off = j * dim;
+                            let mut g_dot_r = 0.0_f64;
+                            for d in 0..dim {
+                                let gv = ctrlpts[i * dim + d] - ck[d];
+                                g_vecs[g_off + d] = gv;
+                                g_dot_r += gv * r_eff_buf[d];
+                            }
+                            loc_g[le] += r_j * g_dot_r;
+                            apply_point_metric(
+                                &g_vecs[g_off..g_off + dim],
+                                t_unit,
+                                pf,
+                                &mut mg_vecs[g_off..g_off + dim],
+                            );
+                        }
+                    }
+
+                    for a in 0..p1 {
+                        let r_a = r_vals[a];
+                        let lpa = loc_p[a];
+                        let lea = loc_e[a];
+                        let ga_off = a * dim;
+                        for (b, &r_b) in r_vals.iter().enumerate().take(a + 1) {
+                            let r_ab = r_a * r_b;
+                            let lpb = loc_p[b];
+                            let leb = loc_e[b];
+                            let gb_off = b * dim;
+
+                            if let (Some(pa), Some(pb)) = (lpa, lpb) {
+                                if use_m {
+                                    for da in 0..dim {
+                                        let db_end = if a == b { da + 1 } else { dim };
+                                        let m_row = da * dim;
+                                        for db in 0..db_end {
+                                            loc_h[pa + da][pb + db] +=
+                                                r_ab * m_mat_buf[m_row + db];
+                                        }
+                                    }
+                                } else {
+                                    for d in 0..dim {
+                                        loc_h[pa + d][pb + d] += r_ab;
+                                    }
+                                }
+                            }
+
+                            if let (Some(ea), Some(pb)) = (lea, lpb) {
+                                for db in 0..dim {
+                                    loc_h[ea][pb + db] += r_ab * mg_vecs[ga_off + db];
+                                }
+                            }
+
+                            if a > b {
+                                if let (Some(pa), Some(eb)) = (lpa, leb) {
+                                    for da in 0..dim {
+                                        loc_h[pa + da][eb] += r_ab * mg_vecs[gb_off + da];
+                                    }
+                                }
+                            }
+
+                            if let (Some(ea), Some(eb)) = (lea, leb) {
+                                let mut g_dot_mg = 0.0_f64;
+                                for d in 0..dim {
+                                    g_dot_mg += g_vecs[ga_off + d] * mg_vecs[gb_off + d];
+                                }
+                                loc_h[ea][eb] += r_ab * g_dot_mg;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cur_col_start != usize::MAX {
+                flush_span(&mut h, &mut grad, loc_n, &loc_vars, &mut loc_h, &mut loc_g);
+            }
+        } else {
+            for k in 0..m {
+                let (col_start, basis) = cache.row(k);
+                let inv_w = 1.0 / w_vals[k];
+                let ck = &evals[k * dim..(k + 1) * dim];
+                for d in 0..dim {
+                    rk_buf[d] = ck[d] - points[k * dim + d];
+                }
+
+                let use_m = metric.active(k);
+                let (t_unit, pf) = if use_m {
+                    (metric.t_unit(k), metric.proj_factor(k))
+                } else {
+                    (&[][..], 0.0)
+                };
+                compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
+                if use_m {
+                    fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
+                }
+
+                for (j, &nb) in basis.iter().enumerate() {
+                    let i = col_start + j;
+                    let r_j = nb * weights[i] * inv_w;
+                    r_vals[j] = r_j;
+                    if let Some(vp0) = var_of_p[i * dim] {
+                        for d in 0..dim {
+                            grad[vp0 + d] += r_j * r_eff_buf[d];
+                        }
+                    }
+                    if let Some(ve) = var_of_eta[i] {
+                        let g_off = j * dim;
+                        let mut g_dot_r = 0.0_f64;
+                        for d in 0..dim {
+                            let gv = ctrlpts[i * dim + d] - ck[d];
+                            g_vecs[g_off + d] = gv;
+                            g_dot_r += gv * r_eff_buf[d];
+                        }
+                        grad[ve] += r_j * g_dot_r;
+                        apply_point_metric(
+                            &g_vecs[g_off..g_off + dim],
+                            t_unit,
+                            pf,
+                            &mut mg_vecs[g_off..g_off + dim],
+                        );
+                    }
+                }
+
+                for a in 0..p1 {
+                    let ia = col_start + a;
+                    let r_a = r_vals[a];
+                    let vp_a = var_of_p[ia * dim];
+                    let ve_a = var_of_eta[ia];
+                    let ga_off = a * dim;
+
+                    for (b, &r_b) in r_vals.iter().enumerate().take(a + 1) {
+                        let ib = col_start + b;
+                        let r_ab = r_a * r_b;
+                        let vp_b = var_of_p[ib * dim];
+                        let ve_b = var_of_eta[ib];
+                        let gb_off = b * dim;
+
+                        if let (Some(vpa0), Some(vpb0)) = (vp_a, vp_b) {
+                            if use_m {
+                                for da in 0..dim {
+                                    let db_end = if a == b { da + 1 } else { dim };
+                                    let m_row = da * dim;
+                                    for db in 0..db_end {
+                                        h.add_lower(
+                                            vpa0 + da,
+                                            vpb0 + db,
+                                            r_ab * m_mat_buf[m_row + db],
+                                        )?;
+                                    }
+                                }
+                            } else {
+                                for d in 0..dim {
+                                    h.add_lower(vpa0 + d, vpb0 + d, r_ab)?;
+                                }
+                            }
+                        }
+
+                        if let (Some(vea), Some(vpb0)) = (ve_a, vp_b) {
+                            for db in 0..dim {
+                                h.add_lower(vea, vpb0 + db, r_ab * mg_vecs[ga_off + db])?;
+                            }
+                        }
+
+                        if a > b {
+                            if let (Some(vpa0), Some(veb)) = (vp_a, ve_b) {
+                                for da in 0..dim {
+                                    h.add_lower(vpa0 + da, veb, r_ab * mg_vecs[gb_off + da])?;
+                                }
+                            }
+                        }
+
+                        if let (Some(vea), Some(veb)) = (ve_a, ve_b) {
+                            let mut g_dot_mg = 0.0_f64;
+                            for d in 0..dim {
+                                g_dot_mg += g_vecs[ga_off + d] * mg_vecs[gb_off + d];
+                            }
+                            h.add_lower(vea, veb, r_ab * g_dot_mg)?;
+                        }
                     }
                 }
             }
@@ -268,8 +684,8 @@ pub(super) fn optimize_full_lm(
 
         let pgrad_norm = projected_grad_norm(&grad, &eta, &var_of_eta, eta_bound);
         if pgrad_norm <= 1e-2 * opts.tol * (1.0 + cur_cost) {
-            if opts.reparam != ReparamMode::None {
-                if check_reparam_convergence(&cur_curve, points, params, pin_direct, opts.tol)? {
+            if let Some(ref crv) = cur_curve {
+                if check_reparam_convergence(crv, points, params, pin_direct, opts.tol)? {
                     converged = true;
                     break;
                 }

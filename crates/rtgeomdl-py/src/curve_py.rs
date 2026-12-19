@@ -1,19 +1,22 @@
+use std::sync::OnceLock;
+
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2,
-    vec_to_pyarray3,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_mut_2d, as_c_slice_mut_3d, opt_c_slice_1d,
+    parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3,
 };
 use crate::query_py::{
     project_point as query_project_point, project_points_batch as query_project_points_batch,
     PyAabb, PyBatchProjection, PyProjectionResult,
 };
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
     make_compatible as core_make_compatible, NurbsCurve as CoreNurbsCurve,
-    NurbsError as CoreNurbsError, Side,
+    NurbsError as CoreNurbsError, PreparedCurve as CorePreparedCurve, Side,
 };
 
 type ResampledArc<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
@@ -21,15 +24,35 @@ type ResampledArc<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
 #[pyclass(name = "NurbsCurve", module = "rtgeomdl._core", frozen)]
 pub struct PyNurbsCurve {
     inner: CoreNurbsCurve,
+    prep_eval: OnceLock<Option<CorePreparedCurve>>,
+    prep_ders: OnceLock<Option<CorePreparedCurve>>,
 }
 
 impl PyNurbsCurve {
     pub(crate) fn from_core(inner: CoreNurbsCurve) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            prep_eval: OnceLock::new(),
+            prep_ders: OnceLock::new(),
+        }
     }
 
     pub(crate) fn as_core(&self) -> &CoreNurbsCurve {
         &self.inner
+    }
+
+    #[inline]
+    fn cached_prep_eval(&self) -> Option<&CorePreparedCurve> {
+        self.prep_eval
+            .get_or_init(|| self.inner.prepare(0))
+            .as_ref()
+    }
+
+    #[inline]
+    fn cached_prep_ders(&self) -> Option<&CorePreparedCurve> {
+        self.prep_ders
+            .get_or_init(|| self.inner.prepare(self.inner.degree().min(3)))
+            .as_ref()
     }
 }
 
@@ -58,7 +81,7 @@ impl PyNurbsCurve {
         )
         .map_err(to_py_err)?;
 
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn __reduce__<'py>(
@@ -136,17 +159,44 @@ impl PyNurbsCurve {
         Ok(PyArray1::from_vec(py, pt))
     }
 
+    #[pyo3(signature = (u, out = None))]
     fn eval_batch<'py>(
         &self,
         py: Python<'py>,
         u: PyReadonlyArray1<'py, f64>,
+        out: Option<Bound<'py, PyArray2<f64>>>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let u_slice = as_c_slice_1d(&u, "u")?;
         let n_samples = u_slice.len();
-        let flat = py
-            .detach(|| self.inner.eval_batch(u_slice))
+        let dim = self.inner.dim();
+        if let Some(out_arr) = out {
+            let mut rw = out_arr
+                .try_readwrite()
+                .map_err(|e| PyValueError::new_err(format!("out must be writeable: {e}")))?;
+            let out_slice = as_c_slice_mut_2d(&mut rw, [n_samples, dim], "out")?;
+            py.detach(|| match self.cached_prep_eval() {
+                Some(prep) => self
+                    .inner
+                    .eval_batch_with_prepared_into(prep, u_slice, out_slice),
+                None => self.inner.eval_batch_into(u_slice, out_slice),
+            })
             .map_err(to_py_err)?;
-        vec_to_pyarray2(py, n_samples, self.inner.dim(), flat)
+            drop(rw);
+            return Ok(out_arr);
+        }
+        let flat = py
+            .detach(|| {
+                let mut buf = vec![0.0_f64; n_samples * dim];
+                match self.cached_prep_eval() {
+                    Some(prep) => self
+                        .inner
+                        .eval_batch_with_prepared_into(prep, u_slice, &mut buf)?,
+                    None => self.inner.eval_batch_into(u_slice, &mut buf)?,
+                }
+                Ok::<Vec<f64>, CoreNurbsError>(buf)
+            })
+            .map_err(to_py_err)?;
+        vec_to_pyarray2(py, n_samples, dim, flat)
     }
 
     #[pyo3(signature = (u, order, side = "right"))]
@@ -162,40 +212,68 @@ impl PyNurbsCurve {
         vec_to_pyarray2(py, order + 1, self.inner.dim(), flat)
     }
 
-    #[pyo3(signature = (u, order, side = "right"))]
+    #[pyo3(signature = (u, order, side = "right", out = None))]
     fn eval_ders_batch<'py>(
         &self,
         py: Python<'py>,
         u: PyReadonlyArray1<'py, f64>,
         order: usize,
         side: &str,
+        out: Option<Bound<'py, PyArray3<f64>>>,
     ) -> PyResult<Bound<'py, PyArray3<f64>>> {
         let s = parse_side(side)?;
         let u_slice = as_c_slice_1d(&u, "u")?;
         let n_samples = u_slice.len();
         let dim = self.inner.dim();
-        let flat = py
-            .detach(|| match s {
-                Side::Right => self.inner.eval_ders_batch(u_slice, order),
+        let stride = order
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(dim))
+            .ok_or_else(|| {
+                to_py_err(CoreNurbsError::InvalidRange {
+                    reason: "derivative order or output size overflows usize",
+                })
+            })?;
+        let eval_into_slice = |out_slice: &mut [f64]| -> Result<(), CoreNurbsError> {
+            match s {
+                Side::Right => {
+                    if order <= 3 {
+                        if let Some(prep) = self.cached_prep_ders() {
+                            return self.inner.eval_ders_batch_with_prepared_into(
+                                prep, u_slice, order, out_slice,
+                            );
+                        }
+                    }
+                    self.inner.eval_ders_batch_into(u_slice, order, out_slice)
+                }
                 Side::Left => {
-                    let stride = order
-                        .checked_add(1)
-                        .and_then(|rows| rows.checked_mul(dim))
-                        .ok_or(CoreNurbsError::InvalidRange {
-                            reason: "derivative order or output size overflows usize",
-                        })?;
-                    let total = n_samples
-                        .checked_mul(stride)
-                        .ok_or(CoreNurbsError::InvalidRange {
-                            reason: "derivative batch output size overflows usize",
-                        })?;
-                    let mut out = vec![0.0_f64; total];
-                    for (&param, chunk) in u_slice.iter().zip(out.chunks_exact_mut(stride)) {
+                    for (&param, chunk) in u_slice.iter().zip(out_slice.chunks_exact_mut(stride)) {
                         self.inner
                             .eval_ders_side_into(param, order, Side::Left, chunk)?;
                     }
-                    Ok(out)
+                    Ok(())
                 }
+            }
+        };
+        if let Some(out_arr) = out {
+            let mut rw = out_arr
+                .try_readwrite()
+                .map_err(|e| PyValueError::new_err(format!("out must be writeable: {e}")))?;
+            let out_slice = as_c_slice_mut_3d(&mut rw, [n_samples, order + 1, dim], "out")?;
+            py.detach(|| eval_into_slice(out_slice))
+                .map_err(to_py_err)?;
+            drop(rw);
+            return Ok(out_arr);
+        }
+        let total = n_samples.checked_mul(stride).ok_or_else(|| {
+            to_py_err(CoreNurbsError::InvalidRange {
+                reason: "derivative batch output size overflows usize",
+            })
+        })?;
+        let flat = py
+            .detach(|| {
+                let mut buf = vec![0.0_f64; total];
+                eval_into_slice(&mut buf)?;
+                Ok::<Vec<f64>, CoreNurbsError>(buf)
             })
             .map_err(to_py_err)?;
         vec_to_pyarray3(py, (n_samples, order + 1, dim), flat)
@@ -239,7 +317,7 @@ impl PyNurbsCurve {
 
     fn derivative_curve(&self, order: usize) -> PyResult<Self> {
         let inner = self.inner.derivative_curve(order).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     #[pyo3(signature = (u, side = "right"))]
@@ -324,8 +402,11 @@ impl PyNurbsCurve {
         let (d0, d1) = self.inner.domain();
         let a = u0.unwrap_or(d0);
         let b = u1.unwrap_or(d1);
-        py.detach(|| self.inner.arc_length(a, b, tol))
-            .map_err(to_py_err)
+        py.detach(|| match self.cached_prep_ders() {
+            Some(prep) => self.inner.arc_length_with_prepared(prep, a, b, tol),
+            None => self.inner.arc_length(a, b, tol),
+        })
+        .map_err(to_py_err)
     }
 
     #[pyo3(signature = (target_length, tol = 1e-10))]
@@ -356,7 +437,12 @@ impl PyNurbsCurve {
     ) -> PyResult<ResampledArc<'py>> {
         let dim = self.inner.dim();
         let (params, flat_points) = py
-            .detach(|| self.inner.resample_arc_length(num_samples, tol))
+            .detach(|| match self.cached_prep_ders() {
+                Some(prep) => self
+                    .inner
+                    .resample_arc_length_with_prepared(prep, num_samples, tol),
+                None => self.inner.resample_arc_length(num_samples, tol),
+            })
             .map_err(to_py_err)?;
         let points = vec_to_pyarray2(py, params.len(), dim, flat_points)?;
         Ok((PyArray1::from_vec(py, params), points))
@@ -370,7 +456,7 @@ impl PyNurbsCurve {
     #[pyo3(signature = (u, times = 1))]
     fn insert_knot(&self, u: f64, times: usize) -> PyResult<Self> {
         let inner = self.inner.insert_knot(u, times).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn eval_corner_cut<'py>(&self, py: Python<'py>, u: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
@@ -381,12 +467,12 @@ impl PyNurbsCurve {
     fn refine_knots(&self, new_knots: PyReadonlyArray1<'_, f64>) -> PyResult<Self> {
         let knots_slice = as_c_slice_1d(&new_knots, "new_knots")?;
         let inner = self.inner.refine_knots(knots_slice).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn split(&self, u: f64) -> PyResult<(Self, Self)> {
         let (left, right) = self.inner.split(u).map_err(to_py_err)?;
-        Ok((Self { inner: left }, Self { inner: right }))
+        Ok((Self::from_core(left), Self::from_core(right)))
     }
 
     fn decompose_bezier(&self) -> PyResult<Vec<Self>> {
@@ -397,34 +483,34 @@ impl PyNurbsCurve {
     #[pyo3(signature = (u, num = 1, tol = 1e-10))]
     fn remove_knot(&self, u: f64, num: usize, tol: f64) -> PyResult<(Self, usize)> {
         let (inner, removed) = self.inner.remove_knot(u, num, tol).map_err(to_py_err)?;
-        Ok((Self { inner }, removed))
+        Ok((Self::from_core(inner), removed))
     }
 
     #[pyo3(signature = (times = 1))]
     fn elevate_degree(&self, times: usize) -> PyResult<Self> {
         let inner = self.inner.elevate_degree(times).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     #[pyo3(signature = (tol = 1e-10))]
     fn degree_reduce(&self, tol: f64) -> PyResult<(Self, f64)> {
         let (inner, err) = self.inner.degree_reduce(tol).map_err(to_py_err)?;
-        Ok((Self { inner }, err))
+        Ok((Self::from_core(inner), err))
     }
 
     fn clamp(&self) -> PyResult<Self> {
         let inner = self.inner.clamp().map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn unclamp(&self) -> PyResult<Self> {
         let inner = self.inner.unclamp().map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn reverse(&self) -> PyResult<Self> {
         let inner = self.inner.reverse().map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn transform_affine(
@@ -446,7 +532,7 @@ impl PyNurbsCurve {
             .inner
             .transform_affine(mat_slice, trans_slice)
             .map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn transform_projective(&self, matrix: PyReadonlyArray2<'_, f64>) -> PyResult<Self> {
@@ -463,7 +549,7 @@ impl PyNurbsCurve {
             .inner
             .transform_projective(mat_slice)
             .map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     #[pyo3(signature = (s_min = 0.0, s_max = 1.0))]
@@ -472,7 +558,7 @@ impl PyNurbsCurve {
             .inner
             .reparameterize_linear(s_min, s_max)
             .map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn reparameterize_mobius(
@@ -486,7 +572,7 @@ impl PyNurbsCurve {
             .inner
             .reparameterize_mobius(alpha, beta, gamma, delta)
             .map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_core(inner))
     }
 
     fn hull_aabb(&self) -> PyAabb {

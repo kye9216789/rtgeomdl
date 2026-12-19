@@ -1,4 +1,4 @@
-pub const MIN_PARALLEL_WORK: usize = 80_000;
+pub const MIN_PARALLEL_WORK: usize = 240_000;
 
 pub const WORK_PER_CHUNK: usize = MIN_PARALLEL_WORK / 2;
 
@@ -51,21 +51,30 @@ mod tests {
         assert_eq!(plan_chunks_with_threads(10_000, 100, 0), None);
         assert_eq!(plan_chunks_with_threads(10_000, 100, 1), None);
 
-        assert_eq!(plan_chunks_with_threads(1_999, 40, 8), None);
+        let below = MIN_PARALLEL_WORK / 40 - 1;
+        let at_thresh = MIN_PARALLEL_WORK / 40;
+        assert_eq!(plan_chunks_with_threads(below, 40, 8), None);
 
-        assert_eq!(plan_chunks_with_threads(2_000, 40, 8), Some(1_000));
+        assert_eq!(
+            plan_chunks_with_threads(at_thresh, 40, 8),
+            Some(at_thresh / 2)
+        );
     }
 
     #[test]
     fn test_plan_chunks_gradual_fanout_and_saturation() {
         let threads = 8;
+        let at_thresh = MIN_PARALLEL_WORK / 40;
 
-        assert_eq!(plan_chunks_with_threads(4_000, 40, threads), Some(1_000));
+        assert_eq!(
+            plan_chunks_with_threads(at_thresh * 2, 40, threads),
+            Some(at_thresh / 2)
+        );
 
-        let c6 = plan_chunks_with_threads(6_000, 40, threads).unwrap();
-        assert_eq!(6_000usize.div_ceil(c6), 6);
+        let c6 = plan_chunks_with_threads(at_thresh * 3, 40, threads).unwrap();
+        assert_eq!((at_thresh * 3).div_ceil(c6), 6);
 
-        let n = 320_000usize;
+        let n = MIN_PARALLEL_WORK * 8;
         let chunk = plan_chunks_with_threads(n, 44, threads).unwrap();
         assert_eq!(chunk, n.div_ceil(threads * MAX_CHUNKS_PER_THREAD));
         assert_eq!(n.div_ceil(chunk), 32);
@@ -73,8 +82,9 @@ mod tests {
 
     #[test]
     fn test_plan_chunks_heavy_items_and_overflow_safety() {
-        assert_eq!(plan_chunks_with_threads(2, 50_000, 4), Some(1));
-        assert_eq!(plan_chunks_with_threads(10, 50_000, 4), Some(1));
+        let heavy = MIN_PARALLEL_WORK / 2 + 1;
+        assert_eq!(plan_chunks_with_threads(2, heavy, 4), Some(1));
+        assert_eq!(plan_chunks_with_threads(10, heavy, 4), Some(1));
 
         let chunk = plan_chunks_with_threads(usize::MAX, usize::MAX, 8);
         assert!(chunk.is_some());

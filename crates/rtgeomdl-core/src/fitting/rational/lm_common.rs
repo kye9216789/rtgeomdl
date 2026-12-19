@@ -119,18 +119,56 @@ pub(super) fn eval_objective(
     cost
 }
 
+pub(super) struct PointMetricTable {
+    dim: usize,
+    t_units: Vec<f64>,
+    speeds: Vec<f64>,
+    proj_factors: Vec<f64>,
+}
+
+impl PointMetricTable {
+    #[inline]
+    pub(super) fn empty(dim: usize) -> Self {
+        Self {
+            dim,
+            t_units: Vec::new(),
+            speeds: Vec::new(),
+            proj_factors: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn active(&self, k: usize) -> bool {
+        !self.speeds.is_empty() && self.speeds[k] > 0.0
+    }
+
+    #[inline]
+    pub(super) fn t_unit(&self, k: usize) -> &[f64] {
+        &self.t_units[k * self.dim..(k + 1) * self.dim]
+    }
+
+    #[inline]
+    pub(super) fn proj_factor(&self, k: usize) -> f64 {
+        self.proj_factors[k]
+    }
+}
+
 pub(super) fn compute_point_metric_vectors(
     curve: &NurbsCurve,
     params: &[f64],
     points: &[f64],
     mode: ReparamMode,
     pin_direct: bool,
-) -> Result<Vec<(Vec<f64>, f64, f64)>, NurbsError> {
+) -> Result<PointMetricTable, NurbsError> {
     let m = params.len();
     let dim = curve.dim();
-    let mut out = Vec::with_capacity(m);
     if !matches!(mode, ReparamMode::SchurOdr | ReparamMode::TdmSdm) {
-        return Ok(out);
+        return Ok(PointMetricTable {
+            dim,
+            t_units: Vec::new(),
+            speeds: Vec::new(),
+            proj_factors: Vec::new(),
+        });
     }
 
     let order = if mode == ReparamMode::TdmSdm { 2 } else { 1 };
@@ -138,6 +176,9 @@ pub(super) fn compute_point_metric_vectors(
     let ders_stride = (order + 1) * dim;
     let (dom_a, dom_b) = curve.domain();
     let boundary_tol = 1e-12 * (dom_b - dom_a).max(1.0);
+    let mut t_units = vec![0.0_f64; m * dim];
+    let mut speeds = vec![0.0_f64; m];
+    let mut proj_factors = vec![0.0_f64; m];
     let mut r_buf = vec![0.0_f64; dim];
     let mut a_perp_buf = vec![0.0_f64; dim];
 
@@ -146,7 +187,6 @@ pub(super) fn compute_point_metric_vectors(
             || u <= dom_a + boundary_tol
             || u >= dom_b - boundary_tol
         {
-            out.push((vec![0.0; dim], 0.0, 0.0));
             continue;
         }
         let ders = &all_ders[k * ders_stride..(k + 1) * ders_stride];
@@ -154,12 +194,14 @@ pub(super) fn compute_point_metric_vectors(
         let c1 = &ders[dim..2 * dim];
         let c1_sq: f64 = c1.iter().map(|&v| v * v).sum();
         if c1_sq <= 1e-24 {
-            out.push((vec![0.0; dim], 0.0, 0.0));
             continue;
         }
         let speed = c1_sq.sqrt();
         let inv_speed = 1.0 / speed;
-        let t_unit: Vec<f64> = c1.iter().map(|&v| v * inv_speed).collect();
+        let t_slot = &mut t_units[k * dim..(k + 1) * dim];
+        for (dst, &v) in t_slot.iter_mut().zip(c1.iter()) {
+            *dst = v * inv_speed;
+        }
         let mut proj_factor = 1.0_f64;
         if mode == ReparamMode::TdmSdm {
             let c2 = &ders[2 * dim..3 * dim];
@@ -170,12 +212,12 @@ pub(super) fn compute_point_metric_vectors(
                 let rv = c0[d] - pt[d];
                 r_buf[d] = rv;
                 dist_sq += rv * rv;
-                c2_dot_t += c2[d] * t_unit[d];
+                c2_dot_t += c2[d] * t_slot[d];
             }
             let dist = dist_sq.sqrt();
             let mut a_perp_sq = 0.0_f64;
             for d in 0..dim {
-                let av = c2[d] - c2_dot_t * t_unit[d];
+                let av = c2[d] - c2_dot_t * t_slot[d];
                 a_perp_buf[d] = av;
                 a_perp_sq += av * av;
             }
@@ -193,9 +235,15 @@ pub(super) fn compute_point_metric_vectors(
                 }
             }
         }
-        out.push((t_unit, speed, proj_factor));
+        speeds[k] = speed;
+        proj_factors[k] = proj_factor;
     }
-    Ok(out)
+    Ok(PointMetricTable {
+        dim,
+        t_units,
+        speeds,
+        proj_factors,
+    })
 }
 
 pub(super) fn update_params_projected(
@@ -376,7 +424,7 @@ pub(super) fn solve_q_metric_given_weights(
     degree: usize,
     num_ctrlpts: usize,
     weights: &[f64],
-    metric: &[(Vec<f64>, f64, f64)],
+    metric: &PointMetricTable,
     fairness: Option<(&SymBandedMatrix, f64)>,
     pin_direct: bool,
     anchor_q: Option<(&[f64], f64)>,
@@ -434,9 +482,9 @@ pub(super) fn solve_q_metric_given_weights(
                 }
             }
         }
-        let use_m = !metric.is_empty() && metric[k].1 > 0.0;
+        let use_m = metric.active(k);
         let (t_unit, pf) = if use_m {
-            (metric[k].0.as_slice(), metric[k].2)
+            (metric.t_unit(k), metric.proj_factor(k))
         } else {
             (&[][..], 0.0)
         };

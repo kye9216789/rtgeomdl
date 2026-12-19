@@ -6,7 +6,7 @@ use crate::basis::{
     find_span_side, DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, rat_deriv_quotient_1d};
+use crate::homog::{lift_strided, rat_deriv_quotient_1d_unchecked};
 use crate::parallel::plan_parallel_chunk;
 
 const DERS_BASIS_OVERHEAD_WORK: usize = 24;
@@ -144,6 +144,46 @@ impl NurbsCurve {
         let mut out = vec![0.0; total];
         self.eval_ders_batch_into(params, order, &mut out)?;
         Ok(out)
+    }
+
+    pub fn eval_ders_batch_with_prepared_into(
+        &self,
+        prep: &PreparedCurve,
+        params: &[f64],
+        order: usize,
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        if order.min(self.degree) > prep.max_order() {
+            return self.eval_ders_batch_into(params, order, out);
+        }
+        let stride = self.ders_stride(order)?;
+        let expected = params
+            .len()
+            .checked_mul(stride)
+            .ok_or(NurbsError::InvalidRange {
+                reason: "derivative batch output size overflows usize",
+            })?;
+        if out.len() != expected {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        if params.is_empty() {
+            return Ok(());
+        }
+        match plan_parallel_chunk(params.len(), self.eval_ders_work_per_item(order)) {
+            None => prep.eval_ders_chunk(params, order, out),
+            Some(chunk_size) => {
+                let out_chunk_len = chunk_size * stride;
+                params
+                    .par_chunks(chunk_size)
+                    .zip(out.par_chunks_mut(out_chunk_len))
+                    .try_for_each(|(u_chunk, out_chunk)| {
+                        prep.eval_ders_chunk(u_chunk, order, out_chunk)
+                    })
+            }
+        }
     }
 
     pub fn eval_ders_batch_into(
@@ -402,7 +442,7 @@ impl NurbsCurve {
                     }
                     wd_buf[k] = w_k;
                 }
-                rat_deriv_quotient_1d(ad_buf, wd_buf, dim, order, u, out)
+                rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, out)
             }
         }
     }
@@ -566,7 +606,7 @@ impl NurbsCurve {
                 }
                 wd[k] = w_k;
             }
-            rat_deriv_quotient_1d(&ad, &wd, dim, order, u, &mut out)?;
+            rat_deriv_quotient_1d_unchecked(&ad, &wd, dim, order, u, &mut out)?;
             Ok(out)
         }
     }

@@ -4,7 +4,7 @@ use super::{CurveDersScratch, NurbsCurve, PreparedCurve};
 use crate::basis::Side;
 use crate::error::NurbsError;
 use crate::parallel::plan_parallel_chunk;
-use crate::quad::adaptive_gauss_kronrod;
+use crate::quad::{adaptive_gauss_kronrod, adaptive_gauss_kronrod_batch15};
 use crate::roots::safeguarded_newton_1d;
 
 struct SpanArcBracket {
@@ -460,25 +460,13 @@ impl NurbsCurve {
         if a == b {
             return Ok(0.0);
         }
-        let mut eval_err: Option<NurbsError> = None;
-        let res = adaptive_gauss_kronrod(
-            |u| match prep.speed_in_segment(seg, u) {
-                Ok(spd) => spd,
-                Err(e) => {
-                    if eval_err.is_none() {
-                        eval_err = Some(e);
-                    }
-                    0.0
-                }
-            },
+        let res = adaptive_gauss_kronrod_batch15(
+            |nodes, speeds| prep.speeds_in_segment_15(seg, nodes, speeds),
             a,
             b,
             tol,
             20,
         )?;
-        if let Some(e) = eval_err {
-            return Err(e);
-        }
         Ok(res.value)
     }
 
@@ -518,6 +506,58 @@ impl NurbsCurve {
             });
         }
         Ok(root.x)
+    }
+
+    pub fn arc_length_with_prepared(
+        &self,
+        prep: &PreparedCurve,
+        u0: f64,
+        u1: f64,
+        tol: f64,
+    ) -> Result<f64, NurbsError> {
+        if prep.max_order() < 1 {
+            return self.arc_length(u0, u1, tol);
+        }
+        let (u_min, u_max) = self.domain();
+        if !u0.is_finite() || u0 < u_min || u0 > u_max {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u: u0,
+                start: u_min,
+                end: u_max,
+            });
+        }
+        if !u1.is_finite() || u1 < u_min || u1 > u_max {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u: u1,
+                start: u_min,
+                end: u_max,
+            });
+        }
+        if u0 > u1 {
+            return Err(NurbsError::InvalidRange {
+                reason: "arc_length requires u0 <= u1",
+            });
+        }
+        if !tol.is_finite() || tol <= 0.0 {
+            return Err(NurbsError::InvalidQuadrature {
+                reason: "arc_length tolerance must be finite and strictly positive",
+            });
+        }
+        if u0 == u1 || self.has_zero_control_polygon() {
+            return Ok(0.0);
+        }
+        let total_du = u1 - u0;
+        let mut total = 0.0;
+        for seg in 0..prep.num_segments() {
+            let (sa, sb) = prep.segment_bounds(seg);
+            let a = sa.max(u0);
+            let b = sb.min(u1);
+            if b > a {
+                let sub_tol = (tol * (b - a) / total_du).max(1e-15);
+                total += Self::arc_length_span_prepared(prep, seg, a, b, sub_tol)?;
+            }
+        }
+        Ok(total)
     }
 
     pub fn arc_length(&self, u0: f64, u1: f64, tol: f64) -> Result<f64, NurbsError> {
@@ -768,6 +808,67 @@ impl NurbsCurve {
                 });
             }
 
+            let interior_count = num_samples - 2;
+            let resample_work = self.eval_ders_work_per_item(1).saturating_mul(24);
+            if let Some(chunk_size) = plan_parallel_chunk(interior_count, resample_work) {
+                let mut tasks: Vec<(usize, f64, f64, f64, f64)> = Vec::with_capacity(interior_count);
+                let mut seg_idx = 0usize;
+                let mut cum_len = 0.0_f64;
+                let denom = (num_samples - 1) as f64;
+                for k in 1..(num_samples - 1) {
+                    let target = total_len * (k as f64 / denom);
+                    while seg_idx + 1 < num_segs && cum_len + span_lens[seg_idx] < target {
+                        cum_len += span_lens[seg_idx];
+                        seg_idx += 1;
+                    }
+                    let (a, b) = prep.segment_bounds(seg_idx);
+                    let seg_len = span_lens[seg_idx];
+                    let local_target = (target - cum_len).clamp(0.0, seg_len);
+                    tasks.push((seg_idx, a, b, seg_len, local_target));
+                }
+
+                let mut params = vec![0.0_f64; num_samples];
+                params[0] = u_min;
+                params[num_samples - 1] = u_max;
+                let interior = &mut params[1..num_samples - 1];
+                tasks
+                    .par_chunks(chunk_size)
+                    .zip(interior.par_chunks_mut(chunk_size))
+                    .try_for_each(|(t_chunk, out_chunk)| {
+                        let mut prev_seg = usize::MAX;
+                        let mut prev_u = 0.0_f64;
+                        let mut prev_local = 0.0_f64;
+                        for (&(seg_idx, a, b, seg_len, local_target), dst) in
+                            t_chunk.iter().zip(out_chunk.iter_mut())
+                        {
+                            let u0 = if seg_idx == prev_seg {
+                                let rem_len = (seg_len - prev_local).max(f64::MIN_POSITIVE);
+                                let frac = ((local_target - prev_local) / rem_len).clamp(0.0, 1.0);
+                                prev_u + (b - prev_u) * frac
+                            } else {
+                                let frac = (local_target / seg_len.max(f64::MIN_POSITIVE))
+                                    .clamp(0.0, 1.0);
+                                a + (b - a) * frac
+                            };
+                            let u = Self::solve_span_arc_length_prepared(
+                                prep,
+                                seg_idx,
+                                SpanArcBracket { a, b, seg_len },
+                                local_target,
+                                u0,
+                                tol,
+                                quad_tol,
+                            )?;
+                            *dst = u;
+                            prev_seg = seg_idx;
+                            prev_u = u;
+                            prev_local = local_target;
+                        }
+                        Ok::<(), NurbsError>(())
+                    })?;
+                return Ok(params);
+            }
+
             let mut params = Vec::with_capacity(num_samples);
             params.push(u_min);
 
@@ -874,6 +975,21 @@ impl NurbsCurve {
     pub fn arc_length_params(&self, num_samples: usize, tol: f64) -> Result<Vec<f64>, NurbsError> {
         let prep = PreparedCurve::try_build(self, 1);
         self.arc_length_params_with_prepared(num_samples, tol, prep.as_ref())
+    }
+
+    pub fn resample_arc_length_with_prepared(
+        &self,
+        prep: &PreparedCurve,
+        num_samples: usize,
+        tol: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), NurbsError> {
+        if prep.max_order() < 1 {
+            return self.resample_arc_length(num_samples, tol);
+        }
+        let params = self.arc_length_params_with_prepared(num_samples, tol, Some(prep))?;
+        let mut points = vec![0.0_f64; params.len() * self.dim];
+        self.eval_batch_with_prepared_into(prep, &params, &mut points)?;
+        Ok((params, points))
     }
 
     pub fn resample_arc_length(

@@ -12,6 +12,7 @@ readme = "../../README.md"
 
 [dependencies]
 faer.workspace = true
+pulp.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 

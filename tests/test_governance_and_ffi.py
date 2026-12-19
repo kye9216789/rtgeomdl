@@ -298,3 +298,50 @@ def test_compliance_script_on_synthetic_fixtures(tmp_path: Path):
         encoding="utf-8",
     )
     assert compliance.check_workspace(tmp_path) == []
+
+
+def test_out_buffer_parameter_and_guards():
+    c = _make_sample_curve()
+    u = np.linspace(0.0, 1.0, 32, dtype=np.float64)
+    ref = c.eval_batch(u)
+    buf = np.empty_like(ref)
+    ret = c.eval_batch(u, out=buf)
+    assert ret is buf
+    np.testing.assert_array_equal(buf, ref)
+
+    ref_d = c.eval_ders_batch(u, 2)
+    buf_d = np.empty_like(ref_d)
+    ret_d = c.eval_ders_batch(u, 2, out=buf_d)
+    assert ret_d is buf_d
+    np.testing.assert_array_equal(buf_d, ref_d)
+
+    ro = np.empty_like(ref)
+    ro.setflags(write=False)
+    with pytest.raises(ValueError):
+        c.eval_batch(u, out=ro)
+
+    f_order = np.asfortranarray(np.empty_like(ref))
+    with pytest.raises(ValueError):
+        c.eval_batch(u, out=f_order)
+
+    wrong_shape = np.empty((16, 2), dtype=np.float64)
+    with pytest.raises(ValueError):
+        c.eval_batch(u, out=wrong_shape)
+
+    ug, vg = np.meshgrid(np.linspace(0.0, 1.0, 4), np.linspace(0.0, 1.0, 4), indexing="ij")
+    scp = np.ascontiguousarray(np.stack([ug, vg, ug * vg], axis=-1), dtype=np.float64)
+    kv = rg.generate_uniform_knots(3, 4)
+    s = rg.NurbsSurface(3, 3, scp, kv, kv)
+    us = np.linspace(0.0, 1.0, 10, dtype=np.float64)
+    vs = np.linspace(0.0, 1.0, 10, dtype=np.float64)
+    s_ref = s.eval_batch(us, vs)
+    s_buf = np.empty_like(s_ref)
+    assert s.eval_batch(us, vs, out=s_buf) is s_buf
+    np.testing.assert_array_equal(s_buf, s_ref)
+
+    g_ref = s.eval_grid(us, vs)
+    g_buf = np.empty_like(g_ref)
+    assert s.eval_grid(us, vs, out=g_buf) is g_buf
+    np.testing.assert_array_equal(g_buf, g_ref)
+    with pytest.raises(ValueError):
+        s.eval_grid(us, vs, out=np.asfortranarray(g_buf))

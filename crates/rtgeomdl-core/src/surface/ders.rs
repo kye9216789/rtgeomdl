@@ -6,7 +6,7 @@ use crate::basis::{
     find_span_side, DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, rat_deriv_quotient_2d};
+use crate::homog::{lift_strided, rat_deriv_quotient_2d_unchecked};
 use crate::parallel::plan_parallel_chunk;
 
 const DERS_BASIS_OVERHEAD: usize = 48;
@@ -478,6 +478,37 @@ impl NurbsSurface {
 
         match &self.weights {
             None => {
+                if p <= 3 && q <= 3 && dim == 3 && order <= 2 {
+                    out.fill(0.0);
+                    for k in 0..=du {
+                        let mut ta = [[0.0_f64; 3]; 4];
+                        let nu_row = &ders_u[k * p1..(k + 1) * p1];
+                        for (r, &nu_val) in nu_row.iter().enumerate() {
+                            let row_base = (first_u + r) * nv + first_v;
+                            for (s, ta_s) in ta.iter_mut().enumerate().take(q1) {
+                                let cp_off = (row_base + s) * 3;
+                                ta_s[0] += nu_val * self.ctrlpts[cp_off];
+                                ta_s[1] += nu_val * self.ctrlpts[cp_off + 1];
+                                ta_s[2] += nu_val * self.ctrlpts[cp_off + 2];
+                            }
+                        }
+                        let max_l = (order - k).min(dv);
+                        for l in 0..=max_l {
+                            let nv_row = &ders_v[l * q1..(l + 1) * q1];
+                            let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
+                            for (s, &nv_val) in nv_row.iter().enumerate() {
+                                sx += nv_val * ta[s][0];
+                                sy += nv_val * ta[s][1];
+                                sz += nv_val * ta[s][2];
+                            }
+                            let dst = (k * rows + l) * 3;
+                            out[dst] = sx;
+                            out[dst + 1] = sy;
+                            out[dst + 2] = sz;
+                        }
+                    }
+                    return Ok(());
+                }
                 out.fill(0.0);
                 for k in 0..=du {
                     temp_a.fill(0.0);
@@ -509,6 +540,54 @@ impl NurbsSurface {
                 Ok(())
             }
             Some(weights) => {
+                if p <= 3 && q <= 3 && dim == 3 && order <= 2 {
+                    let mut ad_s = [0.0_f64; 27];
+                    let mut wd_s = [0.0_f64; 9];
+                    for k in 0..=du {
+                        let mut ta = [[0.0_f64; 4]; 4];
+                        let nu_row = &ders_u[k * p1..(k + 1) * p1];
+                        for (r, &nu_val) in nu_row.iter().enumerate() {
+                            let row_base = (first_u + r) * nv + first_v;
+                            for (s, ta_s) in ta.iter_mut().enumerate().take(q1) {
+                                let cp_idx = row_base + s;
+                                let nw = nu_val * weights[cp_idx];
+                                let cp_off = cp_idx * 3;
+                                ta_s[0] += nw * self.ctrlpts[cp_off];
+                                ta_s[1] += nw * self.ctrlpts[cp_off + 1];
+                                ta_s[2] += nw * self.ctrlpts[cp_off + 2];
+                                ta_s[3] += nw;
+                            }
+                        }
+                        let max_l = (order - k).min(dv);
+                        for l in 0..=max_l {
+                            let nv_row = &ders_v[l * q1..(l + 1) * q1];
+                            let (mut ax, mut ay, mut az, mut w_kl) = (0.0, 0.0, 0.0, 0.0);
+                            for (s, &nv_val) in nv_row.iter().enumerate() {
+                                ax += nv_val * ta[s][0];
+                                ay += nv_val * ta[s][1];
+                                az += nv_val * ta[s][2];
+                                w_kl += nv_val * ta[s][3];
+                            }
+                            let cell = k * rows + l;
+                            ad_s[cell * 3] = ax;
+                            ad_s[cell * 3 + 1] = ay;
+                            ad_s[cell * 3 + 2] = az;
+                            wd_s[cell] = w_kl;
+                        }
+                    }
+                    let grid_len = rows * rows;
+                    rat_deriv_quotient_2d_unchecked(
+                        &ad_s[..grid_len * 3],
+                        &wd_s[..grid_len],
+                        3,
+                        order,
+                        order,
+                        u,
+                        out,
+                    )?;
+                    zero_upper_triangle(out, order, 3);
+                    return Ok(());
+                }
                 ad.fill(0.0);
                 wd.fill(0.0);
 
@@ -548,7 +627,7 @@ impl NurbsSurface {
                     }
                 }
 
-                rat_deriv_quotient_2d(ad, wd, dim, order, order, u, out)?;
+                rat_deriv_quotient_2d_unchecked(ad, wd, dim, order, order, u, out)?;
                 zero_upper_triangle(out, order, dim);
                 Ok(())
             }
@@ -741,7 +820,7 @@ impl NurbsSurface {
                     wd[cell] = w_kl;
                 }
             }
-            rat_deriv_quotient_2d(&ad, &wd, dim, order, order, u, &mut out)?;
+            rat_deriv_quotient_2d_unchecked(&ad, &wd, dim, order, order, u, &mut out)?;
             zero_upper_triangle(&mut out, order, dim);
             Ok(out)
         }

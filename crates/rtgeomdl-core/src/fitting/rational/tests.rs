@@ -190,15 +190,15 @@ fn test_phase7_tdm_sdm_convex_and_concave_weights() {
 
     let expected_convex_pf = 2.0 / (1.0 + 2.0);
     assert!(
-        (m_convex[0].2 - expected_convex_pf).abs() < 1e-10,
+        (m_convex.proj_factor(0) - expected_convex_pf).abs() < 1e-10,
         "convex proj_factor={} expected={}",
-        m_convex[0].2,
+        m_convex.proj_factor(0),
         expected_convex_pf
     );
     assert!(
-        (m_concave[0].2 - 1.0).abs() < 1e-12,
+        (m_concave.proj_factor(0) - 1.0).abs() < 1e-12,
         "concave proj_factor={} expected=1.0",
-        m_concave[0].2
+        m_concave.proj_factor(0)
     );
 }
 

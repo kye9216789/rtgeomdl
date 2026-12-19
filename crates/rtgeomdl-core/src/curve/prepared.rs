@@ -2,11 +2,24 @@ use super::NurbsCurve;
 use crate::basis::Side;
 use crate::bezier::{binomial, decompose_segments_into};
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, rat_deriv_quotient_1d};
+use crate::homog::{lift_strided, rat_deriv_quotient_1d_unchecked};
+use crate::simd::{eval_cubic_run_bs_d3, eval_cubic_run_rat_d3};
 
 pub(crate) const PREPARED_MAX_DEGREE: usize = 32;
 
-pub(crate) struct PreparedCurve {
+#[inline(always)]
+fn fmadd(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
+pub struct PreparedCurve {
     degree: usize,
     dim: usize,
     rational: bool,
@@ -186,6 +199,11 @@ impl PreparedCurve {
     }
 
     #[inline]
+    pub fn max_order(&self) -> usize {
+        self.max_order
+    }
+
+    #[inline]
     pub(crate) fn segment_bounds(&self, seg: usize) -> (f64, f64) {
         (self.u_starts[seg], self.u_ends[seg])
     }
@@ -253,13 +271,13 @@ impl PreparedCurve {
     }
 
     #[inline]
-    pub(crate) fn eval_into(
+    pub(crate) fn eval_in_segment_into(
         &self,
+        seg: usize,
         u: f64,
+        t: f64,
         out: &mut [f64],
-        hint: &mut usize,
     ) -> Result<(), NurbsError> {
-        let (seg, t) = self.locate_segment(u, Side::Right, hint)?;
         let c0 = &self.coeffs[seg * self.seg_stride..];
         let s = 1.0 - t;
 
@@ -267,26 +285,20 @@ impl PreparedCurve {
             (3, false, 3) => {
                 let s2 = s * s;
                 let t2 = t * t;
-                let b0 = s2 * s;
-                let b1 = s2 * t;
-                let b2 = s * t2;
-                let b3 = t2 * t;
-                out[0] = b0 * c0[0] + b1 * c0[3] + b2 * c0[6] + b3 * c0[9];
-                out[1] = b0 * c0[1] + b1 * c0[4] + b2 * c0[7] + b3 * c0[10];
-                out[2] = b0 * c0[2] + b1 * c0[5] + b2 * c0[8] + b3 * c0[11];
+                let (b0, b1, b2, b3) = (s2 * s, s2 * t, s * t2, t2 * t);
+                out[0] = fmadd(b3, c0[9], fmadd(b2, c0[6], fmadd(b1, c0[3], b0 * c0[0])));
+                out[1] = fmadd(b3, c0[10], fmadd(b2, c0[7], fmadd(b1, c0[4], b0 * c0[1])));
+                out[2] = fmadd(b3, c0[11], fmadd(b2, c0[8], fmadd(b1, c0[5], b0 * c0[2])));
                 Ok(())
             }
             (3, true, 3) => {
                 let s2 = s * s;
                 let t2 = t * t;
-                let b0 = s2 * s;
-                let b1 = s2 * t;
-                let b2 = s * t2;
-                let b3 = t2 * t;
-                let x = b0 * c0[0] + b1 * c0[4] + b2 * c0[8] + b3 * c0[12];
-                let y = b0 * c0[1] + b1 * c0[5] + b2 * c0[9] + b3 * c0[13];
-                let z = b0 * c0[2] + b1 * c0[6] + b2 * c0[10] + b3 * c0[14];
-                let w = b0 * c0[3] + b1 * c0[7] + b2 * c0[11] + b3 * c0[15];
+                let (b0, b1, b2, b3) = (s2 * s, s2 * t, s * t2, t2 * t);
+                let x = fmadd(b3, c0[12], fmadd(b2, c0[8], fmadd(b1, c0[4], b0 * c0[0])));
+                let y = fmadd(b3, c0[13], fmadd(b2, c0[9], fmadd(b1, c0[5], b0 * c0[1])));
+                let z = fmadd(b3, c0[14], fmadd(b2, c0[10], fmadd(b1, c0[6], b0 * c0[2])));
+                let w = fmadd(b3, c0[15], fmadd(b2, c0[11], fmadd(b1, c0[7], b0 * c0[3])));
                 if !w.is_finite() || w == 0.0 {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
@@ -299,24 +311,18 @@ impl PreparedCurve {
             (3, false, 2) => {
                 let s2 = s * s;
                 let t2 = t * t;
-                let b0 = s2 * s;
-                let b1 = s2 * t;
-                let b2 = s * t2;
-                let b3 = t2 * t;
-                out[0] = b0 * c0[0] + b1 * c0[2] + b2 * c0[4] + b3 * c0[6];
-                out[1] = b0 * c0[1] + b1 * c0[3] + b2 * c0[5] + b3 * c0[7];
+                let (b0, b1, b2, b3) = (s2 * s, s2 * t, s * t2, t2 * t);
+                out[0] = fmadd(b3, c0[6], fmadd(b2, c0[4], fmadd(b1, c0[2], b0 * c0[0])));
+                out[1] = fmadd(b3, c0[7], fmadd(b2, c0[5], fmadd(b1, c0[3], b0 * c0[1])));
                 Ok(())
             }
             (3, true, 2) => {
                 let s2 = s * s;
                 let t2 = t * t;
-                let b0 = s2 * s;
-                let b1 = s2 * t;
-                let b2 = s * t2;
-                let b3 = t2 * t;
-                let x = b0 * c0[0] + b1 * c0[3] + b2 * c0[6] + b3 * c0[9];
-                let y = b0 * c0[1] + b1 * c0[4] + b2 * c0[7] + b3 * c0[10];
-                let w = b0 * c0[2] + b1 * c0[5] + b2 * c0[8] + b3 * c0[11];
+                let (b0, b1, b2, b3) = (s2 * s, s2 * t, s * t2, t2 * t);
+                let x = fmadd(b3, c0[9], fmadd(b2, c0[6], fmadd(b1, c0[3], b0 * c0[0])));
+                let y = fmadd(b3, c0[10], fmadd(b2, c0[7], fmadd(b1, c0[4], b0 * c0[1])));
+                let w = fmadd(b3, c0[11], fmadd(b2, c0[8], fmadd(b1, c0[5], b0 * c0[2])));
                 if !w.is_finite() || w == 0.0 {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
@@ -326,22 +332,18 @@ impl PreparedCurve {
                 Ok(())
             }
             (2, false, 3) => {
-                let b0 = s * s;
-                let b1 = s * t;
-                let b2 = t * t;
-                out[0] = b0 * c0[0] + b1 * c0[3] + b2 * c0[6];
-                out[1] = b0 * c0[1] + b1 * c0[4] + b2 * c0[7];
-                out[2] = b0 * c0[2] + b1 * c0[5] + b2 * c0[8];
+                let (b0, b1, b2) = (s * s, s * t, t * t);
+                out[0] = fmadd(b2, c0[6], fmadd(b1, c0[3], b0 * c0[0]));
+                out[1] = fmadd(b2, c0[7], fmadd(b1, c0[4], b0 * c0[1]));
+                out[2] = fmadd(b2, c0[8], fmadd(b1, c0[5], b0 * c0[2]));
                 Ok(())
             }
             (2, true, 3) => {
-                let b0 = s * s;
-                let b1 = s * t;
-                let b2 = t * t;
-                let x = b0 * c0[0] + b1 * c0[4] + b2 * c0[8];
-                let y = b0 * c0[1] + b1 * c0[5] + b2 * c0[9];
-                let z = b0 * c0[2] + b1 * c0[6] + b2 * c0[10];
-                let w = b0 * c0[3] + b1 * c0[7] + b2 * c0[11];
+                let (b0, b1, b2) = (s * s, s * t, t * t);
+                let x = fmadd(b2, c0[8], fmadd(b1, c0[4], b0 * c0[0]));
+                let y = fmadd(b2, c0[9], fmadd(b1, c0[5], b0 * c0[1]));
+                let z = fmadd(b2, c0[10], fmadd(b1, c0[6], b0 * c0[2]));
+                let w = fmadd(b2, c0[11], fmadd(b1, c0[7], b0 * c0[3]));
                 if !w.is_finite() || w == 0.0 {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
@@ -352,12 +354,10 @@ impl PreparedCurve {
                 Ok(())
             }
             (2, true, 2) => {
-                let b0 = s * s;
-                let b1 = s * t;
-                let b2 = t * t;
-                let x = b0 * c0[0] + b1 * c0[3] + b2 * c0[6];
-                let y = b0 * c0[1] + b1 * c0[4] + b2 * c0[7];
-                let w = b0 * c0[2] + b1 * c0[5] + b2 * c0[8];
+                let (b0, b1, b2) = (s * s, s * t, t * t);
+                let x = fmadd(b2, c0[6], fmadd(b1, c0[3], b0 * c0[0]));
+                let y = fmadd(b2, c0[7], fmadd(b1, c0[4], b0 * c0[1]));
+                let w = fmadd(b2, c0[8], fmadd(b1, c0[5], b0 * c0[2]));
                 if !w.is_finite() || w == 0.0 {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
@@ -382,9 +382,9 @@ impl PreparedCurve {
                         let w_b = s_pow[p - i] * t_pow[i];
                         let base = i * self.ncomp;
                         for d in 0..dim {
-                            out[d] += w_b * c0[base + d];
+                            out[d] = fmadd(w_b, c0[base + d], out[d]);
                         }
-                        w_sum += w_b * c0[base + dim];
+                        w_sum = fmadd(w_b, c0[base + dim], w_sum);
                     }
                     if !w_sum.is_finite() || w_sum == 0.0 {
                         return Err(NurbsError::ZeroRationalDenominator { u });
@@ -399,10 +399,283 @@ impl PreparedCurve {
         }
     }
 
+    fn eval_segment_run(
+        &self,
+        seg: usize,
+        us: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        let u_start = self.u_starts[seg];
+        let inv_h = self.inv_hs[seg];
+        let c_slice = &self.coeffs[seg * self.seg_stride..];
+
+        match (self.degree, self.rational, self.dim) {
+            (3, false, 3) => {
+                let c: [f64; 12] = c_slice[..12].try_into().unwrap();
+                eval_cubic_run_bs_d3(u_start, inv_h, &c, us, out);
+                Ok(())
+            }
+            (3, true, 3) => {
+                let c: [f64; 16] = c_slice[..16].try_into().unwrap();
+                eval_cubic_run_rat_d3(u_start, inv_h, &c, us, out)
+            }
+            (3, false, 2) => {
+                let c: [f64; 8] = c_slice[..8].try_into().unwrap();
+                let mut u_chunks = us.chunks_exact(4);
+                let mut o_chunks = out.chunks_exact_mut(8);
+                for (uc, oc) in (&mut u_chunks).zip(&mut o_chunks) {
+                    let mut x = [0.0_f64; 4];
+                    let mut y = [0.0_f64; 4];
+                    for l in 0..4 {
+                        let t = ((uc[l] - u_start) * inv_h).clamp(0.0, 1.0);
+                        let s = 1.0 - t;
+                        let s2 = s * s;
+                        let t2 = t * t;
+                        let (b0, b1, b2, b3) = (s2 * s, s2 * t, s * t2, t2 * t);
+                        x[l] = fmadd(b3, c[6], fmadd(b2, c[4], fmadd(b1, c[2], b0 * c[0])));
+                        y[l] = fmadd(b3, c[7], fmadd(b2, c[5], fmadd(b1, c[3], b0 * c[1])));
+                    }
+                    for l in 0..4 {
+                        oc[2 * l] = x[l];
+                        oc[2 * l + 1] = y[l];
+                    }
+                }
+                for (&u, slot) in u_chunks
+                    .remainder()
+                    .iter()
+                    .zip(o_chunks.into_remainder().chunks_exact_mut(2))
+                {
+                    let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
+                    self.eval_in_segment_into(seg, u, t, slot)?;
+                }
+                Ok(())
+            }
+            (3, true, 2) => {
+                let c: [f64; 12] = c_slice[..12].try_into().unwrap();
+                let mut u_chunks = us.chunks_exact(4);
+                let mut o_chunks = out.chunks_exact_mut(8);
+                for (uc, oc) in (&mut u_chunks).zip(&mut o_chunks) {
+                    let mut x = [0.0_f64; 4];
+                    let mut y = [0.0_f64; 4];
+                    let mut w = [0.0_f64; 4];
+                    for l in 0..4 {
+                        let t = ((uc[l] - u_start) * inv_h).clamp(0.0, 1.0);
+                        let s = 1.0 - t;
+                        let s2 = s * s;
+                        let t2 = t * t;
+                        let (b0, b1, b2, b3) = (s2 * s, s2 * t, s * t2, t2 * t);
+                        x[l] = fmadd(b3, c[9], fmadd(b2, c[6], fmadd(b1, c[3], b0 * c[0])));
+                        y[l] = fmadd(b3, c[10], fmadd(b2, c[7], fmadd(b1, c[4], b0 * c[1])));
+                        w[l] = fmadd(b3, c[11], fmadd(b2, c[8], fmadd(b1, c[5], b0 * c[2])));
+                    }
+                    let all_ok = w[0].is_finite()
+                        && w[0] != 0.0
+                        && w[1].is_finite()
+                        && w[1] != 0.0
+                        && w[2].is_finite()
+                        && w[2] != 0.0
+                        && w[3].is_finite()
+                        && w[3] != 0.0;
+                    if !all_ok {
+                        for l in 0..4 {
+                            if !w[l].is_finite() || w[l] == 0.0 {
+                                return Err(NurbsError::ZeroRationalDenominator { u: uc[l] });
+                            }
+                        }
+                    }
+                    let mut inv_w = [0.0_f64; 4];
+                    for l in 0..4 {
+                        inv_w[l] = 1.0 / w[l];
+                    }
+                    for l in 0..4 {
+                        let iw = inv_w[l];
+                        oc[2 * l] = x[l] * iw;
+                        oc[2 * l + 1] = y[l] * iw;
+                    }
+                }
+                for (&u, slot) in u_chunks
+                    .remainder()
+                    .iter()
+                    .zip(o_chunks.into_remainder().chunks_exact_mut(2))
+                {
+                    let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
+                    self.eval_in_segment_into(seg, u, t, slot)?;
+                }
+                Ok(())
+            }
+            (2, false, 3) => {
+                let c: [f64; 9] = c_slice[..9].try_into().unwrap();
+                let mut u_chunks = us.chunks_exact(4);
+                let mut o_chunks = out.chunks_exact_mut(12);
+                for (uc, oc) in (&mut u_chunks).zip(&mut o_chunks) {
+                    let mut x = [0.0_f64; 4];
+                    let mut y = [0.0_f64; 4];
+                    let mut z = [0.0_f64; 4];
+                    for l in 0..4 {
+                        let t = ((uc[l] - u_start) * inv_h).clamp(0.0, 1.0);
+                        let s = 1.0 - t;
+                        let (b0, b1, b2) = (s * s, s * t, t * t);
+                        x[l] = fmadd(b2, c[6], fmadd(b1, c[3], b0 * c[0]));
+                        y[l] = fmadd(b2, c[7], fmadd(b1, c[4], b0 * c[1]));
+                        z[l] = fmadd(b2, c[8], fmadd(b1, c[5], b0 * c[2]));
+                    }
+                    for l in 0..4 {
+                        oc[3 * l] = x[l];
+                        oc[3 * l + 1] = y[l];
+                        oc[3 * l + 2] = z[l];
+                    }
+                }
+                for (&u, slot) in u_chunks
+                    .remainder()
+                    .iter()
+                    .zip(o_chunks.into_remainder().chunks_exact_mut(3))
+                {
+                    let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
+                    self.eval_in_segment_into(seg, u, t, slot)?;
+                }
+                Ok(())
+            }
+            (2, true, 3) => {
+                let c: [f64; 12] = c_slice[..12].try_into().unwrap();
+                let mut u_chunks = us.chunks_exact(4);
+                let mut o_chunks = out.chunks_exact_mut(12);
+                for (uc, oc) in (&mut u_chunks).zip(&mut o_chunks) {
+                    let mut x = [0.0_f64; 4];
+                    let mut y = [0.0_f64; 4];
+                    let mut z = [0.0_f64; 4];
+                    let mut w = [0.0_f64; 4];
+                    for l in 0..4 {
+                        let t = ((uc[l] - u_start) * inv_h).clamp(0.0, 1.0);
+                        let s = 1.0 - t;
+                        let (b0, b1, b2) = (s * s, s * t, t * t);
+                        x[l] = fmadd(b2, c[8], fmadd(b1, c[4], b0 * c[0]));
+                        y[l] = fmadd(b2, c[9], fmadd(b1, c[5], b0 * c[1]));
+                        z[l] = fmadd(b2, c[10], fmadd(b1, c[6], b0 * c[2]));
+                        w[l] = fmadd(b2, c[11], fmadd(b1, c[7], b0 * c[3]));
+                    }
+                    let all_ok = w[0].is_finite()
+                        && w[0] != 0.0
+                        && w[1].is_finite()
+                        && w[1] != 0.0
+                        && w[2].is_finite()
+                        && w[2] != 0.0
+                        && w[3].is_finite()
+                        && w[3] != 0.0;
+                    if !all_ok {
+                        for l in 0..4 {
+                            if !w[l].is_finite() || w[l] == 0.0 {
+                                return Err(NurbsError::ZeroRationalDenominator { u: uc[l] });
+                            }
+                        }
+                    }
+                    let mut inv_w = [0.0_f64; 4];
+                    for l in 0..4 {
+                        inv_w[l] = 1.0 / w[l];
+                    }
+                    for l in 0..4 {
+                        let iw = inv_w[l];
+                        oc[3 * l] = x[l] * iw;
+                        oc[3 * l + 1] = y[l] * iw;
+                        oc[3 * l + 2] = z[l] * iw;
+                    }
+                }
+                for (&u, slot) in u_chunks
+                    .remainder()
+                    .iter()
+                    .zip(o_chunks.into_remainder().chunks_exact_mut(3))
+                {
+                    let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
+                    self.eval_in_segment_into(seg, u, t, slot)?;
+                }
+                Ok(())
+            }
+            (2, true, 2) => {
+                let c: [f64; 9] = c_slice[..9].try_into().unwrap();
+                let mut u_chunks = us.chunks_exact(4);
+                let mut o_chunks = out.chunks_exact_mut(8);
+                for (uc, oc) in (&mut u_chunks).zip(&mut o_chunks) {
+                    let mut x = [0.0_f64; 4];
+                    let mut y = [0.0_f64; 4];
+                    let mut w = [0.0_f64; 4];
+                    for l in 0..4 {
+                        let t = ((uc[l] - u_start) * inv_h).clamp(0.0, 1.0);
+                        let s = 1.0 - t;
+                        let (b0, b1, b2) = (s * s, s * t, t * t);
+                        x[l] = fmadd(b2, c[6], fmadd(b1, c[3], b0 * c[0]));
+                        y[l] = fmadd(b2, c[7], fmadd(b1, c[4], b0 * c[1]));
+                        w[l] = fmadd(b2, c[8], fmadd(b1, c[5], b0 * c[2]));
+                    }
+                    let all_ok = w[0].is_finite()
+                        && w[0] != 0.0
+                        && w[1].is_finite()
+                        && w[1] != 0.0
+                        && w[2].is_finite()
+                        && w[2] != 0.0
+                        && w[3].is_finite()
+                        && w[3] != 0.0;
+                    if !all_ok {
+                        for l in 0..4 {
+                            if !w[l].is_finite() || w[l] == 0.0 {
+                                return Err(NurbsError::ZeroRationalDenominator { u: uc[l] });
+                            }
+                        }
+                    }
+                    let mut inv_w = [0.0_f64; 4];
+                    for l in 0..4 {
+                        inv_w[l] = 1.0 / w[l];
+                    }
+                    for l in 0..4 {
+                        let iw = inv_w[l];
+                        oc[2 * l] = x[l] * iw;
+                        oc[2 * l + 1] = y[l] * iw;
+                    }
+                }
+                for (&u, slot) in u_chunks
+                    .remainder()
+                    .iter()
+                    .zip(o_chunks.into_remainder().chunks_exact_mut(2))
+                {
+                    let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
+                    self.eval_in_segment_into(seg, u, t, slot)?;
+                }
+                Ok(())
+            }
+            _ => {
+                for (&u, slot) in us.iter().zip(out.chunks_exact_mut(self.dim)) {
+                    let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
+                    self.eval_in_segment_into(seg, u, t, slot)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn eval_chunk(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
+        let n = params.len();
+        let dim = self.dim;
         let mut hint = 0usize;
-        for (&u, pt_out) in params.iter().zip(out.chunks_exact_mut(self.dim)) {
-            self.eval_into(u, pt_out, &mut hint)?;
+        let mut idx = 0usize;
+        while idx < n {
+            let u0 = params[idx];
+            let (seg, t0) = self.locate_segment(u0, Side::Right, &mut hint)?;
+            if u0 == self.dom_b {
+                self.eval_in_segment_into(seg, u0, t0, &mut out[idx * dim..(idx + 1) * dim])?;
+                idx += 1;
+                continue;
+            }
+            let seg_a = self.u_starts[seg];
+            let seg_b = self.u_ends[seg];
+            let mut end = idx + 1;
+            while end < n {
+                let uk = params[end];
+                if uk >= seg_a && uk < seg_b {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            self.eval_segment_run(seg, &params[idx..end], &mut out[idx * dim..end * dim])?;
+            idx = end;
         }
         Ok(())
     }
@@ -485,12 +758,12 @@ impl PreparedCurve {
                 let ad = &mut ad_buf[..expected];
                 let wd = &mut wd_buf[..rows];
                 self.eval_homog_ders(seg_base, du, s_pow, t_pow, ad, wd);
-                rat_deriv_quotient_1d(ad, wd, dim, order, u, out)
+                rat_deriv_quotient_1d_unchecked(ad, wd, dim, order, u, out)
             } else {
                 let mut ad = vec![0.0_f64; expected];
                 let mut wd = vec![0.0_f64; rows];
                 self.eval_homog_ders(seg_base, du, s_pow, t_pow, &mut ad, &mut wd);
-                rat_deriv_quotient_1d(&ad, &wd, dim, order, u, out)
+                rat_deriv_quotient_1d_unchecked(&ad, &wd, dim, order, u, out)
             }
         }
     }
@@ -518,33 +791,62 @@ impl PreparedCurve {
                     let b1 = s_pow[2] * t_pow[1];
                     let b2 = s_pow[1] * t_pow[2];
                     let b3 = t_pow[3];
-                    ad_row[0] = b0 * ck[0] + b1 * ck[4] + b2 * ck[8] + b3 * ck[12];
-                    ad_row[1] = b0 * ck[1] + b1 * ck[5] + b2 * ck[9] + b3 * ck[13];
-                    ad_row[2] = b0 * ck[2] + b1 * ck[6] + b2 * ck[10] + b3 * ck[14];
-                    wd[k] = b0 * ck[3] + b1 * ck[7] + b2 * ck[11] + b3 * ck[15];
+                    ad_row[0] = fmadd(b3, ck[12], fmadd(b2, ck[8], fmadd(b1, ck[4], b0 * ck[0])));
+                    ad_row[1] = fmadd(b3, ck[13], fmadd(b2, ck[9], fmadd(b1, ck[5], b0 * ck[1])));
+                    ad_row[2] = fmadd(b3, ck[14], fmadd(b2, ck[10], fmadd(b1, ck[6], b0 * ck[2])));
+                    wd[k] = fmadd(b3, ck[15], fmadd(b2, ck[11], fmadd(b1, ck[7], b0 * ck[3])));
                 }
                 (2, 3) => {
                     let b0 = s_pow[2];
                     let b1 = s_pow[1] * t_pow[1];
                     let b2 = t_pow[2];
-                    ad_row[0] = b0 * ck[0] + b1 * ck[4] + b2 * ck[8];
-                    ad_row[1] = b0 * ck[1] + b1 * ck[5] + b2 * ck[9];
-                    ad_row[2] = b0 * ck[2] + b1 * ck[6] + b2 * ck[10];
-                    wd[k] = b0 * ck[3] + b1 * ck[7] + b2 * ck[11];
+                    ad_row[0] = fmadd(b2, ck[8], fmadd(b1, ck[4], b0 * ck[0]));
+                    ad_row[1] = fmadd(b2, ck[9], fmadd(b1, ck[5], b0 * ck[1]));
+                    ad_row[2] = fmadd(b2, ck[10], fmadd(b1, ck[6], b0 * ck[2]));
+                    wd[k] = fmadd(b2, ck[11], fmadd(b1, ck[7], b0 * ck[3]));
                 }
                 (1, 3) => {
                     let b0 = s_pow[1];
                     let b1 = t_pow[1];
-                    ad_row[0] = b0 * ck[0] + b1 * ck[4];
-                    ad_row[1] = b0 * ck[1] + b1 * ck[5];
-                    ad_row[2] = b0 * ck[2] + b1 * ck[6];
-                    wd[k] = b0 * ck[3] + b1 * ck[7];
+                    ad_row[0] = fmadd(b1, ck[4], b0 * ck[0]);
+                    ad_row[1] = fmadd(b1, ck[5], b0 * ck[1]);
+                    ad_row[2] = fmadd(b1, ck[6], b0 * ck[2]);
+                    wd[k] = fmadd(b1, ck[7], b0 * ck[3]);
                 }
                 (0, 3) => {
                     ad_row[0] = ck[0];
                     ad_row[1] = ck[1];
                     ad_row[2] = ck[2];
                     wd[k] = ck[3];
+                }
+                (3, 2) => {
+                    let b0 = s_pow[3];
+                    let b1 = s_pow[2] * t_pow[1];
+                    let b2 = s_pow[1] * t_pow[2];
+                    let b3 = t_pow[3];
+                    ad_row[0] = fmadd(b3, ck[9], fmadd(b2, ck[6], fmadd(b1, ck[3], b0 * ck[0])));
+                    ad_row[1] = fmadd(b3, ck[10], fmadd(b2, ck[7], fmadd(b1, ck[4], b0 * ck[1])));
+                    wd[k] = fmadd(b3, ck[11], fmadd(b2, ck[8], fmadd(b1, ck[5], b0 * ck[2])));
+                }
+                (2, 2) => {
+                    let b0 = s_pow[2];
+                    let b1 = s_pow[1] * t_pow[1];
+                    let b2 = t_pow[2];
+                    ad_row[0] = fmadd(b2, ck[6], fmadd(b1, ck[3], b0 * ck[0]));
+                    ad_row[1] = fmadd(b2, ck[7], fmadd(b1, ck[4], b0 * ck[1]));
+                    wd[k] = fmadd(b2, ck[8], fmadd(b1, ck[5], b0 * ck[2]));
+                }
+                (1, 2) => {
+                    let b0 = s_pow[1];
+                    let b1 = t_pow[1];
+                    ad_row[0] = fmadd(b1, ck[3], b0 * ck[0]);
+                    ad_row[1] = fmadd(b1, ck[4], b0 * ck[1]);
+                    wd[k] = fmadd(b1, ck[5], b0 * ck[2]);
+                }
+                (0, 2) => {
+                    ad_row[0] = ck[0];
+                    ad_row[1] = ck[1];
+                    wd[k] = ck[2];
                 }
                 _ => {
                     ad_row.fill(0.0);
@@ -553,9 +855,9 @@ impl PreparedCurve {
                         let w_b = s_pow[deg_k - i] * t_pow[i];
                         let base = i * ncomp;
                         for d in 0..dim {
-                            ad_row[d] += w_b * ck[base + d];
+                            ad_row[d] = fmadd(w_b, ck[base + d], ad_row[d]);
                         }
-                        w_k += w_b * ck[base + dim];
+                        w_k = fmadd(w_b, ck[base + dim], w_k);
                     }
                     wd[k] = w_k;
                 }
@@ -570,9 +872,43 @@ impl PreparedCurve {
         out: &mut [f64],
     ) -> Result<(), NurbsError> {
         let stride = (order + 1) * self.dim;
+        let n = params.len();
         let mut hint = 0usize;
-        for (&u, sample_out) in params.iter().zip(out.chunks_exact_mut(stride)) {
-            self.eval_ders_side_into(u, order, Side::Right, sample_out, &mut hint)?;
+        let mut idx = 0usize;
+        while idx < n {
+            let u0 = params[idx];
+            let (seg, t0) = self.locate_segment(u0, Side::Right, &mut hint)?;
+            if u0 == self.dom_b {
+                self.eval_ders_in_segment_into(
+                    seg,
+                    u0,
+                    t0,
+                    order,
+                    &mut out[idx * stride..(idx + 1) * stride],
+                )?;
+                idx += 1;
+                continue;
+            }
+            let seg_a = self.u_starts[seg];
+            let seg_b = self.u_ends[seg];
+            let inv_h = self.inv_hs[seg];
+            let mut end = idx + 1;
+            while end < n {
+                let uk = params[end];
+                if uk >= seg_a && uk < seg_b {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            for (&u, sample_out) in params[idx..end]
+                .iter()
+                .zip(out[idx * stride..end * stride].chunks_exact_mut(stride))
+            {
+                let t = ((u - seg_a) * inv_h).clamp(0.0, 1.0);
+                self.eval_ders_in_segment_into(seg, u, t, order, sample_out)?;
+            }
+            idx = end;
         }
         Ok(())
     }
@@ -611,7 +947,7 @@ impl PreparedCurve {
                 eval_v(&mut v[..dim]);
                 let mut sq = 0.0;
                 for &x in &v[..dim] {
-                    sq += x * x;
+                    sq = fmadd(x, x, sq);
                 }
                 Ok(sq.sqrt())
             } else {
@@ -625,7 +961,7 @@ impl PreparedCurve {
             self.eval_ders_in_segment_into(seg, u, t, 1, &mut out[..2 * dim])?;
             let mut sq = 0.0;
             for &x in &out[dim..2 * dim] {
-                sq += x * x;
+                sq = fmadd(x, x, sq);
             }
             Ok(sq.sqrt())
         } else {
@@ -633,6 +969,133 @@ impl PreparedCurve {
             self.eval_ders_in_segment_into(seg, u, t, 1, &mut out)?;
             let sq: f64 = out[dim..2 * dim].iter().map(|&x| x * x).sum();
             Ok(sq.sqrt())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn speeds_in_segment_15(
+        &self,
+        seg: usize,
+        nodes: &[f64; 15],
+        speeds: &mut [f64; 15],
+    ) -> Result<(), NurbsError> {
+        let u_start = self.u_starts[seg];
+        let inv_h = self.inv_hs[seg];
+        let seg_base = seg * self.seg_stride;
+        match (self.degree, self.rational, self.dim) {
+            (3, true, 3) => {
+                let c0: [f64; 16] = self.coeffs[seg_base..seg_base + 16].try_into().unwrap();
+                let off1 = seg_base + self.order_offsets[1];
+                let c1: [f64; 12] = self.coeffs[off1..off1 + 12].try_into().unwrap();
+                let mut w0 = [0.0_f64; 15];
+                let mut ax0 = [0.0_f64; 15];
+                let mut ay0 = [0.0_f64; 15];
+                let mut az0 = [0.0_f64; 15];
+                let mut w1 = [0.0_f64; 15];
+                let mut ax1 = [0.0_f64; 15];
+                let mut ay1 = [0.0_f64; 15];
+                let mut az1 = [0.0_f64; 15];
+                for i in 0..15 {
+                    let t = ((nodes[i] - u_start) * inv_h).clamp(0.0, 1.0);
+                    let s = 1.0 - t;
+                    let s2 = s * s;
+                    let t2 = t * t;
+                    let (b0, b1, b2, b3) = (s2 * s, s2 * t, s * t2, t2 * t);
+                    ax0[i] = fmadd(b3, c0[12], fmadd(b2, c0[8], fmadd(b1, c0[4], b0 * c0[0])));
+                    ay0[i] = fmadd(b3, c0[13], fmadd(b2, c0[9], fmadd(b1, c0[5], b0 * c0[1])));
+                    az0[i] = fmadd(b3, c0[14], fmadd(b2, c0[10], fmadd(b1, c0[6], b0 * c0[2])));
+                    w0[i] = fmadd(b3, c0[15], fmadd(b2, c0[11], fmadd(b1, c0[7], b0 * c0[3])));
+                    let q1 = s * t;
+                    ax1[i] = fmadd(t2, c1[8], fmadd(q1, c1[4], s2 * c1[0]));
+                    ay1[i] = fmadd(t2, c1[9], fmadd(q1, c1[5], s2 * c1[1]));
+                    az1[i] = fmadd(t2, c1[10], fmadd(q1, c1[6], s2 * c1[2]));
+                    w1[i] = fmadd(t2, c1[11], fmadd(q1, c1[7], s2 * c1[3]));
+                }
+                let mut all_ok = true;
+                for &w in &w0 {
+                    all_ok &= w.is_finite() && w != 0.0;
+                }
+                if !all_ok {
+                    for i in 0..15 {
+                        if !w0[i].is_finite() || w0[i] == 0.0 {
+                            return Err(NurbsError::ZeroRationalDenominator { u: nodes[i] });
+                        }
+                    }
+                }
+                for i in 0..15 {
+                    let iw = 1.0 / w0[i];
+                    let dx = fmadd(-w1[i], ax0[i] * iw, ax1[i]) * iw;
+                    let dy = fmadd(-w1[i], ay0[i] * iw, ay1[i]) * iw;
+                    let dz = fmadd(-w1[i], az0[i] * iw, az1[i]) * iw;
+                    speeds[i] = fmadd(dz, dz, fmadd(dy, dy, dx * dx)).sqrt();
+                }
+                Ok(())
+            }
+            (3, false, 3) => {
+                let off1 = seg_base + self.order_offsets[1];
+                let c1: [f64; 9] = self.coeffs[off1..off1 + 9].try_into().unwrap();
+                for i in 0..15 {
+                    let t = ((nodes[i] - u_start) * inv_h).clamp(0.0, 1.0);
+                    let s = 1.0 - t;
+                    let (b0, b1, b2) = (s * s, s * t, t * t);
+                    let dx = fmadd(b2, c1[6], fmadd(b1, c1[3], b0 * c1[0]));
+                    let dy = fmadd(b2, c1[7], fmadd(b1, c1[4], b0 * c1[1]));
+                    let dz = fmadd(b2, c1[8], fmadd(b1, c1[5], b0 * c1[2]));
+                    speeds[i] = fmadd(dz, dz, fmadd(dy, dy, dx * dx)).sqrt();
+                }
+                Ok(())
+            }
+            (2, true, 3) => {
+                let c0: [f64; 12] = self.coeffs[seg_base..seg_base + 12].try_into().unwrap();
+                let off1 = seg_base + self.order_offsets[1];
+                let c1: [f64; 8] = self.coeffs[off1..off1 + 8].try_into().unwrap();
+                let mut w0 = [0.0_f64; 15];
+                let mut ax0 = [0.0_f64; 15];
+                let mut ay0 = [0.0_f64; 15];
+                let mut az0 = [0.0_f64; 15];
+                let mut w1 = [0.0_f64; 15];
+                let mut ax1 = [0.0_f64; 15];
+                let mut ay1 = [0.0_f64; 15];
+                let mut az1 = [0.0_f64; 15];
+                for i in 0..15 {
+                    let t = ((nodes[i] - u_start) * inv_h).clamp(0.0, 1.0);
+                    let s = 1.0 - t;
+                    let (b0, b1, b2) = (s * s, s * t, t * t);
+                    ax0[i] = fmadd(b2, c0[8], fmadd(b1, c0[4], b0 * c0[0]));
+                    ay0[i] = fmadd(b2, c0[9], fmadd(b1, c0[5], b0 * c0[1]));
+                    az0[i] = fmadd(b2, c0[10], fmadd(b1, c0[6], b0 * c0[2]));
+                    w0[i] = fmadd(b2, c0[11], fmadd(b1, c0[7], b0 * c0[3]));
+                    ax1[i] = fmadd(t, c1[4], s * c1[0]);
+                    ay1[i] = fmadd(t, c1[5], s * c1[1]);
+                    az1[i] = fmadd(t, c1[6], s * c1[2]);
+                    w1[i] = fmadd(t, c1[7], s * c1[3]);
+                }
+                let mut all_ok = true;
+                for &w in &w0 {
+                    all_ok &= w.is_finite() && w != 0.0;
+                }
+                if !all_ok {
+                    for i in 0..15 {
+                        if !w0[i].is_finite() || w0[i] == 0.0 {
+                            return Err(NurbsError::ZeroRationalDenominator { u: nodes[i] });
+                        }
+                    }
+                }
+                for i in 0..15 {
+                    let iw = 1.0 / w0[i];
+                    let dx = fmadd(-w1[i], ax0[i] * iw, ax1[i]) * iw;
+                    let dy = fmadd(-w1[i], ay0[i] * iw, ay1[i]) * iw;
+                    let dz = fmadd(-w1[i], az0[i] * iw, az1[i]) * iw;
+                    speeds[i] = fmadd(dz, dz, fmadd(dy, dy, dx * dx)).sqrt();
+                }
+                Ok(())
+            }
+            _ => {
+                for i in 0..15 {
+                    speeds[i] = self.speed_in_segment(seg, nodes[i])?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -662,24 +1125,24 @@ fn contract_prescaled_bernstein(
             let b1 = s_pow[2] * t_pow[1];
             let b2 = s_pow[1] * t_pow[2];
             let b3 = t_pow[3];
-            out[0] = b0 * coeffs[0] + b1 * coeffs[3] + b2 * coeffs[6] + b3 * coeffs[9];
-            out[1] = b0 * coeffs[1] + b1 * coeffs[4] + b2 * coeffs[7] + b3 * coeffs[10];
-            out[2] = b0 * coeffs[2] + b1 * coeffs[5] + b2 * coeffs[8] + b3 * coeffs[11];
+            out[0] = fmadd(b3, coeffs[9], fmadd(b2, coeffs[6], fmadd(b1, coeffs[3], b0 * coeffs[0])));
+            out[1] = fmadd(b3, coeffs[10], fmadd(b2, coeffs[7], fmadd(b1, coeffs[4], b0 * coeffs[1])));
+            out[2] = fmadd(b3, coeffs[11], fmadd(b2, coeffs[8], fmadd(b1, coeffs[5], b0 * coeffs[2])));
         }
         (2, 3) => {
             let b0 = s_pow[2];
             let b1 = s_pow[1] * t_pow[1];
             let b2 = t_pow[2];
-            out[0] = b0 * coeffs[0] + b1 * coeffs[3] + b2 * coeffs[6];
-            out[1] = b0 * coeffs[1] + b1 * coeffs[4] + b2 * coeffs[7];
-            out[2] = b0 * coeffs[2] + b1 * coeffs[5] + b2 * coeffs[8];
+            out[0] = fmadd(b2, coeffs[6], fmadd(b1, coeffs[3], b0 * coeffs[0]));
+            out[1] = fmadd(b2, coeffs[7], fmadd(b1, coeffs[4], b0 * coeffs[1]));
+            out[2] = fmadd(b2, coeffs[8], fmadd(b1, coeffs[5], b0 * coeffs[2]));
         }
         (1, 3) => {
             let b0 = s_pow[1];
             let b1 = t_pow[1];
-            out[0] = b0 * coeffs[0] + b1 * coeffs[3];
-            out[1] = b0 * coeffs[1] + b1 * coeffs[4];
-            out[2] = b0 * coeffs[2] + b1 * coeffs[5];
+            out[0] = fmadd(b1, coeffs[3], b0 * coeffs[0]);
+            out[1] = fmadd(b1, coeffs[4], b0 * coeffs[1]);
+            out[2] = fmadd(b1, coeffs[5], b0 * coeffs[2]);
         }
         (0, 3) => {
             out[0] = coeffs[0];
@@ -691,21 +1154,21 @@ fn contract_prescaled_bernstein(
             let b1 = s_pow[2] * t_pow[1];
             let b2 = s_pow[1] * t_pow[2];
             let b3 = t_pow[3];
-            out[0] = b0 * coeffs[0] + b1 * coeffs[2] + b2 * coeffs[4] + b3 * coeffs[6];
-            out[1] = b0 * coeffs[1] + b1 * coeffs[3] + b2 * coeffs[5] + b3 * coeffs[7];
+            out[0] = fmadd(b3, coeffs[6], fmadd(b2, coeffs[4], fmadd(b1, coeffs[2], b0 * coeffs[0])));
+            out[1] = fmadd(b3, coeffs[7], fmadd(b2, coeffs[5], fmadd(b1, coeffs[3], b0 * coeffs[1])));
         }
         (2, 2) => {
             let b0 = s_pow[2];
             let b1 = s_pow[1] * t_pow[1];
             let b2 = t_pow[2];
-            out[0] = b0 * coeffs[0] + b1 * coeffs[2] + b2 * coeffs[4];
-            out[1] = b0 * coeffs[1] + b1 * coeffs[3] + b2 * coeffs[5];
+            out[0] = fmadd(b2, coeffs[4], fmadd(b1, coeffs[2], b0 * coeffs[0]));
+            out[1] = fmadd(b2, coeffs[5], fmadd(b1, coeffs[3], b0 * coeffs[1]));
         }
         (1, 2) => {
             let b0 = s_pow[1];
             let b1 = t_pow[1];
-            out[0] = b0 * coeffs[0] + b1 * coeffs[2];
-            out[1] = b0 * coeffs[1] + b1 * coeffs[3];
+            out[0] = fmadd(b1, coeffs[2], b0 * coeffs[0]);
+            out[1] = fmadd(b1, coeffs[3], b0 * coeffs[1]);
         }
         (0, 2) => {
             out[0] = coeffs[0];
@@ -717,7 +1180,7 @@ fn contract_prescaled_bernstein(
                 let w_b = s_pow[deg - i] * t_pow[i];
                 let base = i * dim;
                 for d in 0..dim {
-                    out[d] += w_b * coeffs[base + d];
+                    out[d] = fmadd(w_b, coeffs[base + d], out[d]);
                 }
             }
         }

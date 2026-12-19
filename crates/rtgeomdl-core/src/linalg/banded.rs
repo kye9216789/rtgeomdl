@@ -153,6 +153,11 @@ impl SymBandedMatrix {
         Ok(())
     }
 
+    #[inline(always)]
+    pub(crate) fn add_lower_unchecked(&mut self, row: usize, col: usize, val: f64) {
+        self.data[row * (self.bandwidth + 1) + (row - col)] += val;
+    }
+
     pub fn add_scaled_inplace(
         &mut self,
         other: &SymBandedMatrix,
@@ -608,11 +613,11 @@ impl BandedCholesky {
         let pivot_eps = PIVOT_TOL * max_diag;
 
         for j in 0..n {
-            let mut sum = matrix.data[j * stride];
-            let m_start = j.saturating_sub(k);
-            for m in m_start..j {
-                let l_jm = l[j * stride + (j - m)];
-                sum -= l_jm * l_jm;
+            let j_off = j * stride;
+            let mut sum = matrix.data[j_off];
+            let d_max = j.min(k);
+            for &v in &l[j_off + 1..j_off + 1 + d_max] {
+                sum -= v * v;
             }
             if !sum.is_finite() || sum <= pivot_eps {
                 return Err(NurbsError::SingularSystem {
@@ -620,17 +625,23 @@ impl BandedCholesky {
                 });
             }
             let l_jj = sum.sqrt();
-            l[j * stride] = l_jj;
+            l[j_off] = l_jj;
             let inv_jj = 1.0 / l_jj;
 
             let i_end = (j + k + 1).min(n);
             for i in (j + 1)..i_end {
-                let mut s = matrix.data[i * stride + (i - j)];
-                let m0 = i.saturating_sub(k);
-                for m in m0..j {
-                    s -= l[i * stride + (i - m)] * l[j * stride + (j - m)];
+                let shift = i - j;
+                let i_off = i * stride;
+                let mut s = matrix.data[i_off + shift];
+                let cnt = j.min(k - shift);
+                if cnt > 0 {
+                    let l_i = &l[i_off + shift + 1..i_off + shift + 1 + cnt];
+                    let l_j = &l[j_off + 1..j_off + 1 + cnt];
+                    for (&a, &b) in l_i.iter().zip(l_j.iter()) {
+                        s -= a * b;
+                    }
                 }
-                l[i * stride + (i - j)] = s * inv_jj;
+                l[i_off + shift] = s * inv_jj;
             }
         }
 
@@ -645,37 +656,64 @@ impl BandedCholesky {
         let stride = self.bandwidth + 1;
         let mut x = rhs.to_vec();
 
+        if num_rhs == 1 {
+            for i in 0..self.n {
+                let i_off = i * stride;
+                let d_max = i.min(self.bandwidth);
+                let mut acc = x[i];
+                for d in 1..=d_max {
+                    acc -= self.l[i_off + d] * x[i - d];
+                }
+                x[i] = acc / self.l[i_off];
+            }
+            for i in (0..self.n).rev() {
+                let j_end = (i + self.bandwidth + 1).min(self.n);
+                let mut acc = x[i];
+                for (off, &xj) in x[i + 1..j_end].iter().enumerate() {
+                    let j = i + 1 + off;
+                    acc -= self.l[j * stride + (j - i)] * xj;
+                }
+                x[i] = acc / self.l[i * stride];
+            }
+            return Ok(x);
+        }
+
         for i in 0..self.n {
             let j_start = i.saturating_sub(self.bandwidth);
+            let (before, rest) = x.split_at_mut(i * num_rhs);
+            let x_i = &mut rest[..num_rhs];
             for j in j_start..i {
                 let l_ij = self.l[i * stride + (i - j)];
                 if l_ij != 0.0 {
-                    for c in 0..num_rhs {
-                        let xj = x[j * num_rhs + c];
-                        x[i * num_rhs + c] -= l_ij * xj;
+                    let x_j = &before[j * num_rhs..(j + 1) * num_rhs];
+                    for (dst, &xj) in x_i.iter_mut().zip(x_j.iter()) {
+                        *dst -= l_ij * xj;
                     }
                 }
             }
             let inv_diag = 1.0 / self.l[i * stride];
-            for c in 0..num_rhs {
-                x[i * num_rhs + c] *= inv_diag;
+            for dst in x_i.iter_mut() {
+                *dst *= inv_diag;
             }
         }
 
         for i in (0..self.n).rev() {
             let j_end = (i + self.bandwidth + 1).min(self.n);
+            let (head, after) = x.split_at_mut((i + 1) * num_rhs);
+            let x_i = &mut head[i * num_rhs..(i + 1) * num_rhs];
             for j in (i + 1)..j_end {
                 let l_ji = self.l[j * stride + (j - i)];
                 if l_ji != 0.0 {
-                    for c in 0..num_rhs {
-                        let xj = x[j * num_rhs + c];
-                        x[i * num_rhs + c] -= l_ji * xj;
+                    let off = (j - i - 1) * num_rhs;
+                    let x_j = &after[off..off + num_rhs];
+                    for (dst, &xj) in x_i.iter_mut().zip(x_j.iter()) {
+                        *dst -= l_ji * xj;
                     }
                 }
             }
             let inv_diag = 1.0 / self.l[i * stride];
-            for c in 0..num_rhs {
-                x[i * num_rhs + c] *= inv_diag;
+            for dst in x_i.iter_mut() {
+                *dst *= inv_diag;
             }
         }
 

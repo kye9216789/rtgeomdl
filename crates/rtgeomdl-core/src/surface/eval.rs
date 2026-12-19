@@ -2,10 +2,14 @@ use rayon::prelude::*;
 
 use super::{NurbsSurface, STACK_DEGREE_LIMIT};
 use crate::basis::{
-    basis_funs_cached, basis_funs_unchecked, find_span_from_hint, span_recip_len,
+    basis_funs_cached, basis_funs_deg3_with_recip, basis_funs_unchecked, basis_funs_with_recip,
+    fill_span_reciprocals, find_span_from_hint, span_recip_len,
 };
 use crate::error::NurbsError;
 use crate::parallel::plan_parallel_chunk;
+use crate::simd::{contract_grid_tile_cubic_bs_d3, contract_grid_tile_cubic_rat_d3};
+
+const GRID_V_TILE: usize = 64;
 
 impl NurbsSurface {
     #[inline]
@@ -32,7 +36,8 @@ impl NurbsSurface {
             .saturating_mul(ncomp)
             .div_ceil(nu_eval.max(1));
         p1.saturating_mul(ncomp)
-            .saturating_add(16)
+            .div_ceil(2)
+            .saturating_add(4)
             .saturating_add(precompute_amortized)
     }
 
@@ -140,6 +145,14 @@ impl NurbsSurface {
             return Ok(());
         }
 
+        if us.len() >= 256 && self.degree_u <= 3 && self.degree_v <= 3 && self.dim == 3 {
+            let n_su = self.num_ctrlpts_u - self.degree_u;
+            let n_sv = self.num_ctrlpts_v - self.degree_v;
+            if n_su.saturating_mul(n_sv) <= 4096 {
+                return self.eval_batch_span_sorted_d3(us, vs, out);
+            }
+        }
+
         match plan_parallel_chunk(us.len(), self.eval_work_per_item()) {
             None => self.eval_batch_chunk(us, vs, out),
             Some(chunk_size) => {
@@ -152,6 +165,295 @@ impl NurbsSurface {
                     })
             }
         }
+    }
+
+    fn eval_batch_span_sorted_d3(
+        &self,
+        us: &[f64],
+        vs: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        let n = us.len();
+        let p = self.degree_u;
+        let q = self.degree_v;
+        let (u_min, u_max) = self.domain_u();
+        let (v_min, v_max) = self.domain_v();
+        let n_su = self.num_ctrlpts_u - p;
+        let n_sv = self.num_ctrlpts_v - q;
+        let n_buckets = n_su * n_sv;
+
+        let mut counts = vec![0usize; n_buckets + 1];
+        let mut keys = vec![0u16; n];
+        let mut hint_u = p;
+        let mut hint_v = q;
+        for i in 0..n {
+            let u = us[i];
+            if !(u >= u_min && u <= u_max) {
+                return Err(NurbsError::ParameterOutOfDomain {
+                    u,
+                    start: u_min,
+                    end: u_max,
+                });
+            }
+            let v = vs[i];
+            if !(v >= v_min && v <= v_max) {
+                return Err(NurbsError::ParameterOutOfDomain {
+                    u: v,
+                    start: v_min,
+                    end: v_max,
+                });
+            }
+            let su = find_span_from_hint(self.num_ctrlpts_u - 1, p, u, &self.knots_u, hint_u);
+            hint_u = su;
+            let sv = find_span_from_hint(self.num_ctrlpts_v - 1, q, v, &self.knots_v, hint_v);
+            hint_v = sv;
+            let b = (su - p) * n_sv + (sv - q);
+            keys[i] = b as u16;
+            counts[b + 1] += 1;
+        }
+
+        let mut offsets = vec![0usize; n_buckets + 1];
+        for b in 0..n_buckets {
+            offsets[b + 1] = offsets[b] + counts[b + 1];
+        }
+        let mut write_pos = offsets[..n_buckets].to_vec();
+        let mut order = vec![0u32; n];
+        for (i, &k) in keys.iter().enumerate() {
+            let pos = write_pos[k as usize];
+            order[pos] = i as u32;
+            write_pos[k as usize] = pos + 1;
+        }
+
+        let total_cps = self.num_ctrlpts_u * self.num_ctrlpts_v;
+        let mut packed_net = Vec::with_capacity(total_cps);
+        match &self.weights {
+            Some(w) => {
+                for (cp, &wi) in self.ctrlpts.chunks_exact(3).zip(w.iter()) {
+                    packed_net.push([cp[0], cp[1], cp[2], wi]);
+                }
+            }
+            None => {
+                for cp in self.ctrlpts.chunks_exact(3) {
+                    packed_net.push([cp[0], cp[1], cp[2], 1.0]);
+                }
+            }
+        }
+
+        let non_empty: Vec<usize> = (0..n_buckets)
+            .filter(|&b| offsets[b + 1] > offsets[b])
+            .collect();
+
+        let eval_bucket_into = |b: usize,
+                                write_pt: &mut dyn FnMut(usize, [f64; 3])|
+         -> Result<(), NurbsError> {
+            let su = b / n_sv + p;
+            let sv = b % n_sv + q;
+            let first_u = su - p;
+            let first_v = sv - q;
+            let nv = self.num_ctrlpts_v;
+            let p1 = p + 1;
+            let q1 = q + 1;
+
+            let mut patch = [[0.0_f64; 4]; 16];
+            for l in 0..p1 {
+                let row = (first_u + l) * nv + first_v;
+                for k in 0..q1 {
+                    patch[l * 4 + k] = packed_net[row + k];
+                }
+            }
+
+            let mut rec_u = [0.0_f64; 6];
+            let mut rec_v = [0.0_f64; 6];
+            fill_span_reciprocals(su, p, &self.knots_u, &mut rec_u);
+            fill_span_reciprocals(sv, q, &self.knots_v, &mut rec_v);
+
+            let bucket_indices = &order[offsets[b]..offsets[b + 1]];
+            let rational = self.weights.is_some();
+
+            if p == 3 && q == 3 {
+                if rational {
+                    for (local_i, &orig_u32) in bucket_indices.iter().enumerate() {
+                        let idx = orig_u32 as usize;
+                        let u = us[idx];
+                        let v = vs[idx];
+                        let bu = basis_funs_deg3_with_recip(su, u, &self.knots_u, &rec_u);
+                        let bv = basis_funs_deg3_with_recip(sv, v, &self.knots_v, &rec_v);
+                        let (mut sx, mut sy, mut sz, mut sw) = (0.0, 0.0, 0.0, 0.0);
+                        for l in 0..4 {
+                            let nu_l = bu[l];
+                            let p0 = patch[l * 4];
+                            let p1p = patch[l * 4 + 1];
+                            let p2 = patch[l * 4 + 2];
+                            let p3 = patch[l * 4 + 3];
+                            let bw0 = bv[0] * p0[3];
+                            let bw1 = bv[1] * p1p[3];
+                            let bw2 = bv[2] * p2[3];
+                            let bw3 = bv[3] * p3[3];
+                            let rw = ((0.0 + bw0) + bw1) + bw2 + bw3;
+                            let rx =
+                                ((0.0 + bw0 * p0[0]) + bw1 * p1p[0]) + bw2 * p2[0] + bw3 * p3[0];
+                            let ry =
+                                ((0.0 + bw0 * p0[1]) + bw1 * p1p[1]) + bw2 * p2[1] + bw3 * p3[1];
+                            let rz =
+                                ((0.0 + bw0 * p0[2]) + bw1 * p1p[2]) + bw2 * p2[2] + bw3 * p3[2];
+                            sx += nu_l * rx;
+                            sy += nu_l * ry;
+                            sz += nu_l * rz;
+                            sw += nu_l * rw;
+                        }
+                        if !sw.is_finite() || sw == 0.0 {
+                            return Err(NurbsError::ZeroRationalDenominator { u });
+                        }
+                        let inv_w = 1.0 / sw;
+                        write_pt(local_i, [sx * inv_w, sy * inv_w, sz * inv_w]);
+                    }
+                } else {
+                    for (local_i, &orig_u32) in bucket_indices.iter().enumerate() {
+                        let idx = orig_u32 as usize;
+                        let u = us[idx];
+                        let v = vs[idx];
+                        let bu = basis_funs_deg3_with_recip(su, u, &self.knots_u, &rec_u);
+                        let bv = basis_funs_deg3_with_recip(sv, v, &self.knots_v, &rec_v);
+                        let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
+                        for l in 0..4 {
+                            let nu_l = bu[l];
+                            let p0 = patch[l * 4];
+                            let p1p = patch[l * 4 + 1];
+                            let p2 = patch[l * 4 + 2];
+                            let p3 = patch[l * 4 + 3];
+                            let rx = ((0.0 + bv[0] * p0[0]) + bv[1] * p1p[0])
+                                + bv[2] * p2[0]
+                                + bv[3] * p3[0];
+                            let ry = ((0.0 + bv[0] * p0[1]) + bv[1] * p1p[1])
+                                + bv[2] * p2[1]
+                                + bv[3] * p3[1];
+                            let rz = ((0.0 + bv[0] * p0[2]) + bv[1] * p1p[2])
+                                + bv[2] * p2[2]
+                                + bv[3] * p3[2];
+                            sx += nu_l * rx;
+                            sy += nu_l * ry;
+                            sz += nu_l * rz;
+                        }
+                        write_pt(local_i, [sx, sy, sz]);
+                    }
+                }
+                return Ok(());
+            }
+
+            let mut bu = [0.0_f64; 4];
+            let mut lu = [0.0_f64; 4];
+            let mut ru = [0.0_f64; 4];
+            let mut bv = [0.0_f64; 4];
+            let mut lv = [0.0_f64; 4];
+            let mut rv = [0.0_f64; 4];
+
+            for (local_i, &orig_u32) in bucket_indices.iter().enumerate() {
+                let idx = orig_u32 as usize;
+                let u = us[idx];
+                let v = vs[idx];
+                basis_funs_with_recip(
+                    su,
+                    u,
+                    p,
+                    &self.knots_u,
+                    &rec_u,
+                    &mut bu,
+                    &mut lu,
+                    &mut ru,
+                );
+                basis_funs_with_recip(
+                    sv,
+                    v,
+                    q,
+                    &self.knots_v,
+                    &rec_v,
+                    &mut bv,
+                    &mut lv,
+                    &mut rv,
+                );
+
+                if rational {
+                    let (mut sx, mut sy, mut sz, mut sw) = (0.0, 0.0, 0.0, 0.0);
+                    for l in 0..p1 {
+                        let nu_l = bu[l];
+                        let (mut rx, mut ry, mut rz, mut rw) = (0.0, 0.0, 0.0, 0.0);
+                        for k in 0..q1 {
+                            let pk = patch[l * 4 + k];
+                            let bw = bv[k] * pk[3];
+                            rw += bw;
+                            rx += bw * pk[0];
+                            ry += bw * pk[1];
+                            rz += bw * pk[2];
+                        }
+                        sx += nu_l * rx;
+                        sy += nu_l * ry;
+                        sz += nu_l * rz;
+                        sw += nu_l * rw;
+                    }
+                    if !sw.is_finite() || sw == 0.0 {
+                        return Err(NurbsError::ZeroRationalDenominator { u });
+                    }
+                    let inv_w = 1.0 / sw;
+                    write_pt(local_i, [sx * inv_w, sy * inv_w, sz * inv_w]);
+                } else {
+                    let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
+                    for l in 0..p1 {
+                        let nu_l = bu[l];
+                        let (mut rx, mut ry, mut rz) = (0.0, 0.0, 0.0);
+                        for k in 0..q1 {
+                            let pk = patch[l * 4 + k];
+                            let nv_k = bv[k];
+                            rx += nv_k * pk[0];
+                            ry += nv_k * pk[1];
+                            rz += nv_k * pk[2];
+                        }
+                        sx += nu_l * rx;
+                        sy += nu_l * ry;
+                        sz += nu_l * rz;
+                    }
+                    write_pt(local_i, [sx, sy, sz]);
+                }
+            }
+            Ok(())
+        };
+
+        if plan_parallel_chunk(n, self.eval_work_per_item()).is_some() && non_empty.len() >= 2 {
+            let chunk_buckets = non_empty.len().div_ceil(16).max(1);
+            let group_results: Vec<Vec<(u32, [f64; 3])>> = non_empty
+                .par_chunks(chunk_buckets)
+                .map(|b_chunk| {
+                    let cap: usize = b_chunk
+                        .iter()
+                        .map(|&b| offsets[b + 1] - offsets[b])
+                        .sum();
+                    let mut group = Vec::with_capacity(cap);
+                    for &b in b_chunk {
+                        let idxs = &order[offsets[b]..offsets[b + 1]];
+                        eval_bucket_into(b, &mut |local_i, pt| group.push((idxs[local_i], pt)))?;
+                    }
+                    Ok(group)
+                })
+                .collect::<Result<Vec<_>, NurbsError>>()?;
+            for group in group_results {
+                for (orig_u32, pt) in group {
+                    let off = (orig_u32 as usize) * 3;
+                    out[off] = pt[0];
+                    out[off + 1] = pt[1];
+                    out[off + 2] = pt[2];
+                }
+            }
+        } else {
+            for &b in &non_empty {
+                let idxs = &order[offsets[b]..offsets[b + 1]];
+                eval_bucket_into(b, &mut |local_i, pt| {
+                    let off = (idxs[local_i] as usize) * 3;
+                    out[off] = pt[0];
+                    out[off + 1] = pt[1];
+                    out[off + 2] = pt[2];
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn eval_batch_chunk(&self, us: &[f64], vs: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
@@ -338,30 +640,55 @@ impl NurbsSurface {
 
         match plan_parallel_chunk(total_pts, work_per_item) {
             None => {
-                let v_tile = (4096 / row_stride.max(1)).clamp(8, 64).min(nv_eval);
-                let mut r_tile = vec![0.0_f64; v_tile * row_stride];
+                let v_tile = GRID_V_TILE.min(nv_eval);
+                let mut r_tile = vec![0.0_f64; row_stride * v_tile];
                 let mut jv_start = 0;
                 while jv_start < nv_eval {
                     let tile_len = v_tile.min(nv_eval - jv_start);
-                    self.fill_v_contracted_rows(
+                    self.fill_v_contracted_rows_soa(
                         &touched_rows,
                         &spans_v[jv_start..jv_start + tile_len],
                         &nv_vals[jv_start * q1..(jv_start + tile_len) * q1],
-                        &mut r_tile[..tile_len * row_stride],
+                        tile_len,
+                        &mut r_tile[..row_stride * tile_len],
                     );
-                    for iu in 0..nu_eval {
-                        let bu = &nu_vals[iu * p1..(iu + 1) * p1];
-                        let first_c = compact_first_u[iu];
-                        let u_val = us[iu];
-                        let out_row = &mut out
-                            [(iu * nv_eval + jv_start) * dim..(iu * nv_eval + jv_start + tile_len) * dim];
-                        for (jv_local, pt_out) in out_row.chunks_exact_mut(dim).enumerate() {
-                            let r_base = (jv_local * r_u + first_c) * ncomp;
-                            self.contract_u_from_r(
+                    if p1 == 4 && dim == 3 {
+                        if self.weights.is_some() {
+                            contract_grid_tile_cubic_rat_d3(
+                                us,
+                                &nu_vals,
+                                &compact_first_u,
+                                &r_tile[..row_stride * tile_len],
+                                tile_len,
+                                nv_eval * 3,
+                                jv_start * 3,
+                                out,
+                            )?;
+                        } else {
+                            contract_grid_tile_cubic_bs_d3(
+                                &nu_vals,
+                                &compact_first_u,
+                                &r_tile[..row_stride * tile_len],
+                                tile_len,
+                                nv_eval * 3,
+                                jv_start * 3,
+                                out,
+                            );
+                        }
+                    } else {
+                        for iu in 0..nu_eval {
+                            let bu = &nu_vals[iu * p1..(iu + 1) * p1];
+                            let first_c = compact_first_u[iu];
+                            let u_val = us[iu];
+                            let out_row = &mut out[(iu * nv_eval + jv_start) * dim
+                                ..(iu * nv_eval + jv_start + tile_len) * dim];
+                            self.contract_u_tile_soa(
                                 bu,
-                                &r_tile[r_base..r_base + p1 * ncomp],
+                                &r_tile
+                                    [first_c * ncomp * tile_len..(first_c + p1) * ncomp * tile_len],
+                                tile_len,
                                 u_val,
-                                pt_out,
+                                out_row,
                             )?;
                         }
                     }
@@ -371,47 +698,97 @@ impl NurbsSurface {
             }
             Some(chunk_size) => {
                 let full_r_elems = nv_eval.saturating_mul(row_stride);
-                if full_r_elems <= 262_144 {
-                    let mut r_full = vec![0.0_f64; full_r_elems];
+                let u_block = chunk_size.div_ceil(nv_eval).max(1);
+                if full_r_elems <= 524_288 && nu_eval >= 2 {
+                    let n_tiles = nv_eval.div_ceil(GRID_V_TILE);
                     let pre_work = r_u.saturating_mul(q1).saturating_mul(ncomp);
-                    match plan_parallel_chunk(nv_eval, pre_work) {
-                        None => {
-                            self.fill_v_contracted_rows(&touched_rows, &spans_v, &nv_vals, &mut r_full);
-                        }
-                        Some(v_chunk) => {
-                            r_full
-                                .par_chunks_mut(v_chunk * row_stride)
-                                .enumerate()
-                                .for_each(|(c_idx, r_chunk)| {
-                                    let j0 = c_idx * v_chunk;
-                                    let j_len = r_chunk.len() / row_stride;
-                                    self.fill_v_contracted_rows(
+                    let r_tiles: Vec<Vec<f64>> =
+                        if plan_parallel_chunk(nv_eval, pre_work).is_some() {
+                            (0..n_tiles)
+                                .into_par_iter()
+                                .map(|t_idx| {
+                                    let j0 = t_idx * GRID_V_TILE;
+                                    let t_len = GRID_V_TILE.min(nv_eval - j0);
+                                    let mut buf = vec![0.0_f64; row_stride * t_len];
+                                    self.fill_v_contracted_rows_soa(
                                         &touched_rows,
-                                        &spans_v[j0..j0 + j_len],
-                                        &nv_vals[j0 * q1..(j0 + j_len) * q1],
-                                        r_chunk,
+                                        &spans_v[j0..j0 + t_len],
+                                        &nv_vals[j0 * q1..(j0 + t_len) * q1],
+                                        t_len,
+                                        &mut buf,
                                     );
-                                });
-                        }
-                    }
-
-                    let out_chunk_len = chunk_size * dim;
-                    out.par_chunks_mut(out_chunk_len)
+                                    buf
+                                })
+                                .collect()
+                        } else {
+                            (0..n_tiles)
+                                .map(|t_idx| {
+                                    let j0 = t_idx * GRID_V_TILE;
+                                    let t_len = GRID_V_TILE.min(nv_eval - j0);
+                                    let mut buf = vec![0.0_f64; row_stride * t_len];
+                                    self.fill_v_contracted_rows_soa(
+                                        &touched_rows,
+                                        &spans_v[j0..j0 + t_len],
+                                        &nv_vals[j0 * q1..(j0 + t_len) * q1],
+                                        t_len,
+                                        &mut buf,
+                                    );
+                                    buf
+                                })
+                                .collect()
+                        };
+                    let row_out_len = nv_eval * dim;
+                    out.par_chunks_mut(u_block * row_out_len)
                         .enumerate()
-                        .try_for_each(|(chunk_idx, out_chunk)| {
-                            let base_idx = chunk_idx * chunk_size;
-                            for (local_idx, pt_out) in out_chunk.chunks_exact_mut(dim).enumerate() {
-                                let flat_idx = base_idx + local_idx;
-                                let iu = flat_idx / nv_eval;
-                                let jv = flat_idx % nv_eval;
-                                let first_c = compact_first_u[iu];
-                                let r_base = (jv * r_u + first_c) * ncomp;
-                                self.contract_u_from_r(
-                                    &nu_vals[iu * p1..(iu + 1) * p1],
-                                    &r_full[r_base..r_base + p1 * ncomp],
-                                    us[iu],
-                                    pt_out,
-                                )?;
+                        .try_for_each(|(b_idx, out_block)| {
+                            let iu_start = b_idx * u_block;
+                            let block_rows = out_block.len() / row_out_len;
+                            for (t_idx, r_tile) in r_tiles.iter().enumerate() {
+                                let j0 = t_idx * GRID_V_TILE;
+                                let t_len = GRID_V_TILE.min(nv_eval - j0);
+                                if p1 == 4 && dim == 3 {
+                                    let nu_slice =
+                                        &nu_vals[iu_start * 4..(iu_start + block_rows) * 4];
+                                    let cf_slice =
+                                        &compact_first_u[iu_start..iu_start + block_rows];
+                                    if self.weights.is_some() {
+                                        contract_grid_tile_cubic_rat_d3(
+                                            &us[iu_start..iu_start + block_rows],
+                                            nu_slice,
+                                            cf_slice,
+                                            r_tile,
+                                            t_len,
+                                            row_out_len,
+                                            j0 * 3,
+                                            out_block,
+                                        )?;
+                                    } else {
+                                        contract_grid_tile_cubic_bs_d3(
+                                            nu_slice,
+                                            cf_slice,
+                                            r_tile,
+                                            t_len,
+                                            row_out_len,
+                                            j0 * 3,
+                                            out_block,
+                                        );
+                                    }
+                                } else {
+                                    for local_u in 0..block_rows {
+                                        let iu = iu_start + local_u;
+                                        let bu = &nu_vals[iu * p1..(iu + 1) * p1];
+                                        let first_c = compact_first_u[iu];
+                                        let dst_off = local_u * row_out_len + j0 * dim;
+                                        self.contract_u_tile_soa(
+                                            bu,
+                                            &r_tile[first_c * ncomp * t_len
+                                                ..(first_c + p1) * ncomp * t_len],
+                                            t_len,
+                                            us[iu],
+                                            &mut out_block[dst_off..dst_off + t_len * dim],
+                                        )?;
+                                    }
+                                }
                             }
                             Ok(())
                         })
@@ -441,32 +818,31 @@ impl NurbsSurface {
         }
     }
 
-    fn fill_v_contracted_rows(
+    fn fill_v_contracted_rows_soa(
         &self,
         touched_rows: &[usize],
         spans_v: &[usize],
         nv_vals: &[f64],
+        tile_len: usize,
         r_out: &mut [f64],
     ) {
         let q = self.degree_v;
         let q1 = q + 1;
         let nv = self.num_ctrlpts_v;
         let dim = self.dim;
-        let r_u = touched_rows.len();
         let ncomp = dim + usize::from(self.weights.is_some());
-        let row_stride = r_u * ncomp;
 
         match (&self.weights, dim) {
             (None, 3) => {
-                for (jv_local, (&span_v, r_slice)) in spans_v
-                    .iter()
-                    .zip(r_out.chunks_exact_mut(row_stride))
-                    .enumerate()
-                {
-                    let first_v = span_v - q;
-                    let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
-                    for (ci, &u_row) in touched_rows.iter().enumerate() {
-                        let row_base = u_row * nv + first_v;
+                for (ci, &u_row) in touched_rows.iter().enumerate() {
+                    let row_off = u_row * nv;
+                    let base = ci * 3 * tile_len;
+                    let (rx_dst, rest) = r_out[base..base + 3 * tile_len].split_at_mut(tile_len);
+                    let (ry_dst, rz_dst) = rest.split_at_mut(tile_len);
+                    for jv_local in 0..tile_len {
+                        let first_v = spans_v[jv_local] - q;
+                        let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
+                        let row_base = row_off + first_v;
                         let (mut rx, mut ry, mut rz) = (0.0, 0.0, 0.0);
                         for (k, &nv_k) in bv.iter().enumerate() {
                             let off = (row_base + k) * 3;
@@ -474,45 +850,23 @@ impl NurbsSurface {
                             ry += nv_k * self.ctrlpts[off + 1];
                             rz += nv_k * self.ctrlpts[off + 2];
                         }
-                        let dst = ci * 3;
-                        r_slice[dst] = rx;
-                        r_slice[dst + 1] = ry;
-                        r_slice[dst + 2] = rz;
-                    }
-                }
-            }
-            (None, _) => {
-                r_out.fill(0.0);
-                for (jv_local, (&span_v, r_slice)) in spans_v
-                    .iter()
-                    .zip(r_out.chunks_exact_mut(row_stride))
-                    .enumerate()
-                {
-                    let first_v = span_v - q;
-                    let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
-                    for (ci, &u_row) in touched_rows.iter().enumerate() {
-                        let row_base = u_row * nv + first_v;
-                        let dst = &mut r_slice[ci * dim..(ci + 1) * dim];
-                        for (k, &nv_k) in bv.iter().enumerate() {
-                            let off = (row_base + k) * dim;
-                            let cp = &self.ctrlpts[off..off + dim];
-                            for (acc, &coord) in dst.iter_mut().zip(cp.iter()) {
-                                *acc += nv_k * coord;
-                            }
-                        }
+                        rx_dst[jv_local] = rx;
+                        ry_dst[jv_local] = ry;
+                        rz_dst[jv_local] = rz;
                     }
                 }
             }
             (Some(weights), 3) => {
-                for (jv_local, (&span_v, r_slice)) in spans_v
-                    .iter()
-                    .zip(r_out.chunks_exact_mut(row_stride))
-                    .enumerate()
-                {
-                    let first_v = span_v - q;
-                    let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
-                    for (ci, &u_row) in touched_rows.iter().enumerate() {
-                        let row_base = u_row * nv + first_v;
+                for (ci, &u_row) in touched_rows.iter().enumerate() {
+                    let row_off = u_row * nv;
+                    let base = ci * 4 * tile_len;
+                    let (rx_dst, rest) = r_out[base..base + 4 * tile_len].split_at_mut(tile_len);
+                    let (ry_dst, rest) = rest.split_at_mut(tile_len);
+                    let (rz_dst, rw_dst) = rest.split_at_mut(tile_len);
+                    for jv_local in 0..tile_len {
+                        let first_v = spans_v[jv_local] - q;
+                        let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
+                        let row_base = row_off + first_v;
                         let (mut rx, mut ry, mut rz, mut rw) = (0.0, 0.0, 0.0, 0.0);
                         for (k, &nv_k) in bv.iter().enumerate() {
                             let cp_idx = row_base + k;
@@ -523,38 +877,53 @@ impl NurbsSurface {
                             ry += bw * self.ctrlpts[off + 1];
                             rz += bw * self.ctrlpts[off + 2];
                         }
-                        let dst = ci * 4;
-                        r_slice[dst] = rx;
-                        r_slice[dst + 1] = ry;
-                        r_slice[dst + 2] = rz;
-                        r_slice[dst + 3] = rw;
+                        rx_dst[jv_local] = rx;
+                        ry_dst[jv_local] = ry;
+                        rz_dst[jv_local] = rz;
+                        rw_dst[jv_local] = rw;
+                    }
+                }
+            }
+            (None, _) => {
+                r_out.fill(0.0);
+                for (ci, &u_row) in touched_rows.iter().enumerate() {
+                    let row_off = u_row * nv;
+                    let ci_base = ci * dim * tile_len;
+                    for jv_local in 0..tile_len {
+                        let first_v = spans_v[jv_local] - q;
+                        let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
+                        let row_base = row_off + first_v;
+                        for (k, &nv_k) in bv.iter().enumerate() {
+                            let off = (row_base + k) * dim;
+                            for d in 0..dim {
+                                r_out[ci_base + d * tile_len + jv_local] +=
+                                    nv_k * self.ctrlpts[off + d];
+                            }
+                        }
                     }
                 }
             }
             (Some(weights), _) => {
                 r_out.fill(0.0);
-                for (jv_local, (&span_v, r_slice)) in spans_v
-                    .iter()
-                    .zip(r_out.chunks_exact_mut(row_stride))
-                    .enumerate()
-                {
-                    let first_v = span_v - q;
-                    let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
-                    for (ci, &u_row) in touched_rows.iter().enumerate() {
-                        let row_base = u_row * nv + first_v;
-                        let dst = &mut r_slice[ci * ncomp..(ci + 1) * ncomp];
+                for (ci, &u_row) in touched_rows.iter().enumerate() {
+                    let row_off = u_row * nv;
+                    let ci_base = ci * ncomp * tile_len;
+                    for jv_local in 0..tile_len {
+                        let first_v = spans_v[jv_local] - q;
+                        let bv = &nv_vals[jv_local * q1..(jv_local + 1) * q1];
+                        let row_base = row_off + first_v;
                         let mut rw = 0.0;
                         for (k, &nv_k) in bv.iter().enumerate() {
                             let cp_idx = row_base + k;
                             let bw = nv_k * weights[cp_idx];
                             rw += bw;
                             let off = cp_idx * dim;
-                            let cp = &self.ctrlpts[off..off + dim];
-                            for (acc, &coord) in dst[..dim].iter_mut().zip(cp.iter()) {
-                                *acc += bw * coord;
+                            for d in 0..dim {
+                                r_out[ci_base + d * tile_len + jv_local] +=
+                                    bw * self.ctrlpts[off + d];
                             }
                         }
-                        dst[dim] = rw;
+                        r_out[ci_base + dim * tile_len + jv_local] = rw;
                     }
                 }
             }
@@ -562,73 +931,179 @@ impl NurbsSurface {
     }
 
     #[inline]
-    fn contract_u_from_r(
+    fn contract_u_tile_soa(
         &self,
         bu: &[f64],
         r_span: &[f64],
+        tile_len: usize,
         u: f64,
-        out: &mut [f64],
+        out_row: &mut [f64],
     ) -> Result<(), NurbsError> {
         let dim = self.dim;
+        let p1 = bu.len();
         match (&self.weights, dim) {
             (None, 3) => {
-                let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
-                for (l, &nu_l) in bu.iter().enumerate() {
-                    let off = l * 3;
-                    sx += nu_l * r_span[off];
-                    sy += nu_l * r_span[off + 1];
-                    sz += nu_l * r_span[off + 2];
-                }
-                out[0] = sx;
-                out[1] = sy;
-                out[2] = sz;
-                Ok(())
-            }
-            (None, _) => {
-                out.fill(0.0);
-                for (l, &nu_l) in bu.iter().enumerate() {
-                    let src = &r_span[l * dim..(l + 1) * dim];
-                    for (acc, &val) in out.iter_mut().zip(src.iter()) {
-                        *acc += nu_l * val;
+                let mut sx = [0.0_f64; GRID_V_TILE];
+                let mut sy = [0.0_f64; GRID_V_TILE];
+                let mut sz = [0.0_f64; GRID_V_TILE];
+                if p1 == 4 {
+                    let (b0, b1, b2, b3) = (bu[0], bu[1], bu[2], bu[3]);
+                    let s = tile_len;
+                    let (r0x, r0y, r0z) = (&r_span[0..s], &r_span[s..2 * s], &r_span[2 * s..3 * s]);
+                    let (r1x, r1y, r1z) = (
+                        &r_span[3 * s..4 * s],
+                        &r_span[4 * s..5 * s],
+                        &r_span[5 * s..6 * s],
+                    );
+                    let (r2x, r2y, r2z) = (
+                        &r_span[6 * s..7 * s],
+                        &r_span[7 * s..8 * s],
+                        &r_span[8 * s..9 * s],
+                    );
+                    let (r3x, r3y, r3z) = (
+                        &r_span[9 * s..10 * s],
+                        &r_span[10 * s..11 * s],
+                        &r_span[11 * s..12 * s],
+                    );
+                    for j in 0..s {
+                        sx[j] = ((0.0 + b0 * r0x[j]) + b1 * r1x[j]) + b2 * r2x[j] + b3 * r3x[j];
+                        sy[j] = ((0.0 + b0 * r0y[j]) + b1 * r1y[j]) + b2 * r2y[j] + b3 * r3y[j];
+                        sz[j] = ((0.0 + b0 * r0z[j]) + b1 * r1z[j]) + b2 * r2z[j] + b3 * r3z[j];
                     }
+                } else {
+                    for (l, &nu_l) in bu.iter().enumerate() {
+                        let base = l * 3 * tile_len;
+                        let rx = &r_span[base..base + tile_len];
+                        let ry = &r_span[base + tile_len..base + 2 * tile_len];
+                        let rz = &r_span[base + 2 * tile_len..base + 3 * tile_len];
+                        for j in 0..tile_len {
+                            sx[j] += nu_l * rx[j];
+                            sy[j] += nu_l * ry[j];
+                            sz[j] += nu_l * rz[j];
+                        }
+                    }
+                }
+                for (j, pt) in out_row.chunks_exact_mut(3).enumerate() {
+                    pt[0] = sx[j];
+                    pt[1] = sy[j];
+                    pt[2] = sz[j];
                 }
                 Ok(())
             }
             (Some(_), 3) => {
-                let (mut sx, mut sy, mut sz, mut sw) = (0.0, 0.0, 0.0, 0.0);
-                for (l, &nu_l) in bu.iter().enumerate() {
-                    let off = l * 4;
-                    sx += nu_l * r_span[off];
-                    sy += nu_l * r_span[off + 1];
-                    sz += nu_l * r_span[off + 2];
-                    sw += nu_l * r_span[off + 3];
+                let mut sx = [0.0_f64; GRID_V_TILE];
+                let mut sy = [0.0_f64; GRID_V_TILE];
+                let mut sz = [0.0_f64; GRID_V_TILE];
+                let mut sw = [0.0_f64; GRID_V_TILE];
+                if p1 == 4 {
+                    let (b0, b1, b2, b3) = (bu[0], bu[1], bu[2], bu[3]);
+                    let s = tile_len;
+                    let (r0x, r0y, r0z, r0w) = (
+                        &r_span[0..s],
+                        &r_span[s..2 * s],
+                        &r_span[2 * s..3 * s],
+                        &r_span[3 * s..4 * s],
+                    );
+                    let (r1x, r1y, r1z, r1w) = (
+                        &r_span[4 * s..5 * s],
+                        &r_span[5 * s..6 * s],
+                        &r_span[6 * s..7 * s],
+                        &r_span[7 * s..8 * s],
+                    );
+                    let (r2x, r2y, r2z, r2w) = (
+                        &r_span[8 * s..9 * s],
+                        &r_span[9 * s..10 * s],
+                        &r_span[10 * s..11 * s],
+                        &r_span[11 * s..12 * s],
+                    );
+                    let (r3x, r3y, r3z, r3w) = (
+                        &r_span[12 * s..13 * s],
+                        &r_span[13 * s..14 * s],
+                        &r_span[14 * s..15 * s],
+                        &r_span[15 * s..16 * s],
+                    );
+                    for j in 0..s {
+                        sx[j] = ((0.0 + b0 * r0x[j]) + b1 * r1x[j]) + b2 * r2x[j] + b3 * r3x[j];
+                        sy[j] = ((0.0 + b0 * r0y[j]) + b1 * r1y[j]) + b2 * r2y[j] + b3 * r3y[j];
+                        sz[j] = ((0.0 + b0 * r0z[j]) + b1 * r1z[j]) + b2 * r2z[j] + b3 * r3z[j];
+                        sw[j] = ((0.0 + b0 * r0w[j]) + b1 * r1w[j]) + b2 * r2w[j] + b3 * r3w[j];
+                    }
+                } else {
+                    for (l, &nu_l) in bu.iter().enumerate() {
+                        let base = l * 4 * tile_len;
+                        let rx = &r_span[base..base + tile_len];
+                        let ry = &r_span[base + tile_len..base + 2 * tile_len];
+                        let rz = &r_span[base + 2 * tile_len..base + 3 * tile_len];
+                        let rw = &r_span[base + 3 * tile_len..base + 4 * tile_len];
+                        for j in 0..tile_len {
+                            sx[j] += nu_l * rx[j];
+                            sy[j] += nu_l * ry[j];
+                            sz[j] += nu_l * rz[j];
+                            sw[j] += nu_l * rw[j];
+                        }
+                    }
                 }
-                if !sw.is_finite() || sw == 0.0 {
+                let mut all_ok = true;
+                for &w in &sw[..tile_len] {
+                    all_ok &= w.is_finite() && w != 0.0;
+                }
+                if !all_ok {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
-                let inv_w = 1.0 / sw;
-                out[0] = sx * inv_w;
-                out[1] = sy * inv_w;
-                out[2] = sz * inv_w;
+                let mut inv_w = [0.0_f64; GRID_V_TILE];
+                for j in 0..tile_len {
+                    inv_w[j] = 1.0 / sw[j];
+                }
+                for (j, pt) in out_row.chunks_exact_mut(3).enumerate() {
+                    let iw = inv_w[j];
+                    pt[0] = sx[j] * iw;
+                    pt[1] = sy[j] * iw;
+                    pt[2] = sz[j] * iw;
+                }
+                Ok(())
+            }
+            (None, _) => {
+                out_row.fill(0.0);
+                for (l, &nu_l) in bu.iter().enumerate() {
+                    let base = l * dim * tile_len;
+                    for d in 0..dim {
+                        let r_d = &r_span[base + d * tile_len..base + (d + 1) * tile_len];
+                        for j in 0..tile_len {
+                            out_row[j * dim + d] += nu_l * r_d[j];
+                        }
+                    }
+                }
                 Ok(())
             }
             (Some(_), _) => {
                 let ncomp = dim + 1;
-                out.fill(0.0);
-                let mut sw = 0.0;
+                out_row.fill(0.0);
+                let mut sw = [0.0_f64; GRID_V_TILE];
                 for (l, &nu_l) in bu.iter().enumerate() {
-                    let src = &r_span[l * ncomp..(l + 1) * ncomp];
-                    for (acc, &val) in out.iter_mut().zip(src[..dim].iter()) {
-                        *acc += nu_l * val;
+                    let base = l * ncomp * tile_len;
+                    for d in 0..dim {
+                        let r_d = &r_span[base + d * tile_len..base + (d + 1) * tile_len];
+                        for j in 0..tile_len {
+                            out_row[j * dim + d] += nu_l * r_d[j];
+                        }
                     }
-                    sw += nu_l * src[dim];
+                    let r_w = &r_span[base + dim * tile_len..base + ncomp * tile_len];
+                    for j in 0..tile_len {
+                        sw[j] += nu_l * r_w[j];
+                    }
                 }
-                if !sw.is_finite() || sw == 0.0 {
+                let mut all_ok = true;
+                for &w in &sw[..tile_len] {
+                    all_ok &= w.is_finite() && w != 0.0;
+                }
+                if !all_ok {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
-                let inv_w = 1.0 / sw;
-                for acc in out.iter_mut() {
-                    *acc *= inv_w;
+                for (j, pt) in out_row.chunks_exact_mut(dim).enumerate() {
+                    let iw = 1.0 / sw[j];
+                    for acc in pt.iter_mut() {
+                        *acc *= iw;
+                    }
                 }
                 Ok(())
             }

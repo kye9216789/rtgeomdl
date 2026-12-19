@@ -255,31 +255,176 @@ where
     }
 
     let total_width = (b - a).abs();
-    let mut stack: Vec<(f64, f64, usize)> = Vec::with_capacity(max_depth + 2);
-    stack.push((a, b, 0));
-
     let mut total_val = 0.0;
     let mut total_err = 0.0;
     let mut evals = 0usize;
     let mut converged = true;
 
-    while let Some((lo, hi, depth)) = stack.pop() {
-        let (k15, g7) = gauss_kronrod_15_pair(&mut f, lo, hi);
-        evals += 15;
-        let err = (k15 - g7).abs();
-        let local_tol = tol * ((hi - lo).abs() / total_width);
+    if max_depth + 2 <= 32 {
+        let mut stack = [(0.0_f64, 0.0_f64, 0usize); 32];
+        let mut sp = 1usize;
+        stack[0] = (a, b, 0);
+        while sp > 0 {
+            sp -= 1;
+            let (lo, hi, depth) = stack[sp];
+            let (k15, g7) = gauss_kronrod_15_pair(&mut f, lo, hi);
+            evals += 15;
+            let err = (k15 - g7).abs();
+            let local_tol = tol * ((hi - lo).abs() / total_width);
 
-        if err <= local_tol || err <= 1e-15 * k15.abs() {
-            total_val += k15;
-            total_err += err;
-        } else if depth >= max_depth {
-            total_val += k15;
-            total_err += err;
-            converged = false;
-        } else {
-            let mid = 0.5 * (lo + hi);
-            stack.push((mid, hi, depth + 1));
-            stack.push((lo, mid, depth + 1));
+            if err <= local_tol || err <= 1e-15 * k15.abs() {
+                total_val += k15;
+                total_err += err;
+            } else if depth >= max_depth {
+                total_val += k15;
+                total_err += err;
+                converged = false;
+            } else {
+                let mid = 0.5 * (lo + hi);
+                stack[sp] = (mid, hi, depth + 1);
+                stack[sp + 1] = (lo, mid, depth + 1);
+                sp += 2;
+            }
+        }
+    } else {
+        let mut stack: Vec<(f64, f64, usize)> = Vec::with_capacity(max_depth + 2);
+        stack.push((a, b, 0));
+        while let Some((lo, hi, depth)) = stack.pop() {
+            let (k15, g7) = gauss_kronrod_15_pair(&mut f, lo, hi);
+            evals += 15;
+            let err = (k15 - g7).abs();
+            let local_tol = tol * ((hi - lo).abs() / total_width);
+
+            if err <= local_tol || err <= 1e-15 * k15.abs() {
+                total_val += k15;
+                total_err += err;
+            } else if depth >= max_depth {
+                total_val += k15;
+                total_err += err;
+                converged = false;
+            } else {
+                let mid = 0.5 * (lo + hi);
+                stack.push((mid, hi, depth + 1));
+                stack.push((lo, mid, depth + 1));
+            }
+        }
+    }
+
+    Ok(QuadResult {
+        value: total_val,
+        error_estimate: total_err,
+        evaluations: evals,
+        converged,
+    })
+}
+
+#[inline]
+pub(crate) fn adaptive_gauss_kronrod_batch15<F>(
+    mut eval15: F,
+    a: f64,
+    b: f64,
+    tol: f64,
+    max_depth: usize,
+) -> Result<QuadResult, NurbsError>
+where
+    F: FnMut(&[f64; 15], &mut [f64; 15]) -> Result<(), NurbsError>,
+{
+    if !a.is_finite() || !b.is_finite() {
+        return Err(NurbsError::InvalidQuadrature {
+            reason: "integration bounds must be finite",
+        });
+    }
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(NurbsError::InvalidQuadrature {
+            reason: "tolerance must be finite and strictly positive",
+        });
+    }
+    if a == b {
+        return Ok(QuadResult {
+            value: 0.0,
+            error_estimate: 0.0,
+            evaluations: 0,
+            converged: true,
+        });
+    }
+
+    let total_width = (b - a).abs();
+    let mut total_val = 0.0;
+    let mut total_err = 0.0;
+    let mut evals = 0usize;
+    let mut converged = true;
+    let mut nodes = [0.0_f64; 15];
+    let mut vals = [0.0_f64; 15];
+
+    let mut eval_interval = |lo: f64, hi: f64| -> Result<(f64, f64), NurbsError> {
+        let mid = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo);
+        nodes[0] = mid;
+        for j in 0..7 {
+            let dx = half * GK15_X[j];
+            nodes[1 + 2 * j] = mid - dx;
+            nodes[2 + 2 * j] = mid + dx;
+        }
+        eval15(&nodes, &mut vals)?;
+        let mut res_k = GK15_WK[7] * vals[0];
+        let mut res_g = GK15_WG[3] * vals[0];
+        for j in 0..7 {
+            let f_sum = vals[1 + 2 * j] + vals[2 + 2 * j];
+            res_k += GK15_WK[j] * f_sum;
+            if j % 2 == 1 {
+                res_g += GK15_WG[j / 2] * f_sum;
+            }
+        }
+        Ok((half * res_k, half * res_g))
+    };
+
+    if max_depth + 2 <= 32 {
+        let mut stack = [(0.0_f64, 0.0_f64, 0usize); 32];
+        let mut sp = 1usize;
+        stack[0] = (a, b, 0);
+        while sp > 0 {
+            sp -= 1;
+            let (lo, hi, depth) = stack[sp];
+            let (k15, g7) = eval_interval(lo, hi)?;
+            evals += 15;
+            let err = (k15 - g7).abs();
+            let local_tol = tol * ((hi - lo).abs() / total_width);
+
+            if err <= local_tol || err <= 1e-15 * k15.abs() {
+                total_val += k15;
+                total_err += err;
+            } else if depth >= max_depth {
+                total_val += k15;
+                total_err += err;
+                converged = false;
+            } else {
+                let mid = 0.5 * (lo + hi);
+                stack[sp] = (mid, hi, depth + 1);
+                stack[sp + 1] = (lo, mid, depth + 1);
+                sp += 2;
+            }
+        }
+    } else {
+        let mut stack: Vec<(f64, f64, usize)> = Vec::with_capacity(max_depth + 2);
+        stack.push((a, b, 0));
+        while let Some((lo, hi, depth)) = stack.pop() {
+            let (k15, g7) = eval_interval(lo, hi)?;
+            evals += 15;
+            let err = (k15 - g7).abs();
+            let local_tol = tol * ((hi - lo).abs() / total_width);
+
+            if err <= local_tol || err <= 1e-15 * k15.abs() {
+                total_val += k15;
+                total_err += err;
+            } else if depth >= max_depth {
+                total_val += k15;
+                total_err += err;
+                converged = false;
+            } else {
+                let mid = 0.5 * (lo + hi);
+                stack.push((mid, hi, depth + 1));
+                stack.push((lo, mid, depth + 1));
+            }
         }
     }
 

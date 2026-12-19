@@ -147,6 +147,7 @@ struct ProjectionScratch {
     point_buf: Vec<f64>,
     grid_dists: Vec<f64>,
     candidates: Vec<(f64, usize)>,
+    global_top: Vec<(f64, usize)>,
 }
 
 impl ProjectionScratch {
@@ -155,7 +156,8 @@ impl ProjectionScratch {
             ders_scratch: cache.surface.new_ders_scratch(2)?,
             point_buf: vec![0.0_f64; cache.surface.dim()],
             grid_dists: vec![0.0_f64; cache.sample_us.len() * cache.sample_vs.len()],
-            candidates: Vec::new(),
+            candidates: Vec::with_capacity(cache.options.top_k),
+            global_top: Vec::with_capacity(cache.options.top_k),
         })
     }
 }
@@ -450,36 +452,100 @@ fn refine_2d_newton(
     Ok(done(u, v, ev.dist_sq, total_iters + 1, is_kkt_stationary(&ev, u, v, cache)))
 }
 
+#[inline]
+fn pair_lt(a: (f64, usize), b: (f64, usize)) -> bool {
+    matches!(
+        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)),
+        std::cmp::Ordering::Less
+    )
+}
+
+#[inline]
+fn insert_top_k(list: &mut Vec<(f64, usize)>, top_k: usize, item: (f64, usize)) {
+    if list.len() == top_k && !pair_lt(item, list[top_k - 1]) {
+        return;
+    }
+    let mut pos = list.len();
+    if pos < top_k {
+        list.push(item);
+    } else {
+        pos = top_k - 1;
+        list[pos] = item;
+    }
+    while pos > 0 && pair_lt(list[pos], list[pos - 1]) {
+        list.swap(pos, pos - 1);
+        pos -= 1;
+    }
+}
+
 fn select_grid_candidates(
     cache: &SurfaceProjectionCache<'_>,
     target: &[f64],
     ws: &mut ProjectionScratch,
 ) {
     let (nu_s, nv_s) = (cache.sample_us.len(), cache.sample_vs.len());
-    for (idx, pt) in cache.sample_points.chunks_exact(cache.surface.dim()).enumerate() {
-        ws.grid_dists[idx] = dist_sq(pt, target);
+    let dim = cache.surface.dim();
+    if dim == 3 {
+        let (tx, ty, tz) = (target[0], target[1], target[2]);
+        for (dst, pt) in ws.grid_dists.iter_mut().zip(cache.sample_points.chunks_exact(3)) {
+            let (dx, dy, dz) = (pt[0] - tx, pt[1] - ty, pt[2] - tz);
+            *dst = dx * dx + dy * dy + dz * dz;
+        }
+    } else {
+        for (dst, pt) in ws.grid_dists.iter_mut().zip(cache.sample_points.chunks_exact(dim)) {
+            *dst = dist_sq(pt, target);
+        }
     }
+
+    let top_k = cache.options.top_k;
     ws.candidates.clear();
+    ws.global_top.clear();
+    let dists = &ws.grid_dists;
+
     for iu in 0..nu_s {
+        let row_off = iu * nv_s;
+        let has_prev_u = iu > 0;
+        let has_next_u = iu + 1 < nu_s;
         for jv in 0..nv_s {
-            let idx = iu * nv_s + jv;
-            let d = ws.grid_dists[idx];
-            let is_min = (iu.saturating_sub(1)..=(iu + 1).min(nu_s - 1)).all(|ni| {
-                (jv.saturating_sub(1)..=(jv + 1).min(nv_s - 1))
-                    .all(|nj| (ni == iu && nj == jv) || ws.grid_dists[ni * nv_s + nj] >= d)
-            });
+            let idx = row_off + jv;
+            let d = dists[idx];
+            insert_top_k(&mut ws.global_top, top_k, (d, idx));
+
+            if jv > 0 && dists[idx - 1] < d {
+                continue;
+            }
+            if jv + 1 < nv_s && dists[idx + 1] < d {
+                continue;
+            }
+            let j_lo = jv.saturating_sub(1);
+            let j_hi = (jv + 1).min(nv_s - 1);
+            let mut is_min = true;
+            if has_prev_u {
+                let prev_row = row_off - nv_s;
+                for nj in j_lo..=j_hi {
+                    if dists[prev_row + nj] < d {
+                        is_min = false;
+                        break;
+                    }
+                }
+            }
+            if is_min && has_next_u {
+                let next_row = row_off + nv_s;
+                for nj in j_lo..=j_hi {
+                    if dists[next_row + nj] < d {
+                        is_min = false;
+                        break;
+                    }
+                }
+            }
             if is_min {
-                ws.candidates.push((d, idx));
+                insert_top_k(&mut ws.candidates, top_k, (d, idx));
             }
         }
     }
-    ws.candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let top_k = cache.options.top_k;
+
     if ws.candidates.len() < top_k {
-        let mut all_idx: Vec<(f64, usize)> =
-            ws.grid_dists.iter().copied().enumerate().map(|(i, d)| (d, i)).collect();
-        all_idx.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for pair in all_idx {
+        for &pair in &ws.global_top {
             if ws.candidates.len() >= top_k {
                 break;
             }
@@ -487,8 +553,6 @@ fn select_grid_candidates(
                 ws.candidates.push(pair);
             }
         }
-    } else {
-        ws.candidates.truncate(top_k);
     }
 }
 

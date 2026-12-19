@@ -141,6 +141,43 @@ pub(crate) fn fill_span_reciprocals(span: usize, degree: usize, knots: &[f64], r
     }
 }
 
+#[inline(always)]
+pub(crate) fn basis_funs_deg3_with_recip(
+    span: usize,
+    u: f64,
+    knots: &[f64],
+    recip: &[f64; 6],
+) -> [f64; 4] {
+    let l1 = u - knots[span];
+    let r1 = knots[span + 1] - u;
+    let t0 = recip[0];
+    let n0 = r1 * t0;
+    let n1 = l1 * t0;
+
+    let l2 = u - knots[span - 1];
+    let r2 = knots[span + 2] - u;
+    let t10 = n0 * recip[1];
+    let m0 = r1 * t10;
+    let s1 = l2 * t10;
+    let t11 = n1 * recip[2];
+    let m1 = s1 + r2 * t11;
+    let m2 = l1 * t11;
+
+    let l3 = u - knots[span - 2];
+    let r3 = knots[span + 3] - u;
+    let t20 = m0 * recip[3];
+    let b0 = r1 * t20;
+    let s20 = l3 * t20;
+    let t21 = m1 * recip[4];
+    let b1 = s20 + r2 * t21;
+    let s21 = l2 * t21;
+    let t22 = m2 * recip[5];
+    let b2 = s21 + r3 * t22;
+    let b3 = l1 * t22;
+
+    [b0, b1, b2, b3]
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn basis_funs_with_recip(

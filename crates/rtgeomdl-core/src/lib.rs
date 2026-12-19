@@ -17,6 +17,7 @@ pub mod param;
 pub mod quad;
 pub mod query;
 pub mod roots;
+pub(crate) mod simd;
 pub mod surface;
 pub mod surface_construct;
 pub mod surface_ops;
@@ -36,7 +37,7 @@ pub use conics::{
     implicit_to_rational_conic, make_higher_order_circle, make_nurbs_circle, make_one_conic_arc,
     make_open_conic, rational_conic_to_implicit, ConicBezierArc, ConicType,
 };
-pub use curve::NurbsCurve;
+pub use curve::{NurbsCurve, PreparedCurve};
 pub use curve_ops::{make_compatible, BezierSegment, ChunkMetric, RemovalPlan};
 pub use error::NurbsError;
 pub use exchange::{

@@ -48,9 +48,36 @@ impl NurbsCurve {
     pub(super) fn eval_work_per_item(&self) -> usize {
         let p1 = self.degree.saturating_add(1);
         let r = usize::from(self.weights.is_some());
-        p1.saturating_mul(p1)
-            .saturating_add(p1.saturating_mul(self.dim.saturating_add(r)))
-            .saturating_add(16)
+        p1.saturating_mul(self.dim.saturating_add(r))
+            .saturating_add(4)
+    }
+
+    pub fn eval_batch_with_prepared_into(
+        &self,
+        prep: &PreparedCurve,
+        params: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        let expected = params.len() * self.dim;
+        if out.len() != expected {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        if params.is_empty() {
+            return Ok(());
+        }
+        match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
+            None => prep.eval_chunk(params, out),
+            Some(chunk_size) => {
+                let out_chunk_len = chunk_size * self.dim;
+                params
+                    .par_chunks(chunk_size)
+                    .zip(out.par_chunks_mut(out_chunk_len))
+                    .try_for_each(|(u_chunk, out_chunk)| prep.eval_chunk(u_chunk, out_chunk))
+            }
+        }
     }
 
     pub fn eval_batch_into(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {

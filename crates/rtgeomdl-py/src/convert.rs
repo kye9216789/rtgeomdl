@@ -1,7 +1,8 @@
 use numpy::ndarray::{Array2, Array3, Dimension};
 use numpy::{
     Element, IntoPyArray, PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+    PyReadonlyArray2, PyReadonlyArray3, PyReadwriteArray2, PyReadwriteArray3,
+    PyUntypedArrayMethods,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
@@ -94,6 +95,64 @@ pub(crate) fn as_c_slice_3d<'a>(
         )));
     }
     arr.as_slice().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 3D float64 numpy.ndarray"
+        ))
+    })
+}
+
+#[inline]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn as_c_slice_mut_2d<'a>(
+    arr: &'a mut PyReadwriteArray2<'_, f64>,
+    expected_shape: [usize; 2],
+    name: &str,
+) -> PyResult<&'a mut [f64]> {
+    if arr.shape() != expected_shape {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape ({}, {}), got ({}, {})",
+            expected_shape[0],
+            expected_shape[1],
+            arr.shape()[0],
+            arr.shape()[1]
+        )));
+    }
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 2D float64 numpy.ndarray"
+        )));
+    }
+    arr.as_slice_mut().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 2D float64 numpy.ndarray"
+        ))
+    })
+}
+
+#[inline]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn as_c_slice_mut_3d<'a>(
+    arr: &'a mut PyReadwriteArray3<'_, f64>,
+    expected_shape: [usize; 3],
+    name: &str,
+) -> PyResult<&'a mut [f64]> {
+    if arr.shape() != expected_shape {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape ({}, {}, {}), got ({}, {}, {})",
+            expected_shape[0],
+            expected_shape[1],
+            expected_shape[2],
+            arr.shape()[0],
+            arr.shape()[1],
+            arr.shape()[2]
+        )));
+    }
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 3D float64 numpy.ndarray"
+        )));
+    }
+    arr.as_slice_mut().map_err(|_| {
         PyValueError::new_err(format!(
             "{name} must be a C-contiguous 3D float64 numpy.ndarray"
         ))

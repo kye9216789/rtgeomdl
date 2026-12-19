@@ -5,7 +5,7 @@ mod prepared;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use prepared::PreparedCurve;
+pub use prepared::PreparedCurve;
 
 use crate::basis::DersBasisScratch;
 use crate::error::NurbsError;
@@ -150,6 +150,11 @@ impl NurbsCurve {
     #[inline]
     pub fn knots(&self) -> &[f64] {
         &self.knots
+    }
+
+    #[inline]
+    pub fn prepare(&self, max_order: usize) -> Option<PreparedCurve> {
+        PreparedCurve::try_build(self, max_order)
     }
 
     #[inline]

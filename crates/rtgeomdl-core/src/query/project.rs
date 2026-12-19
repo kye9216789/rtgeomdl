@@ -173,12 +173,19 @@ fn refine_damped_newton(
             Side::Right
         };
         let ev_r = eval_point_ders(cache, param, side_r, target, scratch_in, hint_in, buf_in)?;
-        let is_interior_knot = param > cache.dom_a
-            && param < cache.dom_b
-            && curve
-                .knots()
-                .binary_search_by(|k| k.total_cmp(&param))
-                .is_ok();
+        let is_interior_knot = if param > cache.dom_a && param < cache.dom_b {
+            if let Some(ref prep) = cache.prepared {
+                let (sa, sb) = prep.segment_bounds(*hint_in);
+                param == sa || param == sb
+            } else {
+                curve
+                    .knots()
+                    .binary_search_by(|k| k.total_cmp(&param))
+                    .is_ok()
+            }
+        } else {
+            false
+        };
         if is_interior_knot {
             let ev_l = eval_point_ders(
                 cache,
@@ -318,7 +325,17 @@ fn refine_damped_newton(
                     return Ok(br);
                 }
             } else {
-                let (sa, sb) = cache.find_span_interval(u);
+                let (sa, sb) = if let Some(ref prep) = cache.prepared {
+                    let h = (*seg_hint).min(prep.num_segments() - 1);
+                    let (ha, hb) = prep.segment_bounds(h);
+                    if u >= ha && u <= hb {
+                        (ha, hb)
+                    } else {
+                        cache.find_span_interval(u)
+                    }
+                } else {
+                    cache.find_span_interval(u)
+                };
                 if cand_raw >= sa && cand_raw <= sb {
                     let ev_u_span = if u > sa && u < sb {
                         ev
