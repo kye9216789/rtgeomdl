@@ -5,7 +5,7 @@ use super::{NurbsSurface, STACK_DEGREE_LIMIT};
 use crate::basis::{
     basis_funs_cached, basis_funs_deg3_with_recip, basis_funs_into, basis_funs_unchecked,
     basis_funs_with_recip, basis_matrix_csr, ders_basis_funs_with_scratch, fill_span_reciprocals,
-    find_span_from_hint, span_recip_len, CsrMatrix, DersBasisScratch,
+    find_span_from_hint, span_recip_len, CsrMatrix, DersBasisScratch, MAX_SURFACE_DERIV_ORDER,
 };
 use crate::error::NurbsError;
 use crate::homog::rat_deriv_quotient_2d_unchecked;
@@ -199,6 +199,13 @@ impl NurbsSurface {
                 ncols,
             });
         }
+        if weights.is_some()
+            && (deriv_u > MAX_SURFACE_DERIV_ORDER || deriv_v > MAX_SURFACE_DERIV_ORDER)
+        {
+            return Err(NurbsError::InvalidRange {
+                reason: "surface rational basis derivative order exceeds maximum supported order (256)",
+            });
+        }
 
         let nnz = nrows.checked_mul(local_nnz).ok_or(NurbsError::InvalidRange {
             reason: "surface sparse basis matrix size overflows usize",
@@ -266,9 +273,17 @@ impl NurbsSurface {
             let mut nv_ders = vec![0.0_f64; (dv + 1) * q1];
             let nu_grid = deriv_u + 1;
             let nv_grid = deriv_v + 1;
-            let mut ad = vec![0.0_f64; nu_grid * nv_grid * local_nnz];
-            let mut wd = vec![0.0_f64; nu_grid * nv_grid];
-            let mut rd = vec![0.0_f64; nu_grid * nv_grid * local_nnz];
+            let grid_cells = nu_grid.checked_mul(nv_grid).ok_or(NurbsError::InvalidRange {
+                reason: "surface rational basis derivative grid overflows usize",
+            })?;
+            let table_len = grid_cells
+                .checked_mul(local_nnz)
+                .ok_or(NurbsError::InvalidRange {
+                    reason: "surface rational basis derivative workspace overflows usize",
+                })?;
+            let mut ad = vec![0.0_f64; table_len];
+            let mut wd = vec![0.0_f64; grid_cells];
+            let mut rd = vec![0.0_f64; table_len];
             let target_off = (deriv_u * nv_grid + deriv_v) * local_nnz;
 
             for (&u, &v) in us.iter().zip(vs.iter()) {

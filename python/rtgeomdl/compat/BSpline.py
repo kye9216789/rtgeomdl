@@ -505,7 +505,11 @@ class Surface:
         return srf.eval_batch(us, vs).tolist()
 
     def derivatives(self, u: float, v: float, order: int = 0) -> list[list[list[float]]]:
-        return self._get_core().eval_ders(float(u), float(v), int(order)).tolist()
+        ord_i = int(order)
+        if ord_i < 0:
+            raise ValueError("order must be non-negative")
+        full = self._get_core().eval_ders(float(u), float(v), 2 * ord_i)
+        return full[: ord_i + 1, : ord_i + 1, :].tolist()
 
     def to_rtgeomdl(self) -> rtgeomdl.NurbsSurface:
         if self._core is not None:

@@ -1,4 +1,4 @@
-use super::{surface_chunk_metric, transpose_flat_grid, HomogSurface};
+use super::{transpose_flat_grid, HomogSurface};
 use crate::basis::find_span_mult;
 use crate::curve::NurbsCurve;
 use crate::curve_ops::{
@@ -75,8 +75,7 @@ impl NurbsSurface {
             return Ok((self.clone(), 0));
         }
 
-        let hs = HomogSurface::from_surface(self)?;
-        let metric = surface_chunk_metric(self);
+        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, removed) = hs.apply_u(|pw, ncomp, knots, deg| {
             let (npw, nkn, rem) = remove_knot_kernel(pw, ncomp, knots, deg, r, s, num, tol, metric)?;
             Ok((npw, nkn, deg, rem))
@@ -84,7 +83,7 @@ impl NurbsSurface {
         if removed == 0 {
             return Ok((self.clone(), 0));
         }
-        Ok((out.to_surface()?, removed))
+        Ok((out.to_surface_centered(origin.as_deref())?, removed))
     }
 
     pub fn remove_knot_v(
@@ -117,8 +116,7 @@ impl NurbsSurface {
             return Ok((self.clone(), 0));
         }
 
-        let hs = HomogSurface::from_surface(self)?;
-        let metric = surface_chunk_metric(self);
+        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, removed) = hs.apply_v(|pw, ncomp, knots, deg| {
             let (npw, nkn, rem) = remove_knot_kernel(pw, ncomp, knots, deg, r, s, num, tol, metric)?;
             Ok((npw, nkn, deg, rem))
@@ -126,7 +124,7 @@ impl NurbsSurface {
         if removed == 0 {
             return Ok((self.clone(), 0));
         }
-        Ok((out.to_surface()?, removed))
+        Ok((out.to_surface_centered(origin.as_deref())?, removed))
     }
 
     pub fn elevate_degree_u(&self, times: usize) -> Result<NurbsSurface, NurbsError> {
@@ -136,13 +134,12 @@ impl NurbsSurface {
             }
             return Ok(self.clone());
         }
-        let hs = HomogSurface::from_surface(self)?;
-        let metric = surface_chunk_metric(self);
+        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, ()) = hs.apply_u(|pw, ncomp, knots, deg| {
             let (npw, nkn) = elevate_degree_kernel(pw, ncomp, knots, deg, times, metric)?;
             Ok((npw, nkn, deg + times, ()))
         })?;
-        out.to_surface()
+        out.to_surface_centered(origin.as_deref())
     }
 
     pub fn elevate_degree_v(&self, times: usize) -> Result<NurbsSurface, NurbsError> {
@@ -152,13 +149,12 @@ impl NurbsSurface {
             }
             return Ok(self.clone());
         }
-        let hs = HomogSurface::from_surface(self)?;
-        let metric = surface_chunk_metric(self);
+        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, ()) = hs.apply_v(|pw, ncomp, knots, deg| {
             let (npw, nkn) = elevate_degree_kernel(pw, ncomp, knots, deg, times, metric)?;
             Ok((npw, nkn, deg + times, ()))
         })?;
-        out.to_surface()
+        out.to_surface_centered(origin.as_deref())
     }
 
     pub fn degree_reduce_u(&self, tol: f64) -> Result<(NurbsSurface, f64), NurbsError> {
@@ -167,13 +163,12 @@ impl NurbsSurface {
                 reason: "degree reduction tolerance must be finite and non-negative",
             });
         }
-        let hs = HomogSurface::from_surface(self)?;
-        let metric = surface_chunk_metric(self);
+        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, max_err) = hs.apply_u(|pw, ncomp, knots, deg| {
             let (npw, nkn, err) = degree_reduce_kernel(pw, ncomp, knots, deg, tol, metric)?;
             Ok((npw, nkn, deg - 1, err))
         })?;
-        Ok((out.to_surface()?, max_err))
+        Ok((out.to_surface_centered(origin.as_deref())?, max_err))
     }
 
     pub fn degree_reduce_v(&self, tol: f64) -> Result<(NurbsSurface, f64), NurbsError> {
@@ -182,13 +177,12 @@ impl NurbsSurface {
                 reason: "degree reduction tolerance must be finite and non-negative",
             });
         }
-        let hs = HomogSurface::from_surface(self)?;
-        let metric = surface_chunk_metric(self);
+        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, max_err) = hs.apply_v(|pw, ncomp, knots, deg| {
             let (npw, nkn, err) = degree_reduce_kernel(pw, ncomp, knots, deg, tol, metric)?;
             Ok((npw, nkn, deg - 1, err))
         })?;
-        Ok((out.to_surface()?, max_err))
+        Ok((out.to_surface_centered(origin.as_deref())?, max_err))
     }
 
     pub fn reverse_u(&self) -> Result<NurbsSurface, NurbsError> {

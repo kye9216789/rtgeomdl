@@ -23,14 +23,16 @@ fn cross3(a: &[f64], b: &[f64]) -> [f64; 3] {
 }
 
 #[inline]
-fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let len = norm(&v);
-    (len.is_finite() && len > 1e-14).then(|| [v[0] / len, v[1] / len, v[2] / len])
-}
-
-#[inline]
 fn pole_limit_normal(primary: &[f64], secondary: &[f64], flip: bool) -> Option<[f64; 3]> {
-    normalize3(if flip { cross3(secondary, primary) } else { cross3(primary, secondary) })
+    let cross = if flip {
+        cross3(secondary, primary)
+    } else {
+        cross3(primary, secondary)
+    };
+    let len = norm(&cross);
+    let scale = norm(primary) * norm(secondary);
+    (len.is_finite() && len > 1e-12 * scale && len > 0.0)
+        .then(|| [cross[0] / len, cross[1] / len, cross[2] / len])
 }
 
 fn validate_projection_options(opts: &SurfaceProjectionOptions) -> Result<(), NurbsError> {
@@ -205,8 +207,10 @@ fn is_kkt_stationary(ev: &SurfaceEval2, u: f64, v: f64, cache: &SurfaceProjectio
     if ev.dist <= cache.options.point_tol {
         return true;
     }
-    let u_orth = ev.su_norm <= 1e-14 || ev.f0.abs() <= cache.options.cosine_tol * ev.dist * ev.su_norm;
-    let v_orth = ev.sv_norm <= 1e-14 || ev.f1.abs() <= cache.options.cosine_tol * ev.dist * ev.sv_norm;
+    let u_orth = ev.su_norm <= 1e-12 * ev.sv_norm
+        || ev.f0.abs() <= cache.options.cosine_tol * ev.dist * ev.su_norm;
+    let v_orth = ev.sv_norm <= 1e-12 * ev.su_norm
+        || ev.f1.abs() <= cache.options.cosine_tol * ev.dist * ev.sv_norm;
     let u_ok = u_orth || (u <= cache.u_min && ev.f0 >= 0.0) || (u >= cache.u_max && ev.f0 <= 0.0);
     let v_ok = v_orth || (v <= cache.v_min && ev.f1 >= 0.0) || (v >= cache.v_max && ev.f1 <= 0.0);
     u_ok && v_ok
@@ -249,7 +253,7 @@ fn refine_boundary_1d(
     for iter in 0..cache.options.max_iter {
         let dist = d_sq.sqrt();
         if dist <= cache.options.point_tol
-            || tan_norm <= 1e-14
+            || tan_norm == 0.0
             || f.abs() <= cache.options.cosine_tol * dist * tan_norm
             || (t <= t_min && f >= 0.0)
             || (t >= t_max && f <= 0.0)
@@ -257,13 +261,13 @@ fn refine_boundary_1d(
             return Ok((t, d_sq, iter));
         }
         let tan_sq = tan_norm * tan_norm;
-        let step = if df > 1e-14 * tan_sq.max(1.0) { -f / df } else { -f / tan_sq.max(1e-14) };
+        let step = if df > 1e-14 * tan_sq { -f / df } else { -f / tan_sq };
         if !step.is_finite() {
             return Ok((t, d_sq, iter));
         }
         let step = step.clamp(-0.5 * width, 0.5 * width);
         let (mut alpha, mut accepted) = (1.0_f64, false);
-        let flat_tol = 32.0 * f64::EPSILON * d_sq.max(1.0);
+        let flat_tol = 32.0 * f64::EPSILON * (d_sq + dist * tan_norm * width);
         for _ in 0..24 {
             let cand = (t + alpha * step).clamp(t_min, t_max);
             let (c_dsq, c_f, c_df, c_tn) = eval_boundary_1d(cache.surface, edge, cand, target, scratch)?;
@@ -304,8 +308,8 @@ fn refine_boundary_1d(
 
 fn compute_newton_direction(ev: &SurfaceEval2) -> (f64, f64) {
     let j_det = ev.j00 * ev.j11 - ev.j01 * ev.j01;
-    let j_scale = (ev.j00 * ev.j00 + ev.j11 * ev.j11).max(1e-30);
-    let lam = 1e-6 * (ev.g00 + ev.g11).max(1.0);
+    let j_scale = ev.j00 * ev.j00 + ev.j11 * ev.j11;
+    let lam = 1e-6 * (ev.g00 + ev.g11);
     let tries = [
         (ev.j00 > 0.0 && j_det > 1e-14 * j_scale)
             .then(|| solve_2x2_closed_form(ev.j00, ev.j01, ev.j01, ev.j11, -ev.f0, -ev.f1, 1e-14))
@@ -318,7 +322,10 @@ fn compute_newton_direction(ev: &SurfaceEval2) -> (f64, f64) {
             return dir;
         }
     }
-    (-ev.f0 / ev.g00.max(1.0), -ev.f1 / ev.g11.max(1.0))
+    (
+        if ev.g00 > 0.0 { -ev.f0 / ev.g00 } else { 0.0 },
+        if ev.g11 > 0.0 { -ev.f1 / ev.g11 } else { 0.0 },
+    )
 }
 
 fn snap_to_boundary(
@@ -390,7 +397,8 @@ fn refine_2d_newton(
 
         let (mut alpha, mut accepted, mut hit_u, mut hit_v) = (1.0_f64, false, false, false);
         let (mut next_u, mut next_v) = (u, v);
-        let flat_tol = 32.0 * f64::EPSILON * ev.dist_sq.max(1.0);
+        let geom_scale = ev.su_norm * du_dom + ev.sv_norm * dv_dom;
+        let flat_tol = 32.0 * f64::EPSILON * (ev.dist_sq + ev.dist * geom_scale);
         let cur_grad = ev.f0.hypot(ev.f1);
         for _ in 0..24 {
             let (raw_u, raw_v) = (u + alpha * du, v + alpha * dv);
@@ -433,7 +441,9 @@ fn refine_2d_newton(
             if rescued {
                 continue;
             }
-            return Ok(done(u, v, ev.dist_sq, total_iters + 1, is_kkt_stationary(&ev, u, v, cache)));
+            let machine_dist = 64.0 * f64::EPSILON * (geom_scale + norm(target));
+            let converged = is_kkt_stationary(&ev, u, v, cache) || ev.dist <= machine_dist;
+            return Ok(done(u, v, ev.dist_sq, total_iters + 1, converged));
         }
 
         let (step_u, step_v) = ((next_u - u).abs(), (next_v - v).abs());
@@ -446,8 +456,11 @@ fn refine_2d_newton(
             total_iters += snap_to_boundary(cache, edge, &mut u, &mut v, target, &mut ws.ders_scratch)?.1;
         }
         ev = eval_surface_newton(cache.surface, u, v, target, &mut ws.ders_scratch)?;
+        let machine_dist = 64.0 * f64::EPSILON * (geom_scale + norm(target));
+        let param_step = step_u.hypot(step_v);
         if is_kkt_stationary(&ev, u, v, cache)
-            || (step_spatial <= cache.options.point_tol && step_u.hypot(step_v) <= 1e-12 * dom_diag)
+            || (step_spatial <= cache.options.point_tol && param_step <= 1e-12 * dom_diag)
+            || (param_step <= 8.0 * f64::EPSILON * dom_diag && ev.dist <= machine_dist)
         {
             return Ok(done(u, v, ev.dist_sq, total_iters + 1, true));
         }
@@ -571,7 +584,7 @@ fn project_single_with_cache(
         best = Some(match best {
             None => cand,
             Some(prev) => {
-                let tie_tol = 16.0 * f64::EPSILON * prev.dist_sq.max(1.0);
+                let tie_tol = 16.0 * f64::EPSILON * prev.dist_sq;
                 if cand.dist_sq + tie_tol < prev.dist_sq
                     || ((cand.dist_sq - prev.dist_sq).abs() <= tie_tol && cand.converged && !prev.converged)
                 {
@@ -614,8 +627,8 @@ impl NurbsSurface {
         let (sv, su) = ([d1[3], d1[4], d1[5]], [d1[6], d1[7], d1[8]]);
         let n = cross3(&su, &sv);
         let (n_norm, su_norm, sv_norm) = (norm(&n), norm(&su), norm(&sv));
-        let su_collapsed = su_norm <= 1e-12 * sv_norm.max(1.0);
-        let sv_collapsed = sv_norm <= 1e-12 * su_norm.max(1.0);
+        let su_collapsed = su_norm <= 1e-12 * sv_norm;
+        let sv_collapsed = sv_norm <= 1e-12 * su_norm;
         if !su_collapsed && !sv_collapsed && n_norm.is_finite() && n_norm > 1e-12 * su_norm * sv_norm {
             return Ok([n[0] / n_norm, n[1] / n_norm, n[2] / n_norm]);
         }
@@ -626,14 +639,14 @@ impl NurbsSurface {
         let (v_min, v_max) = self.domain_v();
         let (near_u_min, near_v_min) = ((u - u_min) <= (u_max - u), (v - v_min) <= (v_max - v));
 
-        if su_collapsed && sv_norm > 1e-14 {
+        if su_collapsed && sv_norm > 0.0 {
             if let Some(unit) = pole_limit_normal(suv, sv2, !near_v_min)
                 .or_else(|| pole_limit_normal(suu, sv2, !near_u_min))
             {
                 return Ok(unit);
             }
         }
-        if sv_collapsed && su_norm > 1e-14 {
+        if sv_collapsed && su_norm > 0.0 {
             if let Some(unit) = pole_limit_normal(su2, suv, !near_u_min)
                 .or_else(|| pole_limit_normal(su2, svv, !near_v_min))
             {
@@ -698,7 +711,11 @@ impl NurbsSurface {
         let (sv, svv, su, suv, suu) = (&d[3..6], &d[6..9], &d[9..12], &d[12..15], &d[18..21]);
         let (e, f, g) = (dot(su, su), dot(su, sv), dot(sv, sv));
         let denom = e * g - f * f;
-        if !denom.is_finite() || denom <= 1e-24 * (e * g).max(1.0) {
+        if !denom.is_finite()
+            || e <= 1e-24 * g
+            || g <= 1e-24 * e
+            || denom <= 1e-24 * (e * g)
+        {
             return Ok(SurfaceCurvature {
                 gaussian: 0.0, mean: 0.0, principal_min: 0.0, principal_max: 0.0,
                 normal: self.normal(u, v).unwrap_or([0.0, 0.0, 0.0]), degenerate: true,

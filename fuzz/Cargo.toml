@@ -24,3 +24,10 @@ path = "fuzz_targets/fuzz_rational_fit.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_surface_ops"
+path = "fuzz_targets/fuzz_surface_ops.rs"
+test = false
+doc = false
+bench = false

@@ -1,7 +1,7 @@
 use super::{NurbsSurface, SurfaceDersScratch, STACK_DEGREE_LIMIT};
 use crate::basis::{
     all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_with_scratch, find_span_from_hint,
-    find_span_side, DersBasisScratch, Side,
+    find_span_side, DersBasisScratch, Side, MAX_SURFACE_DERIV_ORDER,
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, rat_deriv_quotient_2d_unchecked};
@@ -22,6 +22,11 @@ fn zero_upper_triangle(out: &mut [f64], order: usize, dim: usize) {
 impl NurbsSurface {
     #[inline]
     pub(super) fn ders_stride(&self, order: usize) -> Result<usize, NurbsError> {
+        if order > MAX_SURFACE_DERIV_ORDER {
+            return Err(NurbsError::InvalidRange {
+                reason: "surface derivative order exceeds maximum supported order (256)",
+            });
+        }
         let rows = order.checked_add(1).ok_or(NurbsError::InvalidRange {
             reason: "derivative order overflows usize",
         })?;
@@ -629,6 +634,11 @@ impl NurbsSurface {
     }
 
     pub fn deriv_ctrlpts(&self, order: usize) -> Result<Vec<Vec<f64>>, NurbsError> {
+        if order > MAX_SURFACE_DERIV_ORDER {
+            return Err(NurbsError::InvalidRange {
+                reason: "surface derivative order exceeds maximum supported order (256)",
+            });
+        }
         let rows = order.checked_add(1).ok_or(NurbsError::InvalidRange {
             reason: "derivative order overflows usize",
         })?;
@@ -721,6 +731,7 @@ impl NurbsSurface {
         side_u: Side,
         side_v: Side,
     ) -> Result<Vec<f64>, NurbsError> {
+        let out_len = self.ders_stride(order)?;
         let p = self.degree_u;
         let q = self.degree_v;
         let nu = self.num_ctrlpts_u;
@@ -757,7 +768,6 @@ impl NurbsSurface {
         }
 
         let pkl = self.deriv_ctrlpts(order)?;
-        let out_len = self.ders_stride(order)?;
         let mut out = vec![0.0_f64; out_len];
         let first_u = span_u - p;
         let first_v = span_v - q;

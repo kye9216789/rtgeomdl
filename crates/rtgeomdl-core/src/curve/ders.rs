@@ -1,7 +1,7 @@
 use super::{CurveDersScratch, NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
     all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_with_scratch, find_span_from_hint,
-    find_span_side, DersBasisScratch, Side,
+    find_span_side, DersBasisScratch, Side, MAX_DERIV_ORDER,
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, rat_deriv_quotient_1d_unchecked};
@@ -36,6 +36,11 @@ impl NurbsCurve {
 
     #[inline]
     pub(super) fn ders_stride(&self, order: usize) -> Result<usize, NurbsError> {
+        if order > MAX_DERIV_ORDER {
+            return Err(NurbsError::InvalidRange {
+                reason: "derivative order exceeds maximum supported order (1024)",
+            });
+        }
         order
             .checked_add(1)
             .and_then(|rows| rows.checked_mul(self.dim))
@@ -534,6 +539,7 @@ impl NurbsCurve {
         order: usize,
         side: Side,
     ) -> Result<Vec<f64>, NurbsError> {
+        let out_len = self.ders_stride(order)?;
         let n = self.num_ctrlpts() - 1;
         let p = self.degree;
         let dim = self.dim;
@@ -553,7 +559,6 @@ impl NurbsCurve {
         }
 
         let pk = self.deriv_ctrlpts(du, span - p, span)?;
-        let out_len = self.ders_stride(order)?;
         let mut out = vec![0.0_f64; out_len];
 
         if !self.is_rational() {

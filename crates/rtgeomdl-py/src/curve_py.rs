@@ -271,7 +271,13 @@ impl PyNurbsCurve {
         })?;
         let flat = py
             .detach(|| {
-                let mut buf = vec![0.0_f64; total];
+                self.inner.eval_ders_batch(&[], order)?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(total)
+                    .map_err(|_| CoreNurbsError::InvalidRange {
+                        reason: "derivative batch output allocation exceeds available capacity",
+                    })?;
+                buf.resize(total, 0.0_f64);
                 eval_into_slice(&mut buf)?;
                 Ok::<Vec<f64>, CoreNurbsError>(buf)
             })

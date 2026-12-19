@@ -2,6 +2,7 @@ use super::{NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
     basis_funs_cached, basis_funs_into, basis_funs_unchecked, basis_matrix_csr,
     ders_basis_funs_with_scratch, find_span_from_hint, span_recip_len, CsrMatrix, DersBasisScratch,
+    MAX_DERIV_ORDER,
 };
 use crate::error::NurbsError;
 use crate::homog::rat_deriv_quotient_1d_unchecked;
@@ -80,6 +81,16 @@ impl NurbsCurve {
         let p = self.degree;
         let p1 = p + 1;
         let n = ncols - 1;
+        if deriv_order > MAX_DERIV_ORDER {
+            return Err(NurbsError::InvalidRange {
+                reason: "rational basis derivative order exceeds maximum supported order (1024)",
+            });
+        }
+        let table_len = (deriv_order + 1)
+            .checked_mul(p1)
+            .ok_or(NurbsError::InvalidRange {
+                reason: "rational basis derivative workspace overflows usize",
+            })?;
         let nnz = nrows.checked_mul(p1).ok_or(NurbsError::InvalidRange {
             reason: "sparse basis matrix size overflows usize",
         })?;
@@ -116,9 +127,9 @@ impl NurbsCurve {
             let du = deriv_order.min(p);
             let mut scratch = DersBasisScratch::new(p);
             let mut nders = vec![0.0_f64; (du + 1) * p1];
-            let mut ad = vec![0.0_f64; (deriv_order + 1) * p1];
+            let mut ad = vec![0.0_f64; table_len];
             let mut wd = vec![0.0_f64; deriv_order + 1];
-            let mut rd = vec![0.0_f64; (deriv_order + 1) * p1];
+            let mut rd = vec![0.0_f64; table_len];
             let row_off = deriv_order * p1;
 
             for &u in params {

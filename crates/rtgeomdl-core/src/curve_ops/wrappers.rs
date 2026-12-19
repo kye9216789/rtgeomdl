@@ -3,7 +3,7 @@ use super::kernels::{
     clamp_kernel, decompose_bezier_kernel, eval_corner_cut_kernel, insert_knot_kernel,
     refine_knots_kernel, reverse_kernel, unclamp_kernel,
 };
-use super::ChunkMetric;
+use super::{center_points, unshift_points, ChunkMetric};
 use crate::basis::find_span_mult;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
@@ -23,6 +23,44 @@ pub(super) fn curve_to_homog(curve: &NurbsCurve) -> Result<HomogCurve, NurbsErro
         curve.knots().to_vec(),
         curve.weights(),
     )
+}
+
+fn curve_to_centered_homog(
+    curve: &NurbsCurve,
+) -> Result<(HomogCurve, Option<Vec<f64>>, ChunkMetric), NurbsError> {
+    match curve.weights() {
+        Some(weights) => {
+            let dim = curve.dim();
+            let (shifted, origin, max_radius) = center_points(curve.ctrlpts(), dim);
+            let w_min = weights.iter().copied().fold(f64::INFINITY, f64::min);
+            let hc = HomogCurve::from_euclidean(
+                curve.degree(),
+                dim,
+                &shifted,
+                curve.knots().to_vec(),
+                Some(weights),
+            )?;
+            let metric = ChunkMetric {
+                chunk_len: dim + 1,
+                rational: true,
+                global_w_min: w_min,
+                global_max_p: max_radius,
+            };
+            Ok((hc, Some(origin), metric))
+        }
+        None => Ok((curve_to_homog(curve)?, None, ChunkMetric::from_curve(curve))),
+    }
+}
+
+fn curve_from_centered_homog(
+    hc: &HomogCurve,
+    origin: Option<&[f64]>,
+) -> Result<NurbsCurve, NurbsError> {
+    let (mut ctrlpts, weights) = hc.to_euclidean()?;
+    if let Some(orig) = origin {
+        unshift_points(&mut ctrlpts, hc.dim, orig);
+    }
+    NurbsCurve::new(hc.degree, hc.dim, ctrlpts, hc.knots.clone(), weights)
 }
 
 impl NurbsCurve {
@@ -505,20 +543,22 @@ impl NurbsCurve {
             return Ok((self.clone(), 0));
         }
 
-        let hc = curve_to_homog(self)?;
-        let metric = ChunkMetric::from_curve(self);
+        let (hc, origin, metric) = curve_to_centered_homog(self)?;
         let (pw, knots, removed) =
             remove_knot_kernel(&hc.pw, hc.ncomp(), &hc.knots, p, r, s, num, tol, metric)?;
         if removed == 0 {
             return Ok((self.clone(), 0));
         }
-        let curve = curve_from_homog(&HomogCurve {
-            degree: p,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw,
-            knots,
-        })?;
+        let curve = curve_from_centered_homog(
+            &HomogCurve {
+                degree: p,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw,
+                knots,
+            },
+            origin.as_deref(),
+        )?;
         Ok((curve, removed))
     }
 
@@ -529,17 +569,19 @@ impl NurbsCurve {
             }
             return Ok(self.clone());
         }
-        let hc = curve_to_homog(self)?;
-        let metric = ChunkMetric::from_curve(self);
+        let (hc, origin, metric) = curve_to_centered_homog(self)?;
         let (pw, knots) =
             elevate_degree_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree, times, metric)?;
-        curve_from_homog(&HomogCurve {
-            degree: hc.degree + times,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw,
-            knots,
-        })
+        curve_from_centered_homog(
+            &HomogCurve {
+                degree: hc.degree + times,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw,
+                knots,
+            },
+            origin.as_deref(),
+        )
     }
 
     pub fn degree_reduce(&self, tol: f64) -> Result<(NurbsCurve, f64), NurbsError> {
@@ -548,17 +590,19 @@ impl NurbsCurve {
                 reason: "degree reduction tolerance must be finite and non-negative",
             });
         }
-        let hc = curve_to_homog(self)?;
-        let metric = ChunkMetric::from_curve(self);
+        let (hc, origin, metric) = curve_to_centered_homog(self)?;
         let (pw, knots, max_err) =
             degree_reduce_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree, tol, metric)?;
-        let curve = curve_from_homog(&HomogCurve {
-            degree: hc.degree - 1,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw,
-            knots,
-        })?;
+        let curve = curve_from_centered_homog(
+            &HomogCurve {
+                degree: hc.degree - 1,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw,
+                knots,
+            },
+            origin.as_deref(),
+        )?;
         Ok((curve, max_err))
     }
 }

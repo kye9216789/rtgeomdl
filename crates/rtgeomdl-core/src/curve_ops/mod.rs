@@ -20,6 +20,43 @@ pub use kernels::{
     refine_knots_kernel, reverse_kernel, unclamp_kernel,
 };
 
+pub(crate) fn center_points(ctrlpts: &[f64], dim: usize) -> (Vec<f64>, Vec<f64>, f64) {
+    let n_pts = ctrlpts.len() / dim;
+    let mut origin = vec![0.0_f64; dim];
+    let inv_n = 1.0 / (n_pts as f64);
+    for pt in ctrlpts.chunks_exact(dim) {
+        for d in 0..dim {
+            origin[d] += pt[d];
+        }
+    }
+    for v in &mut origin {
+        *v *= inv_n;
+    }
+    let mut shifted = vec![0.0_f64; ctrlpts.len()];
+    let mut max_radius = 0.0_f64;
+    for (src, dst) in ctrlpts.chunks_exact(dim).zip(shifted.chunks_exact_mut(dim)) {
+        let mut norm_sq = 0.0_f64;
+        for d in 0..dim {
+            let s = src[d] - origin[d];
+            dst[d] = s;
+            norm_sq += s * s;
+        }
+        let r = norm_sq.sqrt();
+        if r > max_radius {
+            max_radius = r;
+        }
+    }
+    (shifted, origin, max_radius)
+}
+
+pub(crate) fn unshift_points(ctrlpts: &mut [f64], dim: usize, origin: &[f64]) {
+    for pt in ctrlpts.chunks_exact_mut(dim) {
+        for d in 0..dim {
+            pt[d] += origin[d];
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChunkMetric {
     pub chunk_len: usize,

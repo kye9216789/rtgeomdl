@@ -1,6 +1,8 @@
 use crate::error::NurbsError;
 
 const STACK_DEGREE_LIMIT: usize = 16;
+pub(crate) const MAX_DERIV_ORDER: usize = 1024;
+pub(crate) const MAX_SURFACE_DERIV_ORDER: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
@@ -756,7 +758,17 @@ pub fn ders_basis_funs(
     order: usize,
     knots: &[f64],
 ) -> Result<Vec<f64>, NurbsError> {
-    let mut ders = vec![0.0; (order + 1) * (degree + 1)];
+    if order > MAX_DERIV_ORDER {
+        return Err(NurbsError::InvalidRange {
+            reason: "derivative order exceeds maximum supported order (1024)",
+        });
+    }
+    let len = (order + 1)
+        .checked_mul(degree + 1)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "derivative basis buffer size overflows usize",
+        })?;
+    let mut ders = vec![0.0; len];
     ders_basis_funs_into(span, u, degree, order, knots, &mut ders)?;
     Ok(ders)
 }
@@ -866,6 +878,12 @@ pub fn ders_one_basis_fun(
         return Err(NurbsError::InvalidBasisIndex {
             index: i,
             max_index,
+        });
+    }
+
+    if order > MAX_DERIV_ORDER {
+        return Err(NurbsError::InvalidRange {
+            reason: "derivative order exceeds maximum supported order (1024)",
         });
     }
 

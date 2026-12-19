@@ -661,7 +661,7 @@ impl NurbsCurve {
             let (seg, span, local_target) = match bracket {
                 Some(br) => br,
                 None => {
-                    if target_length <= cum_len + 1e-10 * cum_len.max(1.0) {
+                    if target_length <= cum_len * (1.0 + 1e-10) {
                         return Ok(u_max);
                     }
                     return Err(NurbsError::InvalidRange {
@@ -707,7 +707,7 @@ impl NurbsCurve {
         let (span, local_target) = match bracket {
             Some(br) => br,
             None => {
-                if target_length <= cum_len + 1e-10 * cum_len.max(1.0) {
+                if target_length <= cum_len * (1.0 + 1e-10) {
                     return Ok(u_max);
                 }
                 return Err(NurbsError::InvalidRange {

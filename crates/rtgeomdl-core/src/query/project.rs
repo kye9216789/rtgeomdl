@@ -91,7 +91,8 @@ fn refine_bracket_in_span(
     let mut best_u = u_r;
     let mut best_ev = ev_r;
     let mut picked_root = true;
-    let tie_eps = 16.0 * f64::EPSILON * best_ev.dist_sq.max(1.0);
+    let span_scale = (span_b - span_a) * best_ev.c1_norm;
+    let tie_eps = 16.0 * f64::EPSILON * (best_ev.dist_sq + best_ev.dist * span_scale);
     if ev_lo.dist_sq + tie_eps < best_ev.dist_sq {
         best_u = lo;
         best_ev = ev_lo;
@@ -250,7 +251,7 @@ fn refine_damped_newton(
             });
         }
 
-        let mut step = if ev.df > 1e-14 * ev.c1_norm_sq.max(1.0) {
+        let mut step = if ev.df > 1e-14 * ev.c1_norm_sq {
             -ev.f / ev.df
         } else if ev.f != 0.0 && ev.c1_norm_sq > 0.0 {
             -ev.f / ev.c1_norm_sq
@@ -432,25 +433,30 @@ fn refine_damped_newton(
             alpha *= 0.5;
         }
 
+        let target_norm = target.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        let machine_dist = 64.0 * f64::EPSILON * (ev.c1_norm * width + target_norm);
         if !accepted {
             return Ok(LocalResult {
                 u,
                 dist_sq: ev.dist_sq,
                 iterations: iter + 1,
-                converged: is_stationary_minimum(&ev, options),
+                converged: is_stationary_minimum(&ev, options) || ev.dist <= machine_dist,
             });
         }
 
-        let step_dist = if domain.allow_wrap {
-            (alpha * step).abs() * ev.c1_norm
+        let param_step = if domain.allow_wrap {
+            (alpha * step).abs()
         } else {
-            (u_next - u).abs() * ev.c1_norm
+            (u_next - u).abs()
         };
+        let step_dist = param_step * ev.c1_norm;
         u = u_next;
         ev = ev_next;
         ev_left_opt = ev_next_left;
 
-        if step_dist <= options.point_tol && is_stationary_minimum(&ev, options) {
+        if (step_dist <= options.point_tol && is_stationary_minimum(&ev, options))
+            || (param_step <= 8.0 * f64::EPSILON * width && ev.dist <= machine_dist)
+        {
             return Ok(LocalResult {
                 u,
                 dist_sq: ev.dist_sq,
@@ -521,7 +527,8 @@ fn refine_span_candidate(
         seg_hint,
         ders_buf,
     )?;
-    let tie_eps = 16.0 * f64::EPSILON * res.dist_sq.max(1.0);
+    let span_scale = (span_b - span_a) * ev_l.c1_norm.max(ev_r.c1_norm);
+    let tie_eps = 16.0 * f64::EPSILON * (res.dist_sq + res.dist_sq.sqrt() * span_scale);
     if ev_l.dist_sq + tie_eps < res.dist_sq {
         res = LocalResult {
             u: win_l,
@@ -583,7 +590,7 @@ fn project_single_global(
             &mut ws.seg_hint,
             &mut ws.ders_buf,
         )?;
-        let tie_tol = 16.0 * f64::EPSILON * best.dist_sq.max(1.0);
+        let tie_tol = 16.0 * f64::EPSILON * best.dist_sq;
         if refined.dist_sq + tie_tol < best.dist_sq
             || ((refined.dist_sq - best.dist_sq).abs() <= tie_tol
                 && ((refined.converged && !best.converged)

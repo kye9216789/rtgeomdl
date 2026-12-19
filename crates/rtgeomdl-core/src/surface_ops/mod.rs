@@ -3,7 +3,7 @@ mod knots;
 #[cfg(test)]
 mod tests;
 
-use crate::curve_ops::ChunkMetric;
+use crate::curve_ops::{center_points, unshift_points, ChunkMetric};
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, project_strided};
 use crate::surface::NurbsSurface;
@@ -44,6 +44,68 @@ impl HomogSurface {
             knots_u: srf.knots_u().to_vec(),
             knots_v: srf.knots_v().to_vec(),
         })
+    }
+
+    pub(super) fn from_surface_centered(
+        srf: &NurbsSurface,
+    ) -> Result<(Self, Option<Vec<f64>>, ChunkMetric), NurbsError> {
+        match srf.weights() {
+            Some(weights) => {
+                let dim = srf.dim();
+                let nu = srf.num_ctrlpts_u();
+                let nv = srf.num_ctrlpts_v();
+                let (shifted, origin, max_radius) = center_points(srf.ctrlpts(), dim);
+                let w_min = weights.iter().copied().fold(f64::INFINITY, f64::min);
+                let mut pw = vec![0.0_f64; nu * nv * (dim + 1)];
+                lift_strided(&shifted, weights, dim, &mut pw)?;
+                let hs = Self {
+                    degree_u: srf.degree_u(),
+                    degree_v: srf.degree_v(),
+                    dim,
+                    rational: true,
+                    nu,
+                    nv,
+                    pw,
+                    knots_u: srf.knots_u().to_vec(),
+                    knots_v: srf.knots_v().to_vec(),
+                };
+                let metric = ChunkMetric {
+                    chunk_len: dim + 1,
+                    rational: true,
+                    global_w_min: w_min,
+                    global_max_p: max_radius,
+                };
+                Ok((hs, Some(origin), metric))
+            }
+            None => Ok((Self::from_surface(srf)?, None, surface_chunk_metric(srf))),
+        }
+    }
+
+    pub(super) fn to_surface_centered(
+        &self,
+        origin: Option<&[f64]>,
+    ) -> Result<NurbsSurface, NurbsError> {
+        if !self.rational {
+            return self.to_surface();
+        }
+        let n_total = self.nu * self.nv;
+        let mut ctrlpts = vec![0.0_f64; n_total * self.dim];
+        let mut weights = vec![0.0_f64; n_total];
+        project_strided(&self.pw, self.dim, &mut ctrlpts, &mut weights)?;
+        if let Some(orig) = origin {
+            unshift_points(&mut ctrlpts, self.dim, orig);
+        }
+        NurbsSurface::new(
+            self.degree_u,
+            self.degree_v,
+            self.nu,
+            self.nv,
+            self.dim,
+            ctrlpts,
+            self.knots_u.clone(),
+            self.knots_v.clone(),
+            Some(weights),
+        )
     }
 
     pub(super) fn to_surface(&self) -> Result<NurbsSurface, NurbsError> {

@@ -359,7 +359,7 @@ pub(super) fn is_stationary_minimum(ev: &PointEval, options: &ProjectionOptions)
         return false;
     }
     let cos_ok = ev.f.abs() <= options.cosine_tol * ev.c1_norm * ev.dist;
-    let curvature_ok = ev.df >= -1e-12 * ev.c1_norm_sq.max(1.0);
+    let curvature_ok = ev.df >= -1e-12 * ev.c1_norm_sq;
     cos_ok && curvature_ok
 }
 
@@ -430,7 +430,7 @@ pub(super) fn collect_and_sort_span_candidates(
         }
 
         for j in 0..m {
-            let eps_j = 16.0 * f64::EPSILON * ws.sample_dists[j].max(1.0);
+            let eps_j = 16.0 * f64::EPSILON * ws.sample_dists[j];
             if j == 0 {
                 if ws.sample_f[0] >= 0.0 && ws.sample_dists[0] <= ws.sample_dists[1] + eps_j {
                     ws.candidates.push(SpanCandidate {
@@ -477,7 +477,7 @@ pub(super) fn collect_and_sort_span_candidates(
         }
     }
 
-    let min_tie_cutoff = best_sample_dist_sq + 16.0 * f64::EPSILON * best_sample_dist_sq.max(1.0);
+    let min_tie_cutoff = best_sample_dist_sq + 16.0 * f64::EPSILON * best_sample_dist_sq;
     ws.candidates.sort_by(|a, b| {
         let a_min = a.dist_sq <= min_tie_cutoff;
         let b_min = b.dist_sq <= min_tie_cutoff;
