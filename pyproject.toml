@@ -31,6 +31,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/kye9216789/rtgeomdl"
 Repository = "https://github.com/kye9216789/rtgeomdl"
+Issues = "https://github.com/kye9216789/rtgeomdl/issues"
+Scope = "https://github.com/kye9216789/rtgeomdl/blob/main/SCOPE.md"
 
 [project.optional-dependencies]
 dev = [

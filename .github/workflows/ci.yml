@@ -25,7 +25,7 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo check abi3-py310
-        run: cargo check -p rtgeomdl-py --features pyo3/abi3-py310
+        run: cargo check -p rtgeomdl-py --features pyo3/extension-module,pyo3/abi3-py310
       - name: Cargo test
         run: cargo test -p rtgeomdl-core
 
