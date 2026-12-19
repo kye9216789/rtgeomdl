@@ -1,5 +1,6 @@
 use super::BezierSegment;
 use crate::basis::{find_span, find_span_mult};
+use crate::bezier::decompose_segments_into;
 use crate::error::NurbsError;
 use crate::knot::is_clamped;
 
@@ -357,76 +358,24 @@ pub fn decompose_bezier_kernel(
     knots: &[f64],
     degree: usize,
 ) -> Result<Vec<BezierSegment>, NurbsError> {
-    let (_num_ctrlpts, n) = validate_super_buffer(pw, ncomp, knots, degree)?;
+    let (_num_ctrlpts, _n) = validate_super_buffer(pw, ncomp, knots, degree)?;
     if !is_clamped(knots, degree) {
         return Err(NurbsError::UnclampedKnots);
     }
 
-    let m = n + degree + 1;
     let seg_len = (degree + 1) * ncomp;
-    let mut a = degree;
-    let mut b = degree + 1;
-    let mut segments = Vec::new();
-
-    let mut curr = vec![0.0_f64; seg_len];
-    curr.copy_from_slice(&pw[..seg_len]);
-    let mut next = vec![0.0_f64; seg_len];
-    let mut alphas = vec![0.0_f64; degree];
-
-    while b < m {
-        let i_start = b;
-        while b < m && knots[b + 1] == knots[b] {
-            b += 1;
-        }
-        let mult = b - i_start + 1;
-        let u_a = knots[a];
-        let u_b = knots[b];
-
-        if mult < degree {
-            let numer = u_b - u_a;
-            for j in ((mult + 1)..=degree).rev() {
-                alphas[j - mult - 1] = numer / (knots[a + j] - u_a);
-            }
-            let r = degree - mult;
-            for j in 1..=r {
-                let save = r - j;
-                let s = mult + j;
-                for k in (s..=degree).rev() {
-                    let alpha = alphas[k - s];
-                    let one_minus = 1.0 - alpha;
-                    let dst = k * ncomp;
-                    let prev = (k - 1) * ncomp;
-                    for c in 0..ncomp {
-                        curr[dst + c] = alpha * curr[dst + c] + one_minus * curr[prev + c];
-                    }
-                }
-                if b < m {
-                    let next_off = save * ncomp;
-                    let last_off = degree * ncomp;
-                    next[next_off..next_off + ncomp]
-                        .copy_from_slice(&curr[last_off..last_off + ncomp]);
-                }
-            }
-        }
-
+    let mut flat = Vec::new();
+    let mut bounds = Vec::new();
+    let n_seg = decompose_segments_into(pw, ncomp, knots, degree, &mut flat, &mut bounds);
+    let mut segments = Vec::with_capacity(n_seg);
+    for (s, &(u0, u1)) in bounds.iter().enumerate() {
+        let base = s * seg_len;
         segments.push(BezierSegment {
-            pw: curr.clone(),
-            u0: u_a,
-            u1: u_b,
+            pw: flat[base..base + seg_len].to_vec(),
+            u0,
+            u1,
         });
-
-        if b < m {
-            for i in (degree - mult)..=degree {
-                let src = (b - degree + i) * ncomp;
-                let dst = i * ncomp;
-                next[dst..dst + ncomp].copy_from_slice(&pw[src..src + ncomp]);
-            }
-            std::mem::swap(&mut curr, &mut next);
-            a = b;
-            b += 1;
-        }
     }
-
     Ok(segments)
 }
 

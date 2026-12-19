@@ -430,7 +430,7 @@ fn test_phase3_bspline_ders_a3_2_a3_3_a3_4_and_hodograph() {
         let single = curve.eval_ders(params[idx], 3).unwrap();
         let slice = &batch[idx * 12..(idx + 1) * 12];
         for j in 0..12 {
-            assert!((slice[j] - single[j]).abs() < 1e-14);
+            assert!((slice[j] - single[j]).abs() <= 1e-12 * single[j].abs().max(1.0));
         }
     }
 }
@@ -665,7 +665,9 @@ fn test_phase3_batch_diff_geom_signed_curvature_and_resampling() {
     assert!(ccw.signed_curvature_2d_batch(&[]).unwrap().is_empty());
 
     let (pool_1, pool_4) = build_pools();
-    let n = 1024usize;
+    let n = crate::parallel::MIN_PARALLEL_WORK
+        .div_ceil(ccw.eval_ders_work_per_item(1))
+        .max(1024);
     assert!(
         crate::parallel::plan_chunks_with_threads(n, ccw.eval_ders_work_per_item(1), 4).is_some()
     );
@@ -787,4 +789,110 @@ fn test_phase3_batch_diff_geom_signed_curvature_and_resampling() {
         ccw.resample_arc_length(5, 0.0),
         Err(NurbsError::InvalidQuadrature { .. })
     ));
+}
+
+#[test]
+fn test_prepared_curve_matches_cox_de_boor_across_degrees_dims_weights_and_sides() {
+    for p in 1..=20 {
+        let mut knots = vec![0.0; p + 1];
+        knots.push(0.15);
+        knots.push(0.150_001);
+        knots.extend(std::iter::repeat_n(0.5, p.min(3)));
+        knots.push(0.82);
+        knots.extend(std::iter::repeat_n(1.0, p + 1));
+        let num_cp = knots.len() - p - 1;
+
+        for &dim in &[1usize, 2, 3, 4] {
+            if p > 6 && dim != 3 {
+                continue;
+            }
+            for &rational in &[false, true] {
+                let mut ctrlpts = Vec::with_capacity(num_cp * dim);
+                let mut weights = Vec::with_capacity(num_cp);
+                for i in 0..num_cp {
+                    let t = i as f64 / (num_cp - 1).max(1) as f64;
+                    for d in 0..dim {
+                        ctrlpts.push(((i * 7 + d * 3) as f64 * 0.41).sin() + t * (d + 1) as f64);
+                    }
+                    let w = match i % 4 {
+                        0 => 1e-3,
+                        1 => 1.0,
+                        2 => 37.5,
+                        _ => 1e3,
+                    };
+                    weights.push(w);
+                }
+
+                let curve = NurbsCurve::new(
+                    p,
+                    dim,
+                    ctrlpts,
+                    knots.clone(),
+                    if rational { Some(weights) } else { None },
+                )
+                .unwrap();
+
+                let order = (p + 1).min(3);
+                let prep = PreparedCurve::try_build(&curve, order).unwrap();
+
+                let mut params = Vec::new();
+                params.push(0.0);
+                for step in 1..40 {
+                    params.push(step as f64 / 40.0);
+                }
+                params.push(0.15);
+                params.push(0.150_000_5);
+                params.push(0.150_001);
+                params.push(0.5);
+                params.push(0.82);
+                params.push(1.0);
+
+                let mut ref_eval = vec![0.0; params.len() * dim];
+                curve.eval_chunk(&params, &mut ref_eval).unwrap();
+                let mut got_eval = vec![0.0; params.len() * dim];
+                prep.eval_chunk(&params, &mut got_eval).unwrap();
+
+                for d in 0..dim {
+                    assert_eq!(got_eval[d].to_bits(), ref_eval[d].to_bits());
+                    let last = (params.len() - 1) * dim + d;
+                    assert_eq!(got_eval[last].to_bits(), ref_eval[last].to_bits());
+                }
+
+                let tol_eval = if rational { 1e-9 } else { 1e-11 };
+                for (idx, (&g, &r)) in got_eval.iter().zip(ref_eval.iter()).enumerate() {
+                    let scale = r.abs().max(1.0);
+                    assert!(
+                        (g - r).abs() <= tol_eval * scale,
+                        "eval p={p} dim={dim} rat={rational} idx={idx}: {g} vs {r}"
+                    );
+                }
+
+                let stride = (order + 1) * dim;
+                let mut ref_ders = vec![0.0; stride];
+                let mut got_ders = vec![0.0; stride];
+                let mut hint = 0usize;
+                for &side in &[Side::Right, Side::Left] {
+                    for &u in &[0.0, 0.15, 0.31, 0.5, 0.82, 1.0] {
+                        curve.eval_ders_side_into(u, order, side, &mut ref_ders).unwrap();
+                        prep.eval_ders_side_into(u, order, side, &mut got_ders, &mut hint)
+                            .unwrap();
+                        for k in 0..=order {
+                            let row_r = &ref_ders[k * dim..(k + 1) * dim];
+                            let row_g = &got_ders[k * dim..(k + 1) * dim];
+                            let scale = row_r.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+                            let tol_d = if rational { 1e-6 } else { 1e-8 };
+                            for d in 0..dim {
+                                assert!(
+                                    (row_g[d] - row_r[d]).abs() <= tol_d * scale,
+                                    "ders p={p} dim={dim} rat={rational} side={side:?} u={u} k={k} d={d} scale={scale}: {} vs {}",
+                                    row_g[d],
+                                    row_r[d]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

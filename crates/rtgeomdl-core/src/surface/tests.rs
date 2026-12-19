@@ -237,14 +237,37 @@ fn test_a35_corner_interpolation_asymmetric_and_grid_batch_parity() {
     let batch = s.eval_batch(&batch_u, &batch_v).unwrap();
     assert_eq!(grid.len(), batch.len());
     for (a, b) in grid.iter().zip(batch.iter()) {
-        assert!((a - b).abs() < 1e-14);
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    let s_rat = make_asymmetric_surface(true);
+    let grid_rat = s_rat.eval_grid(&us, &vs).unwrap();
+    let batch_rat = s_rat.eval_batch(&batch_u, &batch_v).unwrap();
+    for (a, b) in grid_rat.iter().zip(batch_rat.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
     }
 
     let big_vs: Vec<f64> = (0..4000).map(|j| j as f64 / 3999.0).collect();
     let slice_grid = s.eval_grid(&[0.37], &big_vs).unwrap();
     let slice_batch = s.eval_batch(&vec![0.37; big_vs.len()], &big_vs).unwrap();
     for (a, b) in slice_grid.iter().zip(slice_batch.iter()) {
-        assert!((a - b).abs() < 1e-14);
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    let us_par: Vec<f64> = (0..64).map(|i| i as f64 / 63.0).collect();
+    let vs_par: Vec<f64> = (0..64).map(|j| j as f64 / 63.0).collect();
+    let mut bu_par = Vec::with_capacity(64 * 64);
+    let mut bv_par = Vec::with_capacity(64 * 64);
+    for &u in &us_par {
+        for &v in &vs_par {
+            bu_par.push(u);
+            bv_par.push(v);
+        }
+    }
+    let grid_par = s_rat.eval_grid(&us_par, &vs_par).unwrap();
+    let batch_par = s_rat.eval_batch(&bu_par, &bv_par).unwrap();
+    for (a, b) in grid_par.iter().zip(batch_par.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
     }
 
     let deg_hi = 17usize;

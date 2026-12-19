@@ -4,6 +4,54 @@ use crate::error::NurbsError;
 use crate::linalg::{BandedCholesky, SymBandedMatrix};
 use crate::query::{project_points_batch, ProjectionOptions};
 
+#[inline]
+pub(super) fn apply_point_metric(v: &[f64], t_unit: &[f64], pf: f64, out: &mut [f64]) {
+    if pf == 0.0 || t_unit.is_empty() {
+        out.copy_from_slice(v);
+        return;
+    }
+    let mut dot_vt = 0.0_f64;
+    for (&vi, &ti) in v.iter().zip(t_unit.iter()) {
+        dot_vt += vi * ti;
+    }
+    let scale = pf * dot_vt;
+    for ((dst, &vi), &ti) in out.iter_mut().zip(v.iter()).zip(t_unit.iter()) {
+        *dst = vi - scale * ti;
+    }
+}
+
+#[inline]
+pub(super) fn compute_effective_residual_m2(
+    r: &[f64],
+    t_unit: &[f64],
+    pf: f64,
+    out_m2r: &mut [f64],
+) {
+    if pf == 0.0 || t_unit.is_empty() {
+        out_m2r.copy_from_slice(r);
+        return;
+    }
+    let mut dot_rt = 0.0_f64;
+    for (&ri, &ti) in r.iter().zip(t_unit.iter()) {
+        dot_rt += ri * ti;
+    }
+    let m2_factor = pf * (2.0 - pf) * dot_rt;
+    for ((dst, &ri), &ti) in out_m2r.iter_mut().zip(r.iter()).zip(t_unit.iter()) {
+        *dst = ri - m2_factor * ti;
+    }
+}
+
+#[inline]
+pub(super) fn fill_point_metric_matrix(t_unit: &[f64], pf: f64, dim: usize, m_mat: &mut [f64]) {
+    for da in 0..dim {
+        let ta = pf * t_unit[da];
+        for db in 0..dim {
+            let base = if da == db { 1.0 } else { 0.0 };
+            m_mat[da * dim + db] = base - ta * t_unit[db];
+        }
+    }
+}
+
 pub(super) fn free_weight_indices(num_ctrlpts: usize, fix_last_weight: bool) -> Vec<usize> {
     if num_ctrlpts <= 1 {
         return Vec::new();
@@ -420,21 +468,22 @@ pub(super) fn solve_q_metric_given_weights(
                 }
                 let fb = if pin_direct { ib - 1 } else { ib };
                 let phi_ab = phi_a * (nb * inv_w);
-                for da in 0..dim {
-                    let ra = fa * dim + da;
-                    let db_end = if fa == fb { da + 1 } else { dim };
-                    for db in 0..db_end {
-                        let cb = fb * dim + db;
-                        let m_val = if use_m {
-                            (if da == db { 1.0 } else { 0.0 }) - pf * t_unit[da] * t_unit[db]
-                        } else if da == db {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        if m_val != 0.0 {
-                            sys.add_lower(ra, cb, phi_ab * m_val)?;
+                if use_m {
+                    for da in 0..dim {
+                        let ra = fa * dim + da;
+                        let db_end = if fa == fb { da + 1 } else { dim };
+                        let pta = pf * t_unit[da];
+                        for (db, &tb) in t_unit.iter().enumerate().take(db_end) {
+                            let cb = fb * dim + db;
+                            let m_val = (if da == db { 1.0 } else { 0.0 }) - pta * tb;
+                            if m_val != 0.0 {
+                                sys.add_lower(ra, cb, phi_ab * m_val)?;
+                            }
                         }
+                    }
+                } else {
+                    for d in 0..dim {
+                        sys.add_lower(fa * dim + d, fb * dim + d, phi_ab)?;
                     }
                 }
             }

@@ -4,6 +4,7 @@ mod geometry;
 #[cfg(test)]
 mod tests;
 
+use crate::basis::DersBasisScratch;
 use crate::error::NurbsError;
 use crate::knot::{is_clamped, validate_knot_vector};
 use crate::query::Aabb;
@@ -31,6 +32,8 @@ pub(crate) struct SurfaceDersScratch {
     pub(super) ad_buf: Vec<f64>,
     pub(super) wd_buf: Vec<f64>,
     pub(super) out_buf: Vec<f64>,
+    pub(super) basis_u: DersBasisScratch,
+    pub(super) basis_v: DersBasisScratch,
     pub(super) hint_u: usize,
     pub(super) hint_v: usize,
 }

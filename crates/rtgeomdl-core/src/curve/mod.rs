@@ -1,9 +1,13 @@
 mod ders;
 mod eval;
 mod geometry;
+mod prepared;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use prepared::PreparedCurve;
+
+use crate::basis::DersBasisScratch;
 use crate::error::NurbsError;
 use crate::knot::validate_knot_vector;
 
@@ -23,6 +27,7 @@ pub(crate) struct CurveDersScratch {
     pub(super) ad_buf: Vec<f64>,
     pub(super) wd_buf: Vec<f64>,
     pub(super) out_buf: Vec<f64>,
+    pub(super) basis_scratch: DersBasisScratch,
     pub(super) hint: usize,
 }
 
@@ -119,6 +124,17 @@ impl NurbsCurve {
     #[inline]
     pub fn is_clamped(&self) -> bool {
         crate::knot::is_clamped(&self.knots, self.degree)
+    }
+
+    #[inline]
+    pub(crate) fn num_nonzero_spans(&self) -> usize {
+        let mut count = 0usize;
+        for i in self.degree..self.num_ctrlpts() {
+            if self.knots[i + 1] > self.knots[i] {
+                count += 1;
+            }
+        }
+        count
     }
 
     #[inline]

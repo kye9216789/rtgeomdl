@@ -1,6 +1,7 @@
 use super::lm_common::{
-    add_weight_reg_hessian, check_reparam_convergence, compute_point_metric_vectors,
-    eval_objective, init_log_weights, lm_predicted_reduction, lm_rejected_converged,
+    add_weight_reg_hessian, apply_point_metric, check_reparam_convergence,
+    compute_effective_residual_m2, compute_point_metric_vectors, eval_objective,
+    fill_point_metric_matrix, init_log_weights, lm_predicted_reduction, lm_rejected_converged,
     lm_step_converged, lm_update_damping, projected_grad_norm, reparam_trial_cache,
 };
 use super::{
@@ -106,12 +107,13 @@ pub(super) fn optimize_full_lm(
     let mut converged = false;
     let mut iterations = 0usize;
 
-    let max_local = (degree + 1) * (dim + 1);
+    let p1 = degree + 1;
     let mut rk_buf = vec![0.0_f64; dim];
-    let mut pr_buf = vec![0.0_f64; dim];
-    let mut local_ids = Vec::with_capacity(max_local);
-    let mut local_cols = vec![0.0_f64; max_local * dim];
-    let mut local_pcols = vec![0.0_f64; max_local * dim];
+    let mut r_eff_buf = vec![0.0_f64; dim];
+    let mut m_mat_buf = vec![0.0_f64; dim * dim];
+    let mut r_vals = vec![0.0_f64; p1];
+    let mut g_vecs = vec![0.0_f64; p1 * dim];
+    let mut mg_vecs = vec![0.0_f64; p1 * dim];
 
     for iter in 0..opts.max_iter {
         iterations = iter + 1;
@@ -136,89 +138,94 @@ pub(super) fn optimize_full_lm(
                 rk_buf[d] = ck[d] - points[k * dim + d];
             }
 
-            local_ids.clear();
+            let use_m = !metric.is_empty() && metric[k].1 > 0.0;
+            let (t_unit, pf) = if use_m {
+                (metric[k].0.as_slice(), metric[k].2)
+            } else {
+                (&[][..], 0.0)
+            };
+            compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
+            if use_m {
+                fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
+            }
+
             for (j, &nb) in basis.iter().enumerate() {
                 let i = col_start + j;
-                let r_i = nb * weights[i] * inv_w;
-                for d in 0..dim {
-                    if let Some(vp) = var_of_p[i * dim + d] {
-                        let slot = local_ids.len();
-                        local_ids.push(vp);
-                        let off = slot * dim;
-                        for dd in 0..dim {
-                            local_cols[off + dd] = 0.0;
-                        }
-                        local_cols[off + d] = r_i;
+                let r_j = nb * weights[i] * inv_w;
+                r_vals[j] = r_j;
+                if let Some(vp0) = var_of_p[i * dim] {
+                    for d in 0..dim {
+                        grad[vp0 + d] += r_j * r_eff_buf[d];
                     }
                 }
                 if let Some(ve) = var_of_eta[i] {
-                    let slot = local_ids.len();
-                    local_ids.push(ve);
-                    let off = slot * dim;
+                    let g_off = j * dim;
+                    let mut g_dot_r = 0.0_f64;
                     for d in 0..dim {
-                        local_cols[off + d] = r_i * (ctrlpts[i * dim + d] - ck[d]);
+                        let gv = ctrlpts[i * dim + d] - ck[d];
+                        g_vecs[g_off + d] = gv;
+                        g_dot_r += gv * r_eff_buf[d];
                     }
+                    grad[ve] += r_j * g_dot_r;
+                    apply_point_metric(
+                        &g_vecs[g_off..g_off + dim],
+                        t_unit,
+                        pf,
+                        &mut mg_vecs[g_off..g_off + dim],
+                    );
                 }
             }
-            let n_loc = local_ids.len();
 
-            if !metric.is_empty() && metric[k].1 > 0.0 {
-                let (ref t_unit, _speed, pf) = metric[k];
-                let r_dot_t: f64 = rk_buf.iter().zip(t_unit.iter()).map(|(&a, &b)| a * b).sum();
-                for d in 0..dim {
-                    pr_buf[d] = rk_buf[d] - pf * r_dot_t * t_unit[d];
-                }
-                for a in 0..n_loc {
-                    let off = a * dim;
-                    let mut vt = 0.0_f64;
-                    for d in 0..dim {
-                        vt += local_cols[off + d] * t_unit[d];
-                    }
-                    for d in 0..dim {
-                        local_pcols[off + d] = local_cols[off + d] - pf * vt * t_unit[d];
-                    }
-                }
-                for a in 0..n_loc {
-                    let ra = local_ids[a];
-                    let off_a = a * dim;
-                    let mut ga = 0.0_f64;
-                    for d in 0..dim {
-                        ga += local_pcols[off_a + d] * pr_buf[d];
-                    }
-                    grad[ra] += ga;
-                    for (b, &cb) in local_ids.iter().enumerate().take(a + 1) {
-                        let off_b = b * dim;
-                        let mut hab = 0.0_f64;
-                        for d in 0..dim {
-                            hab += local_cols[off_a + d] * local_pcols[off_b + d];
-                        }
-                        if ra >= cb {
-                            h.add_lower(ra, cb, hab)?;
+            for a in 0..p1 {
+                let ia = col_start + a;
+                let r_a = r_vals[a];
+                let vp_a = var_of_p[ia * dim];
+                let ve_a = var_of_eta[ia];
+                let ga_off = a * dim;
+
+                for (b, &r_b) in r_vals.iter().enumerate().take(a + 1) {
+                    let ib = col_start + b;
+                    let r_ab = r_a * r_b;
+                    let vp_b = var_of_p[ib * dim];
+                    let ve_b = var_of_eta[ib];
+                    let gb_off = b * dim;
+
+                    if let (Some(vpa0), Some(vpb0)) = (vp_a, vp_b) {
+                        if use_m {
+                            for da in 0..dim {
+                                let db_end = if a == b { da + 1 } else { dim };
+                                let m_row = da * dim;
+                                for db in 0..db_end {
+                                    h.add_lower(vpa0 + da, vpb0 + db, r_ab * m_mat_buf[m_row + db])?;
+                                }
+                            }
                         } else {
-                            h.add_lower(cb, ra, hab)?;
+                            for d in 0..dim {
+                                h.add_lower(vpa0 + d, vpb0 + d, r_ab)?;
+                            }
                         }
                     }
-                }
-            } else {
-                for a in 0..n_loc {
-                    let ra = local_ids[a];
-                    let off_a = a * dim;
-                    let mut ga = 0.0_f64;
-                    for d in 0..dim {
-                        ga += local_cols[off_a + d] * rk_buf[d];
+
+                    if let (Some(vea), Some(vpb0)) = (ve_a, vp_b) {
+                        for db in 0..dim {
+                            h.add_lower(vea, vpb0 + db, r_ab * mg_vecs[ga_off + db])?;
+                        }
                     }
-                    grad[ra] += ga;
-                    for (b, &cb) in local_ids.iter().enumerate().take(a + 1) {
-                        let off_b = b * dim;
-                        let mut hab = 0.0_f64;
+
+                    if a > b {
+                        if let (Some(vpa0), Some(veb)) = (vp_a, ve_b) {
+                            for da in 0..dim {
+                                h.add_lower(vpa0 + da, veb, r_ab * mg_vecs[gb_off + da])?;
+                            }
+                        }
+                    }
+
+                    if let (Some(vea), Some(veb)) = (ve_a, ve_b) {
+                        let mut g_dot_mg = 0.0_f64;
                         for d in 0..dim {
-                            hab += local_cols[off_a + d] * local_cols[off_b + d];
+                            g_dot_mg += g_vecs[ga_off + d] * mg_vecs[gb_off + d];
                         }
-                        if ra >= cb {
-                            h.add_lower(ra, cb, hab)?;
-                        } else {
-                            h.add_lower(cb, ra, hab)?;
-                        }
+                        h.add_lower(vea, veb, r_ab * g_dot_mg)?;
                     }
                 }
             }

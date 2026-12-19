@@ -29,23 +29,24 @@ struct RefineDomain {
 
 #[allow(clippy::too_many_arguments)]
 fn refine_bracket_in_span(
-    curve: &NurbsCurve,
+    cache: &CurveProjectionCache<'_>,
     span_a: f64,
     span_b: f64,
     lo: f64,
     hi: f64,
     x0: f64,
     target: &[f64],
-    options: &ProjectionOptions,
     scratch: &mut CurveDersScratch,
+    seg_hint: &mut usize,
     ders_buf: &mut [f64],
 ) -> Result<LocalResult, NurbsError> {
+    let options = &cache.options;
     let tol_x = 1e-13 * (span_b - span_a).max(1e-15);
     let root = safeguarded_newton_1d(
         |u| {
             let u_clamped = u.clamp(span_a, span_b);
             let side = side_in_span(u_clamped, span_a, span_b);
-            let ev = eval_point_ders(curve, u_clamped, side, target, scratch, ders_buf)?;
+            let ev = eval_point_ders(cache, u_clamped, side, target, scratch, seg_hint, ders_buf)?;
             Ok((ev.f, ev.df))
         },
         lo,
@@ -58,27 +59,30 @@ fn refine_bracket_in_span(
 
     let u_r = root.x.clamp(span_a, span_b);
     let ev_r = eval_point_ders(
-        curve,
+        cache,
         u_r,
         side_in_span(u_r, span_a, span_b),
         target,
         scratch,
+        seg_hint,
         ders_buf,
     )?;
     let ev_lo = eval_point_ders(
-        curve,
+        cache,
         lo,
         side_in_span(lo, span_a, span_b),
         target,
         scratch,
+        seg_hint,
         ders_buf,
     )?;
     let ev_hi = eval_point_ders(
-        curve,
+        cache,
         hi,
         side_in_span(hi, span_a, span_b),
         target,
         scratch,
+        seg_hint,
         ders_buf,
     )?;
 
@@ -115,6 +119,7 @@ fn refine_damped_newton(
     u_init: f64,
     target: &[f64],
     scratch: &mut CurveDersScratch,
+    seg_hint: &mut usize,
     ders_buf: &mut [f64],
 ) -> Result<LocalResult, NurbsError> {
     let curve = cache.curve;
@@ -131,19 +136,35 @@ fn refine_damped_newton(
     let mut u = clamp_u(u_init);
     let eval_at = |param: f64,
                    scratch_in: &mut CurveDersScratch,
+                   hint_in: &mut usize,
                    buf_in: &mut [f64]|
      -> Result<(PointEval, Option<PointEval>), NurbsError> {
         if domain.single_span {
             let side = side_in_span(param, domain.bound_a, domain.bound_b);
             return Ok((
-                eval_point_ders(curve, param, side, target, scratch_in, buf_in)?,
+                eval_point_ders(cache, param, side, target, scratch_in, hint_in, buf_in)?,
                 None,
             ));
         }
         if domain.allow_wrap && (param <= cache.dom_a || param >= cache.dom_b) {
-            let ev_r =
-                eval_point_ders(curve, cache.dom_a, Side::Right, target, scratch_in, buf_in)?;
-            let ev_l = eval_point_ders(curve, cache.dom_b, Side::Left, target, scratch_in, buf_in)?;
+            let ev_r = eval_point_ders(
+                cache,
+                cache.dom_a,
+                Side::Right,
+                target,
+                scratch_in,
+                hint_in,
+                buf_in,
+            )?;
+            let ev_l = eval_point_ders(
+                cache,
+                cache.dom_b,
+                Side::Left,
+                target,
+                scratch_in,
+                hint_in,
+                buf_in,
+            )?;
             return Ok((ev_r, Some(ev_l)));
         }
         let side_r = if param >= cache.dom_b {
@@ -151,7 +172,7 @@ fn refine_damped_newton(
         } else {
             Side::Right
         };
-        let ev_r = eval_point_ders(curve, param, side_r, target, scratch_in, buf_in)?;
+        let ev_r = eval_point_ders(cache, param, side_r, target, scratch_in, hint_in, buf_in)?;
         let is_interior_knot = param > cache.dom_a
             && param < cache.dom_b
             && curve
@@ -159,14 +180,22 @@ fn refine_damped_newton(
                 .binary_search_by(|k| k.total_cmp(&param))
                 .is_ok();
         if is_interior_knot {
-            let ev_l = eval_point_ders(curve, param, Side::Left, target, scratch_in, buf_in)?;
+            let ev_l = eval_point_ders(
+                cache,
+                param,
+                Side::Left,
+                target,
+                scratch_in,
+                hint_in,
+                buf_in,
+            )?;
             Ok((ev_r, Some(ev_l)))
         } else {
             Ok((ev_r, None))
         }
     };
 
-    let (mut ev, mut ev_left_opt) = eval_at(u, scratch, ders_buf)?;
+    let (mut ev, mut ev_left_opt) = eval_at(u, scratch, seg_hint, ders_buf)?;
 
     for iter in 0..options.max_iter {
         if ev.dist <= options.point_tol {
@@ -220,8 +249,8 @@ fn refine_damped_newton(
             let probe = 1e-4 * width;
             let u_plus = clamp_u(u + probe);
             let u_minus = clamp_u(u - probe);
-            let (ev_p, _) = eval_at(u_plus, scratch, ders_buf)?;
-            let (ev_m, _) = eval_at(u_minus, scratch, ders_buf)?;
+            let (ev_p, _) = eval_at(u_plus, scratch, seg_hint, ders_buf)?;
+            let (ev_m, _) = eval_at(u_minus, scratch, seg_hint, ders_buf)?;
             if ev_p.dist_sq < ev.dist_sq && ev_p.dist_sq <= ev_m.dist_sq {
                 probe
             } else if ev_m.dist_sq < ev.dist_sq {
@@ -264,7 +293,7 @@ fn refine_damped_newton(
             } else {
                 cand - u
             };
-            let (cand_ev, cand_ev_l) = eval_at(cand, scratch, ders_buf)?;
+            let (cand_ev, cand_ev_l) = eval_at(cand, scratch, seg_hint, ders_buf)?;
 
             if domain.single_span {
                 let (lo, hi, f_lo, f_hi) = if cand < u {
@@ -274,15 +303,15 @@ fn refine_damped_newton(
                 };
                 if hi > lo && f_lo < 0.0 && f_hi > 0.0 {
                     let mut br = refine_bracket_in_span(
-                        curve,
+                        cache,
                         domain.bound_a,
                         domain.bound_b,
                         lo,
                         hi,
                         cand,
                         target,
-                        options,
                         scratch,
+                        seg_hint,
                         ders_buf,
                     )?;
                     br.iterations += iter + 1;
@@ -295,11 +324,12 @@ fn refine_damped_newton(
                         ev
                     } else {
                         eval_point_ders(
-                            curve,
+                            cache,
                             u,
                             side_in_span(u, sa, sb),
                             target,
                             scratch,
+                            seg_hint,
                             ders_buf,
                         )?
                     };
@@ -307,11 +337,12 @@ fn refine_damped_newton(
                         cand_ev
                     } else {
                         eval_point_ders(
-                            curve,
+                            cache,
                             cand,
                             side_in_span(cand, sa, sb),
                             target,
                             scratch,
+                            seg_hint,
                             ders_buf,
                         )?
                     };
@@ -322,7 +353,7 @@ fn refine_damped_newton(
                     };
                     if hi > lo && f_lo < 0.0 && f_hi > 0.0 {
                         let mut br = refine_bracket_in_span(
-                            curve, sa, sb, lo, hi, cand, target, options, scratch, ders_buf,
+                            cache, sa, sb, lo, hi, cand, target, scratch, seg_hint, ders_buf,
                         )?;
                         br.iterations += iter + 1;
                         return Ok(br);
@@ -336,7 +367,7 @@ fn refine_damped_newton(
                         None
                     };
                     if let Some(knot_u) = crossed {
-                        let (k_ev, k_ev_l) = eval_at(knot_u, scratch, ders_buf)?;
+                        let (k_ev, k_ev_l) = eval_at(knot_u, scratch, seg_hint, ders_buf)?;
                         if k_ev.dist_sq < ev.dist_sq && k_ev.dist_sq <= cand_ev.dist_sq {
                             u_next = knot_u;
                             ev_next = k_ev;
@@ -423,6 +454,7 @@ fn refine_span_candidate(
     cand: SpanCandidate,
     target: &[f64],
     scratch: &mut CurveDersScratch,
+    seg_hint: &mut usize,
     ders_buf: &mut [f64],
 ) -> Result<LocalResult, NurbsError> {
     let (span_a, span_b) = cache.spans[cand.span_idx];
@@ -432,34 +464,27 @@ fn refine_span_candidate(
     let win_r = cache.sample_params[base + cand.win_r_idx];
 
     let ev_l = eval_point_ders(
-        cache.curve,
+        cache,
         win_l,
         side_in_span(win_l, span_a, span_b),
         target,
         scratch,
+        seg_hint,
         ders_buf,
     )?;
     let ev_r = eval_point_ders(
-        cache.curve,
+        cache,
         win_r,
         side_in_span(win_r, span_a, span_b),
         target,
         scratch,
+        seg_hint,
         ders_buf,
     )?;
 
     if win_r > win_l && ev_l.f < 0.0 && ev_r.f > 0.0 {
         return refine_bracket_in_span(
-            cache.curve,
-            span_a,
-            span_b,
-            win_l,
-            win_r,
-            u0,
-            target,
-            &cache.options,
-            scratch,
-            ders_buf,
+            cache, span_a, span_b, win_l, win_r, u0, target, scratch, seg_hint, ders_buf,
         );
     }
 
@@ -474,6 +499,7 @@ fn refine_span_candidate(
         u0,
         target,
         scratch,
+        seg_hint,
         ders_buf,
     )?;
     let tie_eps = 16.0 * f64::EPSILON * res.dist_sq.max(1.0);
@@ -530,8 +556,14 @@ fn project_single_global(
             continue;
         }
         refined_count += 1;
-        let refined =
-            refine_span_candidate(cache, cand, target, &mut ws.ders_scratch, &mut ws.ders_buf)?;
+        let refined = refine_span_candidate(
+            cache,
+            cand,
+            target,
+            &mut ws.ders_scratch,
+            &mut ws.seg_hint,
+            &mut ws.ders_buf,
+        )?;
         let tie_tol = 16.0 * f64::EPSILON * best.dist_sq.max(1.0);
         if refined.dist_sq + tie_tol < best.dist_sq
             || ((refined.dist_sq - best.dist_sq).abs() <= tie_tol
@@ -584,6 +616,7 @@ fn project_chunk(
                     u0,
                     target,
                     &mut ws.ders_scratch,
+                    &mut ws.seg_hint,
                     &mut ws.ders_buf,
                 )?
             }
@@ -595,13 +628,26 @@ fn project_chunk(
         } else {
             Side::Right
         };
-        curve.eval_ders_side_with_scratch(
-            res.u,
-            0,
-            side,
-            &mut ws.ders_buf[0..dim],
-            &mut ws.ders_scratch,
-        )?;
+        match &cache.prepared {
+            Some(prep) => {
+                prep.eval_ders_side_into(
+                    res.u,
+                    0,
+                    side,
+                    &mut ws.ders_buf[0..dim],
+                    &mut ws.seg_hint,
+                )?;
+            }
+            None => {
+                curve.eval_ders_side_with_scratch(
+                    res.u,
+                    0,
+                    side,
+                    &mut ws.ders_buf[0..dim],
+                    &mut ws.ders_scratch,
+                )?;
+            }
+        }
         params_out[i] = res.u;
         points_out[i * dim..(i + 1) * dim].copy_from_slice(&ws.ders_buf[0..dim]);
         distances_out[i] = dist_sq(&ws.ders_buf[0..dim], target).sqrt();
@@ -630,7 +676,7 @@ pub fn project_point(
         }
     }
     let opts = options.unwrap_or_default();
-    let cache = CurveProjectionCache::new(curve, opts, init_u.is_none())?;
+    let cache = CurveProjectionCache::new(curve, opts, init_u.is_none(), false)?;
     let mut param = [0.0_f64; 1];
     let mut point = vec![0.0_f64; dim];
     let mut distance = [0.0_f64; 1];
@@ -693,7 +739,8 @@ pub fn project_points_batch(
         });
     }
 
-    let cache = CurveProjectionCache::new(curve, opts, init_u.is_none())?;
+    let build_prepared = n_targets >= curve.num_nonzero_spans();
+    let cache = CurveProjectionCache::new(curve, opts, init_u.is_none(), build_prepared)?;
 
     let mut params = vec![0.0_f64; n_targets];
     let mut points = vec![0.0_f64; targets.len()];

@@ -1,12 +1,13 @@
 use super::aabb::{build_span_aabbs, Aabb};
 use super::ProjectionOptions;
 use crate::basis::Side;
-use crate::curve::{CurveDersScratch, NurbsCurve};
+use crate::curve::{CurveDersScratch, NurbsCurve, PreparedCurve};
 use crate::error::NurbsError;
 use crate::param::dist_sq;
 
 pub(super) struct CurveProjectionCache<'a> {
     pub(super) curve: &'a NurbsCurve,
+    pub(super) prepared: Option<PreparedCurve>,
     pub(super) options: ProjectionOptions,
     pub(super) dom_a: f64,
     pub(super) dom_b: f64,
@@ -42,6 +43,7 @@ pub(super) struct SpanCandidate {
 
 pub(super) struct QueryScratch {
     pub(super) ders_scratch: CurveDersScratch,
+    pub(super) seg_hint: usize,
     pub(super) ders_buf: Vec<f64>,
     pub(super) span_aabb_dists: Vec<f64>,
     pub(super) span_order: Vec<usize>,
@@ -55,6 +57,7 @@ impl QueryScratch {
         let dim = cache.curve.dim();
         Ok(Self {
             ders_scratch: cache.curve.new_ders_scratch(2)?,
+            seg_hint: 0,
             ders_buf: vec![0.0_f64; 3 * dim],
             span_aabb_dists: vec![0.0_f64; cache.spans.len()],
             span_order: (0..cache.spans.len()).collect(),
@@ -113,12 +116,19 @@ impl<'a> CurveProjectionCache<'a> {
         curve: &'a NurbsCurve,
         options: ProjectionOptions,
         need_global_samples: bool,
+        build_prepared: bool,
     ) -> Result<Self, NurbsError> {
         validate_options(&options)?;
         let (dom_a, dom_b) = curve.domain();
         let p = curve.degree();
         let num_ctrlpts = curve.num_ctrlpts();
         let knots = curve.knots();
+
+        let prepared = if need_global_samples || build_prepared {
+            PreparedCurve::try_build(curve, 2)
+        } else {
+            None
+        };
 
         let is_closed = match options.periodic {
             Some(flag) => flag,
@@ -146,6 +156,7 @@ impl<'a> CurveProjectionCache<'a> {
         if !need_global_samples {
             return Ok(Self {
                 curve,
+                prepared,
                 options,
                 dom_a,
                 dom_b,
@@ -195,34 +206,56 @@ impl<'a> CurveProjectionCache<'a> {
         let mut sample_params = Vec::with_capacity(total_samples);
         let mut sample_points = vec![0.0_f64; total_samples * dim];
         let mut sample_tangents = vec![0.0_f64; total_samples * dim];
-        let mut scratch = curve.new_ders_scratch(1)?;
         let mut ders1 = vec![0.0_f64; 2 * dim];
         let denom = (samples_per_span - 1) as f64;
-        for (s_idx, &(a, b)) in spans.iter().enumerate() {
-            let base = s_idx * samples_per_span;
-            for j in 0..samples_per_span {
-                let u = if j == 0 {
-                    a
-                } else if j + 1 == samples_per_span {
-                    b
-                } else {
-                    a + (b - a) * (j as f64 / denom)
-                };
-                sample_params.push(u);
-                let side = if j + 1 == samples_per_span {
-                    Side::Left
-                } else {
-                    Side::Right
-                };
-                curve.eval_ders_side_with_scratch(u, 1, side, &mut ders1, &mut scratch)?;
-                let off = (base + j) * dim;
-                sample_points[off..off + dim].copy_from_slice(&ders1[0..dim]);
-                sample_tangents[off..off + dim].copy_from_slice(&ders1[dim..2 * dim]);
+        if let Some(ref prep) = prepared {
+            for (s_idx, &(a, b)) in spans.iter().enumerate() {
+                let base = s_idx * samples_per_span;
+                for j in 0..samples_per_span {
+                    let (u, t) = if j == 0 {
+                        (a, 0.0)
+                    } else if j + 1 == samples_per_span {
+                        (b, 1.0)
+                    } else {
+                        let frac = j as f64 / denom;
+                        (a + (b - a) * frac, frac)
+                    };
+                    sample_params.push(u);
+                    prep.eval_ders_in_segment_into(s_idx, u, t, 1, &mut ders1)?;
+                    let off = (base + j) * dim;
+                    sample_points[off..off + dim].copy_from_slice(&ders1[0..dim]);
+                    sample_tangents[off..off + dim].copy_from_slice(&ders1[dim..2 * dim]);
+                }
+            }
+        } else {
+            let mut scratch = curve.new_ders_scratch(1)?;
+            for (s_idx, &(a, b)) in spans.iter().enumerate() {
+                let base = s_idx * samples_per_span;
+                for j in 0..samples_per_span {
+                    let u = if j == 0 {
+                        a
+                    } else if j + 1 == samples_per_span {
+                        b
+                    } else {
+                        a + (b - a) * (j as f64 / denom)
+                    };
+                    sample_params.push(u);
+                    let side = if j + 1 == samples_per_span {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    curve.eval_ders_side_with_scratch(u, 1, side, &mut ders1, &mut scratch)?;
+                    let off = (base + j) * dim;
+                    sample_points[off..off + dim].copy_from_slice(&ders1[0..dim]);
+                    sample_tangents[off..off + dim].copy_from_slice(&ders1[dim..2 * dim]);
+                }
             }
         }
 
         Ok(Self {
             curve,
+            prepared,
             options,
             dom_a,
             dom_b,
@@ -264,15 +297,21 @@ impl<'a> CurveProjectionCache<'a> {
 
 #[inline]
 pub(super) fn eval_point_ders(
-    curve: &NurbsCurve,
+    cache: &CurveProjectionCache<'_>,
     u: f64,
     side: Side,
     target: &[f64],
     scratch: &mut CurveDersScratch,
+    seg_hint: &mut usize,
     ders_buf: &mut [f64],
 ) -> Result<PointEval, NurbsError> {
-    curve.eval_ders_side_with_scratch(u, 2, side, ders_buf, scratch)?;
-    let dim = curve.dim();
+    match &cache.prepared {
+        Some(prep) => prep.eval_ders_side_into(u, 2, side, ders_buf, seg_hint)?,
+        None => cache
+            .curve
+            .eval_ders_side_with_scratch(u, 2, side, ders_buf, scratch)?,
+    }
+    let dim = cache.curve.dim();
     let c0 = &ders_buf[0..dim];
     let c1 = &ders_buf[dim..2 * dim];
     let c2 = &ders_buf[2 * dim..3 * dim];

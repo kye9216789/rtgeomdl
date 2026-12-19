@@ -14,7 +14,7 @@ use lm_common::free_weight_indices;
 use sk_init::sk_algebraic_init;
 use varpro::optimize_varpro;
 
-use crate::basis::{basis_funs_unchecked, find_span_from_hint};
+use crate::basis::{basis_funs_cached, find_span_from_hint, span_recip_len};
 use crate::conics::ConicType;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
@@ -142,6 +142,8 @@ impl BasisRowCache {
         let mut values = vec![0.0_f64; m * stride];
         let mut left = vec![0.0_f64; stride];
         let mut right = vec![0.0_f64; stride];
+        let mut recip = vec![0.0_f64; span_recip_len(degree)];
+        let mut cached_span = usize::MAX;
         let mut hint = degree;
 
         for (k, &u) in params.iter().enumerate() {
@@ -155,7 +157,7 @@ impl BasisRowCache {
             let span = find_span_from_hint(n, degree, u, knots, hint);
             hint = span;
             spans.push(span);
-            basis_funs_unchecked(
+            basis_funs_cached(
                 span,
                 u,
                 degree,
@@ -163,6 +165,8 @@ impl BasisRowCache {
                 &mut values[k * stride..(k + 1) * stride],
                 &mut left,
                 &mut right,
+                &mut recip,
+                &mut cached_span,
             );
         }
         Ok(Self {
@@ -598,7 +602,7 @@ pub fn fit_rational_curve(
         RationalFitStrategy::FullLm => false,
         RationalFitStrategy::Auto => {
             if opts.reparam == ReparamMode::None {
-                num_ctrlpts <= 20
+                num_ctrlpts <= 32
             } else {
                 num_ctrlpts <= 4
             }

@@ -1,5 +1,8 @@
 use super::banded::{BandedMatrix, SymBandedMatrix};
-use crate::basis::{basis_funs_unchecked, ders_basis_funs_into, find_span_from_hint};
+use crate::basis::{
+    basis_funs_cached, ders_basis_funs_with_scratch, find_span_from_hint, span_recip_len,
+    DersBasisScratch,
+};
 use crate::error::NurbsError;
 use crate::knot::validate_knot_vector;
 use crate::quad::gauss_legendre_half_rule;
@@ -134,8 +137,20 @@ pub fn collocation_banded(
     let mut basis = vec![0.0_f64; degree + 1];
     let mut left = vec![0.0_f64; degree + 1];
     let mut right = vec![0.0_f64; degree + 1];
+    let mut recip = vec![0.0_f64; span_recip_len(degree)];
+    let mut cached_span = usize::MAX;
     for (row, (&u, &span)) in params.iter().zip(spans.iter()).enumerate() {
-        basis_funs_unchecked(span, u, degree, knots, &mut basis, &mut left, &mut right);
+        basis_funs_cached(
+            span,
+            u,
+            degree,
+            knots,
+            &mut basis,
+            &mut left,
+            &mut right,
+            &mut recip,
+            &mut cached_span,
+        );
         let col_start = span - degree;
         let off = row * mat.width + (col_start + mat.kl - row);
         mat.data[off..off + degree + 1].copy_from_slice(&basis);
@@ -167,6 +182,8 @@ pub fn normal_equations_banded(
     let mut basis = vec![0.0_f64; degree + 1];
     let mut left = vec![0.0_f64; degree + 1];
     let mut right = vec![0.0_f64; degree + 1];
+    let mut recip = vec![0.0_f64; span_recip_len(degree)];
+    let mut cached_span = usize::MAX;
     let mut hint = degree;
 
     for (k, &u) in params.iter().enumerate() {
@@ -195,7 +212,17 @@ pub fn normal_equations_banded(
         }
         let span = find_span_from_hint(n, degree, u, knots, hint);
         hint = span;
-        basis_funs_unchecked(span, u, degree, knots, &mut basis, &mut left, &mut right);
+        basis_funs_cached(
+            span,
+            u,
+            degree,
+            knots,
+            &mut basis,
+            &mut left,
+            &mut right,
+            &mut recip,
+            &mut cached_span,
+        );
         let col_start = span - degree;
         for a in 0..=degree {
             let row = col_start + a;
@@ -234,16 +261,18 @@ pub fn fairness_matrix_banded(
     let gl_order = req_order.min(16);
     let half_rule = gauss_legendre_half_rule(gl_order)?;
     let mut ders = vec![0.0_f64; 3 * (degree + 1)];
+    let mut basis_scratch = DersBasisScratch::new(degree);
     let d2_off = 2 * (degree + 1);
 
     let accumulate_node = |span: usize,
                            u: f64,
                            w_quad: f64,
                            ders_buf: &mut [f64],
+                           scratch: &mut DersBasisScratch,
                            out: &mut SymBandedMatrix|
      -> Result<(), NurbsError> {
         let col_start = span - degree;
-        ders_basis_funs_into(span, u, degree, 2, knots, ders_buf)?;
+        ders_basis_funs_with_scratch(span, u, degree, 2, knots, ders_buf, scratch);
         let d2 = &ders_buf[d2_off..d2_off + degree + 1];
         for i in 0..=degree {
             let row = col_start + i;
@@ -276,11 +305,25 @@ pub fn fairness_matrix_banded(
             for &(xi, wi) in half_rule {
                 let w_quad = half * wi;
                 if xi == 0.0 {
-                    accumulate_node(span, mid, w_quad, &mut ders, &mut energy)?;
+                    accumulate_node(span, mid, w_quad, &mut ders, &mut basis_scratch, &mut energy)?;
                 } else {
                     let dx = half * xi;
-                    accumulate_node(span, mid - dx, w_quad, &mut ders, &mut energy)?;
-                    accumulate_node(span, mid + dx, w_quad, &mut ders, &mut energy)?;
+                    accumulate_node(
+                        span,
+                        mid - dx,
+                        w_quad,
+                        &mut ders,
+                        &mut basis_scratch,
+                        &mut energy,
+                    )?;
+                    accumulate_node(
+                        span,
+                        mid + dx,
+                        w_quad,
+                        &mut ders,
+                        &mut basis_scratch,
+                        &mut energy,
+                    )?;
                 }
             }
         }

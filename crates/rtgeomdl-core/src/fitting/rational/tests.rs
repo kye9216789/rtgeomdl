@@ -216,3 +216,135 @@ fn test_phase7_eigen_ascending_order() {
         }
     }
 }
+
+#[test]
+fn test_varpro_4term_gram_identity_and_conditioning_guard() {
+    use super::varpro::varpro_4term_hessian;
+
+    let m = 12usize;
+    let n_q = 4usize;
+    let n_eta = 3usize;
+    let mut phi = vec![0.0_f64; m * n_q];
+    let mut j0 = vec![0.0_f64; m * n_eta];
+    let mut z = vec![0.0_f64; n_q * n_eta];
+
+    for r in 0..m {
+        for c in 0..n_q {
+            phi[r * n_q + c] = ((r * 3 + c * 5 + 1) as f64 * 0.37).sin();
+        }
+        for c in 0..n_eta {
+            j0[r * n_eta + c] = ((r * 7 + c * 2 + 3) as f64 * 0.29).cos();
+        }
+    }
+    for r in 0..n_q {
+        for c in 0..n_eta {
+            z[r * n_eta + c] = 0.25 * ((r + 2 * c + 1) as f64 * 0.61).sin();
+        }
+    }
+
+    let mut j_exp = j0.clone();
+    for r in 0..m {
+        for a in 0..n_eta {
+            for q in 0..n_q {
+                j_exp[r * n_eta + a] -= phi[r * n_q + q] * z[q * n_eta + a];
+            }
+        }
+    }
+    let mut h_exp = vec![0.0_f64; n_eta * n_eta];
+    for a in 0..n_eta {
+        for b in 0..=a {
+            let mut s = 0.0;
+            for r in 0..m {
+                s += j_exp[r * n_eta + a] * j_exp[r * n_eta + b];
+            }
+            h_exp[a * n_eta + b] = s;
+        }
+    }
+
+    let mut h0 = vec![0.0_f64; n_eta * n_eta];
+    for a in 0..n_eta {
+        for b in 0..=a {
+            let mut s = 0.0;
+            for r in 0..m {
+                s += j0[r * n_eta + a] * j0[r * n_eta + b];
+            }
+            h0[a * n_eta + b] = s;
+        }
+    }
+    let mut b0 = vec![0.0_f64; n_q * n_eta];
+    for q in 0..n_q {
+        for a in 0..n_eta {
+            let mut s = 0.0;
+            for r in 0..m {
+                s += phi[r * n_q + q] * j0[r * n_eta + a];
+            }
+            b0[q * n_eta + a] = s;
+        }
+    }
+    let mut g = vec![0.0_f64; n_q * n_q];
+    for q1 in 0..n_q {
+        for q2 in 0..n_q {
+            let mut s = 0.0;
+            for r in 0..m {
+                s += phi[r * n_q + q1] * phi[r * n_q + q2];
+            }
+            g[q1 * n_q + q2] = s;
+        }
+    }
+    let mut gz = vec![0.0_f64; n_q * n_eta];
+    for q1 in 0..n_q {
+        for a in 0..n_eta {
+            let mut s = 0.0;
+            for q2 in 0..n_q {
+                s += g[q1 * n_q + q2] * z[q2 * n_eta + a];
+            }
+            gz[q1 * n_eta + a] = s;
+        }
+    }
+
+    let (h_4term, ok) = varpro_4term_hessian(&h0, &b0, &gz, &z, n_q, n_eta);
+    assert!(ok);
+    for a in 0..n_eta {
+        for b in 0..=a {
+            assert!(
+                (h_4term[a * n_eta + b] - h_exp[a * n_eta + b]).abs() < 1e-12,
+                "4-term mismatch at ({a},{b}): {} vs {}",
+                h_4term[a * n_eta + b],
+                h_exp[a * n_eta + b]
+            );
+        }
+    }
+
+    let mut j0_cancel = vec![0.0_f64; m * n_eta];
+    for r in 0..m {
+        for a in 0..n_eta {
+            let mut s = 0.0;
+            for q in 0..n_q {
+                s += phi[r * n_q + q] * z[q * n_eta + a];
+            }
+            j0_cancel[r * n_eta + a] = s + 1e-5 * j0[r * n_eta + a];
+        }
+    }
+    let mut h0_c = vec![0.0_f64; n_eta * n_eta];
+    let mut b0_c = vec![0.0_f64; n_q * n_eta];
+    for a in 0..n_eta {
+        for b in 0..=a {
+            let mut s = 0.0;
+            for r in 0..m {
+                s += j0_cancel[r * n_eta + a] * j0_cancel[r * n_eta + b];
+            }
+            h0_c[a * n_eta + b] = s;
+        }
+    }
+    for q in 0..n_q {
+        for a in 0..n_eta {
+            let mut s = 0.0;
+            for r in 0..m {
+                s += phi[r * n_q + q] * j0_cancel[r * n_eta + a];
+            }
+            b0_c[q * n_eta + a] = s;
+        }
+    }
+    let (_, ok_cancel) = varpro_4term_hessian(&h0_c, &b0_c, &gz, &z, n_q, n_eta);
+    assert!(!ok_cancel);
+}

@@ -125,6 +125,71 @@ pub fn find_span_from_hint(n: usize, degree: usize, u: f64, knots: &[f64], hint:
 }
 
 #[inline]
+pub(crate) fn span_recip_len(degree: usize) -> usize {
+    degree * (degree + 1) / 2
+}
+
+#[inline]
+pub(crate) fn fill_span_reciprocals(span: usize, degree: usize, knots: &[f64], recip: &mut [f64]) {
+    let mut idx = 0;
+    for j in 1..=degree {
+        for r in 0..j {
+            let d = knots[span + r + 1] - knots[span + r + 1 - j];
+            recip[idx] = if d == 0.0 { 0.0 } else { 1.0 / d };
+            idx += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn basis_funs_with_recip(
+    span: usize,
+    u: f64,
+    degree: usize,
+    knots: &[f64],
+    recip: &[f64],
+    basis: &mut [f64],
+    left: &mut [f64],
+    right: &mut [f64],
+) {
+    basis[0] = 1.0;
+    let mut idx = 0;
+    for j in 1..=degree {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let temp = basis[r] * recip[idx];
+            idx += 1;
+            basis[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        basis[j] = saved;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn basis_funs_cached(
+    span: usize,
+    u: f64,
+    degree: usize,
+    knots: &[f64],
+    basis: &mut [f64],
+    left: &mut [f64],
+    right: &mut [f64],
+    recip: &mut [f64],
+    cached_span: &mut usize,
+) {
+    if *cached_span != span {
+        fill_span_reciprocals(span, degree, knots, recip);
+        *cached_span = span;
+    }
+    basis_funs_with_recip(span, u, degree, knots, recip, basis, left, right);
+}
+
+#[inline]
 pub(crate) fn basis_funs_unchecked(
     span: usize,
     u: f64,
@@ -134,18 +199,22 @@ pub(crate) fn basis_funs_unchecked(
     left: &mut [f64],
     right: &mut [f64],
 ) {
-    basis[0] = 1.0;
-    for j in 1..=degree {
-        left[j] = u - knots[span + 1 - j];
-        right[j] = knots[span + j] - u;
-        let mut saved = 0.0;
-        for r in 0..j {
-            let denom = right[r + 1] + left[j - r];
-            let temp = if denom == 0.0 { 0.0 } else { basis[r] / denom };
-            basis[r] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
-        }
-        basis[j] = saved;
+    if degree <= 3 {
+        let mut recip = [0.0; 6];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        basis_funs_with_recip(span, u, degree, knots, &recip, basis, left, right);
+    } else if degree <= 7 {
+        let mut recip = [0.0; 28];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        basis_funs_with_recip(span, u, degree, knots, &recip, basis, left, right);
+    } else if degree <= STACK_DEGREE_LIMIT {
+        let mut recip = [0.0; STACK_DEGREE_LIMIT * (STACK_DEGREE_LIMIT + 1) / 2];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        basis_funs_with_recip(span, u, degree, knots, &recip, basis, left, right);
+    } else {
+        let mut recip = vec![0.0; span_recip_len(degree)];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        basis_funs_with_recip(span, u, degree, knots, &recip, basis, left, right);
     }
 }
 
@@ -239,19 +308,7 @@ pub fn basis_funs_into(
         });
     }
 
-    basis[0] = 1.0;
-    for j in 1..=degree {
-        left[j] = u - knots[span + 1 - j];
-        right[j] = knots[span + j] - u;
-        let mut saved = 0.0;
-        for r in 0..j {
-            let denom = right[r + 1] + left[j - r];
-            let temp = if denom == 0.0 { 0.0 } else { basis[r] / denom };
-            basis[r] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
-        }
-        basis[j] = saved;
-    }
+    basis_funs_unchecked(span, u, degree, knots, basis, left, right);
 
     Ok(())
 }
@@ -308,26 +365,55 @@ pub fn all_basis_funs_into(
     }
 
     out[..required_out].fill(0.0);
+    if degree <= 3 {
+        let mut recip = [0.0; 6];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        all_basis_funs_with_recip(span, u, degree, knots, &recip, out, left, right);
+    } else if degree <= 7 {
+        let mut recip = [0.0; 28];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        all_basis_funs_with_recip(span, u, degree, knots, &recip, out, left, right);
+    } else if degree <= STACK_DEGREE_LIMIT {
+        let mut recip = [0.0; STACK_DEGREE_LIMIT * (STACK_DEGREE_LIMIT + 1) / 2];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        all_basis_funs_with_recip(span, u, degree, knots, &recip, out, left, right);
+    } else {
+        let mut recip = vec![0.0; span_recip_len(degree)];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        all_basis_funs_with_recip(span, u, degree, knots, &recip, out, left, right);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn all_basis_funs_with_recip(
+    span: usize,
+    u: f64,
+    degree: usize,
+    knots: &[f64],
+    recip: &[f64],
+    out: &mut [f64],
+    left: &mut [f64],
+    right: &mut [f64],
+) {
+    let stride = degree + 1;
     out[0] = 1.0;
 
+    let mut idx = 0;
     for j in 1..=degree {
         left[j] = u - knots[span + 1 - j];
         right[j] = knots[span + j] - u;
         let mut saved = 0.0;
         for r in 0..j {
-            let denom = right[r + 1] + left[j - r];
-            let temp = if denom == 0.0 {
-                0.0
-            } else {
-                out[r * stride + (j - 1)] / denom
-            };
+            let temp = out[r * stride + (j - 1)] * recip[idx];
+            idx += 1;
             out[r * stride + j] = saved + right[r + 1] * temp;
             saved = left[j - r] * temp;
         }
         out[j * stride + j] = saved;
     }
-
-    Ok(())
 }
 
 pub fn all_basis_funs(
@@ -348,6 +434,75 @@ pub fn all_basis_funs(
         all_basis_funs_into(span, u, degree, knots, &mut out, &mut left, &mut right)?;
     }
     Ok(out)
+}
+
+pub(crate) struct DersBasisScratch {
+    ndu: Vec<f64>,
+    a: Vec<f64>,
+    left: Vec<f64>,
+    right: Vec<f64>,
+    recip: Vec<f64>,
+    cached_span: usize,
+}
+
+impl DersBasisScratch {
+    pub(crate) fn new(degree: usize) -> Self {
+        let stride = degree + 1;
+        Self {
+            ndu: vec![0.0; stride * stride],
+            a: vec![0.0; 2 * stride],
+            left: vec![0.0; stride],
+            right: vec![0.0; stride],
+            recip: vec![0.0; span_recip_len(degree)],
+            cached_span: usize::MAX,
+        }
+    }
+
+    pub(crate) fn ensure_degree(&mut self, degree: usize) {
+        let stride = degree + 1;
+        let ndu_len = stride * stride;
+        let recip_len = span_recip_len(degree);
+        if self.ndu.len() < ndu_len {
+            self.ndu.resize(ndu_len, 0.0);
+            self.a.resize(2 * stride, 0.0);
+            self.left.resize(stride, 0.0);
+            self.right.resize(stride, 0.0);
+            self.recip.resize(recip_len, 0.0);
+            self.cached_span = usize::MAX;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn ders_basis_funs_with_scratch(
+    span: usize,
+    u: f64,
+    degree: usize,
+    order: usize,
+    knots: &[f64],
+    ders: &mut [f64],
+    scratch: &mut DersBasisScratch,
+) {
+    let stride = degree + 1;
+    let required = (order + 1) * stride;
+    let recip_len = span_recip_len(degree);
+    if scratch.cached_span != span {
+        fill_span_reciprocals(span, degree, knots, &mut scratch.recip[..recip_len]);
+        scratch.cached_span = span;
+    }
+    ders_basis_funs_kernel_with_recip(
+        span,
+        u,
+        degree,
+        order,
+        knots,
+        &scratch.recip[..recip_len],
+        &mut ders[..required],
+        &mut scratch.ndu[..stride * stride],
+        &mut scratch.a[..2 * stride],
+        &mut scratch.left[..stride],
+        &mut scratch.right[..stride],
+    );
 }
 
 pub fn ders_basis_funs_into(
@@ -374,17 +529,61 @@ pub fn ders_basis_funs_into(
         });
     }
 
-    if degree <= STACK_DEGREE_LIMIT {
-        let mut ndu = [0.0; (STACK_DEGREE_LIMIT + 1) * (STACK_DEGREE_LIMIT + 1)];
-        let mut a = [0.0; 2 * (STACK_DEGREE_LIMIT + 1)];
-        let mut left = [0.0; STACK_DEGREE_LIMIT + 1];
-        let mut right = [0.0; STACK_DEGREE_LIMIT + 1];
-        ders_basis_funs_kernel(
+    let recip_len = span_recip_len(degree);
+    if degree <= 3 {
+        let mut ndu = [0.0; 16];
+        let mut a = [0.0; 8];
+        let mut left = [0.0; 4];
+        let mut right = [0.0; 4];
+        let mut recip = [0.0; 6];
+        fill_span_reciprocals(span, degree, knots, &mut recip[..recip_len]);
+        ders_basis_funs_kernel_with_recip(
             span,
             u,
             degree,
             order,
             knots,
+            &recip[..recip_len],
+            &mut ders[..required],
+            &mut ndu[..stride * stride],
+            &mut a[..2 * stride],
+            &mut left[..stride],
+            &mut right[..stride],
+        );
+    } else if degree <= 7 {
+        let mut ndu = [0.0; 64];
+        let mut a = [0.0; 16];
+        let mut left = [0.0; 8];
+        let mut right = [0.0; 8];
+        let mut recip = [0.0; 28];
+        fill_span_reciprocals(span, degree, knots, &mut recip[..recip_len]);
+        ders_basis_funs_kernel_with_recip(
+            span,
+            u,
+            degree,
+            order,
+            knots,
+            &recip[..recip_len],
+            &mut ders[..required],
+            &mut ndu[..stride * stride],
+            &mut a[..2 * stride],
+            &mut left[..stride],
+            &mut right[..stride],
+        );
+    } else if degree <= STACK_DEGREE_LIMIT {
+        let mut ndu = [0.0; (STACK_DEGREE_LIMIT + 1) * (STACK_DEGREE_LIMIT + 1)];
+        let mut a = [0.0; 2 * (STACK_DEGREE_LIMIT + 1)];
+        let mut left = [0.0; STACK_DEGREE_LIMIT + 1];
+        let mut right = [0.0; STACK_DEGREE_LIMIT + 1];
+        let mut recip = [0.0; STACK_DEGREE_LIMIT * (STACK_DEGREE_LIMIT + 1) / 2];
+        fill_span_reciprocals(span, degree, knots, &mut recip[..recip_len]);
+        ders_basis_funs_kernel_with_recip(
+            span,
+            u,
+            degree,
+            order,
+            knots,
+            &recip[..recip_len],
             &mut ders[..required],
             &mut ndu[..stride * stride],
             &mut a[..2 * stride],
@@ -396,12 +595,15 @@ pub fn ders_basis_funs_into(
         let mut a = vec![0.0; 2 * stride];
         let mut left = vec![0.0; stride];
         let mut right = vec![0.0; stride];
-        ders_basis_funs_kernel(
+        let mut recip = vec![0.0; recip_len];
+        fill_span_reciprocals(span, degree, knots, &mut recip);
+        ders_basis_funs_kernel_with_recip(
             span,
             u,
             degree,
             order,
             knots,
+            &recip,
             &mut ders[..required],
             &mut ndu,
             &mut a,
@@ -414,12 +616,13 @@ pub fn ders_basis_funs_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ders_basis_funs_kernel(
+fn ders_basis_funs_kernel_with_recip(
     span: usize,
     u: f64,
     degree: usize,
     order: usize,
     knots: &[f64],
+    recip: &[f64],
     ders: &mut [f64],
     ndu: &mut [f64],
     a: &mut [f64],
@@ -428,21 +631,19 @@ fn ders_basis_funs_kernel(
 ) {
     let stride = degree + 1;
     let du = order.min(degree);
-    ders.fill(0.0);
+    if order > degree {
+        ders[(du + 1) * stride..].fill(0.0);
+    }
 
     ndu[0] = 1.0;
+    let mut r_idx = 0;
     for j in 1..=degree {
         left[j] = u - knots[span + 1 - j];
         right[j] = knots[span + j] - u;
         let mut saved = 0.0;
         for r in 0..j {
-            let denom = right[r + 1] + left[j - r];
-            ndu[j * stride + r] = denom;
-            let temp = if denom == 0.0 {
-                0.0
-            } else {
-                ndu[r * stride + (j - 1)] / denom
-            };
+            let temp = ndu[r * stride + (j - 1)] * recip[r_idx];
+            r_idx += 1;
             ndu[r * stride + j] = saved + right[r + 1] * temp;
             saved = left[j - r] * temp;
         }
@@ -466,16 +667,12 @@ fn ders_basis_funs_kernel(
             let mut d = 0.0;
             let rk = r as isize - k as isize;
             let pk = degree as isize - k as isize;
+            let pk_u = pk as usize;
+            let recip_row = (pk_u + 1) * pk_u / 2;
 
             if r >= k {
                 let rk_u = rk as usize;
-                let pk_u = pk as usize;
-                let denom = ndu[(pk_u + 1) * stride + rk_u];
-                let val = if denom == 0.0 {
-                    0.0
-                } else {
-                    a[s1 * stride] / denom
-                };
+                let val = a[s1 * stride] * recip[recip_row + rk_u];
                 a[s2 * stride] = val;
                 d = val * ndu[rk_u * stride + pk_u];
             }
@@ -489,25 +686,13 @@ fn ders_basis_funs_kernel(
 
             for j in j1..=j2 {
                 let idx = (rk + j as isize) as usize;
-                let pk_u = pk as usize;
-                let denom = ndu[(pk_u + 1) * stride + idx];
-                let val = if denom == 0.0 {
-                    0.0
-                } else {
-                    (a[s1 * stride + j] - a[s1 * stride + j - 1]) / denom
-                };
+                let val = (a[s1 * stride + j] - a[s1 * stride + j - 1]) * recip[recip_row + idx];
                 a[s2 * stride + j] = val;
                 d += val * ndu[idx * stride + pk_u];
             }
 
-            if r <= pk as usize {
-                let pk_u = pk as usize;
-                let denom = ndu[(pk_u + 1) * stride + r];
-                let val = if denom == 0.0 {
-                    0.0
-                } else {
-                    -a[s1 * stride + k - 1] / denom
-                };
+            if r <= pk_u {
+                let val = -a[s1 * stride + k - 1] * recip[recip_row + r];
                 a[s2 * stride + k] = val;
                 d += val * ndu[r * stride + pk_u];
             }
@@ -1096,5 +1281,228 @@ mod tests {
             ders_one_basis_fun(p, &knots, n + 1, 2.5, 2),
             Err(NurbsError::InvalidBasisIndex { .. })
         ));
+    }
+
+    fn textbook_basis_funs(span: usize, u: f64, degree: usize, knots: &[f64]) -> Vec<f64> {
+        let mut basis = vec![0.0; degree + 1];
+        let mut left = vec![0.0; degree + 1];
+        let mut right = vec![0.0; degree + 1];
+        basis[0] = 1.0;
+        for j in 1..=degree {
+            left[j] = u - knots[span + 1 - j];
+            right[j] = knots[span + j] - u;
+            let mut saved = 0.0;
+            for r in 0..j {
+                let denom = right[r + 1] + left[j - r];
+                let temp = if denom == 0.0 { 0.0 } else { basis[r] / denom };
+                basis[r] = saved + right[r + 1] * temp;
+                saved = left[j - r] * temp;
+            }
+            basis[j] = saved;
+        }
+        basis
+    }
+
+    fn textbook_ders_basis_funs(
+        span: usize,
+        u: f64,
+        degree: usize,
+        order: usize,
+        knots: &[f64],
+    ) -> Vec<f64> {
+        let stride = degree + 1;
+        let du = order.min(degree);
+        let mut ders = vec![0.0; (order + 1) * stride];
+        let mut ndu = vec![0.0; stride * stride];
+        let mut a = vec![0.0; 2 * stride];
+        let mut left = vec![0.0; stride];
+        let mut right = vec![0.0; stride];
+        ndu[0] = 1.0;
+        for j in 1..=degree {
+            left[j] = u - knots[span + 1 - j];
+            right[j] = knots[span + j] - u;
+            let mut saved = 0.0;
+            for r in 0..j {
+                let denom = right[r + 1] + left[j - r];
+                ndu[j * stride + r] = denom;
+                let temp = if denom == 0.0 {
+                    0.0
+                } else {
+                    ndu[r * stride + (j - 1)] / denom
+                };
+                ndu[r * stride + j] = saved + right[r + 1] * temp;
+                saved = left[j - r] * temp;
+            }
+            ndu[j * stride + j] = saved;
+        }
+        for j in 0..=degree {
+            ders[j] = ndu[j * stride + degree];
+        }
+        for r in 0..=degree {
+            let mut s1 = 0usize;
+            let mut s2 = 1usize;
+            a[0] = 1.0;
+            for k in 1..=du {
+                let mut d = 0.0;
+                let rk = r as isize - k as isize;
+                let pk = degree as isize - k as isize;
+                if r >= k {
+                    let rk_u = rk as usize;
+                    let pk_u = pk as usize;
+                    let denom = ndu[(pk_u + 1) * stride + rk_u];
+                    let val = if denom == 0.0 {
+                        0.0
+                    } else {
+                        a[s1 * stride] / denom
+                    };
+                    a[s2 * stride] = val;
+                    d = val * ndu[rk_u * stride + pk_u];
+                }
+                let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+                let j2 = if (r as isize - 1) <= pk {
+                    k - 1
+                } else {
+                    degree - r
+                };
+                for j in j1..=j2 {
+                    let idx = (rk + j as isize) as usize;
+                    let pk_u = pk as usize;
+                    let denom = ndu[(pk_u + 1) * stride + idx];
+                    let val = if denom == 0.0 {
+                        0.0
+                    } else {
+                        (a[s1 * stride + j] - a[s1 * stride + j - 1]) / denom
+                    };
+                    a[s2 * stride + j] = val;
+                    d += val * ndu[idx * stride + pk_u];
+                }
+                if r <= pk as usize {
+                    let pk_u = pk as usize;
+                    let denom = ndu[(pk_u + 1) * stride + r];
+                    let val = if denom == 0.0 {
+                        0.0
+                    } else {
+                        -a[s1 * stride + k - 1] / denom
+                    };
+                    a[s2 * stride + k] = val;
+                    d += val * ndu[r * stride + pk_u];
+                }
+                ders[k * stride + r] = d;
+                std::mem::swap(&mut s1, &mut s2);
+            }
+        }
+        let mut r_fac = degree as f64;
+        for k in 1..=du {
+            for val in &mut ders[k * stride..(k + 1) * stride] {
+                *val *= r_fac;
+            }
+            r_fac *= (degree - k) as f64;
+        }
+        ders
+    }
+
+    #[test]
+    fn test_reciprocal_hoisting_matches_textbook_across_degrees_and_multiplicities() {
+        for p in 1..=20 {
+            let mut knots = vec![0.0; p + 1];
+            knots.push(0.2);
+            knots.push(0.45);
+            knots.push(0.45);
+            knots.extend(std::iter::repeat_n(0.7, p.min(3)));
+            knots.push(0.9);
+            knots.extend(std::iter::repeat_n(1.0, p + 1));
+
+            let n = knots.len() - p - 2;
+            let order = (p + 1).min(4);
+            let mut scratch = DersBasisScratch::new(p);
+            let mut cached_span = usize::MAX;
+            let mut recip = vec![0.0; span_recip_len(p)];
+            let mut left = vec![0.0; p + 1];
+            let mut right = vec![0.0; p + 1];
+            let mut basis_c = vec![0.0; p + 1];
+            let mut ders_c = vec![0.0; (order + 1) * (p + 1)];
+
+            for step in 0..=40 {
+                let u = step as f64 / 40.0;
+                let span = find_span(n, p, u, &knots).unwrap();
+
+                let ref_b = textbook_basis_funs(span, u, p, &knots);
+                let got_b = basis_funs(span, u, p, &knots).unwrap();
+                basis_funs_cached(
+                    span,
+                    u,
+                    p,
+                    &knots,
+                    &mut basis_c,
+                    &mut left,
+                    &mut right,
+                    &mut recip,
+                    &mut cached_span,
+                );
+                for j in 0..=p {
+                    assert_eq!(got_b[j].to_bits(), basis_c[j].to_bits());
+                    assert!(
+                        (got_b[j] - ref_b[j]).abs() <= 1e-13,
+                        "p={p} u={u} j={j}: {} vs {}",
+                        got_b[j],
+                        ref_b[j]
+                    );
+                }
+
+                let ref_d = textbook_ders_basis_funs(span, u, p, order, &knots);
+                let got_d = ders_basis_funs(span, u, p, order, &knots).unwrap();
+                ders_basis_funs_with_scratch(span, u, p, order, &knots, &mut ders_c, &mut scratch);
+                let stride = p + 1;
+                for k in 0..=order {
+                    let row_ref = &ref_d[k * stride..(k + 1) * stride];
+                    let row_got = &got_d[k * stride..(k + 1) * stride];
+                    let row_c = &ders_c[k * stride..(k + 1) * stride];
+                    let row_scale = row_ref
+                        .iter()
+                        .fold(1.0_f64, |acc, v| acc.max(v.abs()));
+                    for j in 0..stride {
+                        assert_eq!(row_got[j].to_bits(), row_c[j].to_bits());
+                        assert!(
+                            (row_got[j] - row_ref[j]).abs() <= 1e-11 * row_scale,
+                            "p={p} u={u} k={k} j={j} scale={row_scale}: {} vs {}",
+                            row_got[j],
+                            row_ref[j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_offset_domain_sterbenz_accuracy() {
+        let base = 1_000_000.0_f64;
+        let knots = [
+            base,
+            base,
+            base,
+            base,
+            base + 0.13,
+            base + 0.37,
+            base + 0.71,
+            base + 1.0,
+            base + 1.0,
+            base + 1.0,
+            base + 1.0,
+        ];
+        let p = 3;
+        let n = knots.len() - p - 2;
+        for step in 0..=20 {
+            let u = base + step as f64 / 20.0;
+            let span = find_span(n, p, u, &knots).unwrap();
+            let d = ders_basis_funs(span, u, p, 3, &knots).unwrap();
+            let stride = p + 1;
+            let sum0: f64 = d[..stride].iter().sum();
+            assert!((sum0 - 1.0).abs() < 1e-13, "sum0={sum0}");
+            for k in 1..=3 {
+                let sumk: f64 = d[k * stride..(k + 1) * stride].iter().sum();
+                assert!(sumk.abs() < 1e-9, "k={k} sumk={sumk}");
+            }
+        }
     }
 }

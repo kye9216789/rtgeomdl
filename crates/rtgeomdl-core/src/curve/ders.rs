@@ -1,14 +1,15 @@
 use rayon::prelude::*;
 
-use super::{CurveDersScratch, NurbsCurve, STACK_DEGREE_LIMIT};
+use super::{CurveDersScratch, NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
-    all_basis_funs_into, ders_basis_funs_into, find_span_from_hint, find_span_side, Side,
+    all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_with_scratch, find_span_from_hint,
+    find_span_side, DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, rat_deriv_quotient_1d};
 use crate::parallel::plan_parallel_chunk;
 
-const DERS_BASIS_MEMSET_WORK: usize = 176;
+const DERS_BASIS_OVERHEAD_WORK: usize = 24;
 
 impl NurbsCurve {
     #[inline]
@@ -32,7 +33,7 @@ impl NurbsCurve {
         basis_work
             .saturating_add(accum_work)
             .saturating_add(quotient_work)
-            .saturating_add(DERS_BASIS_MEMSET_WORK)
+            .saturating_add(DERS_BASIS_OVERHEAD_WORK)
     }
 
     #[inline]
@@ -59,6 +60,7 @@ impl NurbsCurve {
             ad_buf,
             wd_buf,
             out_buf: Vec::new(),
+            basis_scratch: DersBasisScratch::new(self.degree),
             hint: self.degree,
         })
     }
@@ -91,6 +93,41 @@ impl NurbsCurve {
                 expected,
                 actual: out.len(),
             });
+        }
+        let du = order.min(self.degree);
+        let ders_len = (du + 1) * (self.degree + 1);
+        let mut hint = self.degree;
+        if ders_len <= 16 && expected <= 20 && order <= 4 {
+            let mut ders_buf = [0.0_f64; 16];
+            let mut ad_buf = [0.0_f64; 20];
+            let mut wd_buf = [0.0_f64; 5];
+            return self.eval_ders_with_buffers(
+                u,
+                order,
+                side,
+                out,
+                &mut ders_buf[..ders_len],
+                &mut ad_buf[..expected],
+                &mut wd_buf[..=order],
+                None,
+                &mut hint,
+            );
+        }
+        if ders_len <= 85 && expected <= 20 && order <= 4 {
+            let mut ders_buf = [0.0_f64; 85];
+            let mut ad_buf = [0.0_f64; 20];
+            let mut wd_buf = [0.0_f64; 5];
+            return self.eval_ders_with_buffers(
+                u,
+                order,
+                side,
+                out,
+                &mut ders_buf[..ders_len],
+                &mut ad_buf[..expected],
+                &mut wd_buf[..=order],
+                None,
+                &mut hint,
+            );
         }
         let mut scratch = self.new_ders_scratch(order)?;
         self.eval_ders_side_with_scratch(u, order, side, out, &mut scratch)
@@ -130,6 +167,27 @@ impl NurbsCurve {
         }
         if params.is_empty() {
             return Ok(());
+        }
+
+        let prepared = if params.len() >= self.num_nonzero_spans() {
+            PreparedCurve::try_build(self, order)
+        } else {
+            None
+        };
+
+        if let Some(ref prep) = prepared {
+            return match plan_parallel_chunk(params.len(), self.eval_ders_work_per_item(order)) {
+                None => prep.eval_ders_chunk(params, order, out),
+                Some(chunk_size) => {
+                    let out_chunk_len = chunk_size * stride;
+                    params
+                        .par_chunks(chunk_size)
+                        .zip(out.par_chunks_mut(out_chunk_len))
+                        .try_for_each(|(u_chunk, out_chunk)| {
+                            prep.eval_ders_chunk(u_chunk, order, out_chunk)
+                        })
+                }
+            };
         }
 
         match plan_parallel_chunk(params.len(), self.eval_ders_work_per_item(order)) {
@@ -180,6 +238,7 @@ impl NurbsCurve {
         if scratch.ders_buf.len() < ders_len {
             scratch.ders_buf.resize(ders_len, 0.0);
         }
+        scratch.basis_scratch.ensure_degree(self.degree);
         if self.weights.is_some() {
             if scratch.ad_buf.len() < expected {
                 scratch.ad_buf.resize(expected, 0.0);
@@ -187,7 +246,7 @@ impl NurbsCurve {
             if scratch.wd_buf.len() < order + 1 {
                 scratch.wd_buf.resize(order + 1, 0.0);
             }
-            self.eval_ders_with_scratch_hint(
+            self.eval_ders_with_buffers(
                 u,
                 order,
                 side,
@@ -195,10 +254,11 @@ impl NurbsCurve {
                 &mut scratch.ders_buf[..ders_len],
                 &mut scratch.ad_buf[..expected],
                 &mut scratch.wd_buf[..=order],
+                Some(&mut scratch.basis_scratch),
                 &mut scratch.hint,
             )
         } else {
-            self.eval_ders_with_scratch_hint(
+            self.eval_ders_with_buffers(
                 u,
                 order,
                 side,
@@ -206,6 +266,7 @@ impl NurbsCurve {
                 &mut scratch.ders_buf[..ders_len],
                 &mut scratch.ad_buf,
                 &mut scratch.wd_buf,
+                Some(&mut scratch.basis_scratch),
                 &mut scratch.hint,
             )
         }
@@ -227,6 +288,7 @@ impl NurbsCurve {
         if scratch.ders_buf.len() < ders_len {
             scratch.ders_buf.resize(ders_len, 0.0);
         }
+        scratch.basis_scratch.ensure_degree(self.degree);
         if self.weights.is_some() {
             if scratch.ad_buf.len() < expected {
                 scratch.ad_buf.resize(expected, 0.0);
@@ -234,7 +296,7 @@ impl NurbsCurve {
             if scratch.wd_buf.len() < order + 1 {
                 scratch.wd_buf.resize(order + 1, 0.0);
             }
-            self.eval_ders_with_scratch_hint(
+            self.eval_ders_with_buffers(
                 u,
                 order,
                 side,
@@ -242,10 +304,11 @@ impl NurbsCurve {
                 &mut scratch.ders_buf[..ders_len],
                 &mut scratch.ad_buf[..expected],
                 &mut scratch.wd_buf[..=order],
+                Some(&mut scratch.basis_scratch),
                 &mut scratch.hint,
             )?;
         } else {
-            self.eval_ders_with_scratch_hint(
+            self.eval_ders_with_buffers(
                 u,
                 order,
                 side,
@@ -253,6 +316,7 @@ impl NurbsCurve {
                 &mut scratch.ders_buf[..ders_len],
                 &mut scratch.ad_buf,
                 &mut scratch.wd_buf,
+                Some(&mut scratch.basis_scratch),
                 &mut scratch.hint,
             )?;
         }
@@ -260,7 +324,7 @@ impl NurbsCurve {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_ders_with_scratch_hint(
+    fn eval_ders_with_buffers(
         &self,
         u: f64,
         order: usize,
@@ -269,6 +333,7 @@ impl NurbsCurve {
         ders_buf: &mut [f64],
         ad_buf: &mut [f64],
         wd_buf: &mut [f64],
+        basis_scratch: Option<&mut DersBasisScratch>,
         hint: &mut usize,
     ) -> Result<(), NurbsError> {
         let num_ctrlpts = self.num_ctrlpts();
@@ -294,7 +359,10 @@ impl NurbsCurve {
             }
             Side::Left => find_span_side(n, p, u, &self.knots, Side::Left)?,
         };
-        ders_basis_funs_into(span, u, p, du, &self.knots, ders_buf)?;
+        match basis_scratch {
+            Some(bs) => ders_basis_funs_with_scratch(span, u, p, du, &self.knots, ders_buf, bs),
+            None => ders_basis_funs_into(span, u, p, du, &self.knots, ders_buf)?,
+        }
 
         let first_cp = span - p;
         let basis_stride = p + 1;

@@ -1,7 +1,9 @@
 use rayon::prelude::*;
 
-use super::{NurbsCurve, STACK_DEGREE_LIMIT};
-use crate::basis::{basis_funs_unchecked, find_span_from_hint};
+use super::{NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
+use crate::basis::{
+    basis_funs_cached, basis_funs_unchecked, find_span_from_hint, span_recip_len,
+};
 use crate::error::NurbsError;
 use crate::parallel::plan_parallel_chunk;
 
@@ -63,6 +65,25 @@ impl NurbsCurve {
             return Ok(());
         }
 
+        let prepared = if params.len() >= 2 * self.num_nonzero_spans() {
+            PreparedCurve::try_build(self, 0)
+        } else {
+            None
+        };
+
+        if let Some(ref prep) = prepared {
+            return match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
+                None => prep.eval_chunk(params, out),
+                Some(chunk_size) => {
+                    let out_chunk_len = chunk_size * self.dim;
+                    params
+                        .par_chunks(chunk_size)
+                        .zip(out.par_chunks_mut(out_chunk_len))
+                        .try_for_each(|(u_chunk, out_chunk)| prep.eval_chunk(u_chunk, out_chunk))
+                }
+            };
+        }
+
         match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
             None => self.eval_chunk(params, out),
             Some(chunk_size) => {
@@ -77,23 +98,104 @@ impl NurbsCurve {
 
     pub(crate) fn eval_chunk(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
         let mut hint = self.degree;
-        if self.degree <= STACK_DEGREE_LIMIT {
+        let mut cached_span = usize::MAX;
+        if self.degree <= 3 {
+            let mut basis = [0.0; 4];
+            let mut left = [0.0; 4];
+            let mut right = [0.0; 4];
+            let mut recip = [0.0; 6];
+            for (&u, pt_out) in params.iter().zip(out.chunks_exact_mut(self.dim)) {
+                self.eval_with_cached_recip(
+                    u,
+                    pt_out,
+                    &mut basis,
+                    &mut left,
+                    &mut right,
+                    &mut recip,
+                    &mut cached_span,
+                    &mut hint,
+                )?;
+            }
+        } else if self.degree <= STACK_DEGREE_LIMIT {
             let mut basis = [0.0; STACK_DEGREE_LIMIT + 1];
             let mut left = [0.0; STACK_DEGREE_LIMIT + 1];
             let mut right = [0.0; STACK_DEGREE_LIMIT + 1];
+            let mut recip = [0.0; STACK_DEGREE_LIMIT * (STACK_DEGREE_LIMIT + 1) / 2];
             for (&u, pt_out) in params.iter().zip(out.chunks_exact_mut(self.dim)) {
-                self.eval_with_scratch(u, pt_out, &mut basis, &mut left, &mut right, &mut hint)?;
+                self.eval_with_cached_recip(
+                    u,
+                    pt_out,
+                    &mut basis,
+                    &mut left,
+                    &mut right,
+                    &mut recip,
+                    &mut cached_span,
+                    &mut hint,
+                )?;
             }
         } else {
             let len = self.degree + 1;
             let mut basis = vec![0.0; len];
             let mut left = vec![0.0; len];
             let mut right = vec![0.0; len];
+            let mut recip = vec![0.0; span_recip_len(self.degree)];
             for (&u, pt_out) in params.iter().zip(out.chunks_exact_mut(self.dim)) {
-                self.eval_with_scratch(u, pt_out, &mut basis, &mut left, &mut right, &mut hint)?;
+                self.eval_with_cached_recip(
+                    u,
+                    pt_out,
+                    &mut basis,
+                    &mut left,
+                    &mut right,
+                    &mut recip,
+                    &mut cached_span,
+                    &mut hint,
+                )?;
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval_with_cached_recip(
+        &self,
+        u: f64,
+        out: &mut [f64],
+        basis: &mut [f64],
+        left: &mut [f64],
+        right: &mut [f64],
+        recip: &mut [f64],
+        cached_span: &mut usize,
+        hint: &mut usize,
+    ) -> Result<(), NurbsError> {
+        let num_ctrlpts = self.num_ctrlpts();
+        let n = num_ctrlpts - 1;
+        let p = self.degree;
+        let u_min = self.knots[p];
+        let u_max = self.knots[num_ctrlpts];
+
+        if !(u >= u_min && u <= u_max) {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u,
+                start: u_min,
+                end: u_max,
+            });
+        }
+
+        let span = find_span_from_hint(n, p, u, &self.knots, *hint);
+        *hint = span;
+        basis_funs_cached(
+            span,
+            u,
+            p,
+            &self.knots,
+            basis,
+            left,
+            right,
+            recip,
+            cached_span,
+        );
+        self.contract_eval(span, u, &basis[..=p], out)
     }
 
     #[inline]
@@ -123,10 +225,19 @@ impl NurbsCurve {
         let span = find_span_from_hint(n, p, u, &self.knots, *hint);
         *hint = span;
         basis_funs_unchecked(span, u, p, &self.knots, basis, left, right);
+        self.contract_eval(span, u, &basis[..=p], out)
+    }
 
-        let first_cp = span - p;
+    #[inline]
+    fn contract_eval(
+        &self,
+        span: usize,
+        u: f64,
+        basis_slice: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        let first_cp = span - self.degree;
         let dim = self.dim;
-        let basis_slice = &basis[..=p];
 
         match (&self.weights, dim) {
             (None, 3) => {

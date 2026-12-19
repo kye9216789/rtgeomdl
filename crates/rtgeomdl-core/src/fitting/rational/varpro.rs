@@ -1,6 +1,7 @@
 use super::lm_common::{
-    add_weight_reg_hessian, check_reparam_convergence, compute_point_metric_vectors,
-    eval_objective, free_weight_indices, init_log_weights, lm_predicted_reduction,
+    add_weight_reg_hessian, apply_point_metric, check_reparam_convergence,
+    compute_effective_residual_m2, compute_point_metric_vectors, eval_objective,
+    fill_point_metric_matrix, free_weight_indices, init_log_weights, lm_predicted_reduction,
     lm_rejected_converged, lm_step_converged, lm_update_damping, projected_grad_norm,
     reparam_trial_cache, solve_q_metric_given_weights, update_params_projected,
 };
@@ -11,6 +12,160 @@ use super::{
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::linalg::{solve_dense_llt, LinalgPar, SymBandedMatrix};
+
+pub(super) const VARPRO_GRAM_DIAG_RATIO_MIN: f64 = 1e-6;
+
+pub(super) fn varpro_4term_hessian(
+    h0_lower: &[f64],
+    b0: &[f64],
+    gz: &[f64],
+    z_mat: &[f64],
+    n_rows: usize,
+    n_eta: usize,
+) -> (Vec<f64>, bool) {
+    let mut h_mat = vec![0.0_f64; n_eta * n_eta];
+    for a in 0..n_eta {
+        let mut btz_aa = 0.0_f64;
+        let mut ztgz_aa = 0.0_f64;
+        for r in 0..n_rows {
+            let off = r * n_eta + a;
+            let za = z_mat[off];
+            btz_aa += b0[off] * za;
+            ztgz_aa += za * gz[off];
+        }
+        let h0_aa = h0_lower[a * n_eta + a];
+        let h_aa = h0_aa - 2.0 * btz_aa + ztgz_aa;
+        let s_aa = h0_aa + 2.0 * btz_aa.abs() + ztgz_aa;
+        if !h_aa.is_finite() || (s_aa > 0.0 && h_aa < VARPRO_GRAM_DIAG_RATIO_MIN * s_aa) {
+            return (Vec::new(), false);
+        }
+        h_mat[a * n_eta + a] = h_aa;
+
+        for b in 0..a {
+            let mut btz_ab = 0.0_f64;
+            let mut btz_ba = 0.0_f64;
+            let mut ztgz_ab = 0.0_f64;
+            for r in 0..n_rows {
+                let row = r * n_eta;
+                let za = z_mat[row + a];
+                let zb = z_mat[row + b];
+                btz_ab += b0[row + a] * zb;
+                btz_ba += b0[row + b] * za;
+                ztgz_ab += za * gz[row + b];
+            }
+            h_mat[a * n_eta + b] = h0_lower[a * n_eta + b] - btz_ab - btz_ba + ztgz_ab;
+        }
+    }
+    (h_mat, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_varpro_explicit(
+    cache: &BasisRowCache,
+    points: &[f64],
+    evals: &[f64],
+    w_vals: &[f64],
+    ctrlpts: &[f64],
+    weights: &[f64],
+    metric: &[(Vec<f64>, f64, f64)],
+    eta_col_of: &[Option<usize>],
+    z_mat: &[f64],
+    dim: usize,
+    n_eta: usize,
+    num_ctrlpts: usize,
+    pin_direct: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let m = cache.spans.len();
+    let mut j_eta_raw = vec![0.0_f64; m * dim * n_eta];
+    for k in 0..m {
+        let (col_start, basis) = cache.row(k);
+        let inv_w = 1.0 / w_vals[k];
+        let ck = &evals[k * dim..(k + 1) * dim];
+        for (j, &nb) in basis.iter().enumerate() {
+            let i = col_start + j;
+            if let Some(ec) = eta_col_of[i] {
+                let r_i = nb * weights[i] * inv_w;
+                let is_pinned_last = pin_direct && i == num_ctrlpts - 1;
+                for d in 0..dim {
+                    j_eta_raw[(k * dim + d) * n_eta + ec] = if is_pinned_last {
+                        r_i * (ctrlpts[i * dim + d] - ck[d])
+                    } else {
+                        -r_i * ck[d]
+                    };
+                }
+            }
+        }
+    }
+
+    subtract_projected_q_jacobian(
+        &mut j_eta_raw,
+        z_mat,
+        cache,
+        w_vals,
+        dim,
+        n_eta,
+        num_ctrlpts,
+        pin_direct,
+    );
+
+    let mut h_mat = vec![0.0_f64; n_eta * n_eta];
+    let mut grad = vec![0.0_f64; n_eta];
+    let mut rk_buf = vec![0.0_f64; dim];
+    let mut pr_buf = vec![0.0_f64; dim];
+    let mut pj_buf = vec![0.0_f64; dim * n_eta];
+
+    for k in 0..m {
+        for d in 0..dim {
+            rk_buf[d] = evals[k * dim + d] - points[k * dim + d];
+        }
+        if !metric.is_empty() && metric[k].1 > 0.0 {
+            let (ref t_unit, _speed, pf) = metric[k];
+            apply_point_metric(&rk_buf, t_unit, pf, &mut pr_buf);
+            for ec in 0..n_eta {
+                let mut jt = 0.0_f64;
+                for d in 0..dim {
+                    jt += j_eta_raw[(k * dim + d) * n_eta + ec] * t_unit[d];
+                }
+                for d in 0..dim {
+                    pj_buf[d * n_eta + ec] =
+                        j_eta_raw[(k * dim + d) * n_eta + ec] - pf * jt * t_unit[d];
+                }
+            }
+            for a in 0..n_eta {
+                let mut ga = 0.0_f64;
+                for d in 0..dim {
+                    ga += pj_buf[d * n_eta + a] * pr_buf[d];
+                }
+                grad[a] += ga;
+                for b in 0..=a {
+                    let mut hab = 0.0_f64;
+                    for d in 0..dim {
+                        hab += j_eta_raw[(k * dim + d) * n_eta + a] * pj_buf[d * n_eta + b];
+                    }
+                    h_mat[a * n_eta + b] += hab;
+                }
+            }
+        } else {
+            for a in 0..n_eta {
+                let mut ga = 0.0_f64;
+                for d in 0..dim {
+                    ga += j_eta_raw[(k * dim + d) * n_eta + a] * rk_buf[d];
+                }
+                grad[a] += ga;
+                for b in 0..=a {
+                    let mut hab = 0.0_f64;
+                    for d in 0..dim {
+                        hab += j_eta_raw[(k * dim + d) * n_eta + a]
+                            * j_eta_raw[(k * dim + d) * n_eta + b];
+                    }
+                    h_mat[a * n_eta + b] += hab;
+                }
+            }
+        }
+    }
+
+    (h_mat, grad)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn subtract_fairness_coupling(
@@ -166,10 +321,16 @@ pub(super) fn optimize_varpro(
         eta_col_of[idx] = Some(col);
     }
 
+    let p1 = degree + 1;
     let mut rk_buf = vec![0.0_f64; dim];
-    let mut pr_buf = vec![0.0_f64; dim];
-    let mut mj_buf = vec![0.0_f64; dim];
-    let mut pj_buf = vec![0.0_f64; dim * n_eta.max(1)];
+    let mut r_eff_buf = vec![0.0_f64; dim];
+    let mut m_mat_buf = vec![0.0_f64; dim * dim];
+    let mut neg_ck_buf = vec![0.0_f64; dim];
+    let mut m_neg_ck_buf = vec![0.0_f64; dim];
+    let mut g_last_buf = vec![0.0_f64; dim];
+    let mut mg_last_buf = vec![0.0_f64; dim];
+    let mut phi_vals = vec![0.0_f64; p1];
+    let mut r_vals = vec![0.0_f64; p1];
 
     for iter in 0..opts.max_iter {
         iterations = iter + 1;
@@ -222,35 +383,182 @@ pub(super) fn optimize_varpro(
         let metric =
             compute_point_metric_vectors(&cur_curve, params, points, opts.reparam, pin_direct)?;
 
-        let mut j_eta_raw = vec![0.0_f64; m * dim * n_eta];
-        for k in 0..m {
-            let (col_start, basis) = cache.row(k);
-            let inv_w = 1.0 / w_vals[k];
-            let ck = &evals[k * dim..(k + 1) * dim];
-            for (j, &nb) in basis.iter().enumerate() {
-                let i = col_start + j;
-                if let Some(ec) = eta_col_of[i] {
-                    let r_i = nb * weights[i] * inv_w;
-                    let is_pinned_last = pin_direct && i == num_ctrlpts - 1;
-                    for d in 0..dim {
-                        j_eta_raw[(k * dim + d) * n_eta + ec] = if is_pinned_last {
-                            r_i * (ctrlpts[i * dim + d] - ck[d])
-                        } else {
-                            -r_i * ck[d]
-                        };
-                    }
-                }
-            }
-        }
-
         let use_metric = matches!(opts.reparam, ReparamMode::SchurOdr | ReparamMode::TdmSdm);
-        let mut z_saved: Option<Vec<f64>> = None;
         let n_free_q = if pin_direct {
             num_ctrlpts.saturating_sub(2)
         } else {
             num_ctrlpts
         };
+        let n_q_rows = n_free_q * dim;
+
+        let mut h0 = vec![0.0_f64; n_eta * n_eta];
+        let mut g0 = vec![0.0_f64; n_eta];
+        let mut b0 = vec![0.0_f64; n_q_rows * n_eta];
+        let mut u_grad = vec![0.0_f64; n_q_rows];
+        let mut g_scalar = if !use_metric && n_free_q > 0 {
+            SymBandedMatrix::new(n_free_q, degree.min(n_free_q.saturating_sub(1)))
+        } else {
+            SymBandedMatrix::new(0, 0)
+        };
+        let mut g_metric = if use_metric && n_free_q > 0 {
+            let bw = ((degree + 1) * dim).min(n_q_rows.saturating_sub(1));
+            SymBandedMatrix::new(n_q_rows, bw)
+        } else {
+            SymBandedMatrix::new(0, 0)
+        };
+
+        let last_cp = num_ctrlpts - 1;
+        for k in 0..m {
+            let (col_start, basis) = cache.row(k);
+            let inv_w = 1.0 / w_vals[k];
+            let ck = &evals[k * dim..(k + 1) * dim];
+            for d in 0..dim {
+                rk_buf[d] = ck[d] - points[k * dim + d];
+                neg_ck_buf[d] = -ck[d];
+            }
+
+            let active_m = !metric.is_empty() && metric[k].1 > 0.0;
+            let (t_unit, pf) = if active_m {
+                (metric[k].0.as_slice(), metric[k].2)
+            } else {
+                (&[][..], 0.0)
+            };
+            compute_effective_residual_m2(&rk_buf, t_unit, pf, &mut r_eff_buf);
+            apply_point_metric(&neg_ck_buf, t_unit, pf, &mut m_neg_ck_buf);
+            if active_m {
+                fill_point_metric_matrix(t_unit, pf, dim, &mut m_mat_buf);
+            }
+
+            let mut c_dot_mc = 0.0_f64;
+            let mut neg_c_dot_reff = 0.0_f64;
+            for d in 0..dim {
+                c_dot_mc += neg_ck_buf[d] * m_neg_ck_buf[d];
+                neg_c_dot_reff += neg_ck_buf[d] * r_eff_buf[d];
+            }
+
+            let has_pinned_last =
+                pin_direct && col_start + p1 > last_cp && eta_col_of[last_cp].is_some();
+            let mut gl_dot_mgl = 0.0_f64;
+            let mut gl_dot_mc = 0.0_f64;
+            let mut gl_dot_reff = 0.0_f64;
+            if has_pinned_last {
+                for d in 0..dim {
+                    g_last_buf[d] = ctrlpts[last_cp * dim + d] - ck[d];
+                }
+                apply_point_metric(&g_last_buf, t_unit, pf, &mut mg_last_buf);
+                for d in 0..dim {
+                    gl_dot_mgl += g_last_buf[d] * mg_last_buf[d];
+                    gl_dot_mc += g_last_buf[d] * m_neg_ck_buf[d];
+                    gl_dot_reff += g_last_buf[d] * r_eff_buf[d];
+                }
+            }
+
+            for (j, &nb) in basis.iter().enumerate() {
+                let i = col_start + j;
+                let phi_j = nb * inv_w;
+                phi_vals[j] = phi_j;
+                r_vals[j] = phi_j * weights[i];
+                if let Some(ec) = eta_col_of[i] {
+                    let is_pinned_last = pin_direct && i == last_cp;
+                    g0[ec] += r_vals[j] * if is_pinned_last { gl_dot_reff } else { neg_c_dot_reff };
+                }
+                if !(pin_direct && (i == 0 || i == last_cp)) {
+                    let q_row = if pin_direct { i - 1 } else { i };
+                    for d in 0..dim {
+                        u_grad[q_row * dim + d] += phi_j * r_eff_buf[d];
+                    }
+                }
+            }
+
+            for a in 0..p1 {
+                let ia = col_start + a;
+                if let Some(ea) = eta_col_of[ia] {
+                    let a_last = pin_direct && ia == last_cp;
+                    let r_a = r_vals[a];
+                    for (b, &r_b) in r_vals.iter().enumerate().take(a + 1) {
+                        let ib = col_start + b;
+                        if let Some(eb) = eta_col_of[ib] {
+                            let b_last = pin_direct && ib == last_cp;
+                            let quad = match (a_last, b_last) {
+                                (false, false) => c_dot_mc,
+                                (true, true) => gl_dot_mgl,
+                                _ => gl_dot_mc,
+                            };
+                            h0[ea * n_eta + eb] += r_a * r_b * quad;
+                        }
+                    }
+
+                    if n_free_q > 0 {
+                        let mg_a = if a_last {
+                            &mg_last_buf[..dim]
+                        } else {
+                            &m_neg_ck_buf[..dim]
+                        };
+                        for (j, &phi_j) in phi_vals.iter().enumerate() {
+                            let i = col_start + j;
+                            if pin_direct && (i == 0 || i == last_cp) {
+                                continue;
+                            }
+                            let q_row = if pin_direct { i - 1 } else { i };
+                            let pr = phi_j * r_a;
+                            for (d, &mgd) in mg_a.iter().enumerate() {
+                                b0[(q_row * dim + d) * n_eta + ea] += pr * mgd;
+                            }
+                        }
+                    }
+                }
+
+                if n_free_q > 0 && !(pin_direct && (ia == 0 || ia == last_cp)) {
+                    let fa = if pin_direct { ia - 1 } else { ia };
+                    let phi_a = phi_vals[a];
+                    for (b, &phi_b) in phi_vals.iter().enumerate().take(a + 1) {
+                        let ib = col_start + b;
+                        if pin_direct && (ib == 0 || ib == last_cp) {
+                            continue;
+                        }
+                        let fb = if pin_direct { ib - 1 } else { ib };
+                        let phi_ab = phi_a * phi_b;
+                        if use_metric {
+                            if active_m {
+                                for da in 0..dim {
+                                    let ra = fa * dim + da;
+                                    let db_end = if fa == fb { da + 1 } else { dim };
+                                    let m_row = da * dim;
+                                    for db in 0..db_end {
+                                        g_metric.add_lower(
+                                            ra,
+                                            fb * dim + db,
+                                            phi_ab * m_mat_buf[m_row + db],
+                                        )?;
+                                    }
+                                }
+                            } else {
+                                for d in 0..dim {
+                                    g_metric.add_lower(fa * dim + d, fb * dim + d, phi_ab)?;
+                                }
+                            }
+                        } else {
+                            g_scalar.add_lower(fa, fb, phi_ab)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut z_saved: Option<Vec<f64>> = None;
         if n_free_q > 0 {
+            let mut rhs = b0.clone();
+            subtract_fairness_coupling(
+                &mut rhs,
+                fairness,
+                &free_eta,
+                &weights,
+                &ctrlpts,
+                dim,
+                degree,
+                num_ctrlpts,
+                pin_direct,
+            );
             if use_metric {
                 let stab_damp = (mu * 1e-2).clamp(1e-10, 1e-4);
                 if let Ok((_, m_chol, _)) = solve_q_metric_given_weights(
@@ -265,168 +573,53 @@ pub(super) fn optimize_varpro(
                     pin_direct,
                     Some((&cur_q, stab_damp)),
                 ) {
-                    let mut phi_m_j = vec![0.0_f64; n_free_q * dim * n_eta];
-                    for k in 0..m {
-                        let (col_start, basis) = cache.row(k);
-                        let inv_w = 1.0 / w_vals[k];
-                        let active_m = metric[k].1 > 0.0;
-                        let (t_unit, pf) = if active_m {
-                            (metric[k].0.as_slice(), metric[k].2)
-                        } else {
-                            (&[][..], 0.0)
-                        };
-                        for ec in 0..n_eta {
-                            for d in 0..dim {
-                                mj_buf[d] = j_eta_raw[(k * dim + d) * n_eta + ec];
-                            }
-                            if active_m {
-                                let jt: f64 =
-                                    mj_buf.iter().zip(t_unit.iter()).map(|(&a, &b)| a * b).sum();
-                                for d in 0..dim {
-                                    mj_buf[d] -= pf * jt * t_unit[d];
-                                }
-                            }
-                            for (j, &nb) in basis.iter().enumerate() {
-                                let i = col_start + j;
-                                if pin_direct && (i == 0 || i == num_ctrlpts - 1) {
-                                    continue;
-                                }
-                                let q_row = if pin_direct { i - 1 } else { i };
-                                let phi_i = nb * inv_w;
-                                for d in 0..dim {
-                                    phi_m_j[(q_row * dim + d) * n_eta + ec] += phi_i * mj_buf[d];
-                                }
-                            }
-                        }
-                    }
-                    subtract_fairness_coupling(
-                        &mut phi_m_j,
-                        fairness,
-                        &free_eta,
-                        &weights,
-                        &ctrlpts,
-                        dim,
-                        degree,
-                        num_ctrlpts,
-                        pin_direct,
-                    );
-                    if let Ok(z_mat) = m_chol.solve_multi(&phi_m_j, n_eta) {
-                        subtract_projected_q_jacobian(
-                            &mut j_eta_raw,
-                            &z_mat,
-                            &cache,
-                            &w_vals,
-                            dim,
-                            n_eta,
-                            num_ctrlpts,
-                            pin_direct,
-                        );
+                    if let Ok(z_mat) = m_chol.solve_multi(&rhs, n_eta) {
                         z_saved = Some(z_mat);
                     }
                 }
+            } else if let Ok(z_mat) = chol.solve_multi(&rhs, dim * n_eta) {
+                z_saved = Some(z_mat);
+            }
+        }
+
+        let (mut h_mat, mut grad) = if let Some(ref z_mat) = z_saved {
+            let gz = if use_metric {
+                g_metric.matvec(z_mat, n_eta)?
             } else {
-                let rhs_cols = dim * n_eta;
-                let mut phi_t_j = vec![0.0_f64; n_free_q * rhs_cols];
-                for k in 0..m {
-                    let (col_start, basis) = cache.row(k);
-                    let inv_w = 1.0 / w_vals[k];
-                    for (j, &nb) in basis.iter().enumerate() {
-                        let i = col_start + j;
-                        if pin_direct && (i == 0 || i == num_ctrlpts - 1) {
-                            continue;
-                        }
-                        let q_row = if pin_direct { i - 1 } else { i };
-                        let phi_i = nb * inv_w;
-                        for d in 0..dim {
-                            for ec in 0..n_eta {
-                                phi_t_j[q_row * rhs_cols + d * n_eta + ec] +=
-                                    phi_i * j_eta_raw[(k * dim + d) * n_eta + ec];
-                            }
-                        }
+                g_scalar.matvec(z_mat, dim * n_eta)?
+            };
+            let (h_4term, well_cond) =
+                varpro_4term_hessian(&h0, &b0, &gz, z_mat, n_q_rows, n_eta);
+            if well_cond {
+                let mut g_vec = g0;
+                for (a, ga) in g_vec.iter_mut().enumerate() {
+                    let mut corr = 0.0_f64;
+                    for (r, &ur) in u_grad.iter().enumerate() {
+                        corr += z_mat[r * n_eta + a] * ur;
                     }
+                    *ga -= corr;
                 }
-                subtract_fairness_coupling(
-                    &mut phi_t_j,
-                    fairness,
-                    &free_eta,
-                    &weights,
+                (h_4term, g_vec)
+            } else {
+                assemble_varpro_explicit(
+                    &cache,
+                    points,
+                    &evals,
+                    &w_vals,
                     &ctrlpts,
+                    &weights,
+                    &metric,
+                    &eta_col_of,
+                    z_mat,
                     dim,
-                    degree,
+                    n_eta,
                     num_ctrlpts,
                     pin_direct,
-                );
-                if let Ok(z_mat) = chol.solve_multi(&phi_t_j, rhs_cols) {
-                    subtract_projected_q_jacobian(
-                        &mut j_eta_raw,
-                        &z_mat,
-                        &cache,
-                        &w_vals,
-                        dim,
-                        n_eta,
-                        num_ctrlpts,
-                        pin_direct,
-                    );
-                    z_saved = Some(z_mat);
-                }
+                )
             }
-        }
-
-        let mut h_mat = vec![0.0_f64; n_eta * n_eta];
-        let mut grad = vec![0.0_f64; n_eta];
-
-        for k in 0..m {
-            for d in 0..dim {
-                rk_buf[d] = evals[k * dim + d] - points[k * dim + d];
-            }
-            if !metric.is_empty() && metric[k].1 > 0.0 {
-                let (ref t_unit, _speed, pf) = metric[k];
-                let r_dot_t: f64 = rk_buf.iter().zip(t_unit.iter()).map(|(&a, &b)| a * b).sum();
-                for d in 0..dim {
-                    pr_buf[d] = rk_buf[d] - pf * r_dot_t * t_unit[d];
-                }
-                for ec in 0..n_eta {
-                    let mut jt = 0.0_f64;
-                    for d in 0..dim {
-                        jt += j_eta_raw[(k * dim + d) * n_eta + ec] * t_unit[d];
-                    }
-                    for d in 0..dim {
-                        pj_buf[d * n_eta + ec] =
-                            j_eta_raw[(k * dim + d) * n_eta + ec] - pf * jt * t_unit[d];
-                    }
-                }
-                for a in 0..n_eta {
-                    let mut ga = 0.0_f64;
-                    for d in 0..dim {
-                        ga += pj_buf[d * n_eta + a] * pr_buf[d];
-                    }
-                    grad[a] += ga;
-                    for b in 0..=a {
-                        let mut hab = 0.0_f64;
-                        for d in 0..dim {
-                            hab += j_eta_raw[(k * dim + d) * n_eta + a] * pj_buf[d * n_eta + b];
-                        }
-                        h_mat[a * n_eta + b] += hab;
-                    }
-                }
-            } else {
-                for a in 0..n_eta {
-                    let mut ga = 0.0_f64;
-                    for d in 0..dim {
-                        ga += j_eta_raw[(k * dim + d) * n_eta + a] * rk_buf[d];
-                    }
-                    grad[a] += ga;
-                    for b in 0..=a {
-                        let mut hab = 0.0_f64;
-                        for d in 0..dim {
-                            hab += j_eta_raw[(k * dim + d) * n_eta + a]
-                                * j_eta_raw[(k * dim + d) * n_eta + b];
-                        }
-                        h_mat[a * n_eta + b] += hab;
-                    }
-                }
-            }
-        }
+        } else {
+            (h0, g0)
+        };
 
         if let Some((e_mat, lam)) = fairness {
             if lam > 0.0 && n_free_q > 0 {

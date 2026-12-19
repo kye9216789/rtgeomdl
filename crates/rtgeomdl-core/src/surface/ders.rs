@@ -2,13 +2,14 @@ use rayon::prelude::*;
 
 use super::{NurbsSurface, SurfaceDersScratch, STACK_DEGREE_LIMIT};
 use crate::basis::{
-    all_basis_funs_into, ders_basis_funs_into, find_span_from_hint, find_span_side, Side,
+    all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_with_scratch, find_span_from_hint,
+    find_span_side, DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, rat_deriv_quotient_2d};
 use crate::parallel::plan_parallel_chunk;
 
-const DERS_BASIS_OVERHEAD: usize = 256;
+const DERS_BASIS_OVERHEAD: usize = 48;
 
 fn zero_upper_triangle(out: &mut [f64], order: usize, dim: usize) {
     let rows = order + 1;
@@ -91,6 +92,8 @@ impl NurbsSurface {
             ad_buf,
             wd_buf,
             out_buf: Vec::new(),
+            basis_u: DersBasisScratch::new(self.degree_u),
+            basis_v: DersBasisScratch::new(self.degree_v),
             hint_u: self.degree_u,
             hint_v: self.degree_v,
         })
@@ -139,6 +142,50 @@ impl NurbsSurface {
                 expected,
                 actual: out.len(),
             });
+        }
+        let p = self.degree_u;
+        let q = self.degree_v;
+        let du = order.min(p);
+        let dv = order.min(q);
+        let ders_u_len = (du + 1) * (p + 1);
+        let ders_v_len = (dv + 1) * (q + 1);
+        let q1 = q + 1;
+        let temp_a_len = q1 * self.dim;
+        let rows = order + 1;
+        let grid_len = rows * rows;
+        if ders_u_len <= 16
+            && ders_v_len <= 16
+            && temp_a_len <= 16
+            && q1 <= 4
+            && expected <= 64
+            && grid_len <= 16
+        {
+            let mut ders_u = [0.0_f64; 16];
+            let mut ders_v = [0.0_f64; 16];
+            let mut temp_a = [0.0_f64; 16];
+            let mut temp_w = [0.0_f64; 4];
+            let mut ad_buf = [0.0_f64; 64];
+            let mut wd_buf = [0.0_f64; 16];
+            let mut hint_u = p;
+            let mut hint_v = q;
+            return self.eval_ders_with_buffers(
+                u,
+                v,
+                order,
+                side_u,
+                side_v,
+                out,
+                &mut ders_u[..ders_u_len],
+                &mut ders_v[..ders_v_len],
+                &mut temp_a[..temp_a_len],
+                &mut temp_w[..q1],
+                &mut ad_buf[..expected],
+                &mut wd_buf[..grid_len],
+                None,
+                None,
+                &mut hint_u,
+                &mut hint_v,
+            );
         }
         let mut scratch = self.new_ders_scratch(order)?;
         self.eval_ders_side_with_scratch(u, v, order, side_u, side_v, out, &mut scratch)
@@ -281,6 +328,99 @@ impl NurbsSurface {
         }
         let p = self.degree_u;
         let q = self.degree_v;
+        let du = order.min(p);
+        let dv = order.min(q);
+        let p1 = p + 1;
+        let q1 = q + 1;
+        let ders_u_len = (du + 1) * p1;
+        let ders_v_len = (dv + 1) * q1;
+        let temp_a_len = q1 * self.dim;
+        if scratch.ders_u.len() < ders_u_len {
+            scratch.ders_u.resize(ders_u_len, 0.0);
+        }
+        if scratch.ders_v.len() < ders_v_len {
+            scratch.ders_v.resize(ders_v_len, 0.0);
+        }
+        if scratch.temp_a.len() < temp_a_len {
+            scratch.temp_a.resize(temp_a_len, 0.0);
+        }
+        scratch.basis_u.ensure_degree(p);
+        scratch.basis_v.ensure_degree(q);
+
+        if self.weights.is_some() {
+            let rows = order + 1;
+            let grid_len = rows * rows;
+            if scratch.temp_w.len() < q1 {
+                scratch.temp_w.resize(q1, 0.0);
+            }
+            if scratch.ad_buf.len() < expected {
+                scratch.ad_buf.resize(expected, 0.0);
+            }
+            if scratch.wd_buf.len() < grid_len {
+                scratch.wd_buf.resize(grid_len, 0.0);
+            }
+            self.eval_ders_with_buffers(
+                u,
+                v,
+                order,
+                side_u,
+                side_v,
+                out,
+                &mut scratch.ders_u[..ders_u_len],
+                &mut scratch.ders_v[..ders_v_len],
+                &mut scratch.temp_a[..temp_a_len],
+                &mut scratch.temp_w[..q1],
+                &mut scratch.ad_buf[..expected],
+                &mut scratch.wd_buf[..grid_len],
+                Some(&mut scratch.basis_u),
+                Some(&mut scratch.basis_v),
+                &mut scratch.hint_u,
+                &mut scratch.hint_v,
+            )
+        } else {
+            self.eval_ders_with_buffers(
+                u,
+                v,
+                order,
+                side_u,
+                side_v,
+                out,
+                &mut scratch.ders_u[..ders_u_len],
+                &mut scratch.ders_v[..ders_v_len],
+                &mut scratch.temp_a[..temp_a_len],
+                &mut scratch.temp_w,
+                &mut scratch.ad_buf,
+                &mut scratch.wd_buf,
+                Some(&mut scratch.basis_u),
+                Some(&mut scratch.basis_v),
+                &mut scratch.hint_u,
+                &mut scratch.hint_v,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_ders_with_buffers(
+        &self,
+        u: f64,
+        v: f64,
+        order: usize,
+        side_u: Side,
+        side_v: Side,
+        out: &mut [f64],
+        ders_u: &mut [f64],
+        ders_v: &mut [f64],
+        temp_a: &mut [f64],
+        temp_w: &mut [f64],
+        ad: &mut [f64],
+        wd: &mut [f64],
+        basis_u: Option<&mut DersBasisScratch>,
+        basis_v: Option<&mut DersBasisScratch>,
+        hint_u: &mut usize,
+        hint_v: &mut usize,
+    ) -> Result<(), NurbsError> {
+        let p = self.degree_u;
+        let q = self.degree_v;
         let nu = self.num_ctrlpts_u;
         let nv = self.num_ctrlpts_v;
         let dim = self.dim;
@@ -298,8 +438,8 @@ impl NurbsSurface {
                         end: u_max,
                     });
                 }
-                let s = find_span_from_hint(nu - 1, p, u, &self.knots_u, scratch.hint_u);
-                scratch.hint_u = s;
+                let s = find_span_from_hint(nu - 1, p, u, &self.knots_u, *hint_u);
+                *hint_u = s;
                 s
             }
             Side::Left => find_span_side(nu - 1, p, u, &self.knots_u, Side::Left)?,
@@ -314,8 +454,8 @@ impl NurbsSurface {
                         end: v_max,
                     });
                 }
-                let s = find_span_from_hint(nv - 1, q, v, &self.knots_v, scratch.hint_v);
-                scratch.hint_v = s;
+                let s = find_span_from_hint(nv - 1, q, v, &self.knots_v, *hint_v);
+                *hint_v = s;
                 s
             }
             Side::Left => find_span_side(nv - 1, q, v, &self.knots_v, Side::Left)?,
@@ -323,35 +463,15 @@ impl NurbsSurface {
 
         let p1 = p + 1;
         let q1 = q + 1;
-        let ders_u_len = (du + 1) * p1;
-        let ders_v_len = (dv + 1) * q1;
-        if scratch.ders_u.len() < ders_u_len {
-            scratch.ders_u.resize(ders_u_len, 0.0);
-        }
-        if scratch.ders_v.len() < ders_v_len {
-            scratch.ders_v.resize(ders_v_len, 0.0);
-        }
-        let temp_a_len = q1 * dim;
-        if scratch.temp_a.len() < temp_a_len {
-            scratch.temp_a.resize(temp_a_len, 0.0);
-        }
 
-        ders_basis_funs_into(
-            span_u,
-            u,
-            p,
-            du,
-            &self.knots_u,
-            &mut scratch.ders_u[..ders_u_len],
-        )?;
-        ders_basis_funs_into(
-            span_v,
-            v,
-            q,
-            dv,
-            &self.knots_v,
-            &mut scratch.ders_v[..ders_v_len],
-        )?;
+        match basis_u {
+            Some(bu) => ders_basis_funs_with_scratch(span_u, u, p, du, &self.knots_u, ders_u, bu),
+            None => ders_basis_funs_into(span_u, u, p, du, &self.knots_u, ders_u)?,
+        }
+        match basis_v {
+            Some(bv) => ders_basis_funs_with_scratch(span_v, v, q, dv, &self.knots_v, ders_v, bv),
+            None => ders_basis_funs_into(span_v, v, q, dv, &self.knots_v, ders_v)?,
+        }
 
         let first_u = span_u - p;
         let first_v = span_v - q;
@@ -359,16 +479,15 @@ impl NurbsSurface {
         match &self.weights {
             None => {
                 out.fill(0.0);
-                let temp = &mut scratch.temp_a[..temp_a_len];
                 for k in 0..=du {
-                    temp.fill(0.0);
-                    let nu_row = &scratch.ders_u[k * p1..(k + 1) * p1];
+                    temp_a.fill(0.0);
+                    let nu_row = &ders_u[k * p1..(k + 1) * p1];
                     for (r, &nu_val) in nu_row.iter().enumerate() {
                         let row_base = (first_u + r) * nv + first_v;
                         for s in 0..q1 {
                             let cp_off = (row_base + s) * dim;
                             let cp = &self.ctrlpts[cp_off..cp_off + dim];
-                            let dst = &mut temp[s * dim..(s + 1) * dim];
+                            let dst = &mut temp_a[s * dim..(s + 1) * dim];
                             for (acc, &coord) in dst.iter_mut().zip(cp.iter()) {
                                 *acc += nu_val * coord;
                             }
@@ -377,10 +496,10 @@ impl NurbsSurface {
 
                     let max_l = (order - k).min(dv);
                     for l in 0..=max_l {
-                        let nv_row = &scratch.ders_v[l * q1..(l + 1) * q1];
+                        let nv_row = &ders_v[l * q1..(l + 1) * q1];
                         let dst = &mut out[(k * rows + l) * dim..(k * rows + l + 1) * dim];
                         for (s, &nv_val) in nv_row.iter().enumerate() {
-                            let src = &temp[s * dim..(s + 1) * dim];
+                            let src = &temp_a[s * dim..(s + 1) * dim];
                             for (acc, &val) in dst.iter_mut().zip(src.iter()) {
                                 *acc += nv_val * val;
                             }
@@ -390,27 +509,13 @@ impl NurbsSurface {
                 Ok(())
             }
             Some(weights) => {
-                let grid_len = rows * rows;
-                if scratch.temp_w.len() < q1 {
-                    scratch.temp_w.resize(q1, 0.0);
-                }
-                if scratch.ad_buf.len() < expected {
-                    scratch.ad_buf.resize(expected, 0.0);
-                }
-                if scratch.wd_buf.len() < grid_len {
-                    scratch.wd_buf.resize(grid_len, 0.0);
-                }
-                let temp_a = &mut scratch.temp_a[..temp_a_len];
-                let temp_w = &mut scratch.temp_w[..q1];
-                let ad = &mut scratch.ad_buf[..expected];
-                let wd = &mut scratch.wd_buf[..grid_len];
                 ad.fill(0.0);
                 wd.fill(0.0);
 
                 for k in 0..=du {
                     temp_a.fill(0.0);
                     temp_w.fill(0.0);
-                    let nu_row = &scratch.ders_u[k * p1..(k + 1) * p1];
+                    let nu_row = &ders_u[k * p1..(k + 1) * p1];
                     for (r, &nu_val) in nu_row.iter().enumerate() {
                         let row_base = (first_u + r) * nv + first_v;
                         for (s, tw_slot) in temp_w.iter_mut().enumerate() {
@@ -428,7 +533,7 @@ impl NurbsSurface {
 
                     let max_l = (order - k).min(dv);
                     for l in 0..=max_l {
-                        let nv_row = &scratch.ders_v[l * q1..(l + 1) * q1];
+                        let nv_row = &ders_v[l * q1..(l + 1) * q1];
                         let cell = k * rows + l;
                         let dst_a = &mut ad[cell * dim..(cell + 1) * dim];
                         let mut w_kl = 0.0;

@@ -359,6 +359,82 @@ pub fn power_to_bezier_matrix(degree: usize) -> Vec<f64> {
     mat
 }
 
+pub(crate) fn decompose_segments_into(
+    pw: &[f64],
+    ncomp: usize,
+    knots: &[f64],
+    degree: usize,
+    out_flat: &mut Vec<f64>,
+    out_bounds: &mut Vec<(f64, f64)>,
+) -> usize {
+    let num_ctrlpts = pw.len() / ncomp;
+    let n = num_ctrlpts - 1;
+    let m = n + degree + 1;
+    let seg_len = (degree + 1) * ncomp;
+    let mut a = degree;
+    let mut b = degree + 1;
+
+    let mut curr = vec![0.0_f64; seg_len];
+    curr.copy_from_slice(&pw[..seg_len]);
+    let mut next = vec![0.0_f64; seg_len];
+    let mut alphas = vec![0.0_f64; degree];
+
+    let start_segs = out_bounds.len();
+
+    while b < m {
+        let i_start = b;
+        while b < m && knots[b + 1] == knots[b] {
+            b += 1;
+        }
+        let mult = b - i_start + 1;
+        let u_a = knots[a];
+        let u_b = knots[b];
+
+        if mult < degree {
+            let numer = u_b - u_a;
+            for j in ((mult + 1)..=degree).rev() {
+                alphas[j - mult - 1] = numer / (knots[a + j] - u_a);
+            }
+            let r = degree - mult;
+            for j in 1..=r {
+                let save = r - j;
+                let s = mult + j;
+                for k in (s..=degree).rev() {
+                    let alpha = alphas[k - s];
+                    let one_minus = 1.0 - alpha;
+                    let dst = k * ncomp;
+                    let prev = (k - 1) * ncomp;
+                    for c in 0..ncomp {
+                        curr[dst + c] = alpha * curr[dst + c] + one_minus * curr[prev + c];
+                    }
+                }
+                if b < m {
+                    let next_off = save * ncomp;
+                    let last_off = degree * ncomp;
+                    next[next_off..next_off + ncomp]
+                        .copy_from_slice(&curr[last_off..last_off + ncomp]);
+                }
+            }
+        }
+
+        out_flat.extend_from_slice(&curr);
+        out_bounds.push((u_a, u_b));
+
+        if b < m {
+            for i in degree.saturating_sub(mult)..=degree {
+                let src = (b - degree + i) * ncomp;
+                let dst = i * ncomp;
+                next[dst..dst + ncomp].copy_from_slice(&pw[src..src + ncomp]);
+            }
+            std::mem::swap(&mut curr, &mut next);
+            a = b;
+            b += 1;
+        }
+    }
+
+    out_bounds.len() - start_segs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

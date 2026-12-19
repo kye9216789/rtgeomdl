@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use super::{CurveDersScratch, NurbsCurve};
+use super::{CurveDersScratch, NurbsCurve, PreparedCurve};
 use crate::basis::Side;
 use crate::error::NurbsError;
 use crate::parallel::plan_parallel_chunk;
@@ -102,6 +102,25 @@ impl NurbsCurve {
 
         let dim = self.dim;
         let work = self.eval_ders_work_per_item(1);
+        let prepared = if params.len() >= self.num_nonzero_spans() {
+            PreparedCurve::try_build(self, 1)
+        } else {
+            None
+        };
+        if let Some(ref prep) = prepared {
+            return match plan_parallel_chunk(params.len(), work) {
+                None => self.tangent_chunk_prepared(prep, params, side, out),
+                Some(chunk_size) => {
+                    let out_chunk_len = chunk_size * dim;
+                    params
+                        .par_chunks(chunk_size)
+                        .zip(out.par_chunks_mut(out_chunk_len))
+                        .try_for_each(|(p_chunk, out_chunk)| {
+                            self.tangent_chunk_prepared(prep, p_chunk, side, out_chunk)
+                        })
+                }
+            };
+        }
         match plan_parallel_chunk(params.len(), work) {
             None => self.tangent_chunk(params, side, out),
             Some(chunk_size) => {
@@ -114,6 +133,32 @@ impl NurbsCurve {
                     })
             }
         }
+    }
+
+    fn tangent_chunk_prepared(
+        &self,
+        prep: &PreparedCurve,
+        params: &[f64],
+        side: Side,
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        let dim = self.dim;
+        let mut hint = 0usize;
+        if dim <= 4 {
+            let mut ders = [0.0_f64; 8];
+            let d_slice = &mut ders[..2 * dim];
+            for (&u, sample_out) in params.iter().zip(out.chunks_exact_mut(dim)) {
+                prep.eval_ders_side_into(u, 1, side, d_slice, &mut hint)?;
+                Self::normalize_tangent_into(&d_slice[dim..2 * dim], u, sample_out)?;
+            }
+        } else {
+            let mut ders = vec![0.0_f64; 2 * dim];
+            for (&u, sample_out) in params.iter().zip(out.chunks_exact_mut(dim)) {
+                prep.eval_ders_side_into(u, 1, side, &mut ders, &mut hint)?;
+                Self::normalize_tangent_into(&ders[dim..2 * dim], u, sample_out)?;
+            }
+        }
+        Ok(())
     }
 
     fn tangent_chunk(&self, params: &[f64], side: Side, out: &mut [f64]) -> Result<(), NurbsError> {
@@ -170,6 +215,22 @@ impl NurbsCurve {
         }
 
         let work = self.eval_ders_work_per_item(2);
+        let prepared = if params.len() >= self.num_nonzero_spans() {
+            PreparedCurve::try_build(self, 2)
+        } else {
+            None
+        };
+        if let Some(ref prep) = prepared {
+            return match plan_parallel_chunk(params.len(), work) {
+                None => self.curvature_chunk_prepared(prep, params, side, out, false),
+                Some(chunk_size) => params
+                    .par_chunks(chunk_size)
+                    .zip(out.par_chunks_mut(chunk_size))
+                    .try_for_each(|(p_chunk, out_chunk)| {
+                        self.curvature_chunk_prepared(prep, p_chunk, side, out_chunk, false)
+                    }),
+            };
+        }
         match plan_parallel_chunk(params.len(), work) {
             None => self.curvature_chunk(params, side, out, false),
             Some(chunk_size) => params
@@ -235,6 +296,22 @@ impl NurbsCurve {
         }
 
         let work = self.eval_ders_work_per_item(2);
+        let prepared = if params.len() >= self.num_nonzero_spans() {
+            PreparedCurve::try_build(self, 2)
+        } else {
+            None
+        };
+        if let Some(ref prep) = prepared {
+            return match plan_parallel_chunk(params.len(), work) {
+                None => self.curvature_chunk_prepared(prep, params, side, out, true),
+                Some(chunk_size) => params
+                    .par_chunks(chunk_size)
+                    .zip(out.par_chunks_mut(chunk_size))
+                    .try_for_each(|(p_chunk, out_chunk)| {
+                        self.curvature_chunk_prepared(prep, p_chunk, side, out_chunk, true)
+                    }),
+            };
+        }
         match plan_parallel_chunk(params.len(), work) {
             None => self.curvature_chunk(params, side, out, true),
             Some(chunk_size) => params
@@ -244,6 +321,45 @@ impl NurbsCurve {
                     self.curvature_chunk(p_chunk, side, out_chunk, true)
                 }),
         }
+    }
+
+    fn curvature_chunk_prepared(
+        &self,
+        prep: &PreparedCurve,
+        params: &[f64],
+        side: Side,
+        out: &mut [f64],
+        signed_2d: bool,
+    ) -> Result<(), NurbsError> {
+        let dim = self.dim;
+        let mut hint = 0usize;
+        if dim <= 4 {
+            let mut ders = [0.0_f64; 12];
+            let d_slice = &mut ders[..3 * dim];
+            for (&u, slot) in params.iter().zip(out.iter_mut()) {
+                prep.eval_ders_side_into(u, 2, side, d_slice, &mut hint)?;
+                let c1 = &d_slice[dim..2 * dim];
+                let c2 = &d_slice[2 * dim..3 * dim];
+                *slot = if signed_2d {
+                    Self::signed_curvature_2d_from_ders(c1, c2, u)?
+                } else {
+                    Self::curvature_from_ders(c1, c2, u)?
+                };
+            }
+        } else {
+            let mut ders = vec![0.0_f64; 3 * dim];
+            for (&u, slot) in params.iter().zip(out.iter_mut()) {
+                prep.eval_ders_side_into(u, 2, side, &mut ders, &mut hint)?;
+                let c1 = &ders[dim..2 * dim];
+                let c2 = &ders[2 * dim..3 * dim];
+                *slot = if signed_2d {
+                    Self::signed_curvature_2d_from_ders(c1, c2, u)?
+                } else {
+                    Self::curvature_from_ders(c1, c2, u)?
+                };
+            }
+        }
+        Ok(())
     }
 
     fn curvature_chunk(
@@ -334,6 +450,76 @@ impl NurbsCurve {
         Ok(res.value)
     }
 
+    fn arc_length_span_prepared(
+        prep: &PreparedCurve,
+        seg: usize,
+        a: f64,
+        b: f64,
+        tol: f64,
+    ) -> Result<f64, NurbsError> {
+        if a == b {
+            return Ok(0.0);
+        }
+        let mut eval_err: Option<NurbsError> = None;
+        let res = adaptive_gauss_kronrod(
+            |u| match prep.speed_in_segment(seg, u) {
+                Ok(spd) => spd,
+                Err(e) => {
+                    if eval_err.is_none() {
+                        eval_err = Some(e);
+                    }
+                    0.0
+                }
+            },
+            a,
+            b,
+            tol,
+            20,
+        )?;
+        if let Some(e) = eval_err {
+            return Err(e);
+        }
+        Ok(res.value)
+    }
+
+    fn solve_span_arc_length_prepared(
+        prep: &PreparedCurve,
+        seg: usize,
+        span: SpanArcBracket,
+        local_target: f64,
+        u0: f64,
+        tol: f64,
+        quad_tol: f64,
+    ) -> Result<f64, NurbsError> {
+        if span.seg_len == 0.0 || local_target <= 0.0 {
+            return Ok(span.a);
+        }
+        if local_target >= span.seg_len {
+            return Ok(span.b);
+        }
+        let root = safeguarded_newton_1d(
+            |u| {
+                let f = Self::arc_length_span_prepared(prep, seg, span.a, u, quad_tol)?
+                    - local_target;
+                let df = prep.speed_in_segment(seg, u)?;
+                Ok((f, df))
+            },
+            span.a,
+            span.b,
+            u0,
+            tol * 1e-2,
+            tol,
+            64,
+        )?;
+        if !root.converged {
+            return Err(NurbsError::ConvergenceFailure {
+                reason: "arc-length Newton-bisection did not converge",
+                iterations: root.iterations,
+            });
+        }
+        Ok(root.x)
+    }
+
     pub fn arc_length(&self, u0: f64, u1: f64, tol: f64) -> Result<f64, NurbsError> {
         let (u_min, u_max) = self.domain();
         if !u0.is_finite() || u0 < u_min || u0 > u_max {
@@ -364,8 +550,22 @@ impl NurbsCurve {
             return Ok(0.0);
         }
 
-        let breaks = self.span_breakpoints(u0, u1);
         let total_du = u1 - u0;
+        if let Some(prep) = PreparedCurve::try_build(self, 1) {
+            let mut total = 0.0;
+            for seg in 0..prep.num_segments() {
+                let (sa, sb) = prep.segment_bounds(seg);
+                let a = sa.max(u0);
+                let b = sb.min(u1);
+                if b > a {
+                    let sub_tol = (tol * (b - a) / total_du).max(1e-15);
+                    total += Self::arc_length_span_prepared(&prep, seg, a, b, sub_tol)?;
+                }
+            }
+            return Ok(total);
+        }
+
+        let breaks = self.span_breakpoints(u0, u1);
         let mut scratch = self.new_ders_scratch(1)?;
 
         let mut total = 0.0;
@@ -441,9 +641,54 @@ impl NurbsCurve {
             return Ok(u_min);
         }
 
-        let breaks = self.span_breakpoints(u_min, u_max);
         let quad_tol = (tol * 0.1).clamp(1e-15, 1e-12);
         let zero_poly = self.has_zero_control_polygon();
+
+        if let Some(prep) = PreparedCurve::try_build(self, 1) {
+            let mut cum_len = 0.0_f64;
+            let mut bracket: Option<(usize, SpanArcBracket, f64)> = None;
+            for seg in 0..prep.num_segments() {
+                let (a, b) = prep.segment_bounds(seg);
+                let seg_len = if zero_poly {
+                    0.0
+                } else {
+                    Self::arc_length_span_prepared(&prep, seg, a, b, quad_tol)?
+                };
+                let next_cum = cum_len + seg_len;
+                if bracket.is_none() && target_length <= next_cum {
+                    bracket = Some((seg, SpanArcBracket { a, b, seg_len }, target_length - cum_len));
+                    break;
+                }
+                cum_len = next_cum;
+            }
+
+            let (seg, span, local_target) = match bracket {
+                Some(br) => br,
+                None => {
+                    if target_length <= cum_len + 1e-10 * cum_len.max(1.0) {
+                        return Ok(u_max);
+                    }
+                    return Err(NurbsError::InvalidRange {
+                        reason: "target_length exceeds total curve arc length",
+                    });
+                }
+            };
+
+            let u0 = span.a
+                + (span.b - span.a)
+                    * (local_target / span.seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+            return Self::solve_span_arc_length_prepared(
+                &prep,
+                seg,
+                span,
+                local_target,
+                u0,
+                tol,
+                quad_tol,
+            );
+        }
+
+        let breaks = self.span_breakpoints(u_min, u_max);
         let mut scratch = self.new_ders_scratch(1)?;
 
         let mut cum_len = 0.0_f64;
@@ -481,7 +726,12 @@ impl NurbsCurve {
         self.solve_span_arc_length(span, local_target, u0, tol, quad_tol, &mut scratch)
     }
 
-    pub fn arc_length_params(&self, num_samples: usize, tol: f64) -> Result<Vec<f64>, NurbsError> {
+    fn arc_length_params_with_prepared(
+        &self,
+        num_samples: usize,
+        tol: f64,
+        prep: Option<&PreparedCurve>,
+    ) -> Result<Vec<f64>, NurbsError> {
         if num_samples < 2 {
             return Err(NurbsError::InvalidRange {
                 reason: "num_samples must be at least 2",
@@ -500,8 +750,68 @@ impl NurbsCurve {
             });
         }
 
-        let breaks = self.span_breakpoints(u_min, u_max);
         let quad_tol = (tol * 0.1).clamp(1e-15, 1e-12);
+
+        if let Some(prep) = prep {
+            let num_segs = prep.num_segments();
+            let mut span_lens = Vec::with_capacity(num_segs);
+            let mut total_len = 0.0_f64;
+            for seg in 0..num_segs {
+                let (a, b) = prep.segment_bounds(seg);
+                let seg_len = Self::arc_length_span_prepared(prep, seg, a, b, quad_tol)?;
+                span_lens.push(seg_len);
+                total_len += seg_len;
+            }
+            if !total_len.is_finite() || total_len == 0.0 {
+                return Err(NurbsError::DegenerateData {
+                    reason: "curve has zero total arc length",
+                });
+            }
+
+            let mut params = Vec::with_capacity(num_samples);
+            params.push(u_min);
+
+            let mut seg_idx = 0usize;
+            let mut cum_len = 0.0_f64;
+            let mut prev_u = prep.segment_bounds(0).0;
+            let mut prev_local = 0.0_f64;
+            let denom = (num_samples - 1) as f64;
+
+            for k in 1..(num_samples - 1) {
+                let target = total_len * (k as f64 / denom);
+                while seg_idx + 1 < num_segs && cum_len + span_lens[seg_idx] < target {
+                    cum_len += span_lens[seg_idx];
+                    seg_idx += 1;
+                    prev_u = prep.segment_bounds(seg_idx).0;
+                    prev_local = 0.0;
+                }
+
+                let (a, b) = prep.segment_bounds(seg_idx);
+                let seg_len = span_lens[seg_idx];
+                let local_target = (target - cum_len).clamp(0.0, seg_len);
+                let rem_len = (seg_len - prev_local).max(f64::MIN_POSITIVE);
+                let frac = ((local_target - prev_local) / rem_len).clamp(0.0, 1.0);
+                let u0 = prev_u + (b - prev_u) * frac;
+
+                let u = Self::solve_span_arc_length_prepared(
+                    prep,
+                    seg_idx,
+                    SpanArcBracket { a, b, seg_len },
+                    local_target,
+                    u0,
+                    tol,
+                    quad_tol,
+                )?;
+                params.push(u);
+                prev_u = u;
+                prev_local = local_target;
+            }
+
+            params.push(u_max);
+            return Ok(params);
+        }
+
+        let breaks = self.span_breakpoints(u_min, u_max);
         let mut scratch = self.new_ders_scratch(1)?;
 
         let mut span_lens = Vec::with_capacity(breaks.len().saturating_sub(1));
@@ -561,13 +871,34 @@ impl NurbsCurve {
         Ok(params)
     }
 
+    pub fn arc_length_params(&self, num_samples: usize, tol: f64) -> Result<Vec<f64>, NurbsError> {
+        let prep = PreparedCurve::try_build(self, 1);
+        self.arc_length_params_with_prepared(num_samples, tol, prep.as_ref())
+    }
+
     pub fn resample_arc_length(
         &self,
         num_samples: usize,
         tol: f64,
     ) -> Result<(Vec<f64>, Vec<f64>), NurbsError> {
-        let params = self.arc_length_params(num_samples, tol)?;
-        let points = self.eval_batch(&params)?;
+        let prep = PreparedCurve::try_build(self, 1);
+        let params = self.arc_length_params_with_prepared(num_samples, tol, prep.as_ref())?;
+        let points = if let Some(ref p) = prep {
+            let mut out = vec![0.0_f64; params.len() * self.dim];
+            match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
+                None => p.eval_chunk(&params, &mut out)?,
+                Some(chunk_size) => {
+                    let out_chunk_len = chunk_size * self.dim;
+                    params
+                        .par_chunks(chunk_size)
+                        .zip(out.par_chunks_mut(out_chunk_len))
+                        .try_for_each(|(u_chunk, out_chunk)| p.eval_chunk(u_chunk, out_chunk))?;
+                }
+            }
+            out
+        } else {
+            self.eval_batch(&params)?
+        };
         Ok((params, points))
     }
 }
