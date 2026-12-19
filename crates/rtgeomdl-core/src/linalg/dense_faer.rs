@@ -1,4 +1,6 @@
-use super::{LinalgPar, SvdFactors, RCOND_TOL};
+#[cfg(test)]
+use super::SvdFactors;
+use super::{LinalgPar, RCOND_TOL};
 use crate::error::NurbsError;
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -6,6 +8,7 @@ use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
 use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
 use faer::linalg::lu::partial_pivoting::{factor as plu_factor, solve as plu_solve};
 use faer::linalg::qr::no_pivoting::{factor as qr_factor, solve as qr_solve};
+#[cfg(test)]
 use faer::linalg::svd::{svd as faer_svd, svd_scratch, ComputeSvdVectors};
 use faer::{Mat, Par, Spec};
 
@@ -13,9 +16,11 @@ use faer::{Mat, Par, Spec};
 fn to_faer_par(par: LinalgPar) -> Result<Par, NurbsError> {
     match par {
         LinalgPar::Seq => Ok(Par::Seq),
+        #[cfg(test)]
         LinalgPar::Threads(0) => Err(NurbsError::InvalidParameters {
             reason: "LinalgPar::Threads must be at least 1",
         }),
+        #[cfg(test)]
         LinalgPar::Threads(n) => Ok(Par::rayon(n)),
     }
 }
@@ -382,6 +387,7 @@ pub fn symmetric_eigen_dense(
     Ok((eigenvalues, eigenvectors))
 }
 
+#[cfg(test)]
 pub fn svd_dense(
     a_row_major: &[f64],
     m: usize,

@@ -167,6 +167,7 @@ pub fn gauss_legendre_half_rule(order: usize) -> Result<&'static [(f64, f64)], N
     }
 }
 
+#[cfg(test)]
 pub fn gauss_legendre<F>(mut f: F, a: f64, b: f64, order: usize) -> Result<f64, NurbsError>
 where
     F: FnMut(f64) -> f64,

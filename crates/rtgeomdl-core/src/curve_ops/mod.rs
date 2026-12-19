@@ -9,9 +9,11 @@ use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 
 pub use compat::make_compatible;
+#[cfg(test)]
+pub use degree_kernels::degree_reduce_bezier_kernel;
 pub use degree_kernels::{
-    degree_reduce_bezier_kernel, degree_reduce_kernel, elevate_degree_kernel, removal_bound,
-    removal_commit, removal_try, remove_knot_kernel,
+    degree_reduce_kernel, elevate_degree_kernel, removal_bound, removal_commit, removal_try,
+    remove_knot_kernel,
 };
 pub use kernels::{
     clamp_kernel, decompose_bezier_kernel, eval_corner_cut_kernel, insert_knot_kernel,

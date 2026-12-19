@@ -103,11 +103,6 @@ impl NormalizedData {
             }
         }
     }
-
-    #[inline]
-    pub fn scale_tol(&self, tol: f64) -> f64 {
-        tol / self.scale
-    }
 }
 
 pub fn normalize_data(points: &[f64], dim: usize) -> Result<NormalizedData, NurbsError> {

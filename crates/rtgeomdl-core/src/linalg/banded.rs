@@ -72,17 +72,7 @@ impl BandedMatrix {
         Ok(())
     }
 
-    #[inline]
-    pub fn add_assign(&mut self, i: usize, j: usize, val: f64) -> Result<(), NurbsError> {
-        if i >= self.n || j >= self.n || j + self.kl < i || j > i + self.ku {
-            return Err(NurbsError::InvalidRange {
-                reason: "banded matrix index out of band bounds",
-            });
-        }
-        self.data[i * self.width + (j + self.kl - i)] += val;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub fn matvec(&self, x: &[f64], num_rhs: usize) -> Result<Vec<f64>, NurbsError> {
         check_rhs_len(x, self.n, num_rhs)?;
         let mut out = vec![0.0_f64; self.n * num_rhs];

@@ -293,6 +293,7 @@ pub(crate) fn rat_deriv_quotient_1d_unchecked(
     Ok(())
 }
 
+#[cfg(test)]
 #[inline]
 pub fn rat_deriv_quotient_1d(
     ad_flat: &[f64],

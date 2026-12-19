@@ -26,8 +26,24 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo check abi3-py310
         run: cargo check -p rtgeomdl-py --features pyo3/extension-module,pyo3/abi3-py310
+      - name: Cargo doc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps -p rtgeomdl-core
       - name: Cargo test
         run: cargo test -p rtgeomdl-core
+
+  audit:
+    name: Cargo Deny & Package Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify crates.io package
+        run: cargo package --list -p rtgeomdl-core
 
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})

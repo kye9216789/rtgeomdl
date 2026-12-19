@@ -8,6 +8,7 @@ pub struct RootResult1D {
     pub converged: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RootResult2D {
     pub u: f64,
@@ -182,6 +183,7 @@ pub fn solve_2x2_closed_form(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn safeguarded_newton_2d<F>(
     mut f_and_j: F,
     u_bounds: (f64, f64),
