@@ -16,11 +16,11 @@ use faer::{Mat, Par, Spec};
 fn to_faer_par(par: LinalgPar) -> Result<Par, NurbsError> {
     match par {
         LinalgPar::Seq => Ok(Par::Seq),
-        #[cfg(test)]
+        #[cfg(all(test, feature = "parallel"))]
         LinalgPar::Threads(0) => Err(NurbsError::InvalidParameters {
             reason: "LinalgPar::Threads must be at least 1",
         }),
-        #[cfg(test)]
+        #[cfg(all(test, feature = "parallel"))]
         LinalgPar::Threads(n) => Ok(Par::rayon(n)),
     }
 }

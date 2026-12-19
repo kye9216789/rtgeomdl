@@ -1,9 +1,16 @@
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+#[cfg(any(feature = "parallel", test))]
 pub const MIN_PARALLEL_WORK: usize = 240_000;
 
+#[cfg(any(feature = "parallel", test))]
 pub const WORK_PER_CHUNK: usize = MIN_PARALLEL_WORK / 2;
 
+#[cfg(any(feature = "parallel", test))]
 const MAX_CHUNKS_PER_THREAD: usize = 4;
 
+#[cfg(any(feature = "parallel", test))]
 #[inline]
 pub fn plan_chunks_with_threads(len: usize, work_per_item: usize, threads: usize) -> Option<usize> {
     if len < 2 || work_per_item == 0 || threads <= 1 {
@@ -26,6 +33,7 @@ pub fn plan_chunks_with_threads(len: usize, work_per_item: usize, threads: usize
     }
 }
 
+#[cfg(feature = "parallel")]
 #[inline]
 pub fn plan_parallel_chunk(len: usize, work_per_item: usize) -> Option<usize> {
     if len < 2 || work_per_item == 0 {
@@ -37,6 +45,63 @@ pub fn plan_parallel_chunk(len: usize, work_per_item: usize) -> Option<usize> {
     }
     let threads = rayon::current_num_threads();
     plan_chunks_with_threads(len, work_per_item, threads)
+}
+
+#[inline]
+pub fn try_for_each_chunk_1<T, U, E, F>(
+    input: &[T],
+    out: &mut [U],
+    out_stride: usize,
+    work_per_item: usize,
+    f: F,
+) -> Result<(), E>
+where
+    T: Sync,
+    U: Send,
+    E: Send,
+    F: Fn(&[T], &mut [U]) -> Result<(), E> + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if let Some(chunk_size) = plan_parallel_chunk(input.len(), work_per_item) {
+        let out_chunk_len = chunk_size * out_stride;
+        return input
+            .par_chunks(chunk_size)
+            .zip(out.par_chunks_mut(out_chunk_len))
+            .try_for_each(|(in_chunk, out_chunk)| f(in_chunk, out_chunk));
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = (out_stride, work_per_item);
+    f(input, out)
+}
+
+#[inline]
+pub fn try_for_each_chunk_2<T1, T2, U, E, F>(
+    in1: &[T1],
+    in2: &[T2],
+    out: &mut [U],
+    out_stride: usize,
+    work_per_item: usize,
+    f: F,
+) -> Result<(), E>
+where
+    T1: Sync,
+    T2: Sync,
+    U: Send,
+    E: Send,
+    F: Fn(&[T1], &[T2], &mut [U]) -> Result<(), E> + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if let Some(chunk_size) = plan_parallel_chunk(in1.len(), work_per_item) {
+        let out_chunk_len = chunk_size * out_stride;
+        return in1
+            .par_chunks(chunk_size)
+            .zip(in2.par_chunks(chunk_size))
+            .zip(out.par_chunks_mut(out_chunk_len))
+            .try_for_each(|((c1, c2), out_chunk)| f(c1, c2, out_chunk));
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = (out_stride, work_per_item);
+    f(in1, in2, out)
 }
 
 #[cfg(test)]

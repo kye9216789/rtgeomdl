@@ -1,5 +1,3 @@
-use rayon::prelude::*;
-
 use super::{NurbsSurface, SurfaceDersScratch, STACK_DEGREE_LIMIT};
 use crate::basis::{
     all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_with_scratch, find_span_from_hint,
@@ -7,7 +5,7 @@ use crate::basis::{
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, rat_deriv_quotient_2d_unchecked};
-use crate::parallel::plan_parallel_chunk;
+use crate::parallel::try_for_each_chunk_2;
 
 const DERS_BASIS_OVERHEAD: usize = 48;
 
@@ -243,18 +241,14 @@ impl NurbsSurface {
             return Ok(());
         }
 
-        match plan_parallel_chunk(us.len(), self.eval_ders_work_per_item(order)) {
-            None => self.eval_ders_chunk(us, vs, order, out),
-            Some(chunk_size) => {
-                let out_chunk_len = chunk_size * stride;
-                us.par_chunks(chunk_size)
-                    .zip(vs.par_chunks(chunk_size))
-                    .zip(out.par_chunks_mut(out_chunk_len))
-                    .try_for_each(|((u_chunk, v_chunk), out_chunk)| {
-                        self.eval_ders_chunk(u_chunk, v_chunk, order, out_chunk)
-                    })
-            }
-        }
+        try_for_each_chunk_2(
+            us,
+            vs,
+            out,
+            stride,
+            self.eval_ders_work_per_item(order),
+            |u_chunk, v_chunk, out_chunk| self.eval_ders_chunk(u_chunk, v_chunk, order, out_chunk),
+        )
     }
 
     fn eval_ders_chunk(

@@ -1,5 +1,3 @@
-use rayon::prelude::*;
-
 use super::{CurveDersScratch, NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
     all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_with_scratch, find_span_from_hint,
@@ -7,7 +5,7 @@ use crate::basis::{
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided, rat_deriv_quotient_1d_unchecked};
-use crate::parallel::plan_parallel_chunk;
+use crate::parallel::try_for_each_chunk_1;
 
 const DERS_BASIS_OVERHEAD_WORK: usize = 24;
 
@@ -172,18 +170,13 @@ impl NurbsCurve {
         if params.is_empty() {
             return Ok(());
         }
-        match plan_parallel_chunk(params.len(), self.eval_ders_work_per_item(order)) {
-            None => prep.eval_ders_chunk(params, order, out),
-            Some(chunk_size) => {
-                let out_chunk_len = chunk_size * stride;
-                params
-                    .par_chunks(chunk_size)
-                    .zip(out.par_chunks_mut(out_chunk_len))
-                    .try_for_each(|(u_chunk, out_chunk)| {
-                        prep.eval_ders_chunk(u_chunk, order, out_chunk)
-                    })
-            }
-        }
+        try_for_each_chunk_1(
+            params,
+            out,
+            stride,
+            self.eval_ders_work_per_item(order),
+            |u_chunk, out_chunk| prep.eval_ders_chunk(u_chunk, order, out_chunk),
+        )
     }
 
     pub fn eval_ders_batch_into(
@@ -216,32 +209,22 @@ impl NurbsCurve {
         };
 
         if let Some(ref prep) = prepared {
-            return match plan_parallel_chunk(params.len(), self.eval_ders_work_per_item(order)) {
-                None => prep.eval_ders_chunk(params, order, out),
-                Some(chunk_size) => {
-                    let out_chunk_len = chunk_size * stride;
-                    params
-                        .par_chunks(chunk_size)
-                        .zip(out.par_chunks_mut(out_chunk_len))
-                        .try_for_each(|(u_chunk, out_chunk)| {
-                            prep.eval_ders_chunk(u_chunk, order, out_chunk)
-                        })
-                }
-            };
+            return try_for_each_chunk_1(
+                params,
+                out,
+                stride,
+                self.eval_ders_work_per_item(order),
+                |u_chunk, out_chunk| prep.eval_ders_chunk(u_chunk, order, out_chunk),
+            );
         }
 
-        match plan_parallel_chunk(params.len(), self.eval_ders_work_per_item(order)) {
-            None => self.eval_ders_chunk(params, order, out),
-            Some(chunk_size) => {
-                let out_chunk_len = chunk_size * stride;
-                params
-                    .par_chunks(chunk_size)
-                    .zip(out.par_chunks_mut(out_chunk_len))
-                    .try_for_each(|(u_chunk, out_chunk)| {
-                        self.eval_ders_chunk(u_chunk, order, out_chunk)
-                    })
-            }
-        }
+        try_for_each_chunk_1(
+            params,
+            out,
+            stride,
+            self.eval_ders_work_per_item(order),
+            |u_chunk, out_chunk| self.eval_ders_chunk(u_chunk, order, out_chunk),
+        )
     }
 
     pub(crate) fn eval_ders_chunk(

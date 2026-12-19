@@ -167,6 +167,7 @@ fn test_banded_piv_lu_wide_bands_cyclic_woodbury_and_guards() {
         fairness_matrix_banded(&[0.0, 1.0], 1, 0),
         Err(NurbsError::EmptyControlPoints)
     ));
+    #[cfg(feature = "parallel")]
     assert!(matches!(
         solve_dense_lu(&[1.0], 1, &[1.0], 1, LinalgPar::Threads(0)),
         Err(NurbsError::InvalidParameters { .. })

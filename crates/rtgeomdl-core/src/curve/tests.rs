@@ -23,6 +23,7 @@ fn scaled_quarter_circle(scale: f64) -> NurbsCurve {
     .unwrap()
 }
 
+#[cfg(feature = "parallel")]
 fn build_pools() -> (rayon::ThreadPool, rayon::ThreadPool) {
     let pool_1 = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
@@ -543,6 +544,7 @@ fn test_phase3_rational_circle_golden_ders_curvature_arc_length_and_param_at_len
     assert!(matches!(cusp.curvature(0.0), Err(NurbsError::ZeroTangent { .. })));
 }
 
+#[cfg(feature = "parallel")]
 #[test]
 fn test_work_based_parallel_bitwise_parity_seq_vs_rayon() {
     let curve = NurbsCurve::from_points(
@@ -664,7 +666,6 @@ fn test_phase3_batch_diff_geom_signed_curvature_and_resampling() {
     assert!(ccw.curvature_batch(&[]).unwrap().is_empty());
     assert!(ccw.signed_curvature_2d_batch(&[]).unwrap().is_empty());
 
-    let (pool_1, pool_4) = build_pools();
     let n = crate::parallel::MIN_PARALLEL_WORK
         .div_ceil(ccw.eval_ders_work_per_item(1))
         .max(1024);
@@ -676,12 +677,32 @@ fn test_phase3_batch_diff_geom_signed_curvature_and_resampling() {
     );
     let params: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
 
-    let t_seq = pool_1.install(|| ccw.tangent_batch(&params).unwrap());
-    let t_par = pool_4.install(|| ccw.tangent_batch(&params).unwrap());
+    #[cfg(feature = "parallel")]
+    let (t_seq, k_seq, sk_ccw, sk_cw) = {
+        let (pool_1, pool_4) = build_pools();
+        let t_seq = pool_1.install(|| ccw.tangent_batch(&params).unwrap());
+        let t_par = pool_4.install(|| ccw.tangent_batch(&params).unwrap());
+        for (a, b) in t_seq.iter().zip(t_par.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let k_seq = pool_1.install(|| ccw.curvature_batch(&params).unwrap());
+        let k_par = pool_4.install(|| ccw.curvature_batch(&params).unwrap());
+        for (a, b) in k_seq.iter().zip(k_par.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let sk_ccw = pool_4.install(|| ccw.signed_curvature_2d_batch(&params).unwrap());
+        let sk_cw = pool_4.install(|| cw.signed_curvature_2d_batch(&params).unwrap());
+        (t_seq, k_seq, sk_ccw, sk_cw)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (t_seq, k_seq, sk_ccw, sk_cw) = (
+        ccw.tangent_batch(&params).unwrap(),
+        ccw.curvature_batch(&params).unwrap(),
+        ccw.signed_curvature_2d_batch(&params).unwrap(),
+        cw.signed_curvature_2d_batch(&params).unwrap(),
+    );
+
     assert_eq!(t_seq.len(), n * 2);
-    for (a, b) in t_seq.iter().zip(t_par.iter()) {
-        assert_eq!(a.to_bits(), b.to_bits());
-    }
     for (i, &u) in params.iter().enumerate() {
         let p = ccw.eval(u).unwrap();
         let t = &t_seq[2 * i..2 * i + 2];
@@ -689,15 +710,10 @@ fn test_phase3_batch_diff_geom_signed_curvature_and_resampling() {
         assert!((p[0] * t[0] + p[1] * t[1]).abs() < 1e-12);
     }
 
-    let k_seq = pool_1.install(|| ccw.curvature_batch(&params).unwrap());
-    let k_par = pool_4.install(|| ccw.curvature_batch(&params).unwrap());
-    for (a, b) in k_seq.iter().zip(k_par.iter()) {
-        assert_eq!(a.to_bits(), b.to_bits());
+    for &a in &k_seq {
         assert!((a - 1.0).abs() < 1e-11);
     }
 
-    let sk_ccw = pool_4.install(|| ccw.signed_curvature_2d_batch(&params).unwrap());
-    let sk_cw = pool_4.install(|| cw.signed_curvature_2d_batch(&params).unwrap());
     for (&kc, &kw) in sk_ccw.iter().zip(sk_cw.iter()) {
         assert!((kc - 1.0).abs() < 1e-11);
         assert!((kw + 1.0).abs() < 1e-11);

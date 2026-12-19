@@ -1,3 +1,4 @@
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use super::{NurbsSurface, STACK_DEGREE_LIMIT};
@@ -6,7 +7,9 @@ use crate::basis::{
     fill_span_reciprocals, find_span_from_hint, span_recip_len,
 };
 use crate::error::NurbsError;
+#[cfg(feature = "parallel")]
 use crate::parallel::plan_parallel_chunk;
+use crate::parallel::try_for_each_chunk_2;
 use crate::simd::{contract_grid_tile_cubic_bs_d3, contract_grid_tile_cubic_rat_d3};
 
 const GRID_V_TILE: usize = 64;
@@ -153,18 +156,14 @@ impl NurbsSurface {
             }
         }
 
-        match plan_parallel_chunk(us.len(), self.eval_work_per_item()) {
-            None => self.eval_batch_chunk(us, vs, out),
-            Some(chunk_size) => {
-                let out_chunk_len = chunk_size * self.dim;
-                us.par_chunks(chunk_size)
-                    .zip(vs.par_chunks(chunk_size))
-                    .zip(out.par_chunks_mut(out_chunk_len))
-                    .try_for_each(|((u_chunk, v_chunk), out_chunk)| {
-                        self.eval_batch_chunk(u_chunk, v_chunk, out_chunk)
-                    })
-            }
-        }
+        try_for_each_chunk_2(
+            us,
+            vs,
+            out,
+            self.dim,
+            self.eval_work_per_item(),
+            |u_chunk, v_chunk, out_chunk| self.eval_batch_chunk(u_chunk, v_chunk, out_chunk),
+        )
     }
 
     fn eval_batch_span_sorted_d3(
@@ -417,6 +416,7 @@ impl NurbsSurface {
             Ok(())
         };
 
+        #[cfg(feature = "parallel")]
         if plan_parallel_chunk(n, self.eval_work_per_item()).is_some() && non_empty.len() >= 2 {
             let chunk_buckets = non_empty.len().div_ceil(16).max(1);
             let group_results: Vec<Vec<(u32, [f64; 3])>> = non_empty
@@ -442,16 +442,17 @@ impl NurbsSurface {
                     out[off + 2] = pt[2];
                 }
             }
-        } else {
-            for &b in &non_empty {
-                let idxs = &order[offsets[b]..offsets[b + 1]];
-                eval_bucket_into(b, &mut |local_i, pt| {
-                    let off = (idxs[local_i] as usize) * 3;
-                    out[off] = pt[0];
-                    out[off + 1] = pt[1];
-                    out[off + 2] = pt[2];
-                })?;
-            }
+            return Ok(());
+        }
+
+        for &b in &non_empty {
+            let idxs = &order[offsets[b]..offsets[b + 1]];
+            eval_bucket_into(b, &mut |local_i, pt| {
+                let off = (idxs[local_i] as usize) * 3;
+                out[off] = pt[0];
+                out[off + 1] = pt[1];
+                out[off + 2] = pt[2];
+            })?;
         }
         Ok(())
     }
@@ -638,184 +639,184 @@ impl NurbsSurface {
         let row_stride = r_u * ncomp;
         let work_per_item = self.grid_contract_work_per_item(nu_eval, r_u);
 
-        match plan_parallel_chunk(total_pts, work_per_item) {
-            None => {
-                let v_tile = GRID_V_TILE.min(nv_eval);
-                let mut r_tile = vec![0.0_f64; row_stride * v_tile];
-                let mut jv_start = 0;
-                while jv_start < nv_eval {
-                    let tile_len = v_tile.min(nv_eval - jv_start);
-                    self.fill_v_contracted_rows_soa(
-                        &touched_rows,
-                        &spans_v[jv_start..jv_start + tile_len],
-                        &nv_vals[jv_start * q1..(jv_start + tile_len) * q1],
-                        tile_len,
-                        &mut r_tile[..row_stride * tile_len],
-                    );
-                    if p1 == 4 && dim == 3 {
-                        if self.weights.is_some() {
-                            contract_grid_tile_cubic_rat_d3(
-                                us,
-                                &nu_vals,
-                                &compact_first_u,
-                                &r_tile[..row_stride * tile_len],
-                                tile_len,
-                                nv_eval * 3,
-                                jv_start * 3,
-                                out,
-                            )?;
-                        } else {
-                            contract_grid_tile_cubic_bs_d3(
-                                &nu_vals,
-                                &compact_first_u,
-                                &r_tile[..row_stride * tile_len],
-                                tile_len,
-                                nv_eval * 3,
-                                jv_start * 3,
-                                out,
-                            );
-                        }
-                    } else {
-                        for iu in 0..nu_eval {
-                            let bu = &nu_vals[iu * p1..(iu + 1) * p1];
-                            let first_c = compact_first_u[iu];
-                            let u_val = us[iu];
-                            let out_row = &mut out[(iu * nv_eval + jv_start) * dim
-                                ..(iu * nv_eval + jv_start + tile_len) * dim];
-                            self.contract_u_tile_soa(
-                                bu,
-                                &r_tile
-                                    [first_c * ncomp * tile_len..(first_c + p1) * ncomp * tile_len],
-                                tile_len,
-                                u_val,
-                                out_row,
-                            )?;
-                        }
-                    }
-                    jv_start += tile_len;
-                }
-                Ok(())
-            }
-            Some(chunk_size) => {
-                let full_r_elems = nv_eval.saturating_mul(row_stride);
-                let u_block = chunk_size.div_ceil(nv_eval).max(1);
-                if full_r_elems <= 524_288 && nu_eval >= 2 {
-                    let n_tiles = nv_eval.div_ceil(GRID_V_TILE);
-                    let pre_work = r_u.saturating_mul(q1).saturating_mul(ncomp);
-                    let r_tiles: Vec<Vec<f64>> =
-                        if plan_parallel_chunk(nv_eval, pre_work).is_some() {
-                            (0..n_tiles)
-                                .into_par_iter()
-                                .map(|t_idx| {
-                                    let j0 = t_idx * GRID_V_TILE;
-                                    let t_len = GRID_V_TILE.min(nv_eval - j0);
-                                    let mut buf = vec![0.0_f64; row_stride * t_len];
-                                    self.fill_v_contracted_rows_soa(
-                                        &touched_rows,
-                                        &spans_v[j0..j0 + t_len],
-                                        &nv_vals[j0 * q1..(j0 + t_len) * q1],
-                                        t_len,
-                                        &mut buf,
-                                    );
-                                    buf
-                                })
-                                .collect()
-                        } else {
-                            (0..n_tiles)
-                                .map(|t_idx| {
-                                    let j0 = t_idx * GRID_V_TILE;
-                                    let t_len = GRID_V_TILE.min(nv_eval - j0);
-                                    let mut buf = vec![0.0_f64; row_stride * t_len];
-                                    self.fill_v_contracted_rows_soa(
-                                        &touched_rows,
-                                        &spans_v[j0..j0 + t_len],
-                                        &nv_vals[j0 * q1..(j0 + t_len) * q1],
-                                        t_len,
-                                        &mut buf,
-                                    );
-                                    buf
-                                })
-                                .collect()
-                        };
-                    let row_out_len = nv_eval * dim;
-                    out.par_chunks_mut(u_block * row_out_len)
-                        .enumerate()
-                        .try_for_each(|(b_idx, out_block)| {
-                            let iu_start = b_idx * u_block;
-                            let block_rows = out_block.len() / row_out_len;
-                            for (t_idx, r_tile) in r_tiles.iter().enumerate() {
+        #[cfg(feature = "parallel")]
+        if let Some(chunk_size) = plan_parallel_chunk(total_pts, work_per_item) {
+            let full_r_elems = nv_eval.saturating_mul(row_stride);
+            let u_block = chunk_size.div_ceil(nv_eval).max(1);
+            if full_r_elems <= 524_288 && nu_eval >= 2 {
+                let n_tiles = nv_eval.div_ceil(GRID_V_TILE);
+                let pre_work = r_u.saturating_mul(q1).saturating_mul(ncomp);
+                let r_tiles: Vec<Vec<f64>> =
+                    if plan_parallel_chunk(nv_eval, pre_work).is_some() {
+                        (0..n_tiles)
+                            .into_par_iter()
+                            .map(|t_idx| {
                                 let j0 = t_idx * GRID_V_TILE;
                                 let t_len = GRID_V_TILE.min(nv_eval - j0);
-                                if p1 == 4 && dim == 3 {
-                                    let nu_slice =
-                                        &nu_vals[iu_start * 4..(iu_start + block_rows) * 4];
-                                    let cf_slice =
-                                        &compact_first_u[iu_start..iu_start + block_rows];
-                                    if self.weights.is_some() {
-                                        contract_grid_tile_cubic_rat_d3(
-                                            &us[iu_start..iu_start + block_rows],
-                                            nu_slice,
-                                            cf_slice,
-                                            r_tile,
-                                            t_len,
-                                            row_out_len,
-                                            j0 * 3,
-                                            out_block,
-                                        )?;
-                                    } else {
-                                        contract_grid_tile_cubic_bs_d3(
-                                            nu_slice,
-                                            cf_slice,
-                                            r_tile,
-                                            t_len,
-                                            row_out_len,
-                                            j0 * 3,
-                                            out_block,
-                                        );
-                                    }
+                                let mut buf = vec![0.0_f64; row_stride * t_len];
+                                self.fill_v_contracted_rows_soa(
+                                    &touched_rows,
+                                    &spans_v[j0..j0 + t_len],
+                                    &nv_vals[j0 * q1..(j0 + t_len) * q1],
+                                    t_len,
+                                    &mut buf,
+                                );
+                                buf
+                            })
+                            .collect()
+                    } else {
+                        (0..n_tiles)
+                            .map(|t_idx| {
+                                let j0 = t_idx * GRID_V_TILE;
+                                let t_len = GRID_V_TILE.min(nv_eval - j0);
+                                let mut buf = vec![0.0_f64; row_stride * t_len];
+                                self.fill_v_contracted_rows_soa(
+                                    &touched_rows,
+                                    &spans_v[j0..j0 + t_len],
+                                    &nv_vals[j0 * q1..(j0 + t_len) * q1],
+                                    t_len,
+                                    &mut buf,
+                                );
+                                buf
+                            })
+                            .collect()
+                    };
+                let row_out_len = nv_eval * dim;
+                return out
+                    .par_chunks_mut(u_block * row_out_len)
+                    .enumerate()
+                    .try_for_each(|(b_idx, out_block)| {
+                        let iu_start = b_idx * u_block;
+                        let block_rows = out_block.len() / row_out_len;
+                        for (t_idx, r_tile) in r_tiles.iter().enumerate() {
+                            let j0 = t_idx * GRID_V_TILE;
+                            let t_len = GRID_V_TILE.min(nv_eval - j0);
+                            if p1 == 4 && dim == 3 {
+                                let nu_slice =
+                                    &nu_vals[iu_start * 4..(iu_start + block_rows) * 4];
+                                let cf_slice =
+                                    &compact_first_u[iu_start..iu_start + block_rows];
+                                if self.weights.is_some() {
+                                    contract_grid_tile_cubic_rat_d3(
+                                        &us[iu_start..iu_start + block_rows],
+                                        nu_slice,
+                                        cf_slice,
+                                        r_tile,
+                                        t_len,
+                                        row_out_len,
+                                        j0 * 3,
+                                        out_block,
+                                    )?;
                                 } else {
-                                    for local_u in 0..block_rows {
-                                        let iu = iu_start + local_u;
-                                        let bu = &nu_vals[iu * p1..(iu + 1) * p1];
-                                        let first_c = compact_first_u[iu];
-                                        let dst_off = local_u * row_out_len + j0 * dim;
-                                        self.contract_u_tile_soa(
-                                            bu,
-                                            &r_tile[first_c * ncomp * t_len
-                                                ..(first_c + p1) * ncomp * t_len],
-                                            t_len,
-                                            us[iu],
-                                            &mut out_block[dst_off..dst_off + t_len * dim],
-                                        )?;
-                                    }
+                                    contract_grid_tile_cubic_bs_d3(
+                                        nu_slice,
+                                        cf_slice,
+                                        r_tile,
+                                        t_len,
+                                        row_out_len,
+                                        j0 * 3,
+                                        out_block,
+                                    );
+                                }
+                            } else {
+                                for local_u in 0..block_rows {
+                                    let iu = iu_start + local_u;
+                                    let bu = &nu_vals[iu * p1..(iu + 1) * p1];
+                                    let first_c = compact_first_u[iu];
+                                    let dst_off = local_u * row_out_len + j0 * dim;
+                                    self.contract_u_tile_soa(
+                                        bu,
+                                        &r_tile[first_c * ncomp * t_len
+                                            ..(first_c + p1) * ncomp * t_len],
+                                        t_len,
+                                        us[iu],
+                                        &mut out_block[dst_off..dst_off + t_len * dim],
+                                    )?;
                                 }
                             }
-                            Ok(())
-                        })
+                        }
+                        Ok(())
+                    });
+            }
+            let out_chunk_len = chunk_size * dim;
+            return out
+                .par_chunks_mut(out_chunk_len)
+                .enumerate()
+                .try_for_each(|(chunk_idx, out_chunk)| {
+                    let base_idx = chunk_idx * chunk_size;
+                    for (local_idx, pt_out) in out_chunk.chunks_exact_mut(dim).enumerate() {
+                        let flat_idx = base_idx + local_idx;
+                        let iu = flat_idx / nv_eval;
+                        let jv = flat_idx % nv_eval;
+                        self.contract_point(
+                            spans_u[iu],
+                            &nu_vals[iu * p1..(iu + 1) * p1],
+                            spans_v[jv],
+                            &nv_vals[jv * q1..(jv + 1) * q1],
+                            us[iu],
+                            pt_out,
+                        )?;
+                    }
+                    Ok(())
+                });
+        }
+        #[cfg(not(feature = "parallel"))]
+        let _ = (total_pts, work_per_item);
+
+        let v_tile = GRID_V_TILE.min(nv_eval);
+        let mut r_tile = vec![0.0_f64; row_stride * v_tile];
+        let mut jv_start = 0;
+        while jv_start < nv_eval {
+            let tile_len = v_tile.min(nv_eval - jv_start);
+            self.fill_v_contracted_rows_soa(
+                &touched_rows,
+                &spans_v[jv_start..jv_start + tile_len],
+                &nv_vals[jv_start * q1..(jv_start + tile_len) * q1],
+                tile_len,
+                &mut r_tile[..row_stride * tile_len],
+            );
+            if p1 == 4 && dim == 3 {
+                if self.weights.is_some() {
+                    contract_grid_tile_cubic_rat_d3(
+                        us,
+                        &nu_vals,
+                        &compact_first_u,
+                        &r_tile[..row_stride * tile_len],
+                        tile_len,
+                        nv_eval * 3,
+                        jv_start * 3,
+                        out,
+                    )?;
                 } else {
-                    let out_chunk_len = chunk_size * dim;
-                    out.par_chunks_mut(out_chunk_len)
-                        .enumerate()
-                        .try_for_each(|(chunk_idx, out_chunk)| {
-                            let base_idx = chunk_idx * chunk_size;
-                            for (local_idx, pt_out) in out_chunk.chunks_exact_mut(dim).enumerate() {
-                                let flat_idx = base_idx + local_idx;
-                                let iu = flat_idx / nv_eval;
-                                let jv = flat_idx % nv_eval;
-                                self.contract_point(
-                                    spans_u[iu],
-                                    &nu_vals[iu * p1..(iu + 1) * p1],
-                                    spans_v[jv],
-                                    &nv_vals[jv * q1..(jv + 1) * q1],
-                                    us[iu],
-                                    pt_out,
-                                )?;
-                            }
-                            Ok(())
-                        })
+                    contract_grid_tile_cubic_bs_d3(
+                        &nu_vals,
+                        &compact_first_u,
+                        &r_tile[..row_stride * tile_len],
+                        tile_len,
+                        nv_eval * 3,
+                        jv_start * 3,
+                        out,
+                    );
+                }
+            } else {
+                for iu in 0..nu_eval {
+                    let bu = &nu_vals[iu * p1..(iu + 1) * p1];
+                    let first_c = compact_first_u[iu];
+                    let u_val = us[iu];
+                    let out_row = &mut out[(iu * nv_eval + jv_start) * dim
+                        ..(iu * nv_eval + jv_start + tile_len) * dim];
+                    self.contract_u_tile_soa(
+                        bu,
+                        &r_tile[first_c * ncomp * tile_len..(first_c + p1) * ncomp * tile_len],
+                        tile_len,
+                        u_val,
+                        out_row,
+                    )?;
                 }
             }
+            jv_start += tile_len;
         }
+        Ok(())
     }
 
     fn fill_v_contracted_rows_soa(

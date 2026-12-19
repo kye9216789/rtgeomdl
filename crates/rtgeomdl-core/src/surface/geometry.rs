@@ -1,3 +1,4 @@
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use super::{
@@ -6,7 +7,9 @@ use super::{
 };
 use crate::basis::Side;
 use crate::error::NurbsError;
+#[cfg(feature = "parallel")]
 use crate::parallel::plan_parallel_chunk;
+use crate::parallel::try_for_each_chunk_2;
 use crate::param::{dist_sq, dot, norm};
 use crate::roots::{safeguarded_newton_1d, solve_2x2_closed_form};
 
@@ -668,15 +671,14 @@ impl NurbsSurface {
         if us.is_empty() {
             return Ok(out);
         }
-        match plan_parallel_chunk(us.len(), self.eval_ders_work_per_item(1)) {
-            None => self.normal_chunk(us, vs, &mut out)?,
-            Some(chunk_size) => {
-                us.par_chunks(chunk_size)
-                    .zip(vs.par_chunks(chunk_size))
-                    .zip(out.par_chunks_mut(chunk_size * 3))
-                    .try_for_each(|((uc, vc), oc)| self.normal_chunk(uc, vc, oc))?;
-            }
-        }
+        try_for_each_chunk_2(
+            us,
+            vs,
+            &mut out,
+            3,
+            self.eval_ders_work_per_item(1),
+            |uc, vc, oc| self.normal_chunk(uc, vc, oc),
+        )?;
         Ok(out)
     }
 
@@ -804,27 +806,35 @@ impl NurbsSurface {
         let work_per_item = (cache.sample_us.len() * cache.sample_vs.len() * dim * 2)
             .saturating_add(opts.top_k.saturating_mul(8).saturating_mul(self.eval_ders_work_per_item(2)));
 
-        match plan_parallel_chunk(n_targets, work_per_item) {
-            None => project_surface_chunk(
-                &cache, targets, &mut params_u, &mut params_v, &mut points,
-                &mut distances, &mut iterations, &mut converged,
-            )?,
-            Some(chunk_size) => {
-                params_u
-                    .par_chunks_mut(chunk_size)
-                    .zip(params_v.par_chunks_mut(chunk_size))
-                    .zip(points.par_chunks_mut(chunk_size * dim))
-                    .zip(distances.par_chunks_mut(chunk_size))
-                    .zip(iterations.par_chunks_mut(chunk_size))
-                    .zip(converged.par_chunks_mut(chunk_size))
-                    .enumerate()
-                    .try_for_each(|(chunk_idx, (((((pu, pv), pt), dist), it), cv))| {
-                        let start = chunk_idx * chunk_size;
-                        let t_chunk = &targets[start * dim..(start + pu.len()) * dim];
-                        project_surface_chunk(&cache, t_chunk, pu, pv, pt, dist, it, cv)
-                    })?;
-            }
+        #[cfg(feature = "parallel")]
+        let parallel_chunk = plan_parallel_chunk(n_targets, work_per_item);
+        #[cfg(not(feature = "parallel"))]
+        let _ = work_per_item;
+
+        #[cfg(feature = "parallel")]
+        if let Some(chunk_size) = parallel_chunk {
+            params_u
+                .par_chunks_mut(chunk_size)
+                .zip(params_v.par_chunks_mut(chunk_size))
+                .zip(points.par_chunks_mut(chunk_size * dim))
+                .zip(distances.par_chunks_mut(chunk_size))
+                .zip(iterations.par_chunks_mut(chunk_size))
+                .zip(converged.par_chunks_mut(chunk_size))
+                .enumerate()
+                .try_for_each(|(chunk_idx, (((((pu, pv), pt), dist), it), cv))| {
+                    let start = chunk_idx * chunk_size;
+                    let t_chunk = &targets[start * dim..(start + pu.len()) * dim];
+                    project_surface_chunk(&cache, t_chunk, pu, pv, pt, dist, it, cv)
+                })?;
+            return Ok(BatchSurfaceProjection {
+                params_u, params_v, points, distances, iterations, converged, dim,
+            });
         }
+
+        project_surface_chunk(
+            &cache, targets, &mut params_u, &mut params_v, &mut points,
+            &mut distances, &mut iterations, &mut converged,
+        )?;
         Ok(BatchSurfaceProjection {
             params_u, params_v, points, distances, iterations, converged, dim,
         })

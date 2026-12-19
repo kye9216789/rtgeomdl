@@ -1,9 +1,7 @@
-use rayon::prelude::*;
-
 use super::{CurveDersScratch, NurbsCurve, PreparedCurve};
 use crate::basis::Side;
 use crate::error::NurbsError;
-use crate::parallel::plan_parallel_chunk;
+use crate::parallel::try_for_each_chunk_1;
 use crate::quad::{adaptive_gauss_kronrod, adaptive_gauss_kronrod_batch15};
 use crate::roots::safeguarded_newton_1d;
 
@@ -108,31 +106,13 @@ impl NurbsCurve {
             None
         };
         if let Some(ref prep) = prepared {
-            return match plan_parallel_chunk(params.len(), work) {
-                None => self.tangent_chunk_prepared(prep, params, side, out),
-                Some(chunk_size) => {
-                    let out_chunk_len = chunk_size * dim;
-                    params
-                        .par_chunks(chunk_size)
-                        .zip(out.par_chunks_mut(out_chunk_len))
-                        .try_for_each(|(p_chunk, out_chunk)| {
-                            self.tangent_chunk_prepared(prep, p_chunk, side, out_chunk)
-                        })
-                }
-            };
+            return try_for_each_chunk_1(params, out, dim, work, |p_chunk, out_chunk| {
+                self.tangent_chunk_prepared(prep, p_chunk, side, out_chunk)
+            });
         }
-        match plan_parallel_chunk(params.len(), work) {
-            None => self.tangent_chunk(params, side, out),
-            Some(chunk_size) => {
-                let out_chunk_len = chunk_size * dim;
-                params
-                    .par_chunks(chunk_size)
-                    .zip(out.par_chunks_mut(out_chunk_len))
-                    .try_for_each(|(p_chunk, out_chunk)| {
-                        self.tangent_chunk(p_chunk, side, out_chunk)
-                    })
-            }
-        }
+        try_for_each_chunk_1(params, out, dim, work, |p_chunk, out_chunk| {
+            self.tangent_chunk(p_chunk, side, out_chunk)
+        })
     }
 
     fn tangent_chunk_prepared(
@@ -221,25 +201,13 @@ impl NurbsCurve {
             None
         };
         if let Some(ref prep) = prepared {
-            return match plan_parallel_chunk(params.len(), work) {
-                None => self.curvature_chunk_prepared(prep, params, side, out, false),
-                Some(chunk_size) => params
-                    .par_chunks(chunk_size)
-                    .zip(out.par_chunks_mut(chunk_size))
-                    .try_for_each(|(p_chunk, out_chunk)| {
-                        self.curvature_chunk_prepared(prep, p_chunk, side, out_chunk, false)
-                    }),
-            };
+            return try_for_each_chunk_1(params, out, 1, work, |p_chunk, out_chunk| {
+                self.curvature_chunk_prepared(prep, p_chunk, side, out_chunk, false)
+            });
         }
-        match plan_parallel_chunk(params.len(), work) {
-            None => self.curvature_chunk(params, side, out, false),
-            Some(chunk_size) => params
-                .par_chunks(chunk_size)
-                .zip(out.par_chunks_mut(chunk_size))
-                .try_for_each(|(p_chunk, out_chunk)| {
-                    self.curvature_chunk(p_chunk, side, out_chunk, false)
-                }),
-        }
+        try_for_each_chunk_1(params, out, 1, work, |p_chunk, out_chunk| {
+            self.curvature_chunk(p_chunk, side, out_chunk, false)
+        })
     }
 
     pub fn signed_curvature_2d(&self, u: f64) -> Result<f64, NurbsError> {
@@ -302,25 +270,13 @@ impl NurbsCurve {
             None
         };
         if let Some(ref prep) = prepared {
-            return match plan_parallel_chunk(params.len(), work) {
-                None => self.curvature_chunk_prepared(prep, params, side, out, true),
-                Some(chunk_size) => params
-                    .par_chunks(chunk_size)
-                    .zip(out.par_chunks_mut(chunk_size))
-                    .try_for_each(|(p_chunk, out_chunk)| {
-                        self.curvature_chunk_prepared(prep, p_chunk, side, out_chunk, true)
-                    }),
-            };
+            return try_for_each_chunk_1(params, out, 1, work, |p_chunk, out_chunk| {
+                self.curvature_chunk_prepared(prep, p_chunk, side, out_chunk, true)
+            });
         }
-        match plan_parallel_chunk(params.len(), work) {
-            None => self.curvature_chunk(params, side, out, true),
-            Some(chunk_size) => params
-                .par_chunks(chunk_size)
-                .zip(out.par_chunks_mut(chunk_size))
-                .try_for_each(|(p_chunk, out_chunk)| {
-                    self.curvature_chunk(p_chunk, side, out_chunk, true)
-                }),
-        }
+        try_for_each_chunk_1(params, out, 1, work, |p_chunk, out_chunk| {
+            self.curvature_chunk(p_chunk, side, out_chunk, true)
+        })
     }
 
     fn curvature_chunk_prepared(
@@ -808,33 +764,33 @@ impl NurbsCurve {
                 });
             }
 
-            let interior_count = num_samples - 2;
-            let resample_work = self.eval_ders_work_per_item(1).saturating_mul(24);
-            if let Some(chunk_size) = plan_parallel_chunk(interior_count, resample_work) {
-                let mut tasks: Vec<(usize, f64, f64, f64, f64)> = Vec::with_capacity(interior_count);
-                let mut seg_idx = 0usize;
-                let mut cum_len = 0.0_f64;
-                let denom = (num_samples - 1) as f64;
-                for k in 1..(num_samples - 1) {
-                    let target = total_len * (k as f64 / denom);
-                    while seg_idx + 1 < num_segs && cum_len + span_lens[seg_idx] < target {
-                        cum_len += span_lens[seg_idx];
-                        seg_idx += 1;
+            #[cfg(feature = "parallel")]
+            {
+                let interior_count = num_samples - 2;
+                let resample_work = self.eval_ders_work_per_item(1).saturating_mul(24);
+                if crate::parallel::plan_parallel_chunk(interior_count, resample_work).is_some() {
+                    let mut tasks: Vec<(usize, f64, f64, f64, f64)> =
+                        Vec::with_capacity(interior_count);
+                    let mut seg_idx = 0usize;
+                    let mut cum_len = 0.0_f64;
+                    let denom = (num_samples - 1) as f64;
+                    for k in 1..(num_samples - 1) {
+                        let target = total_len * (k as f64 / denom);
+                        while seg_idx + 1 < num_segs && cum_len + span_lens[seg_idx] < target {
+                            cum_len += span_lens[seg_idx];
+                            seg_idx += 1;
+                        }
+                        let (a, b) = prep.segment_bounds(seg_idx);
+                        let seg_len = span_lens[seg_idx];
+                        let local_target = (target - cum_len).clamp(0.0, seg_len);
+                        tasks.push((seg_idx, a, b, seg_len, local_target));
                     }
-                    let (a, b) = prep.segment_bounds(seg_idx);
-                    let seg_len = span_lens[seg_idx];
-                    let local_target = (target - cum_len).clamp(0.0, seg_len);
-                    tasks.push((seg_idx, a, b, seg_len, local_target));
-                }
 
-                let mut params = vec![0.0_f64; num_samples];
-                params[0] = u_min;
-                params[num_samples - 1] = u_max;
-                let interior = &mut params[1..num_samples - 1];
-                tasks
-                    .par_chunks(chunk_size)
-                    .zip(interior.par_chunks_mut(chunk_size))
-                    .try_for_each(|(t_chunk, out_chunk)| {
+                    let mut params = vec![0.0_f64; num_samples];
+                    params[0] = u_min;
+                    params[num_samples - 1] = u_max;
+                    let interior = &mut params[1..num_samples - 1];
+                    try_for_each_chunk_1(&tasks, interior, 1, resample_work, |t_chunk, out_chunk| {
                         let mut prev_seg = usize::MAX;
                         let mut prev_u = 0.0_f64;
                         let mut prev_local = 0.0_f64;
@@ -866,7 +822,8 @@ impl NurbsCurve {
                         }
                         Ok::<(), NurbsError>(())
                     })?;
-                return Ok(params);
+                    return Ok(params);
+                }
             }
 
             let mut params = Vec::with_capacity(num_samples);
@@ -1001,16 +958,13 @@ impl NurbsCurve {
         let params = self.arc_length_params_with_prepared(num_samples, tol, prep.as_ref())?;
         let points = if let Some(ref p) = prep {
             let mut out = vec![0.0_f64; params.len() * self.dim];
-            match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
-                None => p.eval_chunk(&params, &mut out)?,
-                Some(chunk_size) => {
-                    let out_chunk_len = chunk_size * self.dim;
-                    params
-                        .par_chunks(chunk_size)
-                        .zip(out.par_chunks_mut(out_chunk_len))
-                        .try_for_each(|(u_chunk, out_chunk)| p.eval_chunk(u_chunk, out_chunk))?;
-                }
-            }
+            try_for_each_chunk_1(
+                &params,
+                &mut out,
+                self.dim,
+                self.eval_work_per_item(),
+                |u_chunk, out_chunk| p.eval_chunk(u_chunk, out_chunk),
+            )?;
             out
         } else {
             self.eval_batch(&params)?

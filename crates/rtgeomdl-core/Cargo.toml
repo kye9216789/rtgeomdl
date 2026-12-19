@@ -10,10 +10,14 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "faer/rayon"]
+
 [dependencies]
 faer.workspace = true
 pulp.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

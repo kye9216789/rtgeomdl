@@ -229,30 +229,42 @@ fn test_periodic_wrap_constant_curve_and_batch_rayon_parity() {
         inits.push((u + 0.015 * (i as f64).cos()).clamp(0.0, 1.0));
     }
 
-    let pool_1 = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let pool_4 = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
+    #[cfg(feature = "parallel")]
+    let (par_cold, par_warm) = {
+        let pool_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool_4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
 
-    let seq_cold = pool_1.install(|| crv3d.project_points_batch(&targets, None, None).unwrap());
-    let par_cold = pool_4.install(|| crv3d.project_points_batch(&targets, None, None).unwrap());
-    assert_eq!(seq_cold, par_cold);
+        let seq_cold = pool_1.install(|| crv3d.project_points_batch(&targets, None, None).unwrap());
+        let par_cold = pool_4.install(|| crv3d.project_points_batch(&targets, None, None).unwrap());
+        assert_eq!(seq_cold, par_cold);
 
-    let seq_warm = pool_1.install(|| {
-        crv3d
+        let seq_warm = pool_1.install(|| {
+            crv3d
+                .project_points_batch(&targets, Some(&inits), None)
+                .unwrap()
+        });
+        let par_warm = pool_4.install(|| {
+            crv3d
+                .project_points_batch(&targets, Some(&inits), None)
+                .unwrap()
+        });
+        assert_eq!(seq_warm, par_warm);
+        (par_cold, par_warm)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (par_cold, par_warm) = {
+        let seq_cold = crv3d.project_points_batch(&targets, None, None).unwrap();
+        let seq_warm = crv3d
             .project_points_batch(&targets, Some(&inits), None)
-            .unwrap()
-    });
-    let par_warm = pool_4.install(|| {
-        crv3d
-            .project_points_batch(&targets, Some(&inits), None)
-            .unwrap()
-    });
-    assert_eq!(seq_warm, par_warm);
+            .unwrap();
+        (seq_cold, seq_warm)
+    };
 
     for i in 0..n {
         assert!(par_cold.converged[i]);

@@ -1,11 +1,9 @@
-use rayon::prelude::*;
-
 use super::{NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
     basis_funs_cached, basis_funs_unchecked, find_span_from_hint, span_recip_len,
 };
 use crate::error::NurbsError;
-use crate::parallel::plan_parallel_chunk;
+use crate::parallel::try_for_each_chunk_1;
 
 impl NurbsCurve {
     pub fn eval(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
@@ -68,16 +66,13 @@ impl NurbsCurve {
         if params.is_empty() {
             return Ok(());
         }
-        match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
-            None => prep.eval_chunk(params, out),
-            Some(chunk_size) => {
-                let out_chunk_len = chunk_size * self.dim;
-                params
-                    .par_chunks(chunk_size)
-                    .zip(out.par_chunks_mut(out_chunk_len))
-                    .try_for_each(|(u_chunk, out_chunk)| prep.eval_chunk(u_chunk, out_chunk))
-            }
-        }
+        try_for_each_chunk_1(
+            params,
+            out,
+            self.dim,
+            self.eval_work_per_item(),
+            |u_chunk, out_chunk| prep.eval_chunk(u_chunk, out_chunk),
+        )
     }
 
     pub fn eval_batch_into(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
@@ -99,28 +94,22 @@ impl NurbsCurve {
         };
 
         if let Some(ref prep) = prepared {
-            return match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
-                None => prep.eval_chunk(params, out),
-                Some(chunk_size) => {
-                    let out_chunk_len = chunk_size * self.dim;
-                    params
-                        .par_chunks(chunk_size)
-                        .zip(out.par_chunks_mut(out_chunk_len))
-                        .try_for_each(|(u_chunk, out_chunk)| prep.eval_chunk(u_chunk, out_chunk))
-                }
-            };
+            return try_for_each_chunk_1(
+                params,
+                out,
+                self.dim,
+                self.eval_work_per_item(),
+                |u_chunk, out_chunk| prep.eval_chunk(u_chunk, out_chunk),
+            );
         }
 
-        match plan_parallel_chunk(params.len(), self.eval_work_per_item()) {
-            None => self.eval_chunk(params, out),
-            Some(chunk_size) => {
-                let out_chunk_len = chunk_size * self.dim;
-                params
-                    .par_chunks(chunk_size)
-                    .zip(out.par_chunks_mut(out_chunk_len))
-                    .try_for_each(|(u_chunk, out_chunk)| self.eval_chunk(u_chunk, out_chunk))
-            }
-        }
+        try_for_each_chunk_1(
+            params,
+            out,
+            self.dim,
+            self.eval_work_per_item(),
+            |u_chunk, out_chunk| self.eval_chunk(u_chunk, out_chunk),
+        )
     }
 
     pub(crate) fn eval_chunk(&self, params: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {

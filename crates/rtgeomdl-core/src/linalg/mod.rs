@@ -21,7 +21,7 @@ const RCOND_TOL: f64 = 1e-14;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinalgPar {
     Seq,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "parallel"))]
     Threads(usize),
 }
 

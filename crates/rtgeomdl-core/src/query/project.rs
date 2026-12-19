@@ -6,9 +6,11 @@ use super::{BatchProjection, ProjectionOptions, ProjectionResult};
 use crate::basis::Side;
 use crate::curve::{CurveDersScratch, NurbsCurve};
 use crate::error::NurbsError;
+#[cfg(feature = "parallel")]
 use crate::parallel::plan_parallel_chunk;
 use crate::param::dist_sq;
 use crate::roots::safeguarded_newton_1d;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -774,45 +776,54 @@ pub fn project_points_batch(
         scan_work.saturating_add(refine_work)
     };
 
-    match plan_parallel_chunk(n_targets, work_per_item) {
-        None => project_chunk(
-            &cache,
-            targets,
-            init_u,
-            &mut params,
-            &mut points,
-            &mut distances,
-            &mut iterations,
-            &mut converged,
-        )?,
-        Some(chunk_size) => {
-            params
-                .par_chunks_mut(chunk_size)
-                .zip(points.par_chunks_mut(chunk_size * dim))
-                .zip(distances.par_chunks_mut(chunk_size))
-                .zip(iterations.par_chunks_mut(chunk_size))
-                .zip(converged.par_chunks_mut(chunk_size))
-                .enumerate()
-                .try_for_each(
-                    |(chunk_idx, ((((p_out, pt_out), d_out), it_out), cv_out))| {
-                        let start = chunk_idx * chunk_size;
-                        let count = p_out.len();
-                        let target_chunk = &targets[start * dim..(start + count) * dim];
-                        let init_chunk = init_u.map(|s| &s[start..start + count]);
-                        project_chunk(
-                            &cache,
-                            target_chunk,
-                            init_chunk,
-                            p_out,
-                            pt_out,
-                            d_out,
-                            it_out,
-                            cv_out,
-                        )
-                    },
-                )?;
-        }
+    #[cfg(feature = "parallel")]
+    if let Some(chunk_size) = plan_parallel_chunk(n_targets, work_per_item) {
+        params
+            .par_chunks_mut(chunk_size)
+            .zip(points.par_chunks_mut(chunk_size * dim))
+            .zip(distances.par_chunks_mut(chunk_size))
+            .zip(iterations.par_chunks_mut(chunk_size))
+            .zip(converged.par_chunks_mut(chunk_size))
+            .enumerate()
+            .try_for_each(
+                |(chunk_idx, ((((p_out, pt_out), d_out), it_out), cv_out))| {
+                    let start = chunk_idx * chunk_size;
+                    let count = p_out.len();
+                    let target_chunk = &targets[start * dim..(start + count) * dim];
+                    let init_chunk = init_u.map(|s| &s[start..start + count]);
+                    project_chunk(
+                        &cache,
+                        target_chunk,
+                        init_chunk,
+                        p_out,
+                        pt_out,
+                        d_out,
+                        it_out,
+                        cv_out,
+                    )
+                },
+            )?;
+        return Ok(BatchProjection {
+            params,
+            points,
+            distances,
+            iterations,
+            converged,
+        });
     }
+    #[cfg(not(feature = "parallel"))]
+    let _ = work_per_item;
+
+    project_chunk(
+        &cache,
+        targets,
+        init_u,
+        &mut params,
+        &mut points,
+        &mut distances,
+        &mut iterations,
+        &mut converged,
+    )?;
 
     Ok(BatchProjection {
         params,

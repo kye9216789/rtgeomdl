@@ -15,7 +15,7 @@ keywords = ["nurbs", "bspline", "geometry", "cad", "fitting"]
 categories = ["mathematics", "science", "graphics"]
 
 [workspace.dependencies]
-faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
 pulp = "0.22"
 rayon = "1.12"
 thiserror = "2"
