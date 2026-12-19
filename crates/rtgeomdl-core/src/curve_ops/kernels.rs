@@ -513,10 +513,27 @@ pub fn reverse_kernel(
     }
 
     let m = knots.len() - 1;
-    let mirror = knots[degree] + knots[n + 1];
+    let u0 = knots[degree];
+    let u1 = knots[n + 1];
+    let mirror = u0 + u1;
     let mut rev_knots = vec![0.0_f64; knots.len()];
     for j in 0..=m {
-        rev_knots[j] = mirror - knots[m - j];
+        let src_idx = m - j;
+        let k = knots[src_idx];
+        let v = if k == u0 {
+            u1
+        } else if k == u1 {
+            u0
+        } else if src_idx > degree && src_idx < n + 1 {
+            (mirror - k).clamp(u0, u1)
+        } else {
+            mirror - k
+        };
+        rev_knots[j] = if j > 0 && v < rev_knots[j - 1] {
+            rev_knots[j - 1]
+        } else {
+            v
+        };
     }
 
     Ok((rev_pw, rev_knots))

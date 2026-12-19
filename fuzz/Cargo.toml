@@ -1,0 +1,26 @@
+[package]
+name = "rtgeomdl-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rtgeomdl-core = { path = "../crates/rtgeomdl-core" }
+
+[[bin]]
+name = "fuzz_curve_ops"
+path = "fuzz_targets/fuzz_curve_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rational_fit"
+path = "fuzz_targets/fuzz_rational_fit.rs"
+test = false
+doc = false
+bench = false
