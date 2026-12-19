@@ -2164,7 +2164,7 @@ def run_scaling(args: argparse.Namespace) -> int:
     env = collect_environment_info()
     try:
         env["load_avg_1m"] = round(os.getloadavg()[0], 2)
-    except OSError:
+    except (OSError, AttributeError):
         env["load_avg_1m"] = None
     env["timing_mode"] = "interleaved"
     env["min_rounds"] = timing_kwargs["min_rounds"]
