@@ -213,8 +213,8 @@ pub(super) fn make_surfaces_compatible(
     let mut out = Vec::with_capacity(elevated.len());
     for ((srf, ku), kv) in elevated
         .into_iter()
-        .zip(knots_u_all.into_iter())
-        .zip(knots_v_all.into_iter())
+        .zip(knots_u_all)
+        .zip(knots_v_all)
     {
         let snapped = NurbsSurface::new(
             srf.degree_u(),

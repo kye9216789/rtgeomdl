@@ -197,8 +197,8 @@ pub fn removal_try(
         metric.homog_tol(tol)
     };
 
-    let mut first = (r - degree) as isize;
-    let mut last = (r - s) as isize;
+    let first_start = (r - degree) as isize;
+    let last_start = (r - s) as isize;
     let mut temp = vec![0.0_f64; (2 * degree + 1) * ncomp];
     let mut blended = vec![0.0_f64; ncomp];
     let mut actual_removals = 0usize;
@@ -206,6 +206,8 @@ pub fn removal_try(
 
     for t in 0..max_removals {
         let ti = t as isize;
+        let first = first_start - ti;
+        let last = last_start + ti;
         let step = eval_removal_step(
             &pw_work,
             ncomp,
@@ -243,8 +245,6 @@ pub fn removal_try(
             j -= 1;
         }
 
-        first -= 1;
-        last += 1;
         actual_removals += 1;
     }
 
