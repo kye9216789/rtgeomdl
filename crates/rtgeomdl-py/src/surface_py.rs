@@ -1,6 +1,7 @@
 use crate::convert::{
     as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_mut_2d, as_c_slice_mut_3d,
-    opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3,
+    csr_to_py_tuple, opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3,
+    PyCsrTuple,
 };
 use crate::curve_py::PyNurbsCurve;
 use crate::query_py::PyAabb;
@@ -705,6 +706,44 @@ impl PyNurbsSurface {
             .detach(|| self.inner.extract_iso_v(v))
             .map_err(to_py_err)?;
         Ok(PyNurbsCurve::from_core(inner))
+    }
+
+    #[pyo3(signature = (us, vs, deriv_u = 0, deriv_v = 0))]
+    fn basis_matrices_csr<'py>(
+        &self,
+        py: Python<'py>,
+        us: PyReadonlyArray1<'py, f64>,
+        vs: PyReadonlyArray1<'py, f64>,
+        deriv_u: usize,
+        deriv_v: usize,
+    ) -> PyResult<(PyCsrTuple<'py>, PyCsrTuple<'py>)> {
+        let us_slice = as_c_slice_1d(&us, "us")?;
+        let vs_slice = as_c_slice_1d(&vs, "vs")?;
+        let (bu, bv) = py
+            .detach(|| self.inner.basis_matrices_csr(us_slice, vs_slice, deriv_u, deriv_v))
+            .map_err(to_py_err)?;
+        Ok((csr_to_py_tuple(py, bu), csr_to_py_tuple(py, bv)))
+    }
+
+    #[pyo3(signature = (us, vs, deriv_u = 0, deriv_v = 0, rational = false))]
+    fn basis_matrix_csr<'py>(
+        &self,
+        py: Python<'py>,
+        us: PyReadonlyArray1<'py, f64>,
+        vs: PyReadonlyArray1<'py, f64>,
+        deriv_u: usize,
+        deriv_v: usize,
+        rational: bool,
+    ) -> PyResult<PyCsrTuple<'py>> {
+        let us_slice = as_c_slice_1d(&us, "us")?;
+        let vs_slice = as_c_slice_1d(&vs, "vs")?;
+        let csr = py
+            .detach(|| {
+                self.inner
+                    .basis_matrix_csr(us_slice, vs_slice, deriv_u, deriv_v, rational)
+            })
+            .map_err(to_py_err)?;
+        Ok(csr_to_py_tuple(py, csr))
     }
 
     fn __repr__(&self) -> String {

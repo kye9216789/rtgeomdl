@@ -1,8 +1,8 @@
 use std::sync::OnceLock;
 
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, as_c_slice_mut_2d, as_c_slice_mut_3d, opt_c_slice_1d,
-    parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_mut_2d, as_c_slice_mut_3d, csr_to_py_tuple,
+    opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3, PyCsrTuple,
 };
 use crate::query_py::{
     project_point as query_project_point, project_points_batch as query_project_points_batch,
@@ -633,6 +633,21 @@ impl PyNurbsCurve {
             top_k,
             periodic,
         )
+    }
+
+    #[pyo3(signature = (params, order = 0, rational = false))]
+    fn basis_matrix_csr<'py>(
+        &self,
+        py: Python<'py>,
+        params: PyReadonlyArray1<'py, f64>,
+        order: usize,
+        rational: bool,
+    ) -> PyResult<PyCsrTuple<'py>> {
+        let params_slice = as_c_slice_1d(&params, "params")?;
+        let csr = py
+            .detach(|| self.inner.basis_matrix_csr(params_slice, order, rational))
+            .map_err(to_py_err)?;
+        Ok(csr_to_py_tuple(py, csr))
     }
 
     fn __repr__(&self) -> String {

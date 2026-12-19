@@ -23,8 +23,8 @@ pub(crate) mod surface_construct;
 pub(crate) mod surface_ops;
 
 pub use basis::{
-    all_basis_funs, basis_funs, ders_basis_funs, ders_one_basis_fun, find_span, find_span_mult,
-    find_span_side, one_basis_fun, Side,
+    all_basis_funs, basis_funs, basis_matrix_csr, ders_basis_funs, ders_one_basis_fun, find_span,
+    find_span_mult, find_span_side, one_basis_fun, CsrMatrix, Side,
 };
 pub use bezier::{
     all_bernstein, bernstein, bezier_to_power_matrix, binomial, de_casteljau1, de_casteljau2,

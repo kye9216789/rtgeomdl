@@ -1,6 +1,6 @@
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, parse_param_method, parse_side, to_py_err,
-    vec_to_pyarray2,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, csr_to_py_tuple, parse_param_method, parse_side,
+    to_py_err, vec_to_pyarray2, PyCsrTuple,
 };
 use numpy::{
     PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
@@ -10,7 +10,8 @@ use rtgeomdl_core::{
     all_basis_funs as core_all_basis_funs, all_bernstein as core_all_bernstein,
     approx_knots as core_approx_knots, average_knots as core_average_knots,
     average_knots_with_end_ders as core_average_knots_with_end_ders, basis_funs as core_basis_funs,
-    bernstein as core_bernstein, binomial as core_binomial, de_casteljau1 as core_de_casteljau1,
+    basis_matrix_csr as core_basis_matrix_csr, bernstein as core_bernstein,
+    binomial as core_binomial, de_casteljau1 as core_de_casteljau1,
     de_casteljau2 as core_de_casteljau2,
     deduplicate_consecutive_points as core_deduplicate_consecutive_points,
     ders_basis_funs as core_ders_basis_funs, ders_one_basis_fun as core_ders_one_basis_fun,
@@ -373,11 +374,29 @@ pub(crate) fn de_casteljau2<'py>(
     Ok(PyArray1::from_vec(py, pt))
 }
 
+#[pyfunction]
+#[pyo3(signature = (knots, degree, params, order = 0))]
+pub(crate) fn basis_matrix_csr<'py>(
+    py: Python<'py>,
+    knots: PyReadonlyArray1<'py, f64>,
+    degree: usize,
+    params: PyReadonlyArray1<'py, f64>,
+    order: usize,
+) -> PyResult<PyCsrTuple<'py>> {
+    let knots_slice = as_c_slice_1d(&knots, "knots")?;
+    let params_slice = as_c_slice_1d(&params, "params")?;
+    let csr = py
+        .detach(|| core_basis_matrix_csr(knots_slice, degree, params_slice, order))
+        .map_err(to_py_err)?;
+    Ok(csr_to_py_tuple(py, csr))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_span, m)?)?;
     m.add_function(wrap_pyfunction!(find_span_side, m)?)?;
     m.add_function(wrap_pyfunction!(find_span_mult, m)?)?;
     m.add_function(wrap_pyfunction!(basis_funs, m)?)?;
+    m.add_function(wrap_pyfunction!(basis_matrix_csr, m)?)?;
     m.add_function(wrap_pyfunction!(all_basis_funs, m)?)?;
     m.add_function(wrap_pyfunction!(ders_basis_funs, m)?)?;
     m.add_function(wrap_pyfunction!(one_basis_fun, m)?)?;

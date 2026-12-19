@@ -229,8 +229,18 @@ def test_stub_runtime_and_all_ast_parity():
         name for name in dir(core_mod) if name == "__version__" or not name.startswith("_")
     }
 
+    py_helper_public: set[str] = set()
+    for py_mod_name in ("interop.py",):
+        py_mod_path = REPO_ROOT / "python" / "rtgeomdl" / py_mod_name
+        if py_mod_path.exists():
+            py_tree = ast.parse(py_mod_path.read_text(encoding="utf-8"), filename=str(py_mod_path))
+            for node in py_tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if not node.name.startswith("_"):
+                        py_helper_public.add(node.name)
+
     assert stub_public == runtime_public
-    assert set(rg.__all__) == runtime_public
+    assert set(rg.__all__) == runtime_public | py_helper_public
     assert {
         "_SideLiteral",
         "_ParamMethodLiteral",

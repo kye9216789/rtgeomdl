@@ -32,6 +32,7 @@ from rtgeomdl._core import (
     average_knots,
     average_knots_with_end_ders,
     basis_funs,
+    basis_matrix_csr,
     bend_curve,
     bend_surface,
     bernstein,
@@ -117,6 +118,16 @@ from rtgeomdl._core import (
     warp_curve,
     warp_surface,
 )
+from rtgeomdl.interop import (
+    basis_matrix,
+    from_scipy_bspline,
+    from_scipy_ndbspline,
+    knot_basis_matrix,
+    surface_basis_matrices,
+    surface_basis_matrix,
+    to_scipy_bspline,
+    to_scipy_ndbspline,
+)
 
 __all__ = [
     "Aabb",
@@ -152,6 +163,8 @@ __all__ = [
     "average_knots",
     "average_knots_with_end_ders",
     "basis_funs",
+    "basis_matrix",
+    "basis_matrix_csr",
     "bend_curve",
     "bend_surface",
     "bernstein",
@@ -179,6 +192,8 @@ __all__ = [
     "fit_rational_fixed_weights",
     "flatten_curve_to_plane",
     "flatten_surface_to_plane",
+    "from_scipy_bspline",
+    "from_scipy_ndbspline",
     "generate_periodic_knots",
     "generate_uniform_knots",
     "greville_abscissae",
@@ -196,6 +211,7 @@ __all__ = [
     "interpolate_surface",
     "is_clamped",
     "is_periodic_knots",
+    "knot_basis_matrix",
     "knot_multiplicity",
     "knot_removal_error_bound",
     "local_interpolate_surface",
@@ -234,6 +250,10 @@ __all__ = [
     "reposition_surface_point",
     "scale_surface_nonuniform",
     "solve_tridiagonal",
+    "surface_basis_matrices",
+    "surface_basis_matrix",
+    "to_scipy_bspline",
+    "to_scipy_ndbspline",
     "warp_curve",
     "warp_surface",
 ]

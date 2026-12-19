@@ -1,8 +1,10 @@
 use super::{NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
-    basis_funs_cached, basis_funs_unchecked, find_span_from_hint, span_recip_len,
+    basis_funs_cached, basis_funs_into, basis_funs_unchecked, basis_matrix_csr,
+    ders_basis_funs_with_scratch, find_span_from_hint, span_recip_len, CsrMatrix, DersBasisScratch,
 };
 use crate::error::NurbsError;
+use crate::homog::rat_deriv_quotient_1d_unchecked;
 use crate::parallel::try_for_each_chunk_1;
 
 impl NurbsCurve {
@@ -40,6 +42,125 @@ impl NurbsCurve {
         let mut out = vec![0.0; params.len() * self.dim];
         self.eval_batch_into(params, &mut out)?;
         Ok(out)
+    }
+
+    pub fn basis_matrix_csr(
+        &self,
+        params: &[f64],
+        deriv_order: usize,
+        rational: bool,
+    ) -> Result<CsrMatrix, NurbsError> {
+        let Some(weights) = self.weights.as_deref().filter(|_| rational) else {
+            return basis_matrix_csr(&self.knots, self.degree, params, deriv_order);
+        };
+
+        let nrows = params.len();
+        let ncols = self.num_ctrlpts();
+        if nrows == 0 {
+            return Ok(CsrMatrix {
+                data: Vec::new(),
+                indices: Vec::new(),
+                indptr: vec![0],
+                nrows: 0,
+                ncols,
+            });
+        }
+
+        let (u_min, u_max) = self.domain();
+        for &u in params {
+            if !u.is_finite() || u < u_min || u > u_max {
+                return Err(NurbsError::ParameterOutOfDomain {
+                    u,
+                    start: u_min,
+                    end: u_max,
+                });
+            }
+        }
+
+        let p = self.degree;
+        let p1 = p + 1;
+        let n = ncols - 1;
+        let nnz = nrows.checked_mul(p1).ok_or(NurbsError::InvalidRange {
+            reason: "sparse basis matrix size overflows usize",
+        })?;
+        let mut data = Vec::with_capacity(nnz);
+        let mut indices = Vec::with_capacity(nnz);
+        let mut indptr = Vec::with_capacity(nrows + 1);
+        indptr.push(0);
+
+        let mut hint = p;
+        if deriv_order == 0 {
+            let mut basis = vec![0.0_f64; p1];
+            let mut left = vec![0.0_f64; p1];
+            let mut right = vec![0.0_f64; p1];
+            for &u in params {
+                let span = find_span_from_hint(n, p, u, &self.knots, hint);
+                hint = span;
+                basis_funs_into(span, u, p, &self.knots, &mut basis, &mut left, &mut right)?;
+                let first = span - p;
+                let mut w_sum = 0.0_f64;
+                for (j, &nb) in basis.iter().enumerate() {
+                    w_sum += nb * weights[first + j];
+                }
+                if w_sum <= 0.0 || !w_sum.is_finite() {
+                    return Err(NurbsError::ZeroRationalDenominator { u });
+                }
+                let inv_w = 1.0 / w_sum;
+                for (j, &nb) in basis.iter().enumerate() {
+                    data.push(nb * weights[first + j] * inv_w);
+                    indices.push(first + j);
+                }
+                indptr.push(data.len());
+            }
+        } else {
+            let du = deriv_order.min(p);
+            let mut scratch = DersBasisScratch::new(p);
+            let mut nders = vec![0.0_f64; (du + 1) * p1];
+            let mut ad = vec![0.0_f64; (deriv_order + 1) * p1];
+            let mut wd = vec![0.0_f64; deriv_order + 1];
+            let mut rd = vec![0.0_f64; (deriv_order + 1) * p1];
+            let row_off = deriv_order * p1;
+
+            for &u in params {
+                let span = find_span_from_hint(n, p, u, &self.knots, hint);
+                hint = span;
+                ders_basis_funs_with_scratch(
+                    span,
+                    u,
+                    p,
+                    du,
+                    &self.knots,
+                    &mut nders,
+                    &mut scratch,
+                );
+                let first = span - p;
+                ad.fill(0.0);
+                wd.fill(0.0);
+                for k in 0..=du {
+                    let mut w_k = 0.0_f64;
+                    for j in 0..p1 {
+                        let wn = nders[k * p1 + j] * weights[first + j];
+                        ad[k * p1 + j] = wn;
+                        w_k += wn;
+                    }
+                    wd[k] = w_k;
+                }
+                rat_deriv_quotient_1d_unchecked(&ad, &wd, p1, deriv_order, u, &mut rd)?;
+                data.extend_from_slice(&rd[row_off..row_off + p1]);
+                for j in 0..p1 {
+                    indices.push(first + j);
+                }
+                indptr.push(data.len());
+            }
+        }
+
+        Ok(CsrMatrix {
+            data,
+            indices,
+            indptr,
+            nrows,
+            ncols,
+        })
     }
 
     #[inline]

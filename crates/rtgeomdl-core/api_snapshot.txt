@@ -5,6 +5,7 @@ ConicBezierArc
 ConicFitResult
 ConicType
 CoonsSurfaceResult
+CsrMatrix
 CurveConstraint
 FitOptions
 FitResult
@@ -40,6 +41,7 @@ approximate_surface
 average_knots
 average_knots_with_end_ders
 basis_funs
+basis_matrix_csr
 bend_curve
 bend_surface
 bernstein

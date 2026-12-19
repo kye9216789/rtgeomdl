@@ -1,6 +1,6 @@
 use numpy::ndarray::{Array2, Array3, Dimension};
 use numpy::{
-    Element, IntoPyArray, PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
+    Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
     PyReadonlyArray2, PyReadonlyArray3, PyReadwriteArray2, PyReadwriteArray3,
     PyUntypedArrayMethods,
 };
@@ -8,9 +8,27 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
-    NurbsError as CoreNurbsError, ParamMethod, RationalFitStrategy, ReparamMode, Side,
+    CsrMatrix, NurbsError as CoreNurbsError, ParamMethod, RationalFitStrategy, ReparamMode, Side,
     TangentMethod,
 };
+
+pub(crate) type PyCsrTuple<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    (usize, usize),
+);
+
+pub(crate) fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrMatrix) -> PyCsrTuple<'py> {
+    let indices: Vec<i64> = csr.indices.into_iter().map(|i| i as i64).collect();
+    let indptr: Vec<i64> = csr.indptr.into_iter().map(|i| i as i64).collect();
+    (
+        PyArray1::from_vec(py, csr.data),
+        PyArray1::from_vec(py, indices),
+        PyArray1::from_vec(py, indptr),
+        (csr.nrows, csr.ncols),
+    )
+}
 
 create_exception!(rtgeomdl._core, NurbsError, PyValueError);
 create_exception!(rtgeomdl._core, DomainError, NurbsError);

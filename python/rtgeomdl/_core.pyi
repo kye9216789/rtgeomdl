@@ -78,6 +78,18 @@ def ders_one_basis_fun(
     order: int,
 ) -> npt.NDArray[np.float64]: ...
 
+def basis_matrix_csr(
+    knots: npt.NDArray[np.float64],
+    degree: int,
+    params: npt.NDArray[np.float64],
+    order: int = 0,
+) -> tuple[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.int64],
+    npt.NDArray[np.int64],
+    tuple[int, int],
+]: ...
+
 def generate_uniform_knots(
     degree: int,
     num_ctrlpts: int,
@@ -567,6 +579,18 @@ class NurbsCurve:
         u: npt.NDArray[np.float64],
         out: Optional[npt.NDArray[np.float64]] = None,
     ) -> npt.NDArray[np.float64]: ...
+
+    def basis_matrix_csr(
+        self,
+        params: npt.NDArray[np.float64],
+        order: int = 0,
+        rational: bool = False,
+    ) -> tuple[
+        npt.NDArray[np.float64],
+        npt.NDArray[np.int64],
+        npt.NDArray[np.int64],
+        tuple[int, int],
+    ]: ...
 
     def eval_ders(
         self,
@@ -1107,6 +1131,41 @@ class NurbsSurface:
         t_min: float = 0.0,
         t_max: float = 1.0,
     ) -> NurbsSurface: ...
+
+    def basis_matrices_csr(
+        self,
+        us: npt.NDArray[np.float64],
+        vs: npt.NDArray[np.float64],
+        deriv_u: int = 0,
+        deriv_v: int = 0,
+    ) -> tuple[
+        tuple[
+            npt.NDArray[np.float64],
+            npt.NDArray[np.int64],
+            npt.NDArray[np.int64],
+            tuple[int, int],
+        ],
+        tuple[
+            npt.NDArray[np.float64],
+            npt.NDArray[np.int64],
+            npt.NDArray[np.int64],
+            tuple[int, int],
+        ],
+    ]: ...
+
+    def basis_matrix_csr(
+        self,
+        us: npt.NDArray[np.float64],
+        vs: npt.NDArray[np.float64],
+        deriv_u: int = 0,
+        deriv_v: int = 0,
+        rational: bool = False,
+    ) -> tuple[
+        npt.NDArray[np.float64],
+        npt.NDArray[np.int64],
+        npt.NDArray[np.int64],
+        tuple[int, int],
+    ]: ...
 
     def transform_affine(
         self,

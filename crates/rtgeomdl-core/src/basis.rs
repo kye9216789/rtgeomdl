@@ -984,6 +984,146 @@ fn ders_one_basis_fun_kernel(
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CsrMatrix {
+    pub data: Vec<f64>,
+    pub indices: Vec<usize>,
+    pub indptr: Vec<usize>,
+    pub nrows: usize,
+    pub ncols: usize,
+}
+
+pub fn basis_matrix_csr(
+    knots: &[f64],
+    degree: usize,
+    params: &[f64],
+    deriv_order: usize,
+) -> Result<CsrMatrix, NurbsError> {
+    let min_knots = 2 * (degree + 1);
+    if knots.len() < min_knots {
+        return Err(NurbsError::InvalidKnotVectorLength {
+            expected: min_knots,
+            actual: knots.len(),
+        });
+    }
+    if let Some((index, &value)) = knots.iter().enumerate().find(|(_, k)| !k.is_finite()) {
+        return Err(NurbsError::NonFiniteValue {
+            context: "knots",
+            index,
+            value,
+        });
+    }
+    for i in 1..knots.len() {
+        if knots[i] < knots[i - 1] {
+            return Err(NurbsError::NonMonotonicKnotVector {
+                index: i - 1,
+                prev: knots[i - 1],
+                next: knots[i],
+            });
+        }
+    }
+
+    let ncols = knots.len() - degree - 1;
+    let n = ncols - 1;
+    let u_min = knots[degree];
+    let u_max = knots[ncols];
+    if u_min >= u_max {
+        return Err(NurbsError::DegenerateDomain {
+            start: u_min,
+            end: u_max,
+        });
+    }
+
+    let nrows = params.len();
+    if nrows == 0 {
+        return Ok(CsrMatrix {
+            data: Vec::new(),
+            indices: Vec::new(),
+            indptr: vec![0],
+            nrows: 0,
+            ncols,
+        });
+    }
+
+    for &u in params {
+        if !u.is_finite() || u < u_min || u > u_max {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u,
+                start: u_min,
+                end: u_max,
+            });
+        }
+    }
+
+    let p1 = degree + 1;
+    if deriv_order > degree {
+        return Ok(CsrMatrix {
+            data: Vec::new(),
+            indices: Vec::new(),
+            indptr: vec![0; nrows + 1],
+            nrows,
+            ncols,
+        });
+    }
+
+    let nnz = nrows.checked_mul(p1).ok_or(NurbsError::InvalidRange {
+        reason: "sparse basis matrix size overflows usize",
+    })?;
+    let mut data = Vec::with_capacity(nnz);
+    let mut indices = Vec::with_capacity(nnz);
+    let mut indptr = Vec::with_capacity(nrows + 1);
+    indptr.push(0);
+
+    let mut hint = degree;
+    if deriv_order == 0 {
+        let mut basis = vec![0.0_f64; p1];
+        let mut left = vec![0.0_f64; p1];
+        let mut right = vec![0.0_f64; p1];
+        for &u in params {
+            let span = find_span_from_hint(n, degree, u, knots, hint);
+            hint = span;
+            basis_funs_into(span, u, degree, knots, &mut basis, &mut left, &mut right)?;
+            let first = span - degree;
+            data.extend_from_slice(&basis);
+            for j in 0..p1 {
+                indices.push(first + j);
+            }
+            indptr.push(data.len());
+        }
+    } else {
+        let mut scratch = DersBasisScratch::new(degree);
+        let mut ders = vec![0.0_f64; (deriv_order + 1) * p1];
+        let row_off = deriv_order * p1;
+        for &u in params {
+            let span = find_span_from_hint(n, degree, u, knots, hint);
+            hint = span;
+            ders_basis_funs_with_scratch(
+                span,
+                u,
+                degree,
+                deriv_order,
+                knots,
+                &mut ders,
+                &mut scratch,
+            );
+            let first = span - degree;
+            data.extend_from_slice(&ders[row_off..row_off + p1]);
+            for j in 0..p1 {
+                indices.push(first + j);
+            }
+            indptr.push(data.len());
+        }
+    }
+
+    Ok(CsrMatrix {
+        data,
+        indices,
+        indptr,
+        nrows,
+        ncols,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1541,5 +1681,45 @@ mod tests {
                 assert!(sumk.abs() < 1e-9, "k={k} sumk={sumk}");
             }
         }
+    }
+
+    #[test]
+    fn test_basis_matrix_csr_values_derivatives_and_errors() {
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.3, 0.7, 1.0, 1.0, 1.0, 1.0];
+        let p = 3;
+        let params: Vec<f64> = (0..=10).map(|i| i as f64 / 10.0).collect();
+
+        let csr0 = basis_matrix_csr(&knots, p, &params, 0).unwrap();
+        assert_eq!(csr0.nrows, params.len());
+        assert_eq!(csr0.ncols, 6);
+        assert_eq!(csr0.indptr.len(), params.len() + 1);
+        for (row, &u) in params.iter().enumerate() {
+            let start = csr0.indptr[row];
+            let end = csr0.indptr[row + 1];
+            assert_eq!(end - start, p + 1);
+            let sum: f64 = csr0.data[start..end].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-14, "u={u} sum={sum}");
+            for w in csr0.indices[start..end].windows(2) {
+                assert!(w[0] < w[1]);
+            }
+        }
+
+        let csr2 = basis_matrix_csr(&knots, p, &params, 2).unwrap();
+        for row in 0..params.len() {
+            let start = csr2.indptr[row];
+            let end = csr2.indptr[row + 1];
+            let sum: f64 = csr2.data[start..end].iter().sum();
+            assert!(sum.abs() < 1e-12);
+        }
+
+        let csr_zero = basis_matrix_csr(&knots, p, &params, 4).unwrap();
+        assert!(csr_zero.data.is_empty());
+        assert!(csr_zero.indices.is_empty());
+        assert_eq!(csr_zero.indptr, vec![0; params.len() + 1]);
+
+        assert!(matches!(
+            basis_matrix_csr(&knots, p, &[1.2], 0),
+            Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
     }
 }
