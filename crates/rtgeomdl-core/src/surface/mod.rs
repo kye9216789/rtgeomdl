@@ -1,6 +1,7 @@
 mod ders;
 mod eval;
 mod geometry;
+mod tessellate;
 #[cfg(test)]
 mod tests;
 
@@ -98,6 +99,15 @@ pub struct BatchSurfaceProjection {
     pub distances: Vec<f64>,
     pub iterations: Vec<usize>,
     pub converged: Vec<bool>,
+    pub dim: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriangleMesh {
+    pub vertices: Vec<f64>,
+    pub normals: Vec<f64>,
+    pub uvs: Vec<f64>,
+    pub faces: Vec<u32>,
     pub dim: usize,
 }
 

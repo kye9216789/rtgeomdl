@@ -7,7 +7,7 @@ use crate::curve_py::PyNurbsCurve;
 use crate::query_py::PyAabb;
 use crate::surface_types_py::{
     PyBatchSurfaceProjection, PySurfaceCurvature, PySurfaceProjectionResult,
-    PySurfaceTangentInversion,
+    PySurfaceTangentInversion, PyTriangleMesh,
 };
 use numpy::ndarray::Array4;
 use numpy::{
@@ -744,6 +744,27 @@ impl PyNurbsSurface {
             })
             .map_err(to_py_err)?;
         Ok(csr_to_py_tuple(py, csr))
+    }
+
+    #[pyo3(signature = (nu = 16, nv = 16))]
+    fn tessellate_uniform(&self, py: Python<'_>, nu: usize, nv: usize) -> PyResult<PyTriangleMesh> {
+        let mesh = py
+            .detach(|| self.inner.tessellate_uniform(nu, nv))
+            .map_err(to_py_err)?;
+        PyTriangleMesh::from_core(py, mesh)
+    }
+
+    #[pyo3(signature = (chord_tol = 1e-2, max_depth = 6))]
+    fn tessellate_adaptive(
+        &self,
+        py: Python<'_>,
+        chord_tol: f64,
+        max_depth: usize,
+    ) -> PyResult<PyTriangleMesh> {
+        let mesh = py
+            .detach(|| self.inner.tessellate_adaptive(chord_tol, max_depth))
+            .map_err(to_py_err)?;
+        PyTriangleMesh::from_core(py, mesh)
     }
 
     fn __repr__(&self) -> String {

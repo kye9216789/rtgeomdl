@@ -88,7 +88,7 @@ pub use query::{
 };
 pub use surface::{
     BatchSurfaceProjection, NurbsSurface, SurfaceCurvature, SurfaceProjectionOptions,
-    SurfaceProjectionResult, SurfaceTangentInversion,
+    SurfaceProjectionResult, SurfaceTangentInversion, TriangleMesh,
 };
 pub use surface_construct::{
     loft_curves, make_bilinear_surface, make_coons_surface, make_extruded_surface,

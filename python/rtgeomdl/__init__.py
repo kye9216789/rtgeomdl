@@ -18,6 +18,7 @@ from rtgeomdl._core import (
     SurfaceFitResult,
     SurfaceProjectionResult,
     SurfaceTangentInversion,
+    TriangleMesh,
     UnsupportedRationalError,
     __version__,
     all_basis_funs,
@@ -118,6 +119,7 @@ from rtgeomdl._core import (
     warp_curve,
     warp_surface,
 )
+from rtgeomdl.adapters import to_meshio, to_pyvista, to_trimesh
 from rtgeomdl.interop import (
     basis_matrix,
     from_scipy_bspline,
@@ -149,6 +151,7 @@ __all__ = [
     "SurfaceFitResult",
     "SurfaceProjectionResult",
     "SurfaceTangentInversion",
+    "TriangleMesh",
     "UnsupportedRationalError",
     "__version__",
     "all_basis_funs",
@@ -252,8 +255,11 @@ __all__ = [
     "solve_tridiagonal",
     "surface_basis_matrices",
     "surface_basis_matrix",
+    "to_meshio",
+    "to_pyvista",
     "to_scipy_bspline",
     "to_scipy_ndbspline",
+    "to_trimesh",
     "warp_curve",
     "warp_surface",
 ]

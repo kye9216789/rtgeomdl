@@ -230,7 +230,7 @@ def test_stub_runtime_and_all_ast_parity():
     }
 
     py_helper_public: set[str] = set()
-    for py_mod_name in ("interop.py",):
+    for py_mod_name in ("interop.py", "adapters.py"):
         py_mod_path = REPO_ROOT / "python" / "rtgeomdl" / py_mod_name
         if py_mod_path.exists():
             py_tree = ast.parse(py_mod_path.read_text(encoding="utf-8"), filename=str(py_mod_path))

@@ -910,6 +910,27 @@ class BatchSurfaceProjection:
 
     def __len__(self) -> int: ...
 
+class TriangleMesh:
+    @property
+    def vertices(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def normals(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def uvs(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def faces(self) -> npt.NDArray[np.uint32]: ...
+
+    @property
+    def num_vertices(self) -> int: ...
+
+    @property
+    def num_faces(self) -> int: ...
+
+    def __repr__(self) -> str: ...
+
 class NurbsSurface:
     def __init__(
         self,
@@ -982,6 +1003,18 @@ class NurbsSurface:
         vs: npt.NDArray[np.float64],
         out: Optional[npt.NDArray[np.float64]] = None,
     ) -> npt.NDArray[np.float64]: ...
+
+    def tessellate_uniform(
+        self,
+        nu: int = 16,
+        nv: int = 16,
+    ) -> TriangleMesh: ...
+
+    def tessellate_adaptive(
+        self,
+        chord_tol: float = 1e-2,
+        max_depth: int = 6,
+    ) -> TriangleMesh: ...
 
     def eval_ders(
         self,

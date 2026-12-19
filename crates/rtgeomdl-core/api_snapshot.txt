@@ -29,6 +29,7 @@ SurfaceProjectionResult
 SurfaceTangentInversion
 SweepFrameMode
 TangentMethod
+TriangleMesh
 all_basis_funs
 all_bernstein
 approx_knots

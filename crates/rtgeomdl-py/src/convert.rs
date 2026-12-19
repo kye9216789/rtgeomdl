@@ -193,12 +193,12 @@ pub(crate) fn opt_c_slice_2d<'a>(
     arr.map(|a| as_c_slice_2d(a, name)).transpose()
 }
 
-pub(crate) fn vec_to_pyarray2<'py>(
+pub(crate) fn vec_to_pyarray2<'py, T: Element>(
     py: Python<'py>,
     rows: usize,
     cols: usize,
-    flat: Vec<f64>,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    flat: Vec<T>,
+) -> PyResult<Bound<'py, PyArray2<T>>> {
     let arr = Array2::from_shape_vec((rows, cols), flat)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))

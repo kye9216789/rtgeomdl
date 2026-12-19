@@ -156,6 +156,8 @@
       "split_u",
       "split_v",
       "swap_uv",
+      "tessellate_adaptive",
+      "tessellate_uniform",
       "transform_affine",
       "transform_projective",
       "unclamp",
@@ -205,6 +207,14 @@
       "du",
       "dv",
       "normal_residual"
+    ],
+    "TriangleMesh": [
+      "faces",
+      "normals",
+      "num_faces",
+      "num_vertices",
+      "uvs",
+      "vertices"
     ]
   },
   "module_all": [
@@ -227,6 +237,7 @@
     "SurfaceFitResult",
     "SurfaceProjectionResult",
     "SurfaceTangentInversion",
+    "TriangleMesh",
     "UnsupportedRationalError",
     "__version__",
     "all_basis_funs",
@@ -330,8 +341,11 @@
     "solve_tridiagonal",
     "surface_basis_matrices",
     "surface_basis_matrix",
+    "to_meshio",
+    "to_pyvista",
     "to_scipy_bspline",
     "to_scipy_ndbspline",
+    "to_trimesh",
     "warp_curve",
     "warp_surface"
   ]

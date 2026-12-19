@@ -5,7 +5,7 @@ use rtgeomdl_core::{
     BatchSurfaceProjection as CoreBatchSurfaceProjection,
     SurfaceCurvature as CoreSurfaceCurvature,
     SurfaceProjectionResult as CoreSurfaceProjectionResult,
-    SurfaceTangentInversion as CoreSurfaceTangentInversion,
+    SurfaceTangentInversion as CoreSurfaceTangentInversion, TriangleMesh as CoreTriangleMesh,
 };
 
 #[pyclass(name = "SurfaceCurvature", module = "rtgeomdl._core", frozen)]
@@ -234,10 +234,76 @@ impl PyBatchSurfaceProjection {
     }
 }
 
+#[pyclass(name = "TriangleMesh", module = "rtgeomdl._core", frozen)]
+pub struct PyTriangleMesh {
+    vertices: Py<PyArray2<f64>>,
+    normals: Py<PyArray2<f64>>,
+    uvs: Py<PyArray2<f64>>,
+    faces: Py<PyArray2<u32>>,
+    num_vertices: usize,
+    num_faces: usize,
+}
+
+impl PyTriangleMesh {
+    pub(crate) fn from_core(py: Python<'_>, mesh: CoreTriangleMesh) -> PyResult<Self> {
+        let num_vertices = mesh.vertices.len() / mesh.dim;
+        let num_faces = mesh.faces.len() / 3;
+        Ok(Self {
+            vertices: freeze_array(vec_to_pyarray2(py, num_vertices, mesh.dim, mesh.vertices)?)?,
+            normals: freeze_array(vec_to_pyarray2(py, num_vertices, 3, mesh.normals)?)?,
+            uvs: freeze_array(vec_to_pyarray2(py, num_vertices, 2, mesh.uvs)?)?,
+            faces: freeze_array(vec_to_pyarray2(py, num_faces, 3, mesh.faces)?)?,
+            num_vertices,
+            num_faces,
+        })
+    }
+}
+
+#[pymethods]
+impl PyTriangleMesh {
+    #[getter]
+    fn vertices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.vertices.bind(py).clone()
+    }
+
+    #[getter]
+    fn normals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.normals.bind(py).clone()
+    }
+
+    #[getter]
+    fn uvs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.uvs.bind(py).clone()
+    }
+
+    #[getter]
+    fn faces<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<u32>> {
+        self.faces.bind(py).clone()
+    }
+
+    #[getter]
+    fn num_vertices(&self) -> usize {
+        self.num_vertices
+    }
+
+    #[getter]
+    fn num_faces(&self) -> usize {
+        self.num_faces
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "TriangleMesh(vertices={}, faces={})",
+            self.num_vertices, self.num_faces
+        )
+    }
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySurfaceCurvature>()?;
     m.add_class::<PySurfaceTangentInversion>()?;
     m.add_class::<PySurfaceProjectionResult>()?;
     m.add_class::<PyBatchSurfaceProjection>()?;
+    m.add_class::<PyTriangleMesh>()?;
     Ok(())
 }
