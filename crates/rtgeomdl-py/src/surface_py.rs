@@ -81,6 +81,45 @@ impl PyNurbsSurface {
         Ok(Self { inner })
     }
 
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cls = slf.get_type().into_any();
+        let this = slf.get();
+        let ctrlpts = vec_to_pyarray3(
+            py,
+            (
+                this.inner.num_ctrlpts_u(),
+                this.inner.num_ctrlpts_v(),
+                this.inner.dim(),
+            ),
+            this.inner.ctrlpts().to_vec(),
+        )?;
+        let knots_u = PyArray1::from_slice(py, this.inner.knots_u());
+        let knots_v = PyArray1::from_slice(py, this.inner.knots_v());
+        let weights = match this.inner.weights() {
+            Some(w) => Some(vec_to_pyarray2(
+                py,
+                this.inner.num_ctrlpts_u(),
+                this.inner.num_ctrlpts_v(),
+                w.to_vec(),
+            )?),
+            None => None,
+        };
+        let args = (
+            this.inner.degree_u(),
+            this.inner.degree_v(),
+            ctrlpts,
+            knots_u,
+            knots_v,
+            weights,
+        )
+            .into_pyobject(py)?
+            .into_any();
+        Ok((cls, args))
+    }
+
     #[getter]
     fn degree_u(&self) -> usize {
         self.inner.degree_u()

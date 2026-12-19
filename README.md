@@ -308,4 +308,4 @@ All geometric algorithms in `rtgeomdl-core` are implemented independently from f
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). See [`SCOPE.md`](SCOPE.md) for project scope and explicit non-goals, and [`CITATION.cff`](CITATION.cff) for academic citation metadata.

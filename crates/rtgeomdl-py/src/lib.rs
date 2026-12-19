@@ -13,7 +13,7 @@ mod surface_types_py;
 
 use pyo3::prelude::*;
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     convert::register_exceptions(m)?;
     curve_py::register(m)?;

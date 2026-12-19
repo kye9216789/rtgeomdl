@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+title: "rtgeomdl: Real-Time Pure Rust NURBS Engine and Rational Fitting Library"
+message: "If you use rtgeomdl in academic work or engineering software, please cite it using the metadata below."
+type: software
+version: "0.1.1"
+date-released: "2026-12-19"
+license: MIT
+repository-code: "https://github.com/kye9216789/rtgeomdl"
+url: "https://github.com/kye9216789/rtgeomdl"
+authors:
+  - alias: "RaRaMrA"
+    email: "kye9216789@gmail.com"
+keywords:
+  - nurbs
+  - b-spline
+  - computational-geometry
+  - rational-fitting
+  - cad
+  - rust
+  - python
+abstract: >-
+  rtgeomdl is an independent, clean-room pure-Rust NURBS curve and tensor-product
+  surface engine with zero-copy Python (PyO3 + rust-numpy) bindings. Implementing
+  Chapters 1-12 of The NURBS Book (Piegl & Tiller) alongside real-time joint
+  rational NURBS fitting (VarPro / banded Levenberg-Marquardt with Schur ODR),
+  it delivers multi-threaded evaluation, projection, manipulation, construction,
+  and fitting with zero external BLAS/LAPACK dependencies and strict memory safety.

@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 import numpy as np
 import numpy.typing as npt
 
@@ -529,6 +529,10 @@ class NurbsCurve:
         weights: Optional[npt.NDArray[np.float64]] = None,
     ) -> None: ...
 
+    def __repr__(self) -> str: ...
+
+    def __reduce__(self) -> tuple[type[NurbsCurve], tuple[Any, ...]]: ...
+
     @property
     def degree(self) -> int: ...
 
@@ -887,6 +891,10 @@ class NurbsSurface:
         knots_v: npt.NDArray[np.float64],
         weights: Optional[npt.NDArray[np.float64]] = None,
     ) -> None: ...
+
+    def __repr__(self) -> str: ...
+
+    def __reduce__(self) -> tuple[type[NurbsSurface], tuple[Any, ...]]: ...
 
     @property
     def degree_u(self) -> int: ...

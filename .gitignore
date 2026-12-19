@@ -16,11 +16,12 @@ build/
 python/rtgeomdl/_core*.so
 python/rtgeomdl/_core*.pyd
 
-# Generated docs & charts (explicitly allow README.md files)
+# Generated docs & charts (explicitly allow tracked Markdown docs)
 *.svg
 *.md
 !README.md
 !**/README.md
+!SCOPE.md
 benchmarks/charts/*.json
 
 # IDE / OS

@@ -61,6 +61,26 @@ impl PyNurbsCurve {
         Ok(Self { inner })
     }
 
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cls = slf.get_type().into_any();
+        let this = slf.get();
+        let ctrlpts = vec_to_pyarray2(
+            py,
+            this.inner.num_ctrlpts(),
+            this.inner.dim(),
+            this.inner.ctrlpts().to_vec(),
+        )?;
+        let knots = PyArray1::from_slice(py, this.inner.knots());
+        let weights = this.inner.weights().map(|w| PyArray1::from_slice(py, w));
+        let args = (this.inner.degree(), ctrlpts, knots, weights)
+            .into_pyobject(py)?
+            .into_any();
+        Ok((cls, args))
+    }
+
     #[getter]
     fn degree(&self) -> usize {
         self.inner.degree()
