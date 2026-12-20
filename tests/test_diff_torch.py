@@ -925,15 +925,23 @@ def test_torch_mps_deterministic_all_tier1_paths() -> None:
             torch.testing.assert_close(cm.grad.cpu().double(), cc.grad, atol=1e-3, rtol=1e-3)
             torch.testing.assert_close(wm.grad.cpu().double(), wc.grad, atol=1e-3, rtol=1e-3)
 
-        kv_128 = rt.generate_uniform_knots(3, 128)
-        u_2050 = np.linspace(0.0, 1.0, 2050, dtype=np.float64)
-        cp_128_np = rng.standard_normal((128, 3))
-        lm_big = rtt.NurbsCurveLayer(kv_128, 3, u_2050, dtype=torch.float32, device=dev)
-        assert lm_big.dense_basis is None
-        cb = torch.tensor(cp_128_np, dtype=torch.float32, device=dev, requires_grad=True)
+        kv_260 = rt.generate_uniform_knots(3, 260)
+        u_120 = np.linspace(0.0, 1.0, 120, dtype=np.float64)
+        cp_260_np = rng.standard_normal((260, 3))
+        lm_big = rtt.NurbsCurveLayer(kv_260, 3, u_120, dtype=torch.float32, device=dev)
+        assert lm_big.dense_basis is None and lm_big.block_basis is not None
+        cb = torch.tensor(cp_260_np, dtype=torch.float32, device=dev, requires_grad=True)
         yb = lm_big(cb)
         yb.sum().backward()
         assert torch.isfinite(yb).all() and cb.grad is not None and torch.isfinite(cb.grad).all()
+
+        u_16 = np.linspace(0.0, 1.0, 16, dtype=np.float64)
+        lm_chunk = rtt.NurbsCurveLayer(kv_260, 3, u_16, dtype=torch.float32, device=dev)
+        assert lm_chunk.dense_basis is None and lm_chunk.block_basis is None
+        cb2 = torch.tensor(cp_260_np, dtype=torch.float32, device=dev, requires_grad=True)
+        yb2 = lm_chunk(cb2)
+        yb2.sum().backward()
+        assert torch.isfinite(yb2).all() and cb2.grad is not None and torch.isfinite(cb2.grad).all()
 
         ku_s = rt.generate_uniform_knots(2, 4)
         kv_s = rt.generate_uniform_knots(2, 5)
@@ -1678,7 +1686,13 @@ def test_torch_bmm_block_banded_and_non_persistent_state_dict() -> None:
         try:
             torch.use_deterministic_algorithms(True)
             lm = rtt.NurbsCurveLayer(
-                kv, deg, np.linspace(0.0, 1.0, 67, dtype=np.float64), deriv_order=2, dtype=torch.float32, device="mps"
+                kv,
+                deg,
+                np.linspace(0.0, 1.0, 67, dtype=np.float64),
+                deriv_order=2,
+                dtype=torch.float32,
+                device="mps",
+                block_basis=True,
             )
             cpm = torch.randn((2, n_ctrl, 3), device="mps", dtype=torch.float32, requires_grad=True)
             outm = lm(cpm)
@@ -1686,3 +1700,162 @@ def test_torch_bmm_block_banded_and_non_persistent_state_dict() -> None:
             assert cpm.grad is not None and torch.isfinite(cpm.grad).all()
         finally:
             torch.use_deterministic_algorithms(prev_det)
+
+
+def test_torch_autocast_backward_inside_context_cpu_and_mps() -> None:
+    deg = 3
+    u_200 = np.linspace(0.0, 1.0, 200, dtype=np.float64)
+    u_16 = np.linspace(0.0, 1.0, 16, dtype=np.float64)
+
+    for m_ctrl, params, bb in (
+        (16, u_200, "auto"),
+        (160, u_200, True),
+        (280, u_200, "auto"),
+        (280, u_16, "auto"),
+    ):
+        kv = rt.generate_uniform_knots(deg, m_ctrl)
+        layer = rtt.NurbsCurveLayer(kv, deg, params, deriv_order=2, dtype=torch.float32, block_basis=bb)
+        torch.manual_seed(2)
+        cp_in = torch.randn((4, m_ctrl, 3), dtype=torch.float32, requires_grad=True)
+        w_in = (torch.rand((4, m_ctrl), dtype=torch.float32) * 0.5 + 0.5).requires_grad_(True)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            out = layer(cp_in, w_in)
+            out.square().mean().backward()
+        assert out.dtype == torch.float32 and torch.isfinite(out).all()
+        assert cp_in.grad is not None and torch.isfinite(cp_in.grad).all()
+        assert w_in.grad is not None and torch.isfinite(w_in.grad).all()
+
+    ku_s = rt.generate_uniform_knots(3, 16)
+    kv_s = rt.generate_uniform_knots(3, 16)
+    us_s = np.linspace(0.0, 1.0, 32, dtype=np.float64)
+    vs_s = np.linspace(0.0, 1.0, 32, dtype=np.float64)
+    for grid, bb in ((True, "auto"), (True, True), (False, "auto")):
+        sl = rtt.NurbsSurfaceLayer(
+            ku_s, kv_s, 3, 3, us_s, vs_s, grid=grid, dtype=torch.float32, block_basis=bb
+        )
+        cp_s = torch.randn((2, 16, 16, 3), dtype=torch.float32, requires_grad=True)
+        w_s = (torch.rand((2, 16, 16), dtype=torch.float32) * 0.5 + 0.5).requires_grad_(True)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            os_ = sl(cp_s, w_s)
+            (os_ * 100.0).square().mean().backward()
+        assert torch.isfinite(os_).all()
+        assert cp_s.grad is not None and torch.isfinite(cp_s.grad).all()
+        assert w_s.grad is not None and torch.isfinite(w_s.grad).all()
+
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        for m_ctrl, bb in ((16, "auto"), (160, True), (280, "auto")):
+            kv = rt.generate_uniform_knots(deg, m_ctrl)
+            layer_m = rtt.NurbsCurveLayer(
+                kv, deg, u_200, deriv_order=2, dtype=torch.float32, device=dev, block_basis=bb
+            )
+            for seed in range(5):
+                torch.manual_seed(seed)
+                cp0 = torch.randn((4, m_ctrl, 3), device=dev, dtype=torch.float32)
+                w0 = torch.rand((4, m_ctrl), device=dev, dtype=torch.float32) * 0.5 + 0.5
+                cp_in = cp0.clone().requires_grad_(True)
+                w_in = w0.clone().requires_grad_(True)
+                with torch.amp.autocast("mps", dtype=torch.float16):
+                    out_in = layer_m(cp_in, w_in)
+                    out_in.square().mean().backward()
+                cp_ref = cp0.clone().requires_grad_(True)
+                w_ref = w0.clone().requires_grad_(True)
+                out_ref = layer_m(cp_ref, w_ref)
+                out_ref.square().mean().backward()
+                assert torch.isfinite(out_in).all()
+                assert cp_in.grad is not None and torch.isfinite(cp_in.grad).all()
+                assert w_in.grad is not None and torch.isfinite(w_in.grad).all()
+                assert cp_ref.grad is not None and w_ref.grad is not None
+                torch.testing.assert_close(cp_in.grad, cp_ref.grad, atol=1e-4, rtol=1e-4)
+                torch.testing.assert_close(w_in.grad, w_ref.grad, atol=1e-4, rtol=1e-4)
+
+        for grid, bb in ((True, "auto"), (True, True), (False, "auto")):
+            sl_m = rtt.NurbsSurfaceLayer(
+                ku_s, kv_s, 3, 3, us_s, vs_s, grid=grid, dtype=torch.float32, device=dev, block_basis=bb
+            )
+            torch.manual_seed(2)
+            cp_sm = torch.randn((2, 16, 16, 3), device=dev, dtype=torch.float32, requires_grad=True)
+            w_sm = (torch.rand((2, 16, 16), device=dev, dtype=torch.float32) * 0.5 + 0.5).requires_grad_(True)
+            with torch.amp.autocast("mps", dtype=torch.float16):
+                o_sm = sl_m(cp_sm, w_sm)
+                (o_sm * 200.0).square().mean().backward()
+            assert torch.isfinite(o_sm).all()
+            assert cp_sm.grad is not None and torch.isfinite(cp_sm.grad).all()
+            assert w_sm.grad is not None and torch.isfinite(w_sm.grad).all()
+
+
+def test_torch_block_basis_option_dtype_auto_dispatch_and_chunked_bmm_backward() -> None:
+    rng = np.random.default_rng(145)
+    deg = 3
+    m_ctrl = 200
+    kv = rt.generate_uniform_knots(deg, m_ctrl)
+    u = np.linspace(0.0, 1.0, 512, dtype=np.float64)
+
+    l_f32_auto = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=2, dtype=torch.float32)
+    l_f64_auto = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=2, dtype=torch.float64)
+    l_f32_blk = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=2, dtype=torch.float32, block_basis=True)
+    l_f64_dns = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=2, dtype=torch.float64, block_basis=False)
+
+    assert l_f32_auto.dense_basis is not None and l_f32_auto.block_basis is None
+    assert l_f64_auto.dense_basis is None and l_f64_auto.block_basis is not None
+    assert l_f32_blk.dense_basis is None and l_f32_blk.block_basis is not None
+    assert l_f64_dns.dense_basis is not None and l_f64_dns.block_basis is None
+
+    l_switched = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=2, dtype=torch.float64).float()
+    assert l_switched.dense_basis is not None and l_switched.block_basis is None
+    assert l_switched.state_dict() == {}
+    l_back = l_switched.double()
+    assert l_back.dense_basis is None and l_back.block_basis is not None
+    assert l_back.state_dict() == {}
+
+    cp64 = torch.tensor(rng.standard_normal((2, m_ctrl, 3)), dtype=torch.float64, requires_grad=True)
+    cp64_b = cp64.detach().clone().requires_grad_(True)
+    o_blk = l_f64_auto(cp64)
+    o_dns = l_f64_dns(cp64_b)
+    torch.testing.assert_close(o_blk, o_dns, atol=1e-12, rtol=1e-12)
+    o_blk.square().mean().backward()
+    o_dns.square().mean().backward()
+    assert cp64.grad is not None and cp64_b.grad is not None
+    torch.testing.assert_close(cp64.grad, cp64_b.grad, atol=1e-12, rtol=1e-12)
+
+    bad_modes: list[object] = ["invalid", 1, 0]
+    for bad in bad_modes:
+        with pytest.raises(ValueError, match="block_basis"):
+            rtt.NurbsCurveLayer(kv, deg, u, block_basis=bad)
+    kv_v = rt.generate_uniform_knots(2, 6)
+    vs = np.linspace(0.0, 1.0, 8, dtype=np.float64)
+    sl_f32 = rtt.NurbsSurfaceLayer(kv, kv_v, deg, 2, u, vs, grid=True, dtype=torch.float32)
+    sl_f32_blk = rtt.NurbsSurfaceLayer(
+        kv, kv_v, deg, 2, u, vs, grid=True, dtype=torch.float32, block_basis=True
+    )
+    assert sl_f32.u_dense is not None and sl_f32.u_block_basis is None
+    assert sl_f32_blk.u_dense is None and sl_f32_blk.u_block_basis is not None
+    sl_f32_to_64 = sl_f32.double()
+    assert sl_f32_to_64.u_dense is None and sl_f32_to_64.u_block_basis is not None
+    for bad in bad_modes:
+        with pytest.raises(ValueError, match="block_basis"):
+            rtt.NurbsSurfaceLayer(kv, kv_v, deg, 2, u, vs, block_basis=bad)
+
+    for m_samples in (256, 263):
+        u_sep = rng.permutation(np.linspace(0.0, 1.0, m_samples, dtype=np.float64))
+        l_chunk_bmm = rtt.NurbsCurveLayer(kv, deg, u_sep, deriv_order=2, dtype=torch.float64, block_basis=True)
+        l_chunk_dns = rtt.NurbsCurveLayer(kv, deg, u_sep, deriv_order=2, dtype=torch.float64, block_basis=False)
+        for shape in ((64, m_ctrl, 6), (8, 8, m_ctrl, 6)):
+            p1 = torch.tensor(rng.standard_normal(shape), dtype=torch.float64, requires_grad=True)
+            p2 = p1.detach().clone().requires_grad_(True)
+            y1 = l_chunk_bmm(p1)
+            y2 = l_chunk_dns(p2)
+            loss1 = (
+                y1[..., 0, :].square().mean()
+                + 0.1 * y1[..., 1, :].square().mean()
+                + 0.01 * y1[..., 2, :].square().mean()
+            )
+            loss2 = (
+                y2[..., 0, :].square().mean()
+                + 0.1 * y2[..., 1, :].square().mean()
+                + 0.01 * y2[..., 2, :].square().mean()
+            )
+            loss1.backward()
+            loss2.backward()
+            assert p1.grad is not None and p2.grad is not None
+            torch.testing.assert_close(p1.grad, p2.grad, atol=1e-11, rtol=1e-11)

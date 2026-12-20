@@ -2,6 +2,17 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.3.4] - 2026-12-21
+
+### Added
+- **Explicit `block_basis` Override & Dtype-Aware Auto Dispatch (`RTGEOMDL-145`):** Added `block_basis: bool | Literal["auto"] = "auto"` on `NurbsCurveLayer` and `NurbsSurfaceLayer` (validated cleanly against non-bool/invalid values), raised the `float32` `"auto"` dense GEMM dispatch threshold to `M <= 256` / `<= 1,048,576` elements (`4 MB`) while keeping `float64` at `M <= 128` / `<= 262,144` elements, and enabled automatic `"auto"` re-planning in `_apply` on `.float()` / `.double()` dtype transitions without polluting `state_dict()`. Accelerates Apple Silicon CPU `fp32` by `1.69–1.91×` at `M=128..256, N=256..1024`, accelerates RTX 4090 `fp32` eager by `1.48×` while cutting peak VRAM by `5.5 MB`, and preserves the `3.3–4.2×` RTX 4090 `fp64` block-banded CUDA Graph advantage.
+
+### Changed
+- **Batch-Chunked Low-VRAM `_BlockBandedBmmBwd` (`RTGEOMDL-144`):** Added zero-copy fast-path detection on already-ordered contiguous gradients and automatic batch-chunked backward (`<= 2 MB` slices, max 4 chunks) for large non-contiguous/separated-derivative gradients (`grad_out > 2 MB`) in `_BlockBandedBmmBwd`. Cuts RTX 4090 separated-derivative peak VRAM on `M=256, N=1024, B=64, D=7, fp64` from `42.2 MB` down to `36.3 MB` (`-5.9 MB`, matching Dense `36.7 MB`) while keeping single-`bmm` contiguous-loss CUDA Graph latency untouched (`0.072–0.076 ms` fp32, `0.344 ms` fp64).
+
+### Fixed
+- **Autocast-Safe Forward & Backward Contractions Across CPU, CUDA, and MPS (`RTGEOMDL-143`):** Added double-backward-safe `_NoAutocastMm` / `_NoAutocastMatmulLeft2D` wrappers and dynamic `torch.amp.autocast(..., enabled=False)` guards across all eight custom contraction `autograd.Function` kernels (`_BlockBandedBmmFwd`/`Bwd`, `_BlockBandedCurveFwd`/`Bwd`, `_BandedCurveChunkedFwd`/`Bwd`, `_ScatteredSurfaceChunkedFwd`/`Bwd`). Eliminates `w.grad = NaN` in `MmBackward0` (Apple MPS & NVIDIA CUDA `autocast(float16)`) and `RuntimeError: index_add_(): self (Float) and source (Half/BFloat16)` crashes when `.backward()` is called inside an active `autocast` block on CPU, CUDA, or MPS.
+
 ## [0.3.3] - 2026-12-21
 
 ### Changed
