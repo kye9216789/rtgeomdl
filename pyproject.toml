@@ -8,13 +8,13 @@ dynamic = ["version"]
 description = "Real-time pure Rust NURBS evaluation and rational fitting library with Python bindings. Inspired by geomdl; this is an independent Rust reimplementation and is not affiliated with or endorsed by the original geomdl authors."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["nurbs", "bspline", "geometry", "cad", "fitting", "rust"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",

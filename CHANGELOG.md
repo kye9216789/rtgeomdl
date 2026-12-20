@@ -2,6 +2,19 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.3.2] - 2026-12-21
+
+### Added
+- **Permuted Block-Banded SpMM for Unsorted Parameters (`RTGEOMDL-134`):** Extended `_build_block_basis` in `rtgeomdl.torch` to stably sort unsorted sample indices into contiguous span blocks and restore output/gradient ordering via bijective `index_select` (`block_perm` / `block_inv_perm`, zero `index_add_`), bringing unsorted large-control-count `NurbsCurveLayer` and `NurbsSurfaceLayer(grid=True)` (`M > 128`) onto the zero-activation-memory block-banded GEMM kernel (`~2.08×` faster CUDA Graph fwd+bwd on RTX 4090 at `M=256, N=1024, B=64`, `16.3 MB` peak VRAM, full `gradgradcheck` / `vmap` / `torch.compile(fullgraph=True)` / MPS determinism).
+- **PEP 639 Wheel License Metadata (`RTGEOMDL-137`):** Migrated `pyproject.toml` to PEP 639 `license = "MIT"` and `license-files = ["LICENSE"]` (removing the deprecated `License :: OSI Approved :: MIT License` Trove classifier; emits `Metadata-Version: 2.4` with `License-Expression: MIT`), and documented the active Python 3.12 (Linux / macOS) support target in `README.md`.
+
+### Changed
+- **Single-Pass Weight Validation & Compiler/Graph Fail-Fast Guards (`RTGEOMDL-133`):** Replaced double-reduction validation in `_validate_positive_weights_torch` with single-pass `torch.aminmax` plus explicit fail-fast `RuntimeError` guards before `.item()` when `validate_weights=True` is invoked under CUDA Graph capture (preventing stream-capture poisoning), `torch.compile`, or `torch.func.vmap`, and documented eager-only `validate_weights=True` and Forward-only `out_dtype=float32` vs `float16` backward parameter gradient guidance in `docs/differentiable.md` (`RTGEOMDL-135`).
+- **Singleton-Weight Packed Tier 2 Dispatch (`RTGEOMDL-136` Part 1):** Treated broadcast singleton weight batches (`all(d == 1 for d in w_batch)`, e.g. `(1, N)` or `(1, Nu, Nv)`) as shared weights in both `rtgeomdl.torch` and `rtgeomdl.jax` across `eval_curve`, `eval_curve_ders`, `eval_surface`, and `eval_surface_grid`, routing them through the single packed Rust call instead of the per-batch Python loop.
+
+### Fixed
+- **Empty-Batch (`B=0`) Tier 2 Evaluation & Autograd (`RTGEOMDL-132`):** Fixed `NurbsError: spatial dimension must be at least 1, got 0` crashes on empty leading batches (`B=0`, `(2, 0)`, etc.) across `eval_curve`, `eval_curve_ders`, `eval_surface`, and `eval_surface_grid` in both `rtgeomdl.torch` and `rtgeomdl.jax`, preserving structural validation while returning exact empty forward tensors and zero-filled gradients matching input shapes, dtypes, and devices.
+
 ## [0.3.1] - 2026-12-21
 
 ### Added

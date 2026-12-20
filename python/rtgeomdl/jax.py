@@ -123,7 +123,7 @@ def _broadcast_np_batch(
     if w_shape is None:
         return p_batch, True
     w_batch = w_shape[: -(ctrl_nd - 1)]
-    return np.broadcast_shapes(p_batch, w_batch), len(w_batch) == 0
+    return np.broadcast_shapes(p_batch, w_batch), all(d == 1 for d in w_batch)
 
 
 def _require_ndim(arr: jax.Array, expected: int, name: str) -> None:
@@ -448,6 +448,75 @@ def make_surface_eval_fn(
     return eval_fn
 
 
+def _validate_empty_curve_batch(
+    u_s: np.ndarray,
+    n_ctrl: int,
+    dim: int,
+    w_np: np.ndarray | None,
+    shared_w: bool,
+    knots_np: np.ndarray,
+    deg: int,
+    order: int | None = None,
+) -> None:
+    if u_s.ndim != 1:
+        raise ValueError(f"expected 1D u, got shape {u_s.shape}")
+    if order is not None and order < 0:
+        raise ValueError(f"order must be non-negative, got {order}")
+    w_check: np.ndarray | None = None
+    if w_np is not None:
+        if shared_w:
+            w_check = np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
+        else:
+            w_check = np.ones((w_np.shape[-1],), dtype=np.float64)
+    dummy = NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_check)
+    if u_s.size > 0:
+        u_min = float(knots_np[deg])
+        u_max = float(knots_np[n_ctrl])
+        if not np.all(np.isfinite(u_s)) or float(u_s.min()) < u_min or float(u_s.max()) > u_max:
+            dummy.eval_batch(u_s)
+
+
+def _validate_empty_surface_batch(
+    u_s: np.ndarray,
+    v_s: np.ndarray,
+    nu: int,
+    nv: int,
+    dim: int,
+    w_np: np.ndarray | None,
+    shared_w: bool,
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    pu: int,
+    pv: int,
+    is_grid: bool,
+) -> None:
+    if u_s.ndim != 1:
+        raise ValueError(f"expected 1D u, got shape {u_s.shape}")
+    if v_s.ndim != 1:
+        raise ValueError(f"expected 1D v, got shape {v_s.shape}")
+    if not is_grid and u_s.shape[0] != v_s.shape[0]:
+        raise ValueError(f"expected len(u) == len(v), got {u_s.shape[0]} vs {v_s.shape[0]}")
+    w_check: np.ndarray | None = None
+    if w_np is not None:
+        if shared_w:
+            w_check = np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
+        else:
+            w_check = np.ones((w_np.shape[-2], w_np.shape[-1]), dtype=np.float64)
+    dummy = NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_check)
+    u_min, u_max = float(ku_np[pu]), float(ku_np[nu])
+    v_min, v_max = float(kv_np[pv]), float(kv_np[nv])
+    bad_u = u_s.size > 0 and (
+        not np.all(np.isfinite(u_s)) or float(u_s.min()) < u_min or float(u_s.max()) > u_max
+    )
+    bad_v = v_s.size > 0 and (
+        not np.all(np.isfinite(v_s)) or float(v_s.min()) < v_min or float(v_s.max()) > v_max
+    )
+    if bad_u:
+        dummy.eval_batch(u_s, np.full(u_s.shape, v_min, dtype=np.float64))
+    if bad_v:
+        dummy.eval_batch(np.full(v_s.shape, u_min, dtype=np.float64), v_s)
+
+
 def _host_eval_curve(
     u_s: np.ndarray,
     p_np: np.ndarray,
@@ -464,10 +533,15 @@ def _host_eval_curve(
         crv = NurbsCurve(deg, p_np, knots_np, w_np)
         return crv.eval_batch(u_s) if order is None else crv.eval_ders_batch(u_s, order)
     b_size = math.prod(batch)
+    if b_size == 0:
+        _validate_empty_curve_batch(u_s, n_ctrl, dim, w_np, shared_w, knots_np, deg, order)
+        tail = (m, dim) if order is None else (m, order + 1, dim)
+        return np.empty((*batch, *tail), dtype=np.float64)
     p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
     if shared_w:
+        w_shared = None if w_np is None else np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
         p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
-        crv = NurbsCurve(deg, p_pack, knots_np, w_np)
+        crv = NurbsCurve(deg, p_pack, knots_np, w_shared)
         if order is None:
             raw = crv.eval_batch(u_s)
             return np.ascontiguousarray(
@@ -512,10 +586,17 @@ def _host_eval_curve_vjp(
         )
         return vjp.grad_u, vjp.grad_ctrlpts, vjp.grad_weights
     b_size = math.prod(batch)
+    if b_size == 0:
+        return (
+            np.zeros_like(u_s),
+            np.zeros(p_shape, dtype=np.float64),
+            None if w_shape is None else np.zeros(w_shape, dtype=np.float64),
+        )
     p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
     if shared_w:
+        w_shared = None if w_np is None else np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
         p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
-        crv = NurbsCurve(deg, p_pack, knots_np, w_np)
+        crv = NurbsCurve(deg, p_pack, knots_np, w_shared)
         if order is None:
             g_pack = np.ascontiguousarray(
                 g_np.reshape(b_size, m, dim).transpose(1, 0, 2).reshape(m, b_size * dim)
@@ -532,7 +613,12 @@ def _host_eval_curve_vjp(
             .transpose(1, 0, 2)
             .reshape(*batch, n_ctrl, dim)
         )
-        return vjp.grad_u, _reduce_broadcast_grad(gp_full, p_shape), vjp.grad_weights
+        gw_out = (
+            None
+            if vjp.grad_weights is None or w_shape is None
+            else np.ascontiguousarray(vjp.grad_weights.reshape(w_shape), dtype=np.float64)
+        )
+        return vjp.grad_u, _reduce_broadcast_grad(gp_full, p_shape), gw_out
     assert w_np is not None and w_shape is not None
     w_b = np.broadcast_to(w_np, (*batch, n_ctrl)).reshape(b_size, n_ctrl)
     g_b = (
@@ -582,10 +668,21 @@ def _host_eval_surface(
         surf = NurbsSurface(pu, pv, p_np, ku_np, kv_np, w_np)
         return surf.eval_grid(u_s, v_s) if is_grid else surf.eval_batch(u_s, v_s)
     b_size = math.prod(batch)
+    if b_size == 0:
+        _validate_empty_surface_batch(
+            u_s, v_s, nu, nv, dim, w_np, shared_w, ku_np, kv_np, pu, pv, is_grid
+        )
+        tail = (mu, mv, dim) if is_grid else (mu, dim)
+        return np.empty((*batch, *tail), dtype=np.float64)
     p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
     if shared_w:
+        w_shared = (
+            None
+            if w_np is None
+            else np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
+        )
         p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
-        surf = NurbsSurface(pu, pv, p_pack, ku_np, kv_np, w_np)
+        surf = NurbsSurface(pu, pv, p_pack, ku_np, kv_np, w_shared)
         if is_grid:
             raw = surf.eval_grid(u_s, v_s)
             return np.ascontiguousarray(
@@ -634,10 +731,22 @@ def _host_eval_surface_vjp(
         )
         return vjp.grad_u, vjp.grad_v, vjp.grad_ctrlpts, vjp.grad_weights
     b_size = math.prod(batch)
+    if b_size == 0:
+        return (
+            np.zeros_like(u_s),
+            np.zeros_like(v_s),
+            np.zeros(p_shape, dtype=np.float64),
+            None if w_shape is None else np.zeros(w_shape, dtype=np.float64),
+        )
     p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
     if shared_w:
+        w_shared = (
+            None
+            if w_np is None
+            else np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
+        )
         p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
-        surf = NurbsSurface(pu, pv, p_pack, ku_np, kv_np, w_np)
+        surf = NurbsSurface(pu, pv, p_pack, ku_np, kv_np, w_shared)
         if is_grid:
             g_pack = np.ascontiguousarray(
                 g_np.reshape(b_size, mu, mv, dim).transpose(1, 2, 0, 3).reshape(mu, mv, b_size * dim)
@@ -653,7 +762,12 @@ def _host_eval_surface_vjp(
             .transpose(2, 0, 1, 3)
             .reshape(*batch, nu, nv, dim)
         )
-        return vjp.grad_u, vjp.grad_v, _reduce_broadcast_grad(gp_full, p_shape), vjp.grad_weights
+        gw_out = (
+            None
+            if vjp.grad_weights is None or w_shape is None
+            else np.ascontiguousarray(vjp.grad_weights.reshape(w_shape), dtype=np.float64)
+        )
+        return vjp.grad_u, vjp.grad_v, _reduce_broadcast_grad(gp_full, p_shape), gw_out
     assert w_np is not None and w_shape is not None
     w_b = np.broadcast_to(w_np, (*batch, nu, nv)).reshape(b_size, nu, nv)
     g_b = (
@@ -711,8 +825,12 @@ def eval_curve(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 2)
-    dim = p_shape[-1]
+    n_ctrl, dim = p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
+    if batch and math.prod(batch) == 0:
+        w_check = None if w_shape is None else np.ones((w_shape[-1],), dtype=np.float64)
+        NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_check)
+        return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
 
@@ -848,8 +966,14 @@ def eval_curve_ders(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 2)
-    dim = p_shape[-1]
+    n_ctrl, dim = p_shape[-2], p_shape[-1]
+    if k_order < 0:
+        raise ValueError(f"order must be non-negative, got {k_order}")
     out_shape = (*batch, m, k_order + 1, dim)
+    if batch and math.prod(batch) == 0:
+        w_check = None if w_shape is None else np.ones((w_shape[-1],), dtype=np.float64)
+        NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_check)
+        return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
 
@@ -989,8 +1113,16 @@ def eval_surface(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
-    dim = p_shape[-1]
+    nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
+    if batch and math.prod(batch) == 0:
+        if u.shape[0] != v.shape[0]:
+            raise ValueError(f"expected len(u) == len(v), got {u.shape[0]} vs {v.shape[0]}")
+        w_check = (
+            None if w_shape is None else np.ones((w_shape[-2], w_shape[-1]), dtype=np.float64)
+        )
+        NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_check)
+        return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
 
@@ -1175,8 +1307,14 @@ def eval_surface_grid(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
-    dim = p_shape[-1]
+    nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
     out_shape = (*batch, mu, mv, dim)
+    if batch and math.prod(batch) == 0:
+        w_check = (
+            None if w_shape is None else np.ones((w_shape[-2], w_shape[-1]), dtype=np.float64)
+        )
+        NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_check)
+        return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
 

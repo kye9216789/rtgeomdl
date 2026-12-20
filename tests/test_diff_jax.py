@@ -771,3 +771,205 @@ def test_jax_out_dtype_high_order_float16_curve_and_surface() -> None:
         rtj.make_curve_eval_fn(ku, 2, np.linspace(0.0, 1.0, 4), out_dtype=jnp.int32)
     with pytest.raises(TypeError, match="out_dtype"):
         rtj.make_surface_eval_fn(ku, kv, 2, 2, np.linspace(0.0, 1.0, 4), np.linspace(0.0, 1.0, 4), out_dtype=jnp.int32)
+
+
+def test_jax_tier2_empty_batch_and_singleton_weights() -> None:
+    rng = np.random.default_rng(132)
+    deg = 3
+    n_ctrl = 6
+    knots = rt.generate_uniform_knots(deg, n_ctrl)
+    u = jnp.linspace(0.05, 0.95, 5, dtype=jnp.float64)
+    u_empty = jnp.empty((0,), dtype=jnp.float64)
+
+    for p_shape, w_shape, expected_batch in (
+        ((0, n_ctrl, 3), None, (0,)),
+        ((2, 0, n_ctrl, 3), None, (2, 0)),
+        ((0, n_ctrl, 3), (n_ctrl,), (0,)),
+        ((0, n_ctrl, 3), (1, n_ctrl), (0,)),
+        ((1, n_ctrl, 3), (0, n_ctrl), (0,)),
+        ((2, 0, n_ctrl, 3), (1, 1, n_ctrl), (2, 0)),
+    ):
+        for u_in in (u, u_empty):
+            p_in = jnp.ones(p_shape, dtype=jnp.float64)
+            if w_shape is None:
+                out_c = jax.jit(lambda u_, p_: rtj.eval_curve(u_, p_, knots, deg))(u_in, p_in)
+                assert out_c.shape == (*expected_batch, u_in.shape[0], 3)
+                gu, gp = jax.jit(
+                    jax.grad(lambda u_, p_: jnp.sum(rtj.eval_curve(u_, p_, knots, deg)), argnums=(0, 1))
+                )(u_in, p_in)
+                assert gu.shape == u_in.shape and bool(jnp.all(gu == 0.0))
+                assert gp.shape == p_in.shape and bool(jnp.all(gp == 0.0))
+
+                out_d = jax.jit(lambda u_, p_: rtj.eval_curve_ders(u_, p_, knots, deg, 2))(u_in, p_in)
+                assert out_d.shape == (*expected_batch, u_in.shape[0], 3, 3)
+                gud, gpd = jax.jit(
+                    jax.grad(
+                        lambda u_, p_: jnp.sum(rtj.eval_curve_ders(u_, p_, knots, deg, 2)), argnums=(0, 1)
+                    )
+                )(u_in, p_in)
+                assert gud.shape == u_in.shape and bool(jnp.all(gud == 0.0))
+                assert gpd.shape == p_in.shape and bool(jnp.all(gpd == 0.0))
+            else:
+                w_in = jnp.ones(w_shape, dtype=jnp.float64)
+                out_c = jax.jit(lambda u_, p_, w_: rtj.eval_curve(u_, p_, knots, deg, w_))(
+                    u_in, p_in, w_in
+                )
+                assert out_c.shape == (*expected_batch, u_in.shape[0], 3)
+                gu, gp, gw = jax.jit(
+                    jax.grad(
+                        lambda u_, p_, w_: jnp.sum(rtj.eval_curve(u_, p_, knots, deg, w_)),
+                        argnums=(0, 1, 2),
+                    )
+                )(u_in, p_in, w_in)
+                assert gu.shape == u_in.shape and bool(jnp.all(gu == 0.0))
+                assert gp.shape == p_in.shape and bool(jnp.all(gp == 0.0))
+                assert gw.shape == w_in.shape and bool(jnp.all(gw == 0.0))
+
+                out_d = jax.jit(lambda u_, p_, w_: rtj.eval_curve_ders(u_, p_, knots, deg, 2, w_))(
+                    u_in, p_in, w_in
+                )
+                assert out_d.shape == (*expected_batch, u_in.shape[0], 3, 3)
+                gud, gpd, gwd = jax.jit(
+                    jax.grad(
+                        lambda u_, p_, w_: jnp.sum(rtj.eval_curve_ders(u_, p_, knots, deg, 2, w_)),
+                        argnums=(0, 1, 2),
+                    )
+                )(u_in, p_in, w_in)
+                assert gud.shape == u_in.shape and bool(jnp.all(gud == 0.0))
+                assert gpd.shape == p_in.shape and bool(jnp.all(gpd == 0.0))
+                assert gwd.shape == w_in.shape and bool(jnp.all(gwd == 0.0))
+
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve(u, jnp.empty((0, n_ctrl, 0), dtype=jnp.float64), knots, deg)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve(
+            u,
+            jnp.empty((0, n_ctrl, 3), dtype=jnp.float64),
+            knots,
+            deg,
+            jnp.ones((0, n_ctrl + 1), dtype=jnp.float64),
+        )
+    with pytest.raises(ValueError):
+        rtj.eval_curve_ders(u, jnp.empty((0, n_ctrl, 3), dtype=jnp.float64), knots, deg, -1)
+
+    pu, pv, nu, nv = 2, 2, 4, 5
+    ku = rt.generate_uniform_knots(pu, nu)
+    kv = rt.generate_uniform_knots(pv, nv)
+    su = jnp.linspace(0.1, 0.9, 4, dtype=jnp.float64)
+    sv = jnp.linspace(0.2, 0.8, 4, dtype=jnp.float64)
+    sv_grid = jnp.linspace(0.2, 0.8, 3, dtype=jnp.float64)
+
+    for sp_shape, sw_shape, expected_batch in (
+        ((0, nu, nv, 3), None, (0,)),
+        ((2, 0, nu, nv, 3), (nu, nv), (2, 0)),
+        ((0, nu, nv, 3), (1, nu, nv), (0,)),
+        ((1, nu, nv, 3), (0, nu, nv), (0,)),
+    ):
+        sp_in = jnp.ones(sp_shape, dtype=jnp.float64)
+        if sw_shape is None:
+            out_s = jax.jit(lambda u_, v_, p_: rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv))(
+                su, sv, sp_in
+            )
+            assert out_s.shape == (*expected_batch, 4, 3)
+            gu, gv, gp = jax.jit(
+                jax.grad(
+                    lambda u_, v_, p_: jnp.sum(rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv)),
+                    argnums=(0, 1, 2),
+                )
+            )(su, sv, sp_in)
+            assert gu.shape == su.shape and bool(jnp.all(gu == 0.0))
+            assert gv.shape == sv.shape and bool(jnp.all(gv == 0.0))
+            assert gp.shape == sp_in.shape and bool(jnp.all(gp == 0.0))
+
+            out_g = jax.jit(lambda u_, v_, p_: rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv))(
+                su, sv_grid, sp_in
+            )
+            assert out_g.shape == (*expected_batch, 4, 3, 3)
+            gug, gvg, gpg = jax.jit(
+                jax.grad(
+                    lambda u_, v_, p_: jnp.sum(rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv)),
+                    argnums=(0, 1, 2),
+                )
+            )(su, sv_grid, sp_in)
+            assert gug.shape == su.shape and bool(jnp.all(gug == 0.0))
+            assert gvg.shape == sv_grid.shape and bool(jnp.all(gvg == 0.0))
+            assert gpg.shape == sp_in.shape and bool(jnp.all(gpg == 0.0))
+        else:
+            sw_in = jnp.ones(sw_shape, dtype=jnp.float64)
+            out_s = jax.jit(
+                lambda u_, v_, p_, w_: rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv, w_)
+            )(su, sv, sp_in, sw_in)
+            assert out_s.shape == (*expected_batch, 4, 3)
+            gu, gv, gp, gw = jax.jit(
+                jax.grad(
+                    lambda u_, v_, p_, w_: jnp.sum(
+                        rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv, w_)
+                    ),
+                    argnums=(0, 1, 2, 3),
+                )
+            )(su, sv, sp_in, sw_in)
+            assert gu.shape == su.shape and bool(jnp.all(gu == 0.0))
+            assert gv.shape == sv.shape and bool(jnp.all(gv == 0.0))
+            assert gp.shape == sp_in.shape and bool(jnp.all(gp == 0.0))
+            assert gw.shape == sw_in.shape and bool(jnp.all(gw == 0.0))
+
+            out_g = jax.jit(
+                lambda u_, v_, p_, w_: rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv, w_)
+            )(su, sv_grid, sp_in, sw_in)
+            assert out_g.shape == (*expected_batch, 4, 3, 3)
+            gug, gvg, gpg, gwg = jax.jit(
+                jax.grad(
+                    lambda u_, v_, p_, w_: jnp.sum(
+                        rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv, w_)
+                    ),
+                    argnums=(0, 1, 2, 3),
+                )
+            )(su, sv_grid, sp_in, sw_in)
+            assert gug.shape == su.shape and bool(jnp.all(gug == 0.0))
+            assert gvg.shape == sv_grid.shape and bool(jnp.all(gvg == 0.0))
+            assert gpg.shape == sp_in.shape and bool(jnp.all(gpg == 0.0))
+            assert gwg.shape == sw_in.shape and bool(jnp.all(gwg == 0.0))
+
+    cp_b = jnp.asarray(rng.standard_normal((2, 3, n_ctrl, 2)), dtype=jnp.float64)
+    w_sing = jnp.asarray(rng.uniform(0.5, 1.5, (1, 1, n_ctrl)), dtype=jnp.float64)
+    u_chk = jnp.linspace(0.1, 0.9, 4, dtype=jnp.float64)
+    check_grads(
+        lambda u_, p_, w_: rtj.eval_curve(u_, p_, knots, deg, w_),
+        (u_chk, cp_b, w_sing),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    check_grads(
+        lambda u_, p_, w_: rtj.eval_curve_ders(u_, p_, knots, deg, 2, w_),
+        (u_chk, cp_b, w_sing),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    scp_b = jnp.asarray(rng.standard_normal((3, nu, nv, 2)), dtype=jnp.float64)
+    sw_sing = jnp.asarray(rng.uniform(0.5, 1.5, (1, nu, nv)), dtype=jnp.float64)
+    su_chk = jnp.linspace(0.1, 0.9, 3, dtype=jnp.float64)
+    sv_chk = jnp.linspace(0.2, 0.8, 3, dtype=jnp.float64)
+    check_grads(
+        lambda u_, v_, p_, w_: rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv, w_),
+        (su_chk, sv_chk, scp_b, sw_sing),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    check_grads(
+        lambda u_, v_, p_, w_: rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv, w_),
+        (su_chk, sv_chk, scp_b, sw_sing),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )

@@ -285,6 +285,8 @@ flowchart LR
 
 ## Development & Verification
 
+> **Platform & Python Target (`v0.3.x`):** Pre-built wheels and active CI target **Python 3.12 on Linux and macOS** (`requires-python = ">=3.12,<3.13"`). Broader Python version matrices are intentionally deferred while `v0.3.x` stabilizes.
+
 ```bash
 # 1. Sync virtual environment and development dependencies
 uv sync --no-install-project --extra dev

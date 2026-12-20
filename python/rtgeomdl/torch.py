@@ -164,7 +164,29 @@ def _reduce_broadcast_grad(grad: np.ndarray, target_shape: tuple[int, ...]) -> n
 
 
 def _validate_positive_weights_torch(weights: Tensor) -> None:
-    if not bool(torch.all(torch.isfinite(weights) & (weights > 0)).item()):
+    if torch.compiler.is_compiling():
+        raise RuntimeError(
+            "validate_weights=True requires a host check and is incompatible with torch.compile; "
+            "set validate_weights=False and enforce w > 0 via parameterization such as F.softplus(raw_w) + 1e-4"
+        )
+    if _is_functorch_tensor(weights):
+        raise RuntimeError(
+            "validate_weights=True requires a host check and is incompatible with torch.func transforms (vmap/jvp); "
+            "set validate_weights=False and enforce w > 0 via parameterization such as F.softplus(raw_w) + 1e-4"
+        )
+    if (
+        weights.device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        raise RuntimeError(
+            "validate_weights=True requires a host sync and is incompatible with CUDA Graph capture; "
+            "set validate_weights=False and enforce w > 0 via parameterization such as F.softplus(raw_w) + 1e-4"
+        )
+    if weights.numel() == 0:
+        return
+    lo, hi = torch.aminmax(weights)
+    if not bool(((lo > 0) & torch.isfinite(hi)).item()):
         raise ValueError("rational weights must be strictly positive and finite")
 
 
@@ -278,12 +300,10 @@ def _build_dense_basis(
 _BlockMeta = tuple[tuple[int, int, int, int, int, int], ...]
 
 
-def _build_block_basis(
+def _pack_block_basis_ordered(
     col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
 ) -> tuple[np.ndarray, _BlockMeta] | None:
     m, k1, p1 = basis_np.shape
-    if m == 0 or n_ctrl == 0:
-        return None
     target_w = max(_BLOCK_BASIS_TARGET_WIDTH, 2 * p1)
     max_cm = max(64, _BLOCK_BASIS_TARGET_ROWS // max(1, k1))
     meta: list[tuple[int, int, int, int, int, int]] = []
@@ -319,6 +339,28 @@ def _build_block_basis(
     if offset * 2 > m * k1 * n_ctrl or m < 8 * len(meta):
         return None
     return np.concatenate(flats), tuple(meta)
+
+
+def _build_block_basis(
+    col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
+) -> tuple[np.ndarray, _BlockMeta, np.ndarray | None, np.ndarray | None] | None:
+    m = basis_np.shape[0]
+    if m == 0 or n_ctrl == 0:
+        return None
+    direct = _pack_block_basis_ordered(col_idx_np, basis_np, n_ctrl)
+    if direct is not None:
+        return direct[0], direct[1], None, None
+    if m <= 1:
+        return None
+    perm = np.argsort(col_idx_np[:, 0], kind="stable").astype(np.int64)
+    if np.array_equal(perm, np.arange(m, dtype=np.int64)):
+        return None
+    permuted = _pack_block_basis_ordered(col_idx_np[perm], basis_np[perm], n_ctrl)
+    if permuted is None:
+        return None
+    inv_perm = np.empty(m, dtype=np.int64)
+    inv_perm[perm] = np.arange(m, dtype=np.int64)
+    return permuted[0], permuted[1], perm, inv_perm
 
 
 def _is_mps_deterministic(dev: torch.device) -> bool:
@@ -415,6 +457,7 @@ def _contract_block_plain(
     n_samples: int,
     k1: int,
     block_meta: _BlockMeta,
+    inv_perm: Tensor | None = None,
 ) -> Tensor:
     batch = field.shape[:-2]
     dim = field.shape[-1]
@@ -426,7 +469,8 @@ def _contract_block_plain(
             for c_lo, c_hi, s, e, off, sz in block_meta
         ]
         out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-        return out if k1 == 1 else out.unflatten(0, (n_samples, k1))
+        res = out if k1 == 1 else out.unflatten(0, (n_samples, k1))
+        return res if inv_perm is None else res.index_select(0, inv_perm)
     n_ctrl = field.shape[-2]
     cp_t = field.transpose(-1, -2).reshape(-1, n_ctrl)
     if k1 == 1:
@@ -437,8 +481,8 @@ def _contract_block_plain(
             ).reshape(*batch, dim, e - s)
             for c_lo, c_hi, s, e, off, sz in block_meta
         ]
-        out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
-        return out.movedim(-2, -1)
+        out = (parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)).movedim(-2, -1)
+        return out if inv_perm is None else out.index_select(-2, inv_perm)
     parts = [
         torch.mm(
             cp_t[:, c_lo:c_hi],
@@ -446,8 +490,8 @@ def _contract_block_plain(
         ).reshape(*batch, dim, e - s, k1)
         for c_lo, c_hi, s, e, off, sz in block_meta
     ]
-    out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-2)
-    return out.movedim(-3, -1)
+    out = (parts[0] if len(parts) == 1 else torch.cat(parts, dim=-2)).movedim(-3, -1)
+    return out if inv_perm is None else out.index_select(-3, inv_perm)
 
 
 class _BlockBandedCurveFwd(torch.autograd.Function):
@@ -456,11 +500,16 @@ class _BlockBandedCurveFwd(torch.autograd.Function):
         ctx: Any,
         field: Tensor,
         block_basis: Tensor,
+        perm: Tensor | None,
+        inv_perm: Tensor | None,
         n_samples: int,
         k1: int,
         block_meta: _BlockMeta,
     ) -> Tensor:
-        ctx.save_for_backward(block_basis)
+        if perm is not None and inv_perm is not None:
+            ctx.save_for_backward(block_basis, perm, inv_perm)
+        else:
+            ctx.save_for_backward(block_basis)
         ctx.n_samples = n_samples
         ctx.k1 = k1
         ctx.block_meta = block_meta
@@ -477,7 +526,8 @@ class _BlockBandedCurveFwd(torch.autograd.Function):
             for c_lo, c_hi, s, e, off, sz in block_meta:
                 b_loc = block_basis[off : off + sz].view((e - s) * k1, c_hi - c_lo)
                 torch.mm(b_loc, field[c_lo:c_hi], out=out[s * k1 : e * k1])
-            return out if k1 == 1 else out.unflatten(0, (n_samples, k1))
+            res = out if k1 == 1 else out.unflatten(0, (n_samples, k1))
+            return res if inv_perm is None else res.index_select(0, inv_perm)
         cp_t = field.transpose(-1, -2).contiguous().reshape(-1, n_ctrl)
         if k1 == 1:
             out = field.new_empty((*batch, n_samples, dim))
@@ -485,21 +535,24 @@ class _BlockBandedCurveFwd(torch.autograd.Function):
                 b_loc = block_basis[off : off + sz].view(e - s, c_hi - c_lo)
                 y = torch.mm(cp_t[:, c_lo:c_hi], b_loc.T)
                 out[..., s:e, :] = y.reshape(*batch, dim, e - s).movedim(-2, -1)
-            return out
+            return out if inv_perm is None else out.index_select(-2, inv_perm)
         out = field.new_empty((*batch, n_samples, k1, dim))
         for c_lo, c_hi, s, e, off, sz in block_meta:
             b_loc = block_basis[off : off + sz].view((e - s) * k1, c_hi - c_lo)
             y = torch.mm(cp_t[:, c_lo:c_hi], b_loc.T)
             out[..., s:e, :, :] = y.reshape(*batch, dim, e - s, k1).movedim(-3, -1)
-        return out
+        return out if inv_perm is None else out.index_select(-3, inv_perm)
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
-        (block_basis,) = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        block_basis = saved[0]
+        perm = saved[1] if len(saved) == 3 else None
+        inv_perm = saved[2] if len(saved) == 3 else None
         gf = _BlockBandedCurveBwd.apply(
-            grad_out, block_basis, ctx.n_ctrl, ctx.n_samples, ctx.k1, ctx.block_meta
+            grad_out, block_basis, perm, inv_perm, ctx.n_ctrl, ctx.n_samples, ctx.k1, ctx.block_meta
         )
-        return gf, None, None, None, None
+        return gf, None, None, None, None, None, None
 
 
 class _BlockBandedCurveBwd(torch.autograd.Function):
@@ -508,12 +561,17 @@ class _BlockBandedCurveBwd(torch.autograd.Function):
         ctx: Any,
         grad_out: Tensor,
         block_basis: Tensor,
+        perm: Tensor | None,
+        inv_perm: Tensor | None,
         n_ctrl: int,
         n_samples: int,
         k1: int,
         block_meta: _BlockMeta,
     ) -> Tensor:
-        ctx.save_for_backward(block_basis)
+        if perm is not None and inv_perm is not None:
+            ctx.save_for_backward(block_basis, perm, inv_perm)
+        else:
+            ctx.save_for_backward(block_basis)
         ctx.n_samples = n_samples
         ctx.k1 = k1
         ctx.block_meta = block_meta
@@ -521,6 +579,9 @@ class _BlockBandedCurveBwd(torch.autograd.Function):
         dim = grad_out.shape[-1]
         if n_samples == 0 or grad_out.numel() == 0:
             return grad_out.new_zeros((*batch, n_ctrl, dim))
+        if perm is not None:
+            sample_axis = 0 if not batch else (-2 if k1 == 1 else -3)
+            grad_out = grad_out.index_select(sample_axis, perm)
         if not batch:
             g_2d = grad_out.reshape(n_samples * k1, dim)
             gf = grad_out.new_zeros((n_ctrl, dim))
@@ -549,11 +610,14 @@ class _BlockBandedCurveBwd(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_field: Tensor) -> tuple[Tensor | None, ...]:
-        (block_basis,) = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        block_basis = saved[0]
+        perm = saved[1] if len(saved) == 3 else None
+        inv_perm = saved[2] if len(saved) == 3 else None
         go = _BlockBandedCurveFwd.apply(
-            grad_field, block_basis, ctx.n_samples, ctx.k1, ctx.block_meta
+            grad_field, block_basis, perm, inv_perm, ctx.n_samples, ctx.k1, ctx.block_meta
         )
-        return go, None, None, None, None, None
+        return go, None, None, None, None, None, None, None
 
 
 class _BandedCurveChunkedFwd(torch.autograd.Function):
@@ -742,6 +806,8 @@ class NurbsCurveLayer(nn.Module):
     basis_vals: Tensor
     dense_basis: Tensor | None
     block_basis: Tensor | None
+    block_perm: Tensor | None
+    block_inv_perm: Tensor | None
 
     def __init__(
         self,
@@ -778,6 +844,8 @@ class NurbsCurveLayer(nn.Module):
         )
         self._block_basis_f64 = None if block_pack is None else block_pack[0]
         self._block_meta: _BlockMeta | None = None if block_pack is None else block_pack[1]
+        block_perm_np = None if block_pack is None else block_pack[2]
+        block_inv_perm_np = None if block_pack is None else block_pack[3]
         self.register_buffer(
             "col_indices",
             torch.from_numpy(col_idx_np).to(device=eff_dev),
@@ -800,6 +868,14 @@ class NurbsCurveLayer(nn.Module):
             )
         else:
             self.register_buffer("block_basis", None)
+        if block_perm_np is not None and block_inv_perm_np is not None:
+            self.register_buffer("block_perm", torch.from_numpy(block_perm_np).to(device=eff_dev))
+            self.register_buffer(
+                "block_inv_perm", torch.from_numpy(block_inv_perm_np).to(device=eff_dev)
+            )
+        else:
+            self.register_buffer("block_perm", None)
+            self.register_buffer("block_inv_perm", None)
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsCurveLayer:
         super()._apply(fn, recurse=recurse)
@@ -850,9 +926,27 @@ class NurbsCurveLayer(nn.Module):
             and self._block_meta is not None
         ):
             bb = _select_basis_tensor(self.block_basis, self._block_basis_f64, dev, acc_dtype)
+            perm = (
+                None
+                if self.block_perm is None
+                else (self.block_perm if self.block_perm.device == dev else self.block_perm.to(device=dev))
+            )
+            inv_perm = (
+                None
+                if self.block_inv_perm is None
+                else (
+                    self.block_inv_perm
+                    if self.block_inv_perm.device == dev
+                    else self.block_inv_perm.to(device=dev)
+                )
+            )
             if _is_functorch_tensor(field):
-                return _contract_block_plain(field, bb, self.num_samples, k1, self._block_meta)
-            return _BlockBandedCurveFwd.apply(field, bb, self.num_samples, k1, self._block_meta)
+                return _contract_block_plain(
+                    field, bb, self.num_samples, k1, self._block_meta, inv_perm
+                )
+            return _BlockBandedCurveFwd.apply(
+                field, bb, perm, inv_perm, self.num_samples, k1, self._block_meta
+            )
 
         if _is_mps_deterministic(dev):
             return self._contract_field_chunked(field)
@@ -921,6 +1015,10 @@ class NurbsSurfaceLayer(nn.Module):
     v_dense: Tensor | None
     u_block_basis: Tensor | None
     v_block_basis: Tensor | None
+    u_block_perm: Tensor | None
+    u_block_inv_perm: Tensor | None
+    v_block_perm: Tensor | None
+    v_block_inv_perm: Tensor | None
 
     def __init__(
         self,
@@ -978,8 +1076,12 @@ class NurbsSurfaceLayer(nn.Module):
         self._v_dense_f64 = v_dense_np
         self._u_block_f64 = None if u_block is None else u_block[0]
         self._u_block_meta: _BlockMeta | None = None if u_block is None else u_block[1]
+        u_perm_np = None if u_block is None else u_block[2]
+        u_inv_perm_np = None if u_block is None else u_block[3]
         self._v_block_f64 = None if v_block is None else v_block[0]
         self._v_block_meta: _BlockMeta | None = None if v_block is None else v_block[1]
+        v_perm_np = None if v_block is None else v_block[2]
+        v_inv_perm_np = None if v_block is None else v_block[3]
         self.register_buffer("u_indices", torch.from_numpy(u_idx_np).to(device=eff_dev))
         self.register_buffer(
             "u_vals",
@@ -1011,6 +1113,14 @@ class NurbsSurfaceLayer(nn.Module):
             )
         else:
             self.register_buffer("u_block_basis", None)
+        if u_perm_np is not None and u_inv_perm_np is not None:
+            self.register_buffer("u_block_perm", torch.from_numpy(u_perm_np).to(device=eff_dev))
+            self.register_buffer(
+                "u_block_inv_perm", torch.from_numpy(u_inv_perm_np).to(device=eff_dev)
+            )
+        else:
+            self.register_buffer("u_block_perm", None)
+            self.register_buffer("u_block_inv_perm", None)
         if self._v_block_f64 is not None:
             self.register_buffer(
                 "v_block_basis",
@@ -1018,6 +1128,14 @@ class NurbsSurfaceLayer(nn.Module):
             )
         else:
             self.register_buffer("v_block_basis", None)
+        if v_perm_np is not None and v_inv_perm_np is not None:
+            self.register_buffer("v_block_perm", torch.from_numpy(v_perm_np).to(device=eff_dev))
+            self.register_buffer(
+                "v_block_inv_perm", torch.from_numpy(v_inv_perm_np).to(device=eff_dev)
+            )
+        else:
+            self.register_buffer("v_block_perm", None)
+            self.register_buffer("v_block_inv_perm", None)
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsSurfaceLayer:
         super()._apply(fn, recurse=recurse)
@@ -1039,12 +1157,14 @@ class NurbsSurfaceLayer(nn.Module):
         if axis == "u":
             dense_buf, dense_f64 = self.u_dense, self._u_dense_f64
             blk_buf, blk_f64, blk_meta = self.u_block_basis, self._u_block_f64, self._u_block_meta
+            blk_perm, blk_inv_perm = self.u_block_perm, self.u_block_inv_perm
             val_buf, val_f64 = self.u_vals, self._u_vals_f64
             idx_buf, idx_np = self.u_indices, self._u_indices_np
             n_ctrl, n_samples = self.num_ctrlpts_u, self.num_samples_u
         else:
             dense_buf, dense_f64 = self.v_dense, self._v_dense_f64
             blk_buf, blk_f64, blk_meta = self.v_block_basis, self._v_block_f64, self._v_block_meta
+            blk_perm, blk_inv_perm = self.v_block_perm, self.v_block_inv_perm
             val_buf, val_f64 = self.v_vals, self._v_vals_f64
             idx_buf, idx_np = self.v_indices, self._v_indices_np
             n_ctrl, n_samples = self.num_ctrlpts_v, self.num_samples_v
@@ -1054,9 +1174,19 @@ class NurbsSurfaceLayer(nn.Module):
             return _contract_dense_1d(dense, field, n_ctrl, n_samples, 1)
         if blk_buf is not None and blk_f64 is not None and blk_meta is not None:
             bb = _select_basis_tensor(blk_buf, blk_f64, dev, dtype)
+            perm = (
+                None
+                if blk_perm is None
+                else (blk_perm if blk_perm.device == dev else blk_perm.to(device=dev))
+            )
+            inv_perm = (
+                None
+                if blk_inv_perm is None
+                else (blk_inv_perm if blk_inv_perm.device == dev else blk_inv_perm.to(device=dev))
+            )
             if _is_functorch_tensor(field):
-                return _contract_block_plain(field, bb, n_samples, 1, blk_meta)
-            return _BlockBandedCurveFwd.apply(field, bb, n_samples, 1, blk_meta)
+                return _contract_block_plain(field, bb, n_samples, 1, blk_meta, inv_perm)
+            return _BlockBandedCurveFwd.apply(field, bb, perm, inv_perm, n_samples, 1, blk_meta)
         if _is_mps_deterministic(dev):
             return _contract_axis_chunked(idx_np, val_f64, n_ctrl, field)
         vals = _select_basis_tensor(val_buf, val_f64, dev, dtype).unsqueeze(1)
@@ -1212,8 +1342,77 @@ def _broadcast_np_batch(
     w_nd = ctrl_nd - 1
     w_batch = w_np.shape[:-w_nd]
     batch = np.broadcast_shapes(p_batch, w_batch)
-    shared_w = len(w_batch) == 0
+    shared_w = all(d == 1 for d in w_batch)
     return batch, p_batch, w_batch, shared_w
+
+
+def _validate_empty_curve_batch(
+    u_np: np.ndarray,
+    n_ctrl: int,
+    dim: int,
+    w_np: np.ndarray | None,
+    shared_w: bool,
+    knots_np: np.ndarray,
+    degree: int,
+    order: int | None = None,
+) -> None:
+    if u_np.ndim != 1:
+        raise ValueError(f"expected 1D u, got shape {u_np.shape}")
+    if order is not None and order < 0:
+        raise ValueError(f"order must be non-negative, got {order}")
+    w_check: np.ndarray | None = None
+    if w_np is not None:
+        if shared_w:
+            w_check = np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
+        else:
+            w_check = np.ones((w_np.shape[-1],), dtype=np.float64)
+    dummy = NurbsCurve(degree, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_check)
+    if u_np.size > 0:
+        u_min = float(knots_np[degree])
+        u_max = float(knots_np[n_ctrl])
+        if not np.all(np.isfinite(u_np)) or float(u_np.min()) < u_min or float(u_np.max()) > u_max:
+            dummy.eval_batch(u_np)
+
+
+def _validate_empty_surface_batch(
+    u_np: np.ndarray,
+    v_np: np.ndarray,
+    nu: int,
+    nv: int,
+    dim: int,
+    w_np: np.ndarray | None,
+    shared_w: bool,
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    pu: int,
+    pv: int,
+    is_grid: bool,
+) -> None:
+    if u_np.ndim != 1:
+        raise ValueError(f"expected 1D u, got shape {u_np.shape}")
+    if v_np.ndim != 1:
+        raise ValueError(f"expected 1D v, got shape {v_np.shape}")
+    if not is_grid and u_np.shape[0] != v_np.shape[0]:
+        raise ValueError(f"expected len(u) == len(v), got {u_np.shape[0]} vs {v_np.shape[0]}")
+    w_check: np.ndarray | None = None
+    if w_np is not None:
+        if shared_w:
+            w_check = np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
+        else:
+            w_check = np.ones((w_np.shape[-2], w_np.shape[-1]), dtype=np.float64)
+    dummy = NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_check)
+    u_min, u_max = float(ku_np[pu]), float(ku_np[nu])
+    v_min, v_max = float(kv_np[pv]), float(kv_np[nv])
+    bad_u = u_np.size > 0 and (
+        not np.all(np.isfinite(u_np)) or float(u_np.min()) < u_min or float(u_np.max()) > u_max
+    )
+    bad_v = v_np.size > 0 and (
+        not np.all(np.isfinite(v_np)) or float(v_np.min()) < v_min or float(v_np.max()) > v_max
+    )
+    if bad_u:
+        dummy.eval_batch(u_np, np.full(u_np.shape, v_min, dtype=np.float64))
+    if bad_v:
+        dummy.eval_batch(np.full(v_np.shape, u_min, dtype=np.float64), v_np)
 
 
 class _EvalCurveFn(torch.autograd.Function):
@@ -1255,10 +1454,17 @@ class _EvalCurveFn(torch.autograd.Function):
             return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            _validate_empty_curve_batch(u_np, n_ctrl, dim, w_np, shared_w, knots_np, degree)
+            ctx.curve = None
+            ctx.curves = None
+            return ctrlpts.new_empty((*batch, u_np.shape[0], dim), dtype=out_dtype)
+
         p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
         if shared_w:
+            w_shared = None if w_np is None else np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
             p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
-            curve = NurbsCurve(degree, p_pack, knots_np, w_np)
+            curve = NurbsCurve(degree, p_pack, knots_np, w_shared)
             raw = curve.eval_batch(u_np)
             out_np = np.ascontiguousarray(
                 raw.reshape(u_np.shape[0], b_size, dim).transpose(1, 0, 2).reshape(*batch, u_np.shape[0], dim)
@@ -1288,9 +1494,9 @@ class _EvalCurveFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("eval_curve", "NurbsCurveLayer")
-        g_np = _to_f64_numpy(grad_out)
         batch: tuple[int, ...] = ctx.batch
         if not batch:
+            g_np = _to_f64_numpy(grad_out)
             vjp = curve_eval_vjp(ctx.curve, ctx.u_np, g_np)
             grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
             grad_p = (
@@ -1302,6 +1508,17 @@ class _EvalCurveFn(torch.autograd.Function):
             return grad_u, grad_p, grad_w, None, None
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            grad_u = torch.zeros_like(ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_p = torch.zeros_like(ctx.p_ref) if ctx.needs_input_grad[1] else None
+            grad_w = (
+                torch.zeros_like(ctx.w_ref)
+                if ctx.w_ref is not None and ctx.needs_input_grad[2]
+                else None
+            )
+            return grad_u, grad_p, grad_w, None, None
+
+        g_np = _to_f64_numpy(grad_out)
         m = ctx.u_np.shape[0]
         n_ctrl, dim = ctx.p_shape[-2], ctx.p_shape[-1]
         g_b = g_np.reshape(b_size, m, dim)
@@ -1319,7 +1536,9 @@ class _EvalCurveFn(torch.autograd.Function):
                 grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
             grad_w = None
             if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+                grad_w = _from_numpy_like(
+                    np.ascontiguousarray(vjp.grad_weights.reshape(ctx.w_shape)), ctx.w_ref
+                )
             return grad_u, grad_p, grad_w, None, None
 
         gu_acc = np.zeros_like(ctx.u_np)
@@ -1385,10 +1604,17 @@ class _EvalCurveDersFn(torch.autograd.Function):
             return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            _validate_empty_curve_batch(u_np, n_ctrl, dim, w_np, shared_w, knots_np, degree, order)
+            ctx.curve = None
+            ctx.curves = None
+            return ctrlpts.new_empty((*batch, u_np.shape[0], k1, dim), dtype=out_dtype)
+
         p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
         if shared_w:
+            w_shared = None if w_np is None else np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
             p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
-            curve = NurbsCurve(degree, p_pack, knots_np, w_np)
+            curve = NurbsCurve(degree, p_pack, knots_np, w_shared)
             raw = curve.eval_ders_batch(u_np, order)
             out_np = np.ascontiguousarray(
                 raw.reshape(u_np.shape[0], k1, b_size, dim)
@@ -1420,9 +1646,9 @@ class _EvalCurveDersFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("eval_curve_ders", "NurbsCurveLayer")
-        g_np = _to_f64_numpy(grad_out)
         batch: tuple[int, ...] = ctx.batch
         if not batch:
+            g_np = _to_f64_numpy(grad_out)
             vjp = curve_eval_ders_vjp(ctx.curve, ctx.u_np, ctx.order, g_np)
             grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
             grad_p = (
@@ -1434,6 +1660,17 @@ class _EvalCurveDersFn(torch.autograd.Function):
             return grad_u, grad_p, grad_w, None, None, None
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            grad_u = torch.zeros_like(ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_p = torch.zeros_like(ctx.p_ref) if ctx.needs_input_grad[1] else None
+            grad_w = (
+                torch.zeros_like(ctx.w_ref)
+                if ctx.w_ref is not None and ctx.needs_input_grad[2]
+                else None
+            )
+            return grad_u, grad_p, grad_w, None, None, None
+
+        g_np = _to_f64_numpy(grad_out)
         m = ctx.u_np.shape[0]
         k1 = ctx.order + 1
         n_ctrl, dim = ctx.p_shape[-2], ctx.p_shape[-1]
@@ -1452,7 +1689,9 @@ class _EvalCurveDersFn(torch.autograd.Function):
                 grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
             grad_w = None
             if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+                grad_w = _from_numpy_like(
+                    np.ascontiguousarray(vjp.grad_weights.reshape(ctx.w_shape)), ctx.w_ref
+                )
             return grad_u, grad_p, grad_w, None, None, None
 
         gu_acc = np.zeros_like(ctx.u_np)
@@ -1521,10 +1760,23 @@ class _EvalSurfaceFn(torch.autograd.Function):
             return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            _validate_empty_surface_batch(
+                u_np, v_np, nu, nv, dim, w_np, shared_w, knots_u_np, knots_v_np, degree_u, degree_v, False
+            )
+            ctx.surf = None
+            ctx.surfs = None
+            return ctrlpts.new_empty((*batch, u_np.shape[0], dim), dtype=out_dtype)
+
         p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
         if shared_w:
+            w_shared = (
+                None
+                if w_np is None
+                else np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
+            )
             p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
-            surf = NurbsSurface(degree_u, degree_v, p_pack, knots_u_np, knots_v_np, w_np)
+            surf = NurbsSurface(degree_u, degree_v, p_pack, knots_u_np, knots_v_np, w_shared)
             raw = surf.eval_batch(u_np, v_np)
             out_np = np.ascontiguousarray(
                 raw.reshape(u_np.shape[0], b_size, dim)
@@ -1558,9 +1810,9 @@ class _EvalSurfaceFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("eval_surface", "NurbsSurfaceLayer")
-        g_np = _to_f64_numpy(grad_out)
         batch: tuple[int, ...] = ctx.batch
         if not batch:
+            g_np = _to_f64_numpy(grad_out)
             vjp = surface_eval_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_np)
             grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
             grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
@@ -1573,6 +1825,18 @@ class _EvalSurfaceFn(torch.autograd.Function):
             return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            grad_u = torch.zeros_like(ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_v = torch.zeros_like(ctx.v_ref) if ctx.needs_input_grad[1] else None
+            grad_p = torch.zeros_like(ctx.p_ref) if ctx.needs_input_grad[2] else None
+            grad_w = (
+                torch.zeros_like(ctx.w_ref)
+                if ctx.w_ref is not None and ctx.needs_input_grad[3]
+                else None
+            )
+            return grad_u, grad_v, grad_p, grad_w, None, None, None, None
+
+        g_np = _to_f64_numpy(grad_out)
         m = ctx.u_np.shape[0]
         nu, nv, dim = ctx.p_shape[-3], ctx.p_shape[-2], ctx.p_shape[-1]
         g_b = g_np.reshape(b_size, m, dim)
@@ -1591,7 +1855,9 @@ class _EvalSurfaceFn(torch.autograd.Function):
                 grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
             grad_w = None
             if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
-                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+                grad_w = _from_numpy_like(
+                    np.ascontiguousarray(vjp.grad_weights.reshape(ctx.w_shape)), ctx.w_ref
+                )
             return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
         gu_acc = np.zeros_like(ctx.u_np)
@@ -1664,10 +1930,23 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
             return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            _validate_empty_surface_batch(
+                u_np, v_np, nu, nv, dim, w_np, shared_w, knots_u_np, knots_v_np, degree_u, degree_v, True
+            )
+            ctx.surf = None
+            ctx.surfs = None
+            return ctrlpts.new_empty((*batch, mu, mv, dim), dtype=out_dtype)
+
         p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
         if shared_w:
+            w_shared = (
+                None
+                if w_np is None
+                else np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
+            )
             p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
-            surf = NurbsSurface(degree_u, degree_v, p_pack, knots_u_np, knots_v_np, w_np)
+            surf = NurbsSurface(degree_u, degree_v, p_pack, knots_u_np, knots_v_np, w_shared)
             raw = surf.eval_grid(u_np, v_np)
             out_np = np.ascontiguousarray(
                 raw.reshape(mu, mv, b_size, dim)
@@ -1701,9 +1980,9 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("eval_surface_grid", "NurbsSurfaceLayer")
-        g_np = _to_f64_numpy(grad_out)
         batch: tuple[int, ...] = ctx.batch
         if not batch:
+            g_np = _to_f64_numpy(grad_out)
             vjp = surface_eval_grid_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_np)
             grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
             grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
@@ -1716,6 +1995,18 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
             return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
         b_size = math.prod(batch)
+        if b_size == 0:
+            grad_u = torch.zeros_like(ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_v = torch.zeros_like(ctx.v_ref) if ctx.needs_input_grad[1] else None
+            grad_p = torch.zeros_like(ctx.p_ref) if ctx.needs_input_grad[2] else None
+            grad_w = (
+                torch.zeros_like(ctx.w_ref)
+                if ctx.w_ref is not None and ctx.needs_input_grad[3]
+                else None
+            )
+            return grad_u, grad_v, grad_p, grad_w, None, None, None, None
+
+        g_np = _to_f64_numpy(grad_out)
         mu, mv = ctx.u_np.shape[0], ctx.v_np.shape[0]
         nu, nv, dim = ctx.p_shape[-3], ctx.p_shape[-2], ctx.p_shape[-1]
         g_b = g_np.reshape(b_size, mu, mv, dim)
@@ -1734,7 +2025,9 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
                 grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
             grad_w = None
             if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
-                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+                grad_w = _from_numpy_like(
+                    np.ascontiguousarray(vjp.grad_weights.reshape(ctx.w_shape)), ctx.w_ref
+                )
             return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
         gu_acc = np.zeros_like(ctx.u_np)
