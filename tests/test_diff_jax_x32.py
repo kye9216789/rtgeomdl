@@ -6,6 +6,7 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
+import rtgeomdl as rt
 from rtgeomdl import jax as rtj
 
 
@@ -111,3 +112,88 @@ def test_jax_x32_vmap_auto_lsq_and_ndim_checks() -> None:
         rtj.project_curve_distance(jnp.zeros((2,), dtype=jnp.float32), ctrl_b[0], knots_01, 2)
     with pytest.raises(ValueError, match="ndim=2"):
         rtj.fit_curve_lsq(jnp.zeros((12,), dtype=jnp.float32), 3, 6)
+
+
+def test_jax_x32_boundary_snapping_and_disjoint_weights() -> None:
+    assert not jax.config.jax_enable_x64
+    kv_08 = np.array([0.0, 0.0, 0.0, 0.8, 0.8, 0.8], dtype=np.float64)
+    cp = jnp.array([[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]], dtype=jnp.float32)
+    u_s, _, _ = rtj.project_curve(jnp.array([[2.0, 0.0]], dtype=jnp.float32), cp, kv_08, 2)
+    y = rtj.eval_curve(u_s, cp, kv_08, 2)
+    np.testing.assert_allclose(np.asarray(y), np.array([[1.0, 0.0]], dtype=np.float32), atol=1e-6)
+    gu, gp = jax.jit(jax.grad(lambda u_, p_: jnp.sum(rtj.eval_curve(u_, p_, kv_08, 2)), argnums=(0, 1)))(u_s, cp)
+    assert bool(jnp.all(jnp.isfinite(gu))) and bool(jnp.all(jnp.isfinite(gp)))
+
+    yd = rtj.eval_curve_ders(u_s, cp, kv_08, 2, 1)
+    assert bool(jnp.all(jnp.isfinite(yd)))
+
+    ku_08 = np.array([0.0, 0.0, 0.8, 0.8], dtype=np.float64)
+    scp = jnp.array(
+        [[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        dtype=jnp.float32,
+    )
+    pu_s, pv_s, _, _ = rtj.project_surface(
+        jnp.array([[2.0, 2.0, 0.0]], dtype=jnp.float32), scp, ku_08, ku_08, 1, 1
+    )
+    ys = rtj.eval_surface(pu_s, pv_s, scp, ku_08, ku_08, 1, 1)
+    np.testing.assert_allclose(np.asarray(ys), np.array([[1.0, 1.0, 0.0]], dtype=np.float32), atol=1e-6)
+    yg = rtj.eval_surface_grid(pu_s, pv_s, scp, ku_08, ku_08, 1, 1)
+    assert bool(jnp.all(jnp.isfinite(yg)))
+
+    for bad in (-1e-3, 0.801):
+        with pytest.raises(Exception, match="DomainError"):
+            rtj.eval_curve(jnp.array([bad], dtype=jnp.float32), cp, kv_08, 2).block_until_ready()
+
+    kv_d = np.array([0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0], dtype=np.float64)
+    cp_d = jnp.array([[0.0, 0.0], [1.0, 0.0], [2.0, 1.0], [3.0, 1.0]], dtype=jnp.float32)
+    w_d = jnp.array([1e-25, 1e-25, 1e25, 1e25], dtype=jnp.float32)
+    fn_d = jax.jit(rtj.make_curve_eval_fn(kv_d, 1, np.array([0.1, 0.9], dtype=np.float64)))
+    out_d = fn_d(cp_d, w_d)
+    np.testing.assert_allclose(
+        np.asarray(out_d), np.array([[0.3, 0.0], [2.7, 1.0]], dtype=np.float32), atol=1e-6
+    )
+    gp_d, gw_d = jax.grad(lambda c, w: jnp.sum(fn_d(c, w)), argnums=(0, 1))(cp_d, w_d)
+    assert bool(jnp.all(jnp.isfinite(gp_d))) and bool(jnp.all(jnp.isfinite(gw_d)))
+
+
+def test_jax_x32_lax_scan_multistep_training() -> None:
+    assert not jax.config.jax_enable_x64
+    knots = rt.generate_uniform_knots(3, 6)
+    u_eval = np.linspace(0.0, 1.0, 20, dtype=np.float64)
+    eval_fn = rtj.make_curve_eval_fn(knots, 3, u_eval, deriv_order=1)
+    angles = np.linspace(0.0, np.pi, 20, dtype=np.float32)
+    tgt = jnp.asarray(np.stack([np.cos(angles), np.sin(angles)], axis=-1), dtype=jnp.float32)
+
+    @jax.remat
+    def _loss(params: tuple[jax.Array, jax.Array]) -> jax.Array:
+        cp, raw_w = params
+        w = jax.nn.softplus(raw_w) + jnp.float32(0.2)
+        ders = eval_fn(cp, w)
+        pd2 = rtj.project_curve_distance(tgt[::4], cp, knots, 3, weights=w, squared=True)
+        return jnp.mean((ders[:, 0, :] - tgt) ** 2) + jnp.float32(0.2) * jnp.mean(pd2)
+
+    def _step(carry, _):
+        params, m, v, t = carry
+        loss, grads = jax.value_and_grad(_loss)(params)
+        t_next = t + jnp.float32(1.0)
+        m_next = jax.tree_util.tree_map(lambda a, g: jnp.float32(0.9) * a + jnp.float32(0.1) * g, m, grads)
+        v_next = jax.tree_util.tree_map(lambda a, g: jnp.float32(0.999) * a + jnp.float32(0.001) * (g * g), v, grads)
+        mh = jax.tree_util.tree_map(lambda a: a / (jnp.float32(1.0) - jnp.float32(0.9) ** t_next), m_next)
+        vh = jax.tree_util.tree_map(lambda a: a / (jnp.float32(1.0) - jnp.float32(0.999) ** t_next), v_next)
+        p_next = jax.tree_util.tree_map(
+            lambda p, a, b: p - jnp.float32(5e-2) * a / (jnp.sqrt(b) + jnp.float32(1e-6)),
+            params,
+            mh,
+            vh,
+        )
+        return (p_next, m_next, v_next, t_next), loss
+
+    cp0 = jnp.asarray(np.stack([np.linspace(1.0, -1.0, 6), np.zeros(6)], axis=-1), dtype=jnp.float32)
+    rw0 = jnp.zeros((6,), dtype=jnp.float32)
+    zeros = jax.tree_util.tree_map(jnp.zeros_like, (cp0, rw0))
+    (_, _, _, _), hist = jax.jit(
+        lambda p: jax.lax.scan(_step, (p, zeros, zeros, jnp.float32(0.0)), None, length=60)
+    )((cp0, rw0))
+    hist_np = np.asarray(hist)
+    assert hist_np.dtype == np.float32 and np.all(np.isfinite(hist_np))
+    assert hist_np[-1] < 0.08 * hist_np[0]

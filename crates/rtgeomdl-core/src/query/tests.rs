@@ -523,3 +523,100 @@ fn test_phase5_review_multilobe_extreme_weights_unclamped_seam_kink_and_nonconve
     assert!(!non_conv.converged);
     assert_eq!(non_conv.iterations, 1);
 }
+
+#[test]
+fn test_f12_subnormal_and_huge_knot_span_curve_projection() {
+    let ctrlpts = [[0.0, 0.0], [0.3, 1.4], [1.1, 0.8], [2.0, -0.5]];
+    let unit = NurbsCurve::from_points(
+        3,
+        &ctrlpts,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let target = [0.75, 0.55];
+    let ref_res = unit.project_point(&target, None, None).unwrap();
+    assert!(ref_res.converged);
+
+    for &h in &[1e-310_f64, 1e-154_f64, 1e300_f64] {
+        let crv = NurbsCurve::from_points(
+            3,
+            &ctrlpts,
+            vec![0.0, 0.0, 0.0, 0.0, h, h, h, h],
+            None,
+        )
+        .unwrap();
+        let cold = crv.project_point(&target, None, None).unwrap();
+        assert!(cold.converged, "h={h} cold not converged");
+        assert!(
+            ((cold.u / h) - ref_res.u).abs() < 1e-12,
+            "h={h} cold u/h={} vs ref={}",
+            cold.u / h,
+            ref_res.u
+        );
+        assert!(
+            (cold.distance - ref_res.distance).abs() < 1e-12,
+            "h={h} cold dist={} vs ref={}",
+            cold.distance,
+            ref_res.distance
+        );
+
+        let warm = crv.project_point(&target, Some(0.1 * h), None).unwrap();
+        assert!(warm.converged, "h={h} warm not converged");
+        assert!(
+            ((warm.u / h) - ref_res.u).abs() < 1e-12,
+            "h={h} warm u/h={} vs ref={}",
+            warm.u / h,
+            ref_res.u
+        );
+        assert!(
+            (warm.distance - ref_res.distance).abs() < 1e-12,
+            "h={h} warm dist={} vs ref={}",
+            warm.distance,
+            ref_res.distance
+        );
+    }
+}
+
+#[test]
+fn test_f13_subnormal_geometry_point_tol_not_clamped() {
+    let s = 1e-310_f64;
+    let crv = NurbsCurve::from_points(
+        1,
+        &[[0.0, 0.0], [s, 0.0]],
+        vec![0.0, 0.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let tgt = [0.7 * s, 0.2 * s];
+
+    let default_res = crv.project_point(&tgt, Some(0.1), None).unwrap();
+    assert!(default_res.converged);
+    assert!(default_res.iterations > 0, "default halted at iter 0");
+    assert!(
+        (default_res.u - 0.7).abs() < 1e-11,
+        "default u={}",
+        default_res.u
+    );
+    assert!(
+        (default_res.distance / s - 0.2).abs() < 1e-11,
+        "default dist/s={}",
+        default_res.distance / s
+    );
+
+    for &pt_tol in &[1e-12 * s, 1e-3 * s] {
+        let opts = ProjectionOptions {
+            point_tol: pt_tol,
+            ..Default::default()
+        };
+        let res = crv.project_point(&tgt, Some(0.1), Some(opts)).unwrap();
+        assert!(res.converged);
+        assert!(res.iterations > 0, "pt_tol={pt_tol} halted at iter 0");
+        assert!((res.u - 0.7).abs() < 1e-11, "pt_tol={pt_tol} u={}", res.u);
+        assert!(
+            (res.distance / s - 0.2).abs() < 1e-11,
+            "pt_tol={pt_tol} dist/s={}",
+            res.distance / s
+        );
+    }
+}

@@ -1,6 +1,7 @@
 use crate::error::NurbsError;
 
 const STACK_DEGREE_LIMIT: usize = 16;
+const MAX_LOCAL_KNOT: f64 = 1e300;
 pub(crate) const MAX_DERIV_ORDER: usize = 1024;
 pub(crate) const MAX_SURFACE_DERIV_ORDER: usize = 256;
 
@@ -691,6 +692,7 @@ pub(crate) struct DersBasisScratch {
     left: Vec<f64>,
     right: Vec<f64>,
     recip: Vec<f64>,
+    local_knots: Vec<f64>,
     cached_span: usize,
 }
 
@@ -703,6 +705,7 @@ impl DersBasisScratch {
             left: vec![0.0; stride],
             right: vec![0.0; stride],
             recip: vec![0.0; span_recip_len(degree)],
+            local_knots: vec![0.0; 2 * stride],
             cached_span: usize::MAX,
         }
     }
@@ -711,15 +714,74 @@ impl DersBasisScratch {
         let stride = degree + 1;
         let ndu_len = stride * stride;
         let recip_len = span_recip_len(degree);
-        if self.ndu.len() < ndu_len {
-            self.ndu.resize(ndu_len, 0.0);
-            self.a.resize(2 * stride, 0.0);
-            self.left.resize(stride, 0.0);
-            self.right.resize(stride, 0.0);
-            self.recip.resize(recip_len, 0.0);
+        let local_len = 2 * stride;
+        if self.ndu.len() < ndu_len || self.local_knots.len() < local_len {
+            if self.ndu.len() < ndu_len {
+                self.ndu.resize(ndu_len, 0.0);
+                self.a.resize(2 * stride, 0.0);
+                self.left.resize(stride, 0.0);
+                self.right.resize(stride, 0.0);
+                self.recip.resize(recip_len, 0.0);
+            }
+            if self.local_knots.len() < local_len {
+                self.local_knots.resize(local_len, 0.0);
+            }
             self.cached_span = usize::MAX;
         }
     }
+
+    #[inline]
+    pub fn invalidate_cache(&mut self) {
+        self.cached_span = usize::MAX;
+    }
+}
+
+#[inline]
+pub(crate) fn div_pow_k(mut val: f64, h: f64, k: usize) -> f64 {
+    if h == 1.0 || val == 0.0 || k == 0 {
+        return val;
+    }
+    for _ in 0..k {
+        val /= h;
+    }
+    val
+}
+
+#[inline]
+pub(crate) fn needs_ders_rescale(span: usize, degree: usize, order: usize, knots: &[f64]) -> bool {
+    let du = order.min(degree);
+    if du == 0 {
+        return false;
+    }
+    let h = knots[span + 1] - knots[span];
+    if !h.is_finite() || h <= 0.0 {
+        return true;
+    }
+    if du <= 4 {
+        !(1e-30..=1e30).contains(&h)
+    } else {
+        let exp = du.min(30) as i32;
+        !(h.powi(exp).is_normal() && (1.0 / h).powi(exp).is_finite())
+    }
+}
+
+#[inline]
+fn rescale_offset(val: f64, origin: f64, scale_h: f64) -> f64 {
+    let diff = val - origin;
+    let scaled = if diff.is_finite() {
+        diff / scale_h
+    } else {
+        let half_diff = 0.5 * val - 0.5 * origin;
+        let half_scale = 0.5 * scale_h;
+        if half_scale > 0.0 {
+            half_diff / half_scale
+        } else if half_diff > 0.0 {
+            MAX_LOCAL_KNOT
+        } else {
+            -MAX_LOCAL_KNOT
+        }
+    };
+    scaled.clamp(-MAX_LOCAL_KNOT, MAX_LOCAL_KNOT)
 }
 
 #[inline]
@@ -752,6 +814,68 @@ pub(crate) fn ders_basis_funs_with_scratch(
         &mut scratch.left[..stride],
         &mut scratch.right[..stride],
     );
+}
+
+#[inline]
+pub(crate) fn ders_basis_funs_rescaled_with_scratch(
+    span: usize,
+    u: f64,
+    degree: usize,
+    order: usize,
+    knots: &[f64],
+    ders: &mut [f64],
+    scratch: &mut DersBasisScratch,
+) -> f64 {
+    scratch.ensure_degree(degree);
+    if !needs_ders_rescale(span, degree, order, knots) {
+        ders_basis_funs_with_scratch(span, u, degree, order, knots, ders, scratch);
+        return 1.0;
+    }
+    let u0 = knots[span];
+    let h = knots[span + 1] - u0;
+    let scale_h = if h.is_finite() && h > 0.0 {
+        h
+    } else {
+        0.5 * knots[span + 1] - 0.5 * u0
+    };
+    if !scale_h.is_finite() || scale_h <= 0.0 {
+        ders_basis_funs_with_scratch(span, u, degree, order, knots, ders, scratch);
+        return 1.0;
+    }
+    scratch.invalidate_cache();
+    let local_len = 2 * degree + 2;
+    let base = span - degree;
+    for i in 0..local_len {
+        scratch.local_knots[i] = rescale_offset(knots[base + i], u0, scale_h);
+    }
+    let u_loc = rescale_offset(u, u0, scale_h).clamp(
+        scratch.local_knots[degree],
+        scratch.local_knots[degree + 1],
+    );
+    let stride = degree + 1;
+    let required = (order + 1) * stride;
+    let recip_len = span_recip_len(degree);
+    fill_span_reciprocals(
+        degree,
+        degree,
+        &scratch.local_knots[..local_len],
+        &mut scratch.recip[..recip_len],
+    );
+    ders_basis_funs_kernel_with_recip(
+        degree,
+        u_loc,
+        degree,
+        order,
+        &scratch.local_knots[..local_len],
+        &scratch.recip[..recip_len],
+        &mut ders[..required],
+        &mut scratch.ndu[..stride * stride],
+        &mut scratch.a[..2 * stride],
+        &mut scratch.left[..stride],
+        &mut scratch.right[..stride],
+    );
+    scratch.invalidate_cache();
+    scale_h
 }
 
 pub fn ders_basis_funs_into(
@@ -1934,5 +2058,143 @@ mod tests {
             basis_matrix_csr(&knots, p, &[1.2], 0),
             Err(NurbsError::ParameterOutOfDomain { .. })
         ));
+    }
+
+    #[test]
+    fn test_rescaled_scratch_cache_invalidation_and_extreme_spans() {
+        let knots_normal = [0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 7.0, 7.0, 7.0, 7.0];
+        let p = 3;
+        let stride = p + 1;
+        let mut scratch = DersBasisScratch::new(p);
+        let mut d_a = [0.0; 12];
+        let mut d_b = [0.0; 12];
+        let mut d_fresh = [0.0; 12];
+
+        let s_norm = ders_basis_funs_rescaled_with_scratch(
+            p,
+            0.4,
+            p,
+            2,
+            &knots_normal,
+            &mut d_a,
+            &mut scratch,
+        );
+        assert_eq!(s_norm, 1.0);
+
+        let h1 = 1e-160_f64;
+        let knots_tiny_a = [0.0, 0.0, 0.0, 0.0, h1, 3.0 * h1, 6.0 * h1, 6.0 * h1, 6.0 * h1, 6.0 * h1];
+        let s1 = ders_basis_funs_rescaled_with_scratch(
+            p + 1,
+            2.0 * h1,
+            p,
+            2,
+            &knots_tiny_a,
+            &mut d_b,
+            &mut scratch,
+        );
+        assert_eq!(s1, 2.0 * h1);
+
+        let mut fresh = DersBasisScratch::new(p);
+        let s1_fresh = ders_basis_funs_rescaled_with_scratch(
+            p + 1,
+            2.0 * h1,
+            p,
+            2,
+            &knots_tiny_a,
+            &mut d_fresh,
+            &mut fresh,
+        );
+        assert_eq!(s1.to_bits(), s1_fresh.to_bits());
+        for i in 0..d_b.len() {
+            assert_eq!(d_b[i].to_bits(), d_fresh[i].to_bits());
+        }
+
+        let h2 = 1e-170_f64;
+        let knots_tiny_b = [0.0, 0.0, 0.0, 0.0, 4.0 * h2, 5.0 * h2, 9.0 * h2, 9.0 * h2, 9.0 * h2, 9.0 * h2];
+        let s2 = ders_basis_funs_rescaled_with_scratch(
+            p + 1,
+            4.5 * h2,
+            p,
+            2,
+            &knots_tiny_b,
+            &mut d_b,
+            &mut scratch,
+        );
+        assert_eq!(s2, knots_tiny_b[p + 2] - knots_tiny_b[p + 1]);
+        let mut fresh2 = DersBasisScratch::new(p);
+        ders_basis_funs_rescaled_with_scratch(
+            p + 1,
+            4.5 * h2,
+            p,
+            2,
+            &knots_tiny_b,
+            &mut d_fresh,
+            &mut fresh2,
+        );
+        for i in 0..d_b.len() {
+            assert_eq!(d_b[i].to_bits(), d_fresh[i].to_bits());
+        }
+
+        ders_basis_funs_rescaled_with_scratch(
+            p,
+            0.4,
+            p,
+            2,
+            &knots_normal,
+            &mut d_b,
+            &mut scratch,
+        );
+        for i in 0..d_b.len() {
+            assert_eq!(d_b[i].to_bits(), d_a[i].to_bits());
+        }
+
+        let h_sub = 1e-310_f64;
+        let knots_sub = [0.0, 0.0, h_sub, h_sub];
+        let mut d_sub = [0.0; 4];
+        let s_sub = ders_basis_funs_rescaled_with_scratch(
+            1,
+            0.5 * h_sub,
+            1,
+            1,
+            &knots_sub,
+            &mut d_sub,
+            &mut scratch,
+        );
+        assert_eq!(s_sub, h_sub);
+        assert!((d_sub[0] - 0.5).abs() < 1e-13);
+        assert!((d_sub[1] - 0.5).abs() < 1e-13);
+        assert_eq!(&d_sub[2..], &[-1.0, 1.0]);
+
+        let knots_neighbor = [0.0, 0.0, 0.0, 0.0, h1, 1e200, 1e200, 1e200, 1e200];
+        let mut d_nb = [0.0; 12];
+        let s_nb = ders_basis_funs_rescaled_with_scratch(
+            p,
+            0.5 * h1,
+            p,
+            2,
+            &knots_neighbor,
+            &mut d_nb,
+            &mut scratch,
+        );
+        assert_eq!(s_nb, h1);
+        assert!(d_nb.iter().all(|v| v.is_finite()));
+        assert!((d_nb[..stride].iter().sum::<f64>() - 1.0).abs() < 1e-13);
+
+        let knots_inf = [-1.5e308, -1.5e308, 1.5e308, 1.5e308];
+        let mut d_inf = [0.0; 4];
+        let s_inf = ders_basis_funs_rescaled_with_scratch(
+            1,
+            0.0,
+            1,
+            1,
+            &knots_inf,
+            &mut d_inf,
+            &mut scratch,
+        );
+        assert_eq!(s_inf, 1.5e308);
+        assert!((d_inf[0] - 0.5).abs() < 1e-14);
+        assert!((d_inf[1] - 0.5).abs() < 1e-14);
+        assert!((div_pow_k(d_inf[2], s_inf, 1) - (-0.5 / 1.5e308)).abs() < 1e-320);
+        assert!((div_pow_k(d_inf[3], s_inf, 1) - (0.5 / 1.5e308)).abs() < 1e-320);
     }
 }

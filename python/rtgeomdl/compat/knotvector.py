@@ -31,19 +31,23 @@ def normalize(knot_vector: Sequence[float]) -> list[float]:
     last = float(kv[-1])
     if not (first < last):
         raise ValueError("knot_vector span must be positive")
-    half_first = 0.5 * first
-    half_last = 0.5 * last
-    half_span = half_last - half_first
-    if not math.isfinite(half_span) or half_span <= 0.0:
-        raise ValueError("knot_vector span must be positive")
-    full_span = 2.0 * half_span
-    if math.isfinite(full_span) and abs(first) <= 0.5 * np.finfo(np.float64).max and abs(last) <= 0.5 * np.finfo(np.float64).max:
-        out = ((kv - first) / full_span).tolist()
-    else:
-        out = ((0.5 * kv - half_first) / half_span).tolist()
-    out[0] = 0.0
-    out[-1] = 1.0
-    return out
+    span = last - first
+    out_arr: np.ndarray | None = None
+    if math.isfinite(span) and span > 0.0:
+        with np.errstate(over="ignore"):
+            diffs = kv - first
+        if np.all(np.isfinite(diffs)):
+            out_arr = diffs / span
+    if out_arr is None:
+        half_first = 0.5 * first
+        half_last = 0.5 * last
+        half_span = half_last - half_first
+        if not math.isfinite(half_span) or half_span <= 0.0:
+            raise ValueError("knot_vector span must be positive")
+        out_arr = (0.5 * kv - half_first) / half_span
+    out_arr[kv == first] = 0.0
+    out_arr[kv == last] = 1.0
+    return out_arr.tolist()
 
 
 def check(

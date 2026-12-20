@@ -663,25 +663,25 @@ class NurbsCurve:
         self,
         u0: Optional[float] = None,
         u1: Optional[float] = None,
-        tol: float = 1e-10,
+        tol: Optional[float] = None,
     ) -> float: ...
 
     def param_at_length(
         self,
         target_length: float,
-        tol: float = 1e-10,
+        tol: Optional[float] = None,
     ) -> float: ...
 
     def arc_length_params(
         self,
         num_samples: int,
-        tol: float = 1e-10,
+        tol: Optional[float] = None,
     ) -> npt.NDArray[np.float64]: ...
 
     def resample_arc_length(
         self,
         num_samples: int,
-        tol: float = 1e-10,
+        tol: Optional[float] = None,
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
 
     def is_periodic(self, tol: float = 1e-12) -> bool: ...
@@ -700,12 +700,12 @@ class NurbsCurve:
         self,
         u: float,
         num: int = 1,
-        tol: float = 1e-10,
+        tol: Optional[float] = None,
     ) -> tuple[NurbsCurve, int]: ...
 
     def elevate_degree(self, times: int = 1) -> NurbsCurve: ...
 
-    def degree_reduce(self, tol: float = 1e-10) -> tuple[NurbsCurve, float]: ...
+    def degree_reduce(self, tol: Optional[float] = None) -> tuple[NurbsCurve, float]: ...
 
     def clamp(self) -> NurbsCurve: ...
 
@@ -1117,23 +1117,23 @@ class NurbsSurface:
         self,
         u: float,
         num: int = 1,
-        tol: float = 1e-12,
+        tol: Optional[float] = None,
     ) -> tuple[NurbsSurface, int]: ...
 
     def remove_knot_v(
         self,
         v: float,
         num: int = 1,
-        tol: float = 1e-12,
+        tol: Optional[float] = None,
     ) -> tuple[NurbsSurface, int]: ...
 
     def elevate_degree_u(self, times: int = 1) -> NurbsSurface: ...
 
     def elevate_degree_v(self, times: int = 1) -> NurbsSurface: ...
 
-    def degree_reduce_u(self, tol: float = 1e-9) -> tuple[NurbsSurface, float]: ...
+    def degree_reduce_u(self, tol: Optional[float] = None) -> tuple[NurbsSurface, float]: ...
 
-    def degree_reduce_v(self, tol: float = 1e-9) -> tuple[NurbsSurface, float]: ...
+    def degree_reduce_v(self, tol: Optional[float] = None) -> tuple[NurbsSurface, float]: ...
 
     def clamp_u(self) -> NurbsSurface: ...
 

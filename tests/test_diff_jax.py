@@ -561,3 +561,118 @@ def test_jax_extreme_stability_int_promotion_f16_and_extreme_scales() -> None:
             argnums=(0, 1),
         )(tgt_sc, cp_sc)
         assert bool(jnp.all(jnp.isfinite(gt))) and bool(jnp.all(jnp.isfinite(gc)))
+
+    n_big = 140
+    kv_big = rt.generate_uniform_knots(3, n_big)
+    u_big = np.linspace(0.0, 1.0, 25, dtype=np.float64)
+    rng = np.random.default_rng(91)
+    cp_big = jnp.asarray(rng.standard_normal((n_big, 3)), dtype=jnp.float64)
+    w_big = jnp.asarray(1.0 + 0.3 * np.abs(rng.standard_normal(n_big)), dtype=jnp.float64)
+    for d_ord in (0, 2):
+        fn_big = rtj.make_curve_eval_fn(kv_big, 3, u_big, deriv_order=d_ord)
+        out_big = jax.jit(fn_big)(cp_big, w_big)
+        ref_big = (
+            rtj.eval_curve(jnp.asarray(u_big), cp_big, kv_big, 3, w_big)
+            if d_ord == 0
+            else rtj.eval_curve_ders(jnp.asarray(u_big), cp_big, kv_big, 3, d_ord, w_big)
+        )
+        np.testing.assert_allclose(np.asarray(out_big), np.asarray(ref_big), atol=1e-12, rtol=1e-12)
+
+    for w_sc in (1e-200, 1e200):
+        cp_e = jnp.asarray(cp_np, dtype=jnp.float64)
+        w_e = jnp.asarray(w_np * w_sc, dtype=jnp.float64)
+        ye, (ge_cp, ge_w) = jax.value_and_grad(lambda c, w: jnp.sum(efn(c, w)), argnums=(0, 1))(cp_e, w_e)
+        assert bool(jnp.isfinite(ye)) and bool(jnp.all(jnp.isfinite(ge_cp))) and bool(jnp.all(jnp.isfinite(ge_w)))
+
+
+def test_jax_tier1_broadcast_subnormal_and_disjoint_weights() -> None:
+    kv = rt.generate_uniform_knots(2, 4)
+    u = np.linspace(0.0, 1.0, 5, dtype=np.float64)
+    rng = np.random.default_rng(17)
+
+    fc = rtj.make_curve_eval_fn(kv, 2, u)
+    cp_b = jnp.asarray(rng.standard_normal((3, 4, 3)), dtype=jnp.float64)
+    w_s = jnp.array([1.0, 1.5, 0.8, 1.2], dtype=jnp.float64)
+    out = fc(cp_b, w_s)
+    assert out.shape == (3, 5, 3)
+    for b in range(3):
+        np.testing.assert_allclose(np.asarray(out[b]), np.asarray(fc(cp_b[b], w_s)), atol=1e-13)
+
+    cp_2 = jnp.asarray(rng.standard_normal((2, 1, 4, 3)), dtype=jnp.float64)
+    w_2 = jnp.asarray(1.0 + 0.3 * np.abs(rng.standard_normal((3, 4))), dtype=jnp.float64)
+    out_2 = fc(cp_2, w_2)
+    assert out_2.shape == (2, 3, 5, 3)
+
+    cp_rev = jnp.asarray(rng.standard_normal((4, 3)), dtype=jnp.float64)
+    w_rev = jnp.asarray(1.0 + 0.3 * np.abs(rng.standard_normal((3, 4))), dtype=jnp.float64)
+    out_rev = fc(cp_rev, w_rev)
+    assert out_rev.shape == (3, 5, 3)
+
+    for grid in (True, False):
+        fs = rtj.make_surface_eval_fn(kv, kv, 2, 2, u, u, grid=grid)
+        scp_b = jnp.asarray(rng.standard_normal((3, 4, 4, 3)), dtype=jnp.float64)
+        sw_s = jnp.asarray(1.0 + 0.2 * np.abs(rng.standard_normal((4, 4))), dtype=jnp.float64)
+        expected = (3, 5, 5, 3) if grid else (3, 5, 3)
+        assert fs(scp_b, sw_s).shape == expected
+        sw_r = jnp.asarray(1.0 + 0.2 * np.abs(rng.standard_normal((3, 4, 4))), dtype=jnp.float64)
+        assert fs(scp_b[0], sw_r).shape == expected
+
+    kv3 = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_base = jnp.array([[0.0, 0.0], [1.0, 2.0], [3.0, 1.0], [4.0, 0.0]], dtype=jnp.float64)
+    w_base = jnp.array([1.0, 2.0, 2.0, 1.0], dtype=jnp.float64)
+    for d_ord in (0, 1):
+        fn_sub = rtj.make_curve_eval_fn(kv3, 3, u, deriv_order=d_ord)
+        ref = fn_sub(cp_base, w_base)
+        for sc_cp, sc_w in ((1e-305, 1e-307), (1e-300, 1e-300)):
+            res = fn_sub(
+                jnp.asarray(np.asarray(cp_base) * sc_cp),
+                jnp.asarray(np.asarray(w_base) * sc_w),
+            )
+            exact = ref * sc_cp
+            rel = float(jnp.max(jnp.abs(res - exact)) / jnp.max(jnp.abs(exact)))
+            assert rel < 1e-10
+
+    kv_d = np.array([0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0], dtype=np.float64)
+    cp_f32 = jnp.array([[0.0, 0.0], [1.0, 0.0], [2.0, 1.0], [3.0, 1.0]], dtype=jnp.float32)
+    w_f32 = jnp.array([1e-25, 1e-25, 1e25, 1e25], dtype=jnp.float32)
+    u_d = np.array([0.1, 0.9], dtype=np.float64)
+    ref_d = rt.NurbsCurve(1, np.asarray(cp_f32, dtype=float), kv_d, np.asarray(w_f32, dtype=float)).eval_batch(u_d)
+    for d_ord in (0, 1):
+        fn_d = jax.jit(rtj.make_curve_eval_fn(kv_d, 1, u_d, deriv_order=d_ord))
+        out_d = fn_d(cp_f32, w_f32)
+        assert bool(jnp.all(jnp.isfinite(out_d)))
+        if d_ord == 0:
+            np.testing.assert_allclose(np.asarray(out_d), ref_d, atol=1e-6, rtol=1e-6)
+        gp_d, gw_d = jax.grad(lambda c, w: jnp.sum(fn_d(c, w)), argnums=(0, 1))(cp_f32, w_f32)
+        assert bool(jnp.all(jnp.isfinite(gp_d))) and bool(jnp.all(jnp.isfinite(gw_d)))
+
+    fn_v = rtj.make_curve_eval_fn(kv_d, 1, u_d)
+    out_vm = jax.jit(jax.vmap(fn_v))(
+        jnp.stack([cp_f32, cp_f32]), jnp.stack([jnp.ones(4, dtype=jnp.float32), w_f32])
+    )
+    assert bool(jnp.all(jnp.isfinite(out_vm)))
+    np.testing.assert_allclose(np.asarray(out_vm[0]), ref_d, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(out_vm[1]), ref_d, atol=1e-6, rtol=1e-6)
+
+    for grid in (True, False):
+        fs_d = jax.jit(rtj.make_surface_eval_fn(kv_d, kv_d, 1, 1, u_d, u_d, grid=grid))
+        scp_np = np.stack(np.meshgrid(np.arange(4), np.arange(4), indexing="ij"), axis=-1).astype(np.float32)
+        sw_np = np.outer(np.asarray(w_f32), np.ones(4, dtype=np.float32))
+        surf_ref = rt.NurbsSurface(1, 1, scp_np.astype(float), kv_d, kv_d, sw_np.astype(float))
+        sref = surf_ref.eval_grid(u_d, u_d) if grid else surf_ref.eval_batch(u_d, u_d)
+        scp_d = jnp.asarray(scp_np)
+        sw_d = jnp.asarray(sw_np)
+        sout_d = fs_d(scp_d, sw_d)
+        assert bool(jnp.all(jnp.isfinite(sout_d)))
+        np.testing.assert_allclose(np.asarray(sout_d), sref, atol=1e-6, rtol=1e-6)
+        gsp_d, gsw_d = jax.grad(lambda c, w: jnp.sum(fs_d(c, w)), argnums=(0, 1))(scp_d, sw_d)
+        assert bool(jnp.all(jnp.isfinite(gsp_d))) and bool(jnp.all(jnp.isfinite(gsw_d)))
+
+    kv_m = np.array([0.0, 0.0, 0.5, 1.0, 1.0], dtype=np.float64)
+    fn_m = jax.jit(rtj.make_curve_eval_fn(kv_m, 1, np.array([0.5]), deriv_order=0))
+    cpm = jnp.array([[0.0, 0.0], [1.0, 2.0], [3.0, 0.0]], dtype=jnp.float64)
+    wm = jnp.array([1e200, 1e-200, 1e200], dtype=jnp.float64)
+    ym = fn_m(cpm, wm)
+    np.testing.assert_allclose(np.asarray(ym), np.array([[1.0, 2.0]]), atol=1e-13)
+    gm_p, gm_w = jax.grad(lambda c, w: jnp.sum(fn_m(c, w)), argnums=(0, 1))(cpm, wm)
+    assert bool(jnp.all(jnp.isfinite(gm_p))) and bool(jnp.all(jnp.isfinite(gm_w)))

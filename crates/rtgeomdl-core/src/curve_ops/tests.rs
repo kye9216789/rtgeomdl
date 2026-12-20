@@ -775,3 +775,30 @@ fn test_phase4_review_snapping_multichunk_a5_8_odd_parity_and_edge_cases() {
     let nonrat_lin = ca.reparameterize_mobius(2.0, 0.5, 0.0, 1.0).unwrap();
     assert!(!nonrat_lin.is_rational());
 }
+
+#[test]
+fn test_f14_rational_linear_error_bound_across_scales() {
+    for &s in &[1.0_f64, 1e6, 1e10, 1e11, 1e100] {
+        let qcirc = NurbsCurve::from_points(
+            2,
+            &[[s, 0.0], [s, s], [0.0, s]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
+        )
+        .unwrap();
+
+        let ins = qcirc.insert_knot(0.4, 1).unwrap();
+        let (rec, removed) = ins.remove_knot(0.4, 1, 1e-6 * s).unwrap();
+        assert_eq!(removed, 1, "scale={s}: knot removal failed");
+        assert_eq!(rec.knots(), qcirc.knots());
+
+        let elev = qcirc.elevate_degree(1).unwrap();
+        let (red, err) = elev.degree_reduce(1e-6 * s).unwrap();
+        assert_eq!(red.degree(), 2, "scale={s}: degree reduce failed");
+        assert!(
+            err / s < 1e-12,
+            "scale={s}: relative bound err/s={} exceeds 1e-12",
+            err / s
+        );
+    }
+}

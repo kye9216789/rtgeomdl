@@ -116,4 +116,4 @@ jobs:
       - name: Run differentiable core, PyTorch, and JAX tests
         run: |
           uv run --no-sync pytest -v tests/test_diff_jax_x32.py
-          uv run --no-sync pytest -v tests/test_diff_core.py tests/test_diff_torch.py tests/test_diff_jax.py
+          uv run --no-sync pytest -v tests/test_diff_core.py tests/test_diff_torch.py tests/test_diff_jax.py tests/test_dl_training_integration.py

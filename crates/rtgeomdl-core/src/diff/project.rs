@@ -1,10 +1,15 @@
-use super::curve_eval::{accumulate_curve_ders1_ctrl_vjp, local_curve_weight_divisor, scale_w};
-use super::surface_eval::{accumulate_surface_ders1_ctrl_vjp, patch_surface_weight_divisor};
+use super::curve_eval::{
+    accumulate_curve_ders1_ctrl_vjp, active_curve_weight_divisor, safe_rat_weighted_term, scale_w,
+};
+use super::surface_eval::{accumulate_surface_ders1_ctrl_vjp, active_patch_weight_divisor};
 use super::{
     checked_product_2, validate_finite_slice, CurveProjectVjp, ProjectDistanceVjp,
     SurfaceProjectVjp,
 };
-use crate::basis::{basis_funs_unchecked, find_span_from_hint, DersBasisScratch, Side};
+use crate::basis::{
+    basis_funs_unchecked, find_span_from_hint, find_span_side, find_span_unchecked,
+    DersBasisScratch, Side,
+};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::knot::is_periodic_knots;
@@ -33,6 +38,221 @@ fn domain_eps_at(x: f64, dom_w: f64) -> f64 {
     (BOUNDARY_REL_TOL * dom_w)
         .max(8.0 * f64::EPSILON * x.abs().max(dom_w))
         .max(f64::MIN_POSITIVE)
+}
+
+#[inline]
+fn safe_sqrt_prod(a: f64, b: f64) -> f64 {
+    let a = a.abs();
+    let b = b.abs();
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    hi * (lo / hi).sqrt()
+}
+
+fn is_interior_c_minus_1_knot(
+    knots: &[f64],
+    degree: usize,
+    n: usize,
+    u: f64,
+    u_min: f64,
+    u_max: f64,
+) -> bool {
+    if !(u > u_min && u < u_max) {
+        return false;
+    }
+    let right_span = find_span_unchecked(n, degree, u, knots);
+    if knots[right_span] != u || right_span <= degree {
+        return false;
+    }
+    let mut left_span = right_span;
+    while left_span > degree && knots[left_span] == u {
+        left_span -= 1;
+    }
+    right_span - left_span >= degree + 1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_curve_point_on_span(
+    curve: &NurbsCurve,
+    u: f64,
+    span: usize,
+    basis: &mut [f64],
+    left: &mut [f64],
+    right: &mut [f64],
+    out: &mut [f64],
+) -> Result<(f64, f64), NurbsError> {
+    let p = curve.degree();
+    let dim = curve.dim();
+    let ctrlpts = curve.ctrlpts();
+    basis_funs_unchecked(span, u, p, curve.knots(), basis, left, right);
+    let first = span - p;
+    out.fill(0.0);
+    match curve.weights() {
+        None => {
+            for (j, &nb) in basis.iter().enumerate() {
+                if nb == 0.0 {
+                    continue;
+                }
+                let base = (first + j) * dim;
+                for (d, dst) in out.iter_mut().enumerate() {
+                    *dst += nb * ctrlpts[base + d];
+                }
+            }
+            Ok((1.0, 1.0))
+        }
+        Some(ws) => {
+            let w_div = active_curve_weight_divisor(basis, ws, first)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
+            let mut w0 = 0.0_f64;
+            for (j, &nb) in basis.iter().enumerate() {
+                if nb == 0.0 {
+                    continue;
+                }
+                let cidx = first + j;
+                let nw = nb * scale_w(ws[cidx], w_div);
+                w0 += nw;
+                let base = cidx * dim;
+                for (d, dst) in out.iter_mut().enumerate() {
+                    *dst += nw * ctrlpts[base + d];
+                }
+            }
+            if !w0.is_finite() || w0 == 0.0 {
+                return Err(NurbsError::ZeroRationalDenominator { u });
+            }
+            let inv_w0 = 1.0 / w0;
+            if inv_w0.is_finite() {
+                for dst in out.iter_mut() {
+                    *dst *= inv_w0;
+                }
+            } else {
+                for dst in out.iter_mut() {
+                    *dst /= w0;
+                }
+            }
+            Ok((w0, w_div))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_surface_point_on_spans(
+    surface: &NurbsSurface,
+    u: f64,
+    v: f64,
+    span_u: usize,
+    span_v: usize,
+    bu: &mut [f64],
+    lu: &mut [f64],
+    ru: &mut [f64],
+    bv: &mut [f64],
+    lv: &mut [f64],
+    rv: &mut [f64],
+    out: &mut [f64],
+) -> Result<(f64, f64), NurbsError> {
+    let pu = surface.degree_u();
+    let pv = surface.degree_v();
+    let nv = surface.num_ctrlpts_v();
+    let dim = surface.dim();
+    let ctrlpts = surface.ctrlpts();
+    basis_funs_unchecked(span_u, u, pu, surface.knots_u(), bu, lu, ru);
+    basis_funs_unchecked(span_v, v, pv, surface.knots_v(), bv, lv, rv);
+    let first_u = span_u - pu;
+    let first_v = span_v - pv;
+    out.fill(0.0);
+    match surface.weights() {
+        None => {
+            for (a, &na) in bu.iter().enumerate() {
+                if na == 0.0 {
+                    continue;
+                }
+                let row = first_u + a;
+                for (b, &mb) in bv.iter().enumerate() {
+                    if mb == 0.0 {
+                        continue;
+                    }
+                    let n_ab = na * mb;
+                    let base = (row * nv + first_v + b) * dim;
+                    for (d, dst) in out.iter_mut().enumerate() {
+                        *dst += n_ab * ctrlpts[base + d];
+                    }
+                }
+            }
+            Ok((1.0, 1.0))
+        }
+        Some(ws) => {
+            let w_div = active_patch_weight_divisor(bu, bv, ws, first_u, first_v, nv)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
+            let mut w0 = 0.0_f64;
+            for (a, &na) in bu.iter().enumerate() {
+                if na == 0.0 {
+                    continue;
+                }
+                let row = first_u + a;
+                for (b, &mb) in bv.iter().enumerate() {
+                    if mb == 0.0 {
+                        continue;
+                    }
+                    let cidx = row * nv + first_v + b;
+                    let nw = na * mb * scale_w(ws[cidx], w_div);
+                    w0 += nw;
+                    let base = cidx * dim;
+                    for (d, dst) in out.iter_mut().enumerate() {
+                        *dst += nw * ctrlpts[base + d];
+                    }
+                }
+            }
+            if !w0.is_finite() || w0 == 0.0 {
+                return Err(NurbsError::ZeroRationalDenominator { u });
+            }
+            let inv_w0 = 1.0 / w0;
+            if inv_w0.is_finite() {
+                for dst in out.iter_mut() {
+                    *dst *= inv_w0;
+                }
+            } else {
+                for dst in out.iter_mut() {
+                    *dst /= w0;
+                }
+            }
+            Ok((w0, w_div))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decompose_r_dot_s2(
+    s2: &[f64],
+    u_r: &[f64],
+    dist: f64,
+    e1: &[f64],
+    has_e1: bool,
+    e2: &[f64],
+    has_e2: bool,
+    perp_buf: &mut [f64],
+) -> (f64, f64, f64) {
+    let p1 = if has_e1 { dot(s2, e1) } else { 0.0 };
+    let p2 = if has_e2 { dot(s2, e2) } else { 0.0 };
+    for (d, dst) in perp_buf.iter_mut().enumerate() {
+        let mut v = s2[d];
+        if has_e1 {
+            v -= p1 * e1[d];
+        }
+        if has_e2 {
+            v -= p2 * e2[d];
+        }
+        *dst = v;
+    }
+    let perp_norm = safe_norm(perp_buf);
+    if dist <= 0.0 {
+        return (0.0, 0.0, perp_norm);
+    }
+    let r_e1 = if has_e1 { dot(u_r, e1) } else { 0.0 };
+    let r_e2 = if has_e2 { dot(u_r, e2) } else { 0.0 };
+    let t_coeff = r_e1 * p1 + r_e2 * p2;
+    let n_coeff = dot(u_r, perp_buf);
+    (t_coeff, n_coeff, perp_norm)
 }
 
 #[inline]
@@ -333,60 +553,43 @@ pub fn project_curve_distance_vjp(
         let mut left = vec![0.0_f64; p1];
         let mut right = vec![0.0_f64; p1];
         let mut c_pt = vec![0.0_f64; dim];
+        let mut c_alt = vec![0.0_f64; dim];
         let mut r_vec = vec![0.0_f64; dim];
         let mut hint = p;
 
         for local in 0..count {
             let idx = start + local;
             let u = params[idx];
-            let span = find_span_from_hint(n, p, u, knots, hint);
+            let target = &targets[idx * dim..(idx + 1) * dim];
+            let (span, w0_val, w_div) =
+                if is_interior_c_minus_1_knot(knots, p, n, u, u_min, u_max) {
+                    let span_r = find_span_side(n, p, u, knots, Side::Right)?;
+                    let span_l = find_span_side(n, p, u, knots, Side::Left)?;
+                    let (w0_r, w_div_r) = eval_curve_point_on_span(
+                        curve, u, span_r, &mut basis, &mut left, &mut right, &mut c_pt,
+                    )?;
+                    let d_r = safe_dist(&c_pt, target);
+                    let (w0_l, w_div_l) = eval_curve_point_on_span(
+                        curve, u, span_l, &mut basis, &mut left, &mut right, &mut c_alt,
+                    )?;
+                    let d_l = safe_dist(&c_alt, target);
+                    if d_l < d_r {
+                        c_pt.copy_from_slice(&c_alt);
+                        (span_l, w0_l, w_div_l)
+                    } else {
+                        basis_funs_unchecked(span_r, u, p, knots, &mut basis, &mut left, &mut right);
+                        (span_r, w0_r, w_div_r)
+                    }
+                } else {
+                    let span = find_span_from_hint(n, p, u, knots, hint);
+                    let (w0, wd) = eval_curve_point_on_span(
+                        curve, u, span, &mut basis, &mut left, &mut right, &mut c_pt,
+                    )?;
+                    (span, w0, wd)
+                };
             hint = span;
-            basis_funs_unchecked(span, u, p, knots, &mut basis, &mut left, &mut right);
             let first = span - p;
 
-            let mut w0_val = 1.0_f64;
-            let mut w_div = 1.0_f64;
-            match weights {
-                None => {
-                    c_pt.fill(0.0);
-                    for (j, &nb) in basis.iter().enumerate() {
-                        let base = (first + j) * dim;
-                        for (d, dst) in c_pt.iter_mut().enumerate() {
-                            *dst += nb * ctrlpts[base + d];
-                        }
-                    }
-                }
-                Some(ws) => {
-                    w_div = local_curve_weight_divisor(ws, first, p1);
-                    let mut w0 = 0.0_f64;
-                    c_pt.fill(0.0);
-                    for (j, &nb) in basis.iter().enumerate() {
-                        let cidx = first + j;
-                        let nw = nb * scale_w(ws[cidx], w_div);
-                        w0 += nw;
-                        let base = cidx * dim;
-                        for (d, dst) in c_pt.iter_mut().enumerate() {
-                            *dst += nw * ctrlpts[base + d];
-                        }
-                    }
-                    if !w0.is_finite() || w0 == 0.0 {
-                        return Err(NurbsError::ZeroRationalDenominator { u });
-                    }
-                    w0_val = w0;
-                    let inv_w0 = 1.0 / w0;
-                    if inv_w0.is_finite() {
-                        for dst in &mut c_pt {
-                            *dst *= inv_w0;
-                        }
-                    } else {
-                        for dst in &mut c_pt {
-                            *dst /= w0;
-                        }
-                    }
-                }
-            }
-
-            let target = &targets[idx * dim..(idx + 1) * dim];
             for d in 0..dim {
                 r_vec[d] = c_pt[d] - target[d];
             }
@@ -406,14 +609,13 @@ pub fn project_curve_distance_vjp(
                 continue;
             }
             r_vec.copy_from_slice(&gc_vec);
-            let mut g_dot_c = 0.0_f64;
-            for d in 0..dim {
-                g_dot_c += r_vec[d] * c_pt[d];
-            }
 
             match weights {
                 None => {
                     for (j, &nb) in basis.iter().enumerate() {
+                        if nb == 0.0 {
+                            continue;
+                        }
                         let base = (first + j) * dim;
                         for (d, &gc_d) in r_vec.iter().enumerate() {
                             grad_p[base + d] += nb * gc_d;
@@ -421,26 +623,22 @@ pub fn project_curve_distance_vjp(
                     }
                 }
                 Some(ws) => {
-                    let inv_w0 = 1.0 / w0_val;
-                    let use_inv = inv_w0.is_finite();
                     let gw = grad_w.as_deref_mut().unwrap();
                     for (j, &nb) in basis.iter().enumerate() {
+                        if nb == 0.0 {
+                            continue;
+                        }
                         let cidx = first + j;
                         let base = cidx * dim;
-                        let wj = scale_w(ws[cidx], w_div);
-                        let rj = if use_inv {
-                            (nb * wj) * inv_w0
-                        } else {
-                            (nb * wj) / w0_val
-                        };
-                        let mut g_dot_p = 0.0_f64;
+                        let rj = safe_rat_weighted_term(nb, ws[cidx], w_div, w0_val);
+                        let mut g_dot_diff = 0.0_f64;
                         for (d, &gc_d) in r_vec.iter().enumerate() {
                             grad_p[base + d] += rj * gc_d;
-                            g_dot_p += gc_d * ctrlpts[base + d];
+                            g_dot_diff += gc_d * (ctrlpts[base + d] - c_pt[d]);
                         }
-                        let num = nb * (g_dot_p - g_dot_c);
-                        let contrib = if use_inv { num * inv_w0 } else { num / w0_val };
-                        gw[cidx] += scale_w(contrib, w_div);
+                        if g_dot_diff != 0.0 {
+                            gw[cidx] += scale_w((nb * g_dot_diff) / w0_val, w_div);
+                        }
                     }
                 }
             }
@@ -568,6 +766,7 @@ pub fn project_surface_distance_vjp(
         let mut lv = vec![0.0_f64; pv1];
         let mut rv = vec![0.0_f64; pv1];
         let mut s_pt = vec![0.0_f64; dim];
+        let mut s_alt = vec![0.0_f64; dim];
         let mut r_vec = vec![0.0_f64; dim];
         let mut hint_u = pu;
         let mut hint_v = pv;
@@ -576,65 +775,53 @@ pub fn project_surface_distance_vjp(
             let idx = start + local;
             let u = params_u[idx];
             let v = params_v[idx];
-            let span_u = find_span_from_hint(nu - 1, pu, u, knots_u, hint_u);
-            let span_v = find_span_from_hint(nv - 1, pv, v, knots_v, hint_v);
+            let target = &targets[idx * dim..(idx + 1) * dim];
+            let disc_u = is_interior_c_minus_1_knot(knots_u, pu, nu - 1, u, u_min, u_max);
+            let disc_v = is_interior_c_minus_1_knot(knots_v, pv, nv - 1, v, v_min, v_max);
+            let (span_u, span_v, w0_val, w_div) = if disc_u || disc_v {
+                let u_sides: &[Side] = if disc_u { &[Side::Right, Side::Left] } else { &[Side::Right] };
+                let v_sides: &[Side] = if disc_v { &[Side::Right, Side::Left] } else { &[Side::Right] };
+                let mut best_span_u = 0usize;
+                let mut best_span_v = 0usize;
+                let mut best_w0 = 1.0_f64;
+                let mut best_w_div = 1.0_f64;
+                let mut best_dist = f64::INFINITY;
+                for &su_side in u_sides {
+                    let cand_su = find_span_side(nu - 1, pu, u, knots_u, su_side)?;
+                    for &sv_side in v_sides {
+                        let cand_sv = find_span_side(nv - 1, pv, v, knots_v, sv_side)?;
+                        let (w0_c, wd_c) = eval_surface_point_on_spans(
+                            surface, u, v, cand_su, cand_sv, &mut bu, &mut lu, &mut ru, &mut bv,
+                            &mut lv, &mut rv, &mut s_alt,
+                        )?;
+                        let d_c = safe_dist(&s_alt, target);
+                        if d_c < best_dist {
+                            best_dist = d_c;
+                            best_span_u = cand_su;
+                            best_span_v = cand_sv;
+                            best_w0 = w0_c;
+                            best_w_div = wd_c;
+                            s_pt.copy_from_slice(&s_alt);
+                        }
+                    }
+                }
+                basis_funs_unchecked(best_span_u, u, pu, knots_u, &mut bu, &mut lu, &mut ru);
+                basis_funs_unchecked(best_span_v, v, pv, knots_v, &mut bv, &mut lv, &mut rv);
+                (best_span_u, best_span_v, best_w0, best_w_div)
+            } else {
+                let span_u = find_span_from_hint(nu - 1, pu, u, knots_u, hint_u);
+                let span_v = find_span_from_hint(nv - 1, pv, v, knots_v, hint_v);
+                let (w0, wd) = eval_surface_point_on_spans(
+                    surface, u, v, span_u, span_v, &mut bu, &mut lu, &mut ru, &mut bv, &mut lv,
+                    &mut rv, &mut s_pt,
+                )?;
+                (span_u, span_v, w0, wd)
+            };
             hint_u = span_u;
             hint_v = span_v;
-            basis_funs_unchecked(span_u, u, pu, knots_u, &mut bu, &mut lu, &mut ru);
-            basis_funs_unchecked(span_v, v, pv, knots_v, &mut bv, &mut lv, &mut rv);
             let first_u = span_u - pu;
             let first_v = span_v - pv;
 
-            let mut w0_val = 1.0_f64;
-            let mut w_div = 1.0_f64;
-            match weights {
-                None => {
-                    s_pt.fill(0.0);
-                    for (a, &na) in bu.iter().enumerate() {
-                        let row = first_u + a;
-                        for (b, &mb) in bv.iter().enumerate() {
-                            let n_ab = na * mb;
-                            let base = (row * nv + first_v + b) * dim;
-                            for (d, dst) in s_pt.iter_mut().enumerate() {
-                                *dst += n_ab * ctrlpts[base + d];
-                            }
-                        }
-                    }
-                }
-                Some(ws) => {
-                    w_div = patch_surface_weight_divisor(ws, first_u, first_v, pu1, pv1, nv);
-                    let mut w0 = 0.0_f64;
-                    s_pt.fill(0.0);
-                    for (a, &na) in bu.iter().enumerate() {
-                        let row = first_u + a;
-                        for (b, &mb) in bv.iter().enumerate() {
-                            let cidx = row * nv + first_v + b;
-                            let nw = na * mb * scale_w(ws[cidx], w_div);
-                            w0 += nw;
-                            let base = cidx * dim;
-                            for (d, dst) in s_pt.iter_mut().enumerate() {
-                                *dst += nw * ctrlpts[base + d];
-                            }
-                        }
-                    }
-                    if !w0.is_finite() || w0 == 0.0 {
-                        return Err(NurbsError::ZeroRationalDenominator { u });
-                    }
-                    w0_val = w0;
-                    let inv_w0 = 1.0 / w0;
-                    if inv_w0.is_finite() {
-                        for dst in &mut s_pt {
-                            *dst *= inv_w0;
-                        }
-                    } else {
-                        for dst in &mut s_pt {
-                            *dst /= w0;
-                        }
-                    }
-                }
-            }
-
-            let target = &targets[idx * dim..(idx + 1) * dim];
             for d in 0..dim {
                 r_vec[d] = s_pt[d] - target[d];
             }
@@ -654,16 +841,18 @@ pub fn project_surface_distance_vjp(
                 continue;
             }
             r_vec.copy_from_slice(&gs_vec);
-            let mut g_dot_s = 0.0_f64;
-            for d in 0..dim {
-                g_dot_s += r_vec[d] * s_pt[d];
-            }
 
             match weights {
                 None => {
                     for (a, &na) in bu.iter().enumerate() {
+                        if na == 0.0 {
+                            continue;
+                        }
                         let row = first_u + a;
                         for (b, &mb) in bv.iter().enumerate() {
+                            if mb == 0.0 {
+                                continue;
+                            }
                             let n_ab = na * mb;
                             let base = (row * nv + first_v + b) * dim;
                             for (d, &gs_d) in r_vec.iter().enumerate() {
@@ -673,29 +862,28 @@ pub fn project_surface_distance_vjp(
                     }
                 }
                 Some(ws) => {
-                    let inv_w0 = 1.0 / w0_val;
-                    let use_inv = inv_w0.is_finite();
                     let gw = grad_w.as_deref_mut().unwrap();
                     for (a, &na) in bu.iter().enumerate() {
+                        if na == 0.0 {
+                            continue;
+                        }
                         let row = first_u + a;
                         for (b, &mb) in bv.iter().enumerate() {
+                            if mb == 0.0 {
+                                continue;
+                            }
                             let cidx = row * nv + first_v + b;
                             let base = cidx * dim;
                             let n_ab = na * mb;
-                            let w_ij = scale_w(ws[cidx], w_div);
-                            let r_ab = if use_inv {
-                                (n_ab * w_ij) * inv_w0
-                            } else {
-                                (n_ab * w_ij) / w0_val
-                            };
-                            let mut g_dot_p = 0.0_f64;
+                            let r_ab = safe_rat_weighted_term(n_ab, ws[cidx], w_div, w0_val);
+                            let mut g_dot_diff = 0.0_f64;
                             for (d, &gs_d) in r_vec.iter().enumerate() {
                                 grad_p[base + d] += r_ab * gs_d;
-                                g_dot_p += gs_d * ctrlpts[base + d];
+                                g_dot_diff += gs_d * (ctrlpts[base + d] - s_pt[d]);
                             }
-                            let num = n_ab * (g_dot_p - g_dot_s);
-                            let contrib = if use_inv { num * inv_w0 } else { num / w0_val };
-                            gw[cidx] += scale_w(contrib, w_div);
+                            if g_dot_diff != 0.0 {
+                                gw[cidx] += scale_w((n_ab * g_dot_diff) / w0_val, w_div);
+                            }
                         }
                     }
                 }
@@ -806,6 +994,8 @@ pub fn project_curve_vjp(
         let mut c0 = vec![0.0_f64; dim];
         let mut c1 = vec![0.0_f64; dim];
         let mut c2 = vec![0.0_f64; dim];
+        let mut t_hat = vec![0.0_f64; dim];
+        let mut c2_perp = vec![0.0_f64; dim];
         let mut c1_left_buf = vec![0.0_f64; dim];
         let mut r_vec = vec![0.0_f64; dim];
         let mut u_r = vec![0.0_f64; dim];
@@ -820,8 +1010,24 @@ pub fn project_curve_vjp(
             let u = params[idx];
             let target = &targets[idx * dim..(idx + 1) * dim];
             let eps_u = domain_eps_at(u, dom_w);
+            let side_u =
+                if is_interior_c_minus_1_knot(curve.knots(), p, num_ctrlpts - 1, u, u_min, u_max) {
+                    let d_r =
+                        curve.eval_ders_into_scratch(u, 0, Side::Right, &mut ders_scratch)?;
+                    let dist_r = safe_dist(&d_r[0..dim], target);
+                    let d_l =
+                        curve.eval_ders_into_scratch(u, 0, Side::Left, &mut ders_scratch)?;
+                    let dist_l = safe_dist(&d_l[0..dim], target);
+                    if dist_l < dist_r {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    }
+                } else {
+                    Side::Right
+                };
 
-            let d2 = curve.eval_ders_into_scratch(u, 2, Side::Right, &mut ders_scratch)?;
+            let d2 = curve.eval_ders_into_scratch(u, 2, side_u, &mut ders_scratch)?;
             c0.copy_from_slice(&d2[0..dim]);
             c1.copy_from_slice(&d2[dim..2 * dim]);
             c2.copy_from_slice(&d2[2 * dim..3 * dim]);
@@ -830,8 +1036,7 @@ pub fn project_curve_vjp(
                 r_vec[d] = c0[d] - target[d];
             }
             let dist = safe_unit_vec(&r_vec, &mut u_r).unwrap_or(0.0);
-            let c1_norm = safe_norm(&c1);
-            let c2_norm = safe_norm(&c2);
+            let c1_norm = safe_unit_vec(&c1, &mut t_hat).unwrap_or(0.0);
             let cos_f = scaled_cos_dot(&c1, &r_vec, c1_norm, dist);
 
             gc0.fill(0.0);
@@ -892,12 +1097,16 @@ pub fn project_curve_vjp(
                         .max(f64::MIN_POSITIVE);
                     let has_pos_jump = pos_jump > 1e-10 * pos_scale;
                     let tan_jump = safe_norm(&diff_buf);
-                    if (has_pos_jump
-                        && ((u >= kink_u && cos_r > KKT_ACTIVE_REL_TOL)
-                            || (u < kink_u && cos_l < -KKT_ACTIVE_REL_TOL)))
-                        || (tan_jump > 1e-10 * (c1_r_norm + c1_l_norm)
-                            && cos_l <= KKT_ACTIVE_REL_TOL
-                            && cos_r >= -KKT_ACTIVE_REL_TOL)
+                    if has_pos_jump {
+                        let is_right_branch = u > kink_u || (u == kink_u && side_u == Side::Right);
+                        if (is_right_branch && cos_r > KKT_ACTIVE_REL_TOL)
+                            || (!is_right_branch && cos_l < -KKT_ACTIVE_REL_TOL)
+                        {
+                            is_clamped = true;
+                        }
+                    } else if tan_jump > 1e-10 * (c1_r_norm + c1_l_norm)
+                        && cos_l <= KKT_ACTIVE_REL_TOL
+                        && cos_r >= -KKT_ACTIVE_REL_TOL
                     {
                         is_clamped = true;
                     }
@@ -907,40 +1116,60 @@ pub fn project_curve_vjp(
             clamped[local] = is_clamped;
 
             if !is_clamped {
-                let scale = c1_norm.max(c2_norm).max(dist);
-                if !scale.is_finite() || scale == 0.0 {
+                let (t_coeff, n_coeff, c2_perp_norm) = decompose_r_dot_s2(
+                    &c2,
+                    &u_r,
+                    dist,
+                    &t_hat,
+                    c1_norm > 0.0,
+                    &[],
+                    false,
+                    &mut c2_perp,
+                );
+                let h_ref = c1_norm
+                    .max(safe_sqrt_prod(dist, t_coeff))
+                    .max(safe_sqrt_prod(dist, c2_perp_norm));
+                if !h_ref.is_finite() || h_ref == 0.0 {
                     singular[local] = true;
                 } else {
-                    let c1_s_norm = c1_norm / scale;
-                    let c2_s_norm = c2_norm / scale;
-                    let dist_s = dist / scale;
-                    let c1_s_sq = c1_s_norm * c1_s_norm;
-                    let r_dot_c2_s = if dist > 0.0 {
-                        (dot(&u_r, &c2) / scale) * dist_s
+                    let c1_s = c1_norm / h_ref;
+                    let c1_s_sq = c1_s * c1_s;
+                    let t_part_s = if dist > 0.0 && t_coeff != 0.0 {
+                        scaled_ratio(t_coeff / h_ref, dist, h_ref)
                     } else {
                         0.0
                     };
-                    let h_s = c1_s_sq + r_dot_c2_s;
-                    let s_h_s = c1_s_sq + c2_s_norm * dist_s;
+                    let n_part_s = if dist > 0.0 && n_coeff != 0.0 {
+                        scaled_ratio(n_coeff / h_ref, dist, h_ref)
+                    } else {
+                        0.0
+                    };
+                    let n_abs_s = if dist > 0.0 && c2_perp_norm > 0.0 {
+                        (dist / h_ref) * (c2_perp_norm / h_ref)
+                    } else {
+                        0.0
+                    };
+                    let h_s = c1_s_sq + t_part_s + n_part_s;
+                    let s_h_s = c1_s_sq + t_part_s.abs() + n_abs_s;
                     if !h_s.is_finite() || s_h_s == 0.0 || h_s <= SINGULAR_REL_TOL * s_h_s {
                         singular[local] = true;
                     } else if bar_u_tot != 0.0 {
-                        let coeff = (-bar_u_tot / h_s) / scale;
+                        let coeff = (-bar_u_tot / h_s) / h_ref;
                         if !coeff.is_finite() {
                             singular[local] = true;
                         } else {
-                            let inv_scale = 1.0 / scale;
+                            let inv_scale = 1.0 / h_ref;
                             let use_inv = inv_scale.is_finite();
                             for d in 0..dim {
                                 let c1_sd = if use_inv {
                                     c1[d] * inv_scale
                                 } else {
-                                    c1[d] / scale
+                                    c1[d] / h_ref
                                 };
                                 let r_sd = if use_inv {
                                     r_vec[d] * inv_scale
                                 } else {
-                                    r_vec[d] / scale
+                                    r_vec[d] / h_ref
                                 };
                                 gx_slot[d] -= coeff * c1_sd;
                                 gc0[d] += coeff * c1_sd;
@@ -955,6 +1184,7 @@ pub fn project_curve_vjp(
                 accumulate_curve_ders1_ctrl_vjp(
                     curve,
                     u,
+                    side_u,
                     &gc0,
                     &gc1,
                     &mut basis_scratch,
@@ -1110,6 +1340,9 @@ pub fn project_surface_vjp(
         let mut suu = vec![0.0_f64; dim];
         let mut suv = vec![0.0_f64; dim];
         let mut svv = vec![0.0_f64; dim];
+        let mut e1 = vec![0.0_f64; dim];
+        let mut e2 = vec![0.0_f64; dim];
+        let mut v_perp = vec![0.0_f64; dim];
         let mut side_left_buf = vec![0.0_f64; dim];
         let mut r_vec = vec![0.0_f64; dim];
         let mut u_r = vec![0.0_f64; dim];
@@ -1129,13 +1362,41 @@ pub fn project_surface_vjp(
             let target = &targets[idx * dim..(idx + 1) * dim];
             let eps_u = domain_eps_at(u, du_dom);
             let eps_v = domain_eps_at(v, dv_dom);
+            let disc_u = is_interior_c_minus_1_knot(surface.knots_u(), pu, nu - 1, u, u_min, u_max);
+            let disc_v = is_interior_c_minus_1_knot(surface.knots_v(), pv, nv - 1, v, v_min, v_max);
+            let (side_u, side_v) = if disc_u || disc_v {
+                let u_sides: &[Side] = if disc_u { &[Side::Right, Side::Left] } else { &[Side::Right] };
+                let v_sides: &[Side] = if disc_v { &[Side::Right, Side::Left] } else { &[Side::Right] };
+                let mut best = (Side::Right, Side::Right);
+                let mut best_dist = f64::INFINITY;
+                for &su_side in u_sides {
+                    for &sv_side in v_sides {
+                        let d0 = surface.eval_ders_into_scratch(
+                            u,
+                            v,
+                            0,
+                            su_side,
+                            sv_side,
+                            &mut ders_scratch,
+                        )?;
+                        let dist_c = safe_dist(&d0[0..dim], target);
+                        if dist_c < best_dist {
+                            best_dist = dist_c;
+                            best = (su_side, sv_side);
+                        }
+                    }
+                }
+                best
+            } else {
+                (Side::Right, Side::Right)
+            };
 
             let d2 = surface.eval_ders_into_scratch(
                 u,
                 v,
                 2,
-                Side::Right,
-                Side::Right,
+                side_u,
+                side_v,
                 &mut ders_scratch,
             )?;
             s0.copy_from_slice(&d2[0..dim]);
@@ -1151,8 +1412,6 @@ pub fn project_surface_vjp(
             let dist = safe_unit_vec(&r_vec, &mut u_r).unwrap_or(0.0);
             let su_norm = safe_norm(&su);
             let sv_norm = safe_norm(&sv);
-            let suu_norm = safe_norm(&suu);
-            let svv_norm = safe_norm(&svv);
             let cos_f0 = scaled_cos_dot(&su, &r_vec, su_norm, dist);
             let cos_f1 = scaled_cos_dot(&sv, &r_vec, sv_norm, dist);
 
@@ -1200,7 +1459,7 @@ pub fn project_surface_vjp(
                         v,
                         1,
                         Side::Left,
-                        Side::Right,
+                        side_v,
                         &mut ders_scratch,
                     )?;
                     let s0_l = dl[0..dim].to_vec();
@@ -1210,7 +1469,7 @@ pub fn project_surface_vjp(
                         v,
                         1,
                         Side::Right,
-                        Side::Right,
+                        side_v,
                         &mut ders_scratch,
                     )?;
                     let s0_r = &dr[0..dim];
@@ -1232,12 +1491,16 @@ pub fn project_surface_vjp(
                         .max(f64::MIN_POSITIVE);
                     let has_pos_jump = pos_jump > 1e-10 * pos_scale;
                     let tan_jump = safe_norm(&diff_buf);
-                    if (has_pos_jump
-                        && ((u >= kink_u && cos_r > KKT_ACTIVE_REL_TOL)
-                            || (u < kink_u && cos_l < -KKT_ACTIVE_REL_TOL)))
-                        || (tan_jump > 1e-10 * (su_r_norm + su_l_norm)
-                            && cos_l <= KKT_ACTIVE_REL_TOL
-                            && cos_r >= -KKT_ACTIVE_REL_TOL)
+                    if has_pos_jump {
+                        let is_right_u = u > kink_u || (u == kink_u && side_u == Side::Right);
+                        if (is_right_u && cos_r > KKT_ACTIVE_REL_TOL)
+                            || (!is_right_u && cos_l < -KKT_ACTIVE_REL_TOL)
+                        {
+                            cu = true;
+                        }
+                    } else if tan_jump > 1e-10 * (su_r_norm + su_l_norm)
+                        && cos_l <= KKT_ACTIVE_REL_TOL
+                        && cos_r >= -KKT_ACTIVE_REL_TOL
                     {
                         cu = true;
                     }
@@ -1252,7 +1515,7 @@ pub fn project_surface_vjp(
                         u,
                         kink_v,
                         1,
-                        Side::Right,
+                        side_u,
                         Side::Left,
                         &mut ders_scratch,
                     )?;
@@ -1262,7 +1525,7 @@ pub fn project_surface_vjp(
                         u,
                         kink_v,
                         1,
-                        Side::Right,
+                        side_u,
                         Side::Right,
                         &mut ders_scratch,
                     )?;
@@ -1285,12 +1548,16 @@ pub fn project_surface_vjp(
                         .max(f64::MIN_POSITIVE);
                     let has_pos_jump = pos_jump > 1e-10 * pos_scale;
                     let tan_jump = safe_norm(&diff_buf);
-                    if (has_pos_jump
-                        && ((v >= kink_v && cos_r > KKT_ACTIVE_REL_TOL)
-                            || (v < kink_v && cos_l < -KKT_ACTIVE_REL_TOL)))
-                        || (tan_jump > 1e-10 * (sv_r_norm + sv_l_norm)
-                            && cos_l <= KKT_ACTIVE_REL_TOL
-                            && cos_r >= -KKT_ACTIVE_REL_TOL)
+                    if has_pos_jump {
+                        let is_right_v = v > kink_v || (v == kink_v && side_v == Side::Right);
+                        if (is_right_v && cos_r > KKT_ACTIVE_REL_TOL)
+                            || (!is_right_v && cos_l < -KKT_ACTIVE_REL_TOL)
+                        {
+                            cv = true;
+                        }
+                    } else if tan_jump > 1e-10 * (sv_r_norm + sv_l_norm)
+                        && cos_l <= KKT_ACTIVE_REL_TOL
+                        && cos_r >= -KKT_ACTIVE_REL_TOL
                     {
                         cv = true;
                     }
@@ -1300,22 +1567,42 @@ pub fn project_surface_vjp(
             clamped_u[local] = cu;
             clamped_v[local] = cv;
 
-            let scale_u = su_norm.max(suu_norm).max(dist);
-            let d0 = if scale_u > 0.0 && scale_u.is_finite() {
-                let s_su = su_norm / scale_u;
-                scale_u * (s_su * s_su + (suu_norm / scale_u) * (dist / scale_u)).sqrt()
+            let has_e1 = safe_unit_vec(&su, &mut e1).is_some();
+            let has_e2 = if has_e1 {
+                let sv_e1 = dot(&sv, &e1);
+                for d in 0..dim {
+                    v_perp[d] = sv[d] - sv_e1 * e1[d];
+                }
+                safe_unit_vec(&v_perp, &mut e2)
+                    .is_some_and(|vp_norm| vp_norm > 1e-14 * sv_norm)
             } else {
-                0.0
-            };
-            let scale_v = sv_norm.max(svv_norm).max(dist);
-            let d1 = if scale_v > 0.0 && scale_v.is_finite() {
-                let s_sv = sv_norm / scale_v;
-                scale_v * (s_sv * s_sv + (svv_norm / scale_v) * (dist / scale_v)).sqrt()
-            } else {
-                0.0
+                safe_unit_vec(&sv, &mut e2).is_some()
             };
 
+            let (tu_coeff, nu_coeff, suu_perp_norm) = if !cu && cv {
+                let has_eu = safe_unit_vec(&su, &mut v_perp).is_some();
+                decompose_r_dot_s2(&suu, &u_r, dist, &v_perp, has_eu, &[], false, &mut diff_buf)
+            } else {
+                decompose_r_dot_s2(&suu, &u_r, dist, &e1, has_e1, &e2, has_e2, &mut diff_buf)
+            };
+            let (tv_coeff, nv_coeff, svv_perp_norm) = if cu && !cv {
+                let has_ev = safe_unit_vec(&sv, &mut v_perp).is_some();
+                decompose_r_dot_s2(&svv, &u_r, dist, &v_perp, has_ev, &[], false, &mut diff_buf)
+            } else {
+                decompose_r_dot_s2(&svv, &u_r, dist, &e1, has_e1, &e2, has_e2, &mut diff_buf)
+            };
+            let (tuv_coeff, nuv_coeff, _suv_perp_norm) =
+                decompose_r_dot_s2(&suv, &u_r, dist, &e1, has_e1, &e2, has_e2, &mut diff_buf);
+
+            let d0 = su_norm
+                .max(safe_sqrt_prod(dist, tu_coeff))
+                .max(safe_sqrt_prod(dist, suu_perp_norm));
+            let d1 = sv_norm
+                .max(safe_sqrt_prod(dist, tv_coeff))
+                .max(safe_sqrt_prod(dist, svv_perp_norm));
+
             let mut th00 = 0.0_f64;
+            let mut s_h00 = 0.0_f64;
             if d0 > 0.0 && d0.is_finite() {
                 let inv_d0 = 1.0 / d0;
                 let use_inv = inv_d0.is_finite();
@@ -1325,17 +1612,29 @@ pub fn project_surface_vjp(
                     su_d0[d] = v0;
                     g00_n += v0 * v0;
                 }
-                let r_suu_n = if dist > 0.0 {
-                    scaled_ratio(dot(&u_r, &suu) / d0, dist, d0)
+                let t_u_n = if dist > 0.0 && tu_coeff != 0.0 {
+                    scaled_ratio(tu_coeff / d0, dist, d0)
                 } else {
                     0.0
                 };
-                th00 = g00_n + r_suu_n;
+                let n_u_n = if dist > 0.0 && nu_coeff != 0.0 {
+                    scaled_ratio(nu_coeff / d0, dist, d0)
+                } else {
+                    0.0
+                };
+                let n_u_abs = if dist > 0.0 && suu_perp_norm > 0.0 {
+                    (dist / d0) * (suu_perp_norm / d0)
+                } else {
+                    0.0
+                };
+                th00 = g00_n + t_u_n + n_u_n;
+                s_h00 = g00_n + t_u_n.abs() + n_u_abs;
             } else {
                 su_d0.fill(0.0);
             }
 
             let mut th11 = 0.0_f64;
+            let mut s_h11 = 0.0_f64;
             if d1 > 0.0 && d1.is_finite() {
                 let inv_d1 = 1.0 / d1;
                 let use_inv = inv_d1.is_finite();
@@ -1345,12 +1644,23 @@ pub fn project_surface_vjp(
                     sv_d1[d] = v1;
                     g11_n += v1 * v1;
                 }
-                let r_svv_n = if dist > 0.0 {
-                    scaled_ratio(dot(&u_r, &svv) / d1, dist, d1)
+                let t_v_n = if dist > 0.0 && tv_coeff != 0.0 {
+                    scaled_ratio(tv_coeff / d1, dist, d1)
                 } else {
                     0.0
                 };
-                th11 = g11_n + r_svv_n;
+                let n_v_n = if dist > 0.0 && nv_coeff != 0.0 {
+                    scaled_ratio(nv_coeff / d1, dist, d1)
+                } else {
+                    0.0
+                };
+                let n_v_abs = if dist > 0.0 && svv_perp_norm > 0.0 {
+                    (dist / d1) * (svv_perp_norm / d1)
+                } else {
+                    0.0
+                };
+                th11 = g11_n + t_v_n + n_v_n;
+                s_h11 = g11_n + t_v_n.abs() + n_v_abs;
             } else {
                 sv_d1.fill(0.0);
             }
@@ -1358,12 +1668,17 @@ pub fn project_surface_vjp(
             let mut th01 = 0.0_f64;
             if d0 > 0.0 && d1 > 0.0 && d0.is_finite() && d1.is_finite() {
                 let g01_n = dot(&su_d0, &sv_d1);
-                let r_suv_n = if dist > 0.0 {
-                    scaled_ratio(dot(&u_r, &suv) / d0, dist, d1)
+                let t_uv_n = if dist > 0.0 && tuv_coeff != 0.0 {
+                    scaled_ratio(tuv_coeff / d0, dist, d1)
                 } else {
                     0.0
                 };
-                th01 = g01_n + r_suv_n;
+                let n_uv_n = if dist > 0.0 && nuv_coeff != 0.0 {
+                    scaled_ratio(nuv_coeff / d0, dist, d1)
+                } else {
+                    0.0
+                };
+                th01 = g01_n + t_uv_n + n_uv_n;
             }
 
             let mut lu_n = 0.0_f64;
@@ -1372,7 +1687,11 @@ pub fn project_surface_vjp(
             match (cu, cv) {
                 (true, true) => {}
                 (true, false) => {
-                    if !th11.is_finite() || d1 == 0.0 || th11 <= SINGULAR_REL_TOL {
+                    if !th11.is_finite()
+                        || d1 == 0.0
+                        || s_h11 == 0.0
+                        || th11 <= SINGULAR_REL_TOL * s_h11
+                    {
                         singular[local] = true;
                     } else if bar_v_tot != 0.0 {
                         let cand = (-bar_v_tot / th11) / d1;
@@ -1384,7 +1703,11 @@ pub fn project_surface_vjp(
                     }
                 }
                 (false, true) => {
-                    if !th00.is_finite() || d0 == 0.0 || th00 <= SINGULAR_REL_TOL {
+                    if !th00.is_finite()
+                        || d0 == 0.0
+                        || s_h00 == 0.0
+                        || th00 <= SINGULAR_REL_TOL * s_h00
+                    {
                         singular[local] = true;
                     } else if bar_u_tot != 0.0 {
                         let cand = (-bar_u_tot / th00) / d0;
@@ -1403,8 +1726,10 @@ pub fn project_surface_vjp(
                         || d1 == 0.0
                         || !d0.is_finite()
                         || !d1.is_finite()
-                        || th00 <= SINGULAR_REL_TOL
-                        || th11 <= SINGULAR_REL_TOL
+                        || s_h00 == 0.0
+                        || s_h11 == 0.0
+                        || th00 <= SINGULAR_REL_TOL * s_h00
+                        || th11 <= SINGULAR_REL_TOL * s_h11
                         || det_norm <= SINGULAR_REL_TOL * norm_scale.max(1.0)
                     {
                         singular[local] = true;
@@ -1465,6 +1790,8 @@ pub fn project_surface_vjp(
                     surface,
                     u,
                     v,
+                    side_u,
+                    side_v,
                     &gs,
                     &gsu,
                     &gsv,

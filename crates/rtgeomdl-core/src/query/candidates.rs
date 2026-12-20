@@ -91,6 +91,23 @@ fn safe_unit_diff(a: &[f64], b: &[f64], out: &mut [f64]) -> Option<f64> {
     Some(2.0 * (half_max * sn))
 }
 
+fn curve_span_needs_rescale(curve: &NurbsCurve) -> bool {
+    let p = curve.degree();
+    let n = curve.num_ctrlpts();
+    let knots = curve.knots();
+    for i in p..n {
+        let ka = knots[i];
+        let kb = knots[i + 1];
+        if kb > ka {
+            let h = kb - ka;
+            if !h.is_finite() || !(1e-30..=1e30).contains(&h) || ka.abs().max(kb.abs()) > 1e4 * h {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn curve_is_periodic_relative(curve: &NurbsCurve, geom_scale: f64, dom_width: f64) -> bool {
     let p = curve.degree();
     let num_ctrlpts = curve.num_ctrlpts();
@@ -177,6 +194,7 @@ pub(super) struct PointEval {
     pub(super) cos_err: f64,
     pub(super) f: f64,
     pub(super) df: f64,
+    pub(super) scale_h: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -287,14 +305,22 @@ impl<'a> CurveProjectionCache<'a> {
             Some(opts) => opts.point_tol,
             None => {
                 if geom_scale > 0.0 && geom_scale.is_finite() {
-                    (1e-12 * geom_scale).max(f64::MIN_POSITIVE)
+                    let tol = 1e-12 * geom_scale;
+                    if tol > 0.0 {
+                        tol
+                    } else {
+                        (geom_scale * 1e-3).max(f64::from_bits(1))
+                    }
                 } else {
                     1e-12
                 }
             }
         };
 
-        let prepared = if need_global_samples || build_prepared {
+        let prepared = if (need_global_samples || build_prepared)
+            && !curve_span_needs_rescale(curve)
+            && (geom_scale == 0.0 || (1e-80..=1e80).contains(&geom_scale))
+        {
             PreparedCurve::try_build(curve, 2)
         } else {
             None
@@ -372,7 +398,11 @@ impl<'a> CurveProjectionCache<'a> {
                             w_max = w;
                         }
                     }
-                    let ratio = w_max / w_min.max(f64::MIN_POSITIVE);
+                    let ratio = if w_min > 0.0 {
+                        w_max / w_min
+                    } else {
+                        f64::INFINITY
+                    };
                     if ratio > 4.0 {
                         (ratio.log2().ceil() as usize).saturating_mul(2)
                     } else {
@@ -389,9 +419,9 @@ impl<'a> CurveProjectionCache<'a> {
         let mut sample_params = Vec::with_capacity(total_samples);
         let mut sample_points = vec![0.0_f64; total_samples * dim];
         let mut sample_tangents = vec![0.0_f64; total_samples * dim];
-        let mut ders1 = vec![0.0_f64; 2 * dim];
         let denom = (samples_per_span - 1) as f64;
         if let Some(ref prep) = prepared {
+            let mut ders1 = vec![0.0_f64; 2 * dim];
             for (s_idx, &(a, b)) in spans.iter().enumerate() {
                 let base = s_idx * samples_per_span;
                 for j in 0..samples_per_span {
@@ -428,10 +458,11 @@ impl<'a> CurveProjectionCache<'a> {
                     } else {
                         Side::Right
                     };
-                    curve.eval_ders_side_with_scratch(u, 1, side, &mut ders1, &mut scratch)?;
+                    let _scale_h =
+                        curve.eval_ders_rescaled_side_into_with_scratch(u, 1, side, &mut scratch)?;
                     let off = (base + j) * dim;
-                    sample_points[off..off + dim].copy_from_slice(&ders1[0..dim]);
-                    sample_tangents[off..off + dim].copy_from_slice(&ders1[dim..2 * dim]);
+                    sample_points[off..off + dim].copy_from_slice(&scratch.out_buf[0..dim]);
+                    sample_tangents[off..off + dim].copy_from_slice(&scratch.out_buf[dim..2 * dim]);
                 }
             }
         }
@@ -493,22 +524,22 @@ pub(super) fn eval_point_ders(
     target: &[f64],
     ws: &mut QueryScratch,
 ) -> Result<PointEval, NurbsError> {
-    match &cache.prepared {
-        Some(prep) => {
-            prep.eval_ders_side_into(u, 2, side, &mut ws.ders_buf, &mut ws.seg_hint)?
-        }
-        None => cache.curve.eval_ders_side_with_scratch(
-            u,
-            2,
-            side,
-            &mut ws.ders_buf,
-            &mut ws.ders_scratch,
-        )?,
-    }
     let dim = cache.curve.dim();
-    let c0 = &ws.ders_buf[0..dim];
-    let c1 = &ws.ders_buf[dim..2 * dim];
-    let c2 = &ws.ders_buf[2 * dim..3 * dim];
+    let (scale_h, ders): (f64, &[f64]) = match &cache.prepared {
+        Some(prep) => {
+            prep.eval_ders_side_into(u, 2, side, &mut ws.ders_buf, &mut ws.seg_hint)?;
+            (1.0, &ws.ders_buf)
+        }
+        None => {
+            let sh = cache
+                .curve
+                .eval_ders_rescaled_side_into_with_scratch(u, 2, side, &mut ws.ders_scratch)?;
+            (sh, &ws.ders_scratch.out_buf[..3 * dim])
+        }
+    };
+    let c0 = &ders[0..dim];
+    let c1 = &ders[dim..2 * dim];
+    let c2 = &ders[2 * dim..3 * dim];
 
     let dist_opt = safe_unit_diff(c0, target, &mut ws.unit_diff_buf);
     let c1_opt = safe_unit_vec(c1, &mut ws.unit_t_buf);
@@ -516,12 +547,28 @@ pub(super) fn eval_point_ders(
 
     let dist = dist_opt.unwrap_or_else(|| safe_dist(c0, target));
     let Some(c1_norm) = c1_opt else {
+        if c1.iter().all(|x| x.is_finite()) {
+            return Ok(PointEval {
+                dist,
+                c1_norm: 0.0,
+                cos_err: if dist == 0.0 { 0.0 } else { 1.0 },
+                f: 0.0,
+                df: 0.0,
+                scale_h,
+            });
+        }
+        let nonfinite_norm = if c1.iter().any(|x| x.is_nan()) {
+            f64::NAN
+        } else {
+            f64::INFINITY
+        };
         return Ok(PointEval {
             dist,
-            c1_norm: 0.0,
-            cos_err: if dist == 0.0 { 0.0 } else { 1.0 },
-            f: 0.0,
-            df: 0.0,
+            c1_norm: nonfinite_norm,
+            cos_err: 1.0,
+            f: f64::NAN,
+            df: f64::NAN,
+            scale_h,
         });
     };
     if dist == 0.0 || !dist.is_finite() {
@@ -531,6 +578,7 @@ pub(super) fn eval_point_ders(
             cos_err: 0.0,
             f: 0.0,
             df: 1.0,
+            scale_h,
         });
     }
 
@@ -539,7 +587,11 @@ pub(super) fn eval_point_ders(
     let f = cos_signed * r_d;
     let df = if let Some(c2_norm) = c2_opt {
         let curvature_term = dot(&ws.unit_a_buf, &ws.unit_diff_buf) * ((c2_norm / c1_norm) * r_d);
-        1.0 + curvature_term
+        if curvature_term.is_finite() {
+            1.0 + curvature_term
+        } else {
+            1.0
+        }
     } else {
         1.0
     };
@@ -550,6 +602,7 @@ pub(super) fn eval_point_ders(
         cos_err: cos_signed.abs(),
         f,
         df,
+        scale_h,
     })
 }
 
@@ -564,7 +617,7 @@ pub(super) fn side_in_span(u: f64, span_a: f64, span_b: f64) -> Side {
 
 #[inline]
 pub(super) fn is_stationary_minimum(ev: &PointEval, cache: &CurveProjectionCache<'_>) -> bool {
-    if !ev.dist.is_finite() {
+    if !ev.dist.is_finite() || !ev.c1_norm.is_finite() {
         return false;
     }
     if ev.dist <= cache.eff_point_tol {

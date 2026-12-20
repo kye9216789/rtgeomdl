@@ -1,13 +1,53 @@
 use super::{NurbsSurface, SurfaceDersScratch, STACK_DEGREE_LIMIT};
 use crate::basis::{
-    all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_with_scratch, find_span_from_hint,
-    find_span_side, DersBasisScratch, Side, MAX_SURFACE_DERIV_ORDER,
+    all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_rescaled_with_scratch, div_pow_k,
+    find_span_from_hint, find_span_side, needs_ders_rescale, DersBasisScratch, Side,
+    MAX_SURFACE_DERIV_ORDER,
 };
 use crate::error::NurbsError;
 use crate::homog::{lift_strided_scaled, pow2_max_scale, rat_deriv_quotient_2d_unchecked};
 use crate::parallel::try_for_each_chunk_2;
 
 const DERS_BASIS_OVERHEAD: usize = 48;
+
+#[inline]
+fn active_patch_weight_scale(
+    bu: &[f64],
+    bv: &[f64],
+    weights: &[f64],
+    first_u: usize,
+    first_v: usize,
+    nv: usize,
+) -> Option<f64> {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (r, &nu_val) in bu.iter().enumerate() {
+        if nu_val == 0.0 {
+            continue;
+        }
+        let row_base = (first_u + r) * nv + first_v;
+        for (s, &nv_val) in bv.iter().enumerate() {
+            if nv_val == 0.0 {
+                continue;
+            }
+            let a = weights[row_base + s].abs();
+            if a < w_min {
+                w_min = a;
+            }
+            if a > w_max {
+                w_max = a;
+            }
+        }
+    }
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
+    }
+    Some(if w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
+    } else {
+        pow2_max_scale(w_max)
+    })
+}
 
 #[inline]
 fn patch_weight_scale(
@@ -37,6 +77,112 @@ fn patch_weight_scale(
     } else {
         pow2_max_scale(w_max)
     }
+}
+
+#[inline]
+fn div_pow_kl(mut val: f64, hu: f64, k: usize, hv: f64, l: usize) -> f64 {
+    if val == 0.0 || (hu == 1.0 && hv == 1.0) {
+        return val;
+    }
+    let mut ru = if hu == 1.0 { 0 } else { k };
+    let mut rv = if hv == 1.0 { 0 } else { l };
+    while ru > 0 && rv > 0 {
+        let pick_u = if val.abs() >= 1.0 { hu >= hv } else { hu <= hv };
+        if pick_u {
+            val /= hu;
+            ru -= 1;
+        } else {
+            val /= hv;
+            rv -= 1;
+        }
+    }
+    div_pow_k(div_pow_k(val, hu, ru), hv, rv)
+}
+
+#[inline]
+fn patch_shift_finite(
+    ctrlpts: &[f64],
+    first_u: usize,
+    first_v: usize,
+    p1: usize,
+    q1: usize,
+    nv: usize,
+    dim: usize,
+) -> bool {
+    let base0 = (first_u * nv + first_v) * dim;
+    let cp0 = &ctrlpts[base0..base0 + dim];
+    for r in 0..p1 {
+        let row_base = (first_u + r) * nv + first_v;
+        for s in 0..q1 {
+            let off = (row_base + s) * dim;
+            let cp = &ctrlpts[off..off + dim];
+            for d in 0..dim {
+                if !(cp[d] - cp0[d]).is_finite() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn patch_pts_equal(
+    ctrlpts: &[f64],
+    first_u: usize,
+    first_v: usize,
+    p1: usize,
+    q1: usize,
+    nv: usize,
+    dim: usize,
+) -> bool {
+    let base0 = (first_u * nv + first_v) * dim;
+    let cp0 = &ctrlpts[base0..base0 + dim];
+    for r in 0..p1 {
+        let row_base = (first_u + r) * nv + first_v;
+        for s in 0..q1 {
+            let off = (row_base + s) * dim;
+            if &ctrlpts[off..off + dim] != cp0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn unscale_surface_ders(
+    out: &mut [f64],
+    dim: usize,
+    order: usize,
+    scale_hu: f64,
+    scale_hv: f64,
+) -> Result<(), NurbsError> {
+    if scale_hu == 1.0 && scale_hv == 1.0 {
+        return Ok(());
+    }
+    let rows = order + 1;
+    for k in 0..=order {
+        let max_l = order - k;
+        for l in 0..=max_l {
+            if k == 0 && l == 0 {
+                continue;
+            }
+            let base = (k * rows + l) * dim;
+            for d in 0..dim {
+                let unscaled = div_pow_kl(out[base + d], scale_hu, k, scale_hv, l);
+                if !unscaled.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "eval_ders",
+                        index: base + d,
+                        value: unscaled,
+                    });
+                }
+                out[base + d] = unscaled;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -235,7 +381,7 @@ impl NurbsSurface {
             let mut wd_buf = [0.0_f64; 16];
             let mut hint_u = p;
             let mut hint_v = q;
-            return self.eval_ders_with_buffers(
+            let (scale_hu, scale_hv) = self.eval_ders_rescaled_with_buffers(
                 u,
                 v,
                 order,
@@ -252,7 +398,8 @@ impl NurbsSurface {
                 None,
                 &mut hint_u,
                 &mut hint_v,
-            );
+            )?;
+            return unscale_surface_ders(out, self.dim, order, scale_hu, scale_hv);
         }
         let mut scratch = self.new_ders_scratch(order)?;
         self.eval_ders_side_with_scratch(u, v, order, side_u, side_v, out, &mut scratch)
@@ -343,6 +490,33 @@ impl NurbsSurface {
         Ok(())
     }
 
+    pub(crate) fn eval_ders_rescaled_side_into_with_scratch(
+        &self,
+        u: f64,
+        v: f64,
+        order: usize,
+        side_u: Side,
+        side_v: Side,
+        scratch: &mut SurfaceDersScratch,
+    ) -> Result<(f64, f64), NurbsError> {
+        let expected = self.ders_stride(order)?;
+        if scratch.out_buf.len() < expected {
+            scratch.out_buf.resize(expected, 0.0);
+        }
+        let mut out_buf = std::mem::take(&mut scratch.out_buf);
+        let res = self.eval_ders_rescaled_side_with_scratch(
+            u,
+            v,
+            order,
+            side_u,
+            side_v,
+            &mut out_buf[..expected],
+            scratch,
+        );
+        scratch.out_buf = out_buf;
+        res
+    }
+
     pub(crate) fn eval_ders_into_scratch<'a>(
         &self,
         u: f64,
@@ -353,21 +527,15 @@ impl NurbsSurface {
         scratch: &'a mut SurfaceDersScratch,
     ) -> Result<&'a [f64], NurbsError> {
         let expected = self.ders_stride(order)?;
-        if scratch.out_buf.len() < expected {
-            scratch.out_buf.resize(expected, 0.0);
-        }
-        let mut out_buf = std::mem::take(&mut scratch.out_buf);
-        let res = self.eval_ders_side_with_scratch(
-            u,
-            v,
+        let (scale_hu, scale_hv) =
+            self.eval_ders_rescaled_side_into_with_scratch(u, v, order, side_u, side_v, scratch)?;
+        unscale_surface_ders(
+            &mut scratch.out_buf[..expected],
+            self.dim,
             order,
-            side_u,
-            side_v,
-            &mut out_buf[..expected],
-            scratch,
-        );
-        scratch.out_buf = out_buf;
-        res?;
+            scale_hu,
+            scale_hv,
+        )?;
         Ok(&scratch.out_buf[..expected])
     }
 
@@ -382,6 +550,23 @@ impl NurbsSurface {
         out: &mut [f64],
         scratch: &mut SurfaceDersScratch,
     ) -> Result<(), NurbsError> {
+        let (scale_hu, scale_hv) = self.eval_ders_rescaled_side_with_scratch(
+            u, v, order, side_u, side_v, out, scratch,
+        )?;
+        unscale_surface_ders(out, self.dim, order, scale_hu, scale_hv)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_ders_rescaled_side_with_scratch(
+        &self,
+        u: f64,
+        v: f64,
+        order: usize,
+        side_u: Side,
+        side_v: Side,
+        out: &mut [f64],
+        scratch: &mut SurfaceDersScratch,
+    ) -> Result<(f64, f64), NurbsError> {
         let expected = self.ders_stride(order)?;
         if out.len() != expected {
             return Err(NurbsError::OutputBufferMismatch {
@@ -422,7 +607,7 @@ impl NurbsSurface {
             if scratch.wd_buf.len() < grid_len {
                 scratch.wd_buf.resize(grid_len, 0.0);
             }
-            self.eval_ders_with_buffers(
+            self.eval_ders_rescaled_with_buffers(
                 u,
                 v,
                 order,
@@ -441,7 +626,7 @@ impl NurbsSurface {
                 &mut scratch.hint_v,
             )
         } else {
-            self.eval_ders_with_buffers(
+            self.eval_ders_rescaled_with_buffers(
                 u,
                 v,
                 order,
@@ -463,7 +648,7 @@ impl NurbsSurface {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_ders_with_buffers(
+    fn eval_ders_rescaled_with_buffers(
         &self,
         u: f64,
         v: f64,
@@ -481,7 +666,7 @@ impl NurbsSurface {
         basis_v: Option<&mut DersBasisScratch>,
         hint_u: &mut usize,
         hint_v: &mut usize,
-    ) -> Result<(), NurbsError> {
+    ) -> Result<(f64, f64), NurbsError> {
         let p = self.degree_u;
         let q = self.degree_v;
         let nu = self.num_ctrlpts_u;
@@ -527,26 +712,81 @@ impl NurbsSurface {
         let p1 = p + 1;
         let q1 = q + 1;
 
-        match basis_u {
-            Some(bu) => ders_basis_funs_with_scratch(span_u, u, p, du, &self.knots_u, ders_u, bu),
-            None => ders_basis_funs_into(span_u, u, p, du, &self.knots_u, ders_u)?,
-        }
-        match basis_v {
-            Some(bv) => ders_basis_funs_with_scratch(span_v, v, q, dv, &self.knots_v, ders_v, bv),
-            None => ders_basis_funs_into(span_v, v, q, dv, &self.knots_v, ders_v)?,
-        }
+        let scale_hu = match basis_u {
+            Some(bu) => ders_basis_funs_rescaled_with_scratch(
+                span_u,
+                u,
+                p,
+                du,
+                &self.knots_u,
+                ders_u,
+                bu,
+            ),
+            None => {
+                if !needs_ders_rescale(span_u, p, du, &self.knots_u) {
+                    ders_basis_funs_into(span_u, u, p, du, &self.knots_u, ders_u)?;
+                    1.0
+                } else {
+                    let mut local_bu = DersBasisScratch::new(p);
+                    ders_basis_funs_rescaled_with_scratch(
+                        span_u,
+                        u,
+                        p,
+                        du,
+                        &self.knots_u,
+                        ders_u,
+                        &mut local_bu,
+                    )
+                }
+            }
+        };
+        let scale_hv = match basis_v {
+            Some(bv) => ders_basis_funs_rescaled_with_scratch(
+                span_v,
+                v,
+                q,
+                dv,
+                &self.knots_v,
+                ders_v,
+                bv,
+            ),
+            None => {
+                if !needs_ders_rescale(span_v, q, dv, &self.knots_v) {
+                    ders_basis_funs_into(span_v, v, q, dv, &self.knots_v, ders_v)?;
+                    1.0
+                } else {
+                    let mut local_bv = DersBasisScratch::new(q);
+                    ders_basis_funs_rescaled_with_scratch(
+                        span_v,
+                        v,
+                        q,
+                        dv,
+                        &self.knots_v,
+                        ders_v,
+                        &mut local_bv,
+                    )
+                }
+            }
+        };
 
         let first_u = span_u - p;
         let first_v = span_v - q;
+        let rescaled = scale_hu != 1.0 || scale_hv != 1.0;
+        let shift_ok = rescaled && patch_shift_finite(&self.ctrlpts, first_u, first_v, p1, q1, nv, dim);
+        let cp0_base = (first_u * nv + first_v) * dim;
+        let cp0 = &self.ctrlpts[cp0_base..cp0_base + dim];
 
         match &self.weights {
             None => {
-                if p <= 3 && q <= 3 && dim == 3 && order <= 2 {
+                if p <= 3 && q <= 3 && dim == 3 && order <= 2 && !shift_ok {
                     out.fill(0.0);
                     for k in 0..=du {
                         let mut ta = [[0.0_f64; 3]; 4];
                         let nu_row = &ders_u[k * p1..(k + 1) * p1];
                         for (r, &nu_val) in nu_row.iter().enumerate() {
+                            if nu_val == 0.0 {
+                                continue;
+                            }
                             let row_base = (first_u + r) * nv + first_v;
                             for (s, ta_s) in ta.iter_mut().enumerate().take(q1) {
                                 let cp_off = (row_base + s) * 3;
@@ -560,6 +800,9 @@ impl NurbsSurface {
                             let nv_row = &ders_v[l * q1..(l + 1) * q1];
                             let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
                             for (s, &nv_val) in nv_row.iter().enumerate() {
+                                if nv_val == 0.0 {
+                                    continue;
+                                }
                                 sx += nv_val * ta[s][0];
                                 sy += nv_val * ta[s][1];
                                 sz += nv_val * ta[s][2];
@@ -570,20 +813,29 @@ impl NurbsSurface {
                             out[dst + 2] = sz;
                         }
                     }
-                    return Ok(());
+                    return Ok((scale_hu, scale_hv));
                 }
                 out.fill(0.0);
                 for k in 0..=du {
                     temp_a.fill(0.0);
                     let nu_row = &ders_u[k * p1..(k + 1) * p1];
                     for (r, &nu_val) in nu_row.iter().enumerate() {
+                        if nu_val == 0.0 {
+                            continue;
+                        }
                         let row_base = (first_u + r) * nv + first_v;
                         for s in 0..q1 {
                             let cp_off = (row_base + s) * dim;
                             let cp = &self.ctrlpts[cp_off..cp_off + dim];
                             let dst = &mut temp_a[s * dim..(s + 1) * dim];
-                            for (acc, &coord) in dst.iter_mut().zip(cp.iter()) {
-                                *acc += nu_val * coord;
+                            if shift_ok {
+                                for d in 0..dim {
+                                    dst[d] += nu_val * (cp[d] - cp0[d]);
+                                }
+                            } else {
+                                for (acc, &coord) in dst.iter_mut().zip(cp.iter()) {
+                                    *acc += nu_val * coord;
+                                }
                             }
                         }
                     }
@@ -593,6 +845,9 @@ impl NurbsSurface {
                         let nv_row = &ders_v[l * q1..(l + 1) * q1];
                         let dst = &mut out[(k * rows + l) * dim..(k * rows + l + 1) * dim];
                         for (s, &nv_val) in nv_row.iter().enumerate() {
+                            if nv_val == 0.0 {
+                                continue;
+                            }
                             let src = &temp_a[s * dim..(s + 1) * dim];
                             for (acc, &val) in dst.iter_mut().zip(src.iter()) {
                                 *acc += nv_val * val;
@@ -600,25 +855,50 @@ impl NurbsSurface {
                         }
                     }
                 }
-                Ok(())
+                if shift_ok {
+                    for d in 0..dim {
+                        out[d] += cp0[d];
+                    }
+                }
+                Ok((scale_hu, scale_hv))
             }
             Some(weights) => {
-                let ws = patch_weight_scale(weights, first_u, first_v, p1, q1, nv);
+                let Some(ws) = active_patch_weight_scale(
+                    &ders_u[..p1],
+                    &ders_v[..q1],
+                    weights,
+                    first_u,
+                    first_v,
+                    nv,
+                ) else {
+                    return Err(NurbsError::ZeroRationalDenominator { u });
+                };
                 if p <= 3 && q <= 3 && dim == 3 && order <= 2 {
                     let mut ad_s = [0.0_f64; 27];
                     let mut wd_s = [0.0_f64; 9];
+                    let mut deriv_overflow = false;
+                    let mut overflow_idx = 0usize;
                     for k in 0..=du {
                         let mut ta = [[0.0_f64; 4]; 4];
                         let nu_row = &ders_u[k * p1..(k + 1) * p1];
                         for (r, &nu_val) in nu_row.iter().enumerate() {
+                            if nu_val == 0.0 {
+                                continue;
+                            }
                             let row_base = (first_u + r) * nv + first_v;
                             for (s, ta_s) in ta.iter_mut().enumerate().take(q1) {
                                 let cp_idx = row_base + s;
                                 let nw = nu_val * scale_w(weights[cp_idx], ws);
                                 let cp_off = cp_idx * 3;
-                                ta_s[0] += nw * self.ctrlpts[cp_off];
-                                ta_s[1] += nw * self.ctrlpts[cp_off + 1];
-                                ta_s[2] += nw * self.ctrlpts[cp_off + 2];
+                                if shift_ok {
+                                    ta_s[0] += nw * (self.ctrlpts[cp_off] - cp0[0]);
+                                    ta_s[1] += nw * (self.ctrlpts[cp_off + 1] - cp0[1]);
+                                    ta_s[2] += nw * (self.ctrlpts[cp_off + 2] - cp0[2]);
+                                } else {
+                                    ta_s[0] += nw * self.ctrlpts[cp_off];
+                                    ta_s[1] += nw * self.ctrlpts[cp_off + 1];
+                                    ta_s[2] += nw * self.ctrlpts[cp_off + 2];
+                                }
                                 ta_s[3] += nw;
                             }
                         }
@@ -627,17 +907,47 @@ impl NurbsSurface {
                             let nv_row = &ders_v[l * q1..(l + 1) * q1];
                             let (mut ax, mut ay, mut az, mut w_kl) = (0.0, 0.0, 0.0, 0.0);
                             for (s, &nv_val) in nv_row.iter().enumerate() {
+                                if nv_val == 0.0 {
+                                    continue;
+                                }
                                 ax += nv_val * ta[s][0];
                                 ay += nv_val * ta[s][1];
                                 az += nv_val * ta[s][2];
                                 w_kl += nv_val * ta[s][3];
                             }
                             let cell = k * rows + l;
+                            if !ax.is_finite()
+                                || !ay.is_finite()
+                                || !az.is_finite()
+                                || !w_kl.is_finite()
+                            {
+                                deriv_overflow = true;
+                                overflow_idx = cell * 3;
+                                break;
+                            }
                             ad_s[cell * 3] = ax;
                             ad_s[cell * 3 + 1] = ay;
                             ad_s[cell * 3 + 2] = az;
                             wd_s[cell] = w_kl;
                         }
+                        if deriv_overflow {
+                            break;
+                        }
+                    }
+                    if deriv_overflow {
+                        if !wd_s[0].is_finite() || wd_s[0] == 0.0 {
+                            return Err(NurbsError::ZeroRationalDenominator { u });
+                        }
+                        if patch_pts_equal(&self.ctrlpts, first_u, first_v, p1, q1, nv, 3) {
+                            out.fill(0.0);
+                            out[..3].copy_from_slice(cp0);
+                            return Ok((scale_hu, scale_hv));
+                        }
+                        return Err(NurbsError::NonFiniteValue {
+                            context: "eval_ders",
+                            index: overflow_idx,
+                            value: f64::INFINITY,
+                        });
                     }
                     let grid_len = rows * rows;
                     rat_deriv_quotient_2d_unchecked(
@@ -650,16 +960,44 @@ impl NurbsSurface {
                         out,
                     )?;
                     zero_upper_triangle(out, order, 3);
-                    return Ok(());
+                    if shift_ok {
+                        out[0] += cp0[0];
+                        out[1] += cp0[1];
+                        out[2] += cp0[2];
+                    }
+                    if rescaled || ws != 1.0 {
+                        for (idx, slot) in out.iter_mut().enumerate() {
+                            let val = *slot;
+                            if !val.is_finite() {
+                                if idx >= 3
+                                    && patch_pts_equal(&self.ctrlpts, first_u, first_v, p1, q1, nv, 3)
+                                {
+                                    *slot = 0.0;
+                                } else {
+                                    return Err(NurbsError::NonFiniteValue {
+                                        context: "eval_ders",
+                                        index: idx,
+                                        value: val,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    return Ok((scale_hu, scale_hv));
                 }
                 ad.fill(0.0);
                 wd.fill(0.0);
+                let mut deriv_overflow = false;
+                let mut overflow_idx = 0usize;
 
                 for k in 0..=du {
                     temp_a.fill(0.0);
                     temp_w.fill(0.0);
                     let nu_row = &ders_u[k * p1..(k + 1) * p1];
                     for (r, &nu_val) in nu_row.iter().enumerate() {
+                        if nu_val == 0.0 {
+                            continue;
+                        }
                         let row_base = (first_u + r) * nv + first_v;
                         for (s, tw_slot) in temp_w.iter_mut().enumerate() {
                             let cp_idx = row_base + s;
@@ -668,8 +1006,14 @@ impl NurbsSurface {
                             let cp_off = cp_idx * dim;
                             let cp = &self.ctrlpts[cp_off..cp_off + dim];
                             let dst = &mut temp_a[s * dim..(s + 1) * dim];
-                            for (acc, &coord) in dst.iter_mut().zip(cp.iter()) {
-                                *acc += nw * coord;
+                            if shift_ok {
+                                for d in 0..dim {
+                                    dst[d] += nw * (cp[d] - cp0[d]);
+                                }
+                            } else {
+                                for (acc, &coord) in dst.iter_mut().zip(cp.iter()) {
+                                    *acc += nw * coord;
+                                }
                             }
                         }
                     }
@@ -681,19 +1025,68 @@ impl NurbsSurface {
                         let dst_a = &mut ad[cell * dim..(cell + 1) * dim];
                         let mut w_kl = 0.0;
                         for (s, &nv_val) in nv_row.iter().enumerate() {
+                            if nv_val == 0.0 {
+                                continue;
+                            }
                             w_kl += nv_val * temp_w[s];
                             let src = &temp_a[s * dim..(s + 1) * dim];
                             for (acc, &val) in dst_a.iter_mut().zip(src.iter()) {
                                 *acc += nv_val * val;
                             }
                         }
+                        if !w_kl.is_finite() || dst_a.iter().any(|v| !v.is_finite()) {
+                            deriv_overflow = true;
+                            overflow_idx = cell * dim;
+                            break;
+                        }
                         wd[cell] = w_kl;
                     }
+                    if deriv_overflow {
+                        break;
+                    }
+                }
+                if deriv_overflow {
+                    if !wd[0].is_finite() || wd[0] == 0.0 {
+                        return Err(NurbsError::ZeroRationalDenominator { u });
+                    }
+                    if patch_pts_equal(&self.ctrlpts, first_u, first_v, p1, q1, nv, dim) {
+                        out.fill(0.0);
+                        out[..dim].copy_from_slice(cp0);
+                        return Ok((scale_hu, scale_hv));
+                    }
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "eval_ders",
+                        index: overflow_idx,
+                        value: f64::INFINITY,
+                    });
                 }
 
                 rat_deriv_quotient_2d_unchecked(ad, wd, dim, order, order, u, out)?;
                 zero_upper_triangle(out, order, dim);
-                Ok(())
+                if shift_ok {
+                    for d in 0..dim {
+                        out[d] += cp0[d];
+                    }
+                }
+                if rescaled || ws != 1.0 {
+                    for (idx, slot) in out.iter_mut().enumerate() {
+                        let val = *slot;
+                        if !val.is_finite() {
+                            if idx >= dim
+                                && patch_pts_equal(&self.ctrlpts, first_u, first_v, p1, q1, nv, dim)
+                            {
+                                *slot = 0.0;
+                            } else {
+                                return Err(NurbsError::NonFiniteValue {
+                                    context: "eval_ders",
+                                    index: idx,
+                                    value: val,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok((scale_hu, scale_hv))
             }
         }
     }
@@ -886,9 +1279,15 @@ impl NurbsSurface {
                     let mut w_kl = 0.0;
                     for r in 0..=deg_u {
                         let nu_val = all_nu[r * p1 + deg_u];
+                        if nu_val == 0.0 {
+                            continue;
+                        }
                         let row_base = (first_u + r) * cur_nv + first_v;
                         for s in 0..=deg_v {
                             let weight_b = nu_val * all_nv[s * q1 + deg_v];
+                            if weight_b == 0.0 {
+                                continue;
+                            }
                             let off = (row_base + s) * ncomp;
                             for d in 0..dim {
                                 dst_a[d] += weight_b * net[off + d];
@@ -903,5 +1302,110 @@ impl NurbsSurface {
             zero_upper_triangle(&mut out, order, dim);
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extreme_span_ders_surface_constant_subnormal_and_opposing_scales() {
+        let h = 1e-160_f64;
+        let kv = vec![0.0, 0.0, 0.0, 0.0, h, h, h, h];
+        let mut const_cp = Vec::with_capacity(16 * 3);
+        for _ in 0..16 {
+            const_cp.extend_from_slice(&[1.0, 2.0, 3.0]);
+        }
+        let s_const = NurbsSurface::new(3, 3, 4, 4, 3, const_cp, kv.clone(), kv.clone(), None).unwrap();
+        let d = s_const.eval_ders(0.3 * h, 0.7 * h, 2).unwrap();
+        assert_eq!(&d[..3], &[1.0, 2.0, 3.0]);
+        assert!(d[3..].iter().all(|&v| v == 0.0));
+
+        let s_const_rat = NurbsSurface::new(
+            3,
+            3,
+            4,
+            4,
+            3,
+            s_const.ctrlpts().to_vec(),
+            kv.clone(),
+            kv,
+            Some((0..16).map(|i| 1.0 + 0.1 * i as f64).collect()),
+        )
+        .unwrap();
+        let dr = s_const_rat.eval_ders(0.3 * h, 0.7 * h, 2).unwrap();
+        assert_eq!(&dr[..3], &[1.0, 2.0, 3.0]);
+        assert!(dr[3..].iter().all(|&v| v == 0.0));
+
+        let h_sub = 1e-310_f64;
+        let kv_sub = vec![0.0, 0.0, h_sub, h_sub];
+        let s_sub = NurbsSurface::new(
+            1,
+            1,
+            2,
+            2,
+            3,
+            vec![
+                0.0, 0.0, 0.0,
+                0.0, h_sub, 0.0,
+                h_sub, 0.0, 0.0,
+                h_sub, h_sub, 0.0,
+            ],
+            kv_sub.clone(),
+            kv_sub,
+            None,
+        )
+        .unwrap();
+        let ds = s_sub.eval_ders(0.5 * h_sub, 0.5 * h_sub, 1).unwrap();
+        assert_eq!(&ds[..3], &[0.5 * h_sub, 0.5 * h_sub, 0.0]);
+        assert_eq!(&ds[3..6], &[0.0, 1.0, 0.0]);
+        assert_eq!(&ds[6..9], &[1.0, 0.0, 0.0]);
+
+        let hu = 1e-200_f64;
+        let hv = 1e200_f64;
+        let s_opp = NurbsSurface::new(
+            1,
+            1,
+            2,
+            2,
+            3,
+            vec![
+                0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0,
+                0.0, 0.0, 1.0,
+            ],
+            vec![0.0, 0.0, hu, hu],
+            vec![0.0, 0.0, hv, hv],
+            None,
+        )
+        .unwrap();
+        let d_opp = s_opp.eval_ders(0.5 * hu, 0.5 * hv, 2).unwrap();
+        assert_eq!(d_opp[2], 0.25);
+        assert_eq!(d_opp[3 + 2], 0.5e-200);
+        assert_eq!(d_opp[3 * 3 + 2], 0.5e200);
+        assert_eq!(d_opp[4 * 3 + 2], 1.0);
+        assert_eq!(div_pow_kl(1e200, hu, 1, hv, 1), 1e200);
+        assert_eq!(div_pow_kl(1e-200, hv, 1, hu, 1), 1e-200);
+    }
+
+    #[test]
+    fn test_f9_active_basis_only_weight_scaling_surface() {
+        let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let mut cp = Vec::with_capacity(9 * 3);
+        for i in 0..3 {
+            for j in 0..3 {
+                cp.extend_from_slice(&[i as f64, j as f64, (i + j) as f64]);
+            }
+        }
+        let weights = vec![1e200, 1e200, 1e200, 1e200, 1e-200, 1e200, 1e200, 1e200, 1e200];
+        let srf = NurbsSurface::new(1, 1, 3, 3, 3, cp, knots.clone(), knots, Some(weights)).unwrap();
+        assert_eq!(srf.eval(0.5, 0.5).unwrap(), vec![1.0, 1.0, 2.0]);
+        assert_eq!(srf.eval_batch(&[0.5], &[0.5]).unwrap(), vec![1.0, 1.0, 2.0]);
+        assert_eq!(srf.eval_grid(&[0.5], &[0.5]).unwrap(), vec![1.0, 1.0, 2.0]);
+        assert_eq!(srf.eval_ders(0.5, 0.5, 0).unwrap(), vec![1.0, 1.0, 2.0]);
+        let csr = srf.basis_matrix_csr(&[0.5], &[0.5], 0, 0, true).unwrap();
+        assert_eq!(csr.data, vec![1.0, 0.0, 0.0, 0.0]);
     }
 }

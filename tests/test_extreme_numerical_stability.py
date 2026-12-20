@@ -207,10 +207,15 @@ def test_part1_projective_ops_scales_exchange_modify_and_tessellate() -> None:
     pts20 = pts * 1e20
     ws_tiny = np.array([1e-300, 1.5e-300, 1e-300, 2e-300, 1e-300], dtype=np.float64)
     ins = rg.NurbsCurve(3, pts20, ks, ws_tiny).insert_knot(0.25, 1)
-    p_mod = ins.ctrlpts.copy()
-    p_mod[2] += 1e10
-    _, n_tiny = rg.NurbsCurve(3, p_mod, ins.knots, ins.weights).remove_knot(0.25, 1, 1e12)
-    _, n_unit = rg.NurbsCurve(3, p_mod, ins.knots, ins.weights * 1e300).remove_knot(0.25, 1, 1e12)
+    p_mod_in = ins.ctrlpts.copy()
+    p_mod_in[2] += 1e10
+    _, n_tiny_in = rg.NurbsCurve(3, p_mod_in, ins.knots, ins.weights).remove_knot(0.25, 1, 1e12)
+    _, n_unit_in = rg.NurbsCurve(3, p_mod_in, ins.knots, ins.weights * 1e300).remove_knot(0.25, 1, 1e12)
+    assert n_tiny_in == n_unit_in == 1
+    p_mod_out = ins.ctrlpts.copy()
+    p_mod_out[2] += 1e14
+    _, n_tiny = rg.NurbsCurve(3, p_mod_out, ins.knots, ins.weights).remove_knot(0.25, 1, 1e12)
+    _, n_unit = rg.NurbsCurve(3, p_mod_out, ins.knots, ins.weights * 1e300).remove_knot(0.25, 1, 1e12)
     assert n_tiny == n_unit == 0
 
     ks_nr = np.array([0.0, 0.0, 0.0, 0.0, 1e-15, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
@@ -808,3 +813,206 @@ def test_part4_diff_ffi_compat_and_stack_extremes(tmp_path: Path) -> None:
     finally:
         threading.stack_size(prev_stack)
     assert box[0] is None, f"1MB stack worker failed: {box[0]}"
+
+
+def test_rtgeomdl_114_interrogate_regressions() -> None:
+    knots_f1 = np.array(
+        [-1.0, -1.0, -1.0, -1.0, 0.0, 1e-40, 1e-40, 1e-40, 1e-40], dtype=np.float64
+    )
+    cp_f1 = np.array(
+        [[0.0, 0.0], [0.2, 1.0], [0.5, -0.5], [0.8, 0.5], [1.0, 0.0]], dtype=np.float64
+    )
+    crv_f1 = rg.NurbsCurve(3, cp_f1, knots_f1)
+    g_batch = np.zeros((2, 2, 2), dtype=np.float64)
+    g_batch[1, 0, 0] = 1.0
+    vjp_b = rg.curve_eval_ders_vjp(crv_f1, np.array([-0.5, 0.5e-40]), 1, g_batch)
+    vjp_s = rg.curve_eval_ders_vjp(crv_f1, np.array([0.5e-40]), 1, g_batch[1:2])
+    np.testing.assert_allclose(vjp_b.grad_ctrlpts, vjp_s.grad_ctrlpts, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vjp_b.grad_u[1], vjp_s.grad_u[0], rtol=1e-12, atol=1e-12)
+    jvp_b = rg.curve_eval_ders_jvp(
+        crv_f1, np.array([-0.5, 0.5e-40]), 1, np.array([0.0, 1e-40]), np.zeros_like(cp_f1), None
+    )
+    jvp_s = rg.curve_eval_ders_jvp(
+        crv_f1, np.array([0.5e-40]), 1, np.array([1e-40]), np.zeros_like(cp_f1), None
+    )
+    np.testing.assert_allclose(jvp_b[1, 0], jvp_s[0, 0], rtol=1e-12, atol=1e-12)
+
+    knots_c1 = np.array([0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_c1 = np.array(
+        [[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [0.0, 10.0], [0.5, 10.0], [1.0, 10.0]],
+        dtype=np.float64,
+    )
+    crv_c1 = rg.NurbsCurve(2, cp_c1, knots_c1)
+    tgt_c1 = np.array([[2.0, 0.0]], dtype=np.float64)
+    p_c1 = crv_c1.project_points_batch(tgt_c1)
+    dvjp_c1 = rg.project_curve_distance_vjp(crv_c1, tgt_c1, p_c1.params, np.array([1.0]), squared=True)
+    np.testing.assert_allclose(dvjp_c1.grad_targets[0], [2.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(dvjp_c1.grad_ctrlpts[2], [-2.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(dvjp_c1.grad_ctrlpts[3], [0.0, 0.0], atol=1e-12)
+    pvjp_c1 = rg.project_curve_vjp(crv_c1, tgt_c1, p_c1.params, grad_points=np.array([[1.0, 0.0]]))
+    np.testing.assert_allclose(pvjp_c1.grad_ctrlpts[2], [1.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(pvjp_c1.grad_ctrlpts[3], [0.0, 0.0], atol=1e-12)
+
+    kv_s1 = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    scp_c1 = np.zeros((6, 2, 3), dtype=np.float64)
+    for j, y in enumerate([0.0, 1.0]):
+        scp_c1[:3, j] = [[0.0, y, 0.0], [0.5, y, 0.0], [1.0, y, 0.0]]
+        scp_c1[3:, j] = [[0.0, y, 10.0], [0.5, y, 10.0], [1.0, y, 10.0]]
+    srf_c1 = rg.NurbsSurface(2, 1, scp_c1, knots_c1, kv_s1)
+    stgt_c1 = np.array([[2.0, 0.5, 0.0]], dtype=np.float64)
+    sp_c1 = srf_c1.project_points_batch(stgt_c1)
+    sdvjp_c1 = rg.project_surface_distance_vjp(
+        srf_c1, stgt_c1, sp_c1.params_u, sp_c1.params_v, np.array([1.0]), squared=True
+    )
+    np.testing.assert_allclose(sdvjp_c1.grad_targets[0], [2.0, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(sdvjp_c1.grad_ctrlpts[2, :, 0], [-1.0, -1.0], atol=1e-12)
+    np.testing.assert_allclose(sdvjp_c1.grad_ctrlpts[3, :, 0], [0.0, 0.0], atol=1e-12)
+
+    h160 = 1e-160
+    kn160 = np.array([0.0, 0.0, 0.0, 0.0, h160, h160, h160, h160], dtype=np.float64)
+    cc160 = rg.NurbsCurve(3, np.ones((4, 2), dtype=np.float64), kn160)
+    np.testing.assert_allclose(cc160.eval_ders(0.5 * h160, 2)[2], [0.0, 0.0], atol=1e-15)
+    cp160 = np.array([[0.0, 0.0], [1.0, 2.0], [3.0, 1.0], [4.0, 0.0]], dtype=np.float64) * h160
+    cprop = rg.NurbsCurve(3, cp160, kn160)
+    np.testing.assert_allclose(
+        cprop.eval_ders(0.5 * h160, 2)[2],
+        cprop.eval_ders_batch(np.array([0.5 * h160]), 2)[0, 2],
+        rtol=1e-12,
+    )
+    sc160 = rg.NurbsSurface(3, 1, np.ones((4, 2, 3), dtype=np.float64), kn160, kv_s1)
+    np.testing.assert_allclose(sc160.eval_ders(0.5 * h160, 0.5, 2)[2, 0], [0.0, 0.0, 0.0], atol=1e-15)
+    sv160 = rg.surface_eval_ders1_vjp(
+        sc160,
+        np.array([0.5 * h160]),
+        np.array([0.5]),
+        np.array([[1.0, 0.0, 0.0]]),
+        np.zeros((1, 3)),
+        np.zeros((1, 3)),
+    )
+    np.testing.assert_allclose(sv160.grad_u, [0.0], atol=1e-15)
+
+    h310 = 1e-310
+    kn310 = np.array([0.0, 0.0, h310, h310], dtype=np.float64)
+    c310 = rg.NurbsCurve(1, np.array([[0.0, 0.0], [h310, 0.0]]), kn310)
+    u310 = np.array([0.5 * h310], dtype=np.float64)
+    np.testing.assert_allclose(c310.eval_ders(0.5 * h310, 1)[1], [1.0, 0.0], rtol=1e-10)
+    np.testing.assert_allclose(
+        rg.curve_eval_vjp(c310, u310, np.array([[1.0, 0.0]])).grad_u, [1.0], rtol=1e-10
+    )
+    np.testing.assert_allclose(
+        rg.curve_eval_jvp(c310, u310, tan_u=np.array([1.0])), [[1.0, 0.0]], rtol=1e-10
+    )
+    s310 = rg.NurbsSurface(
+        1, 1, np.array([[[0.0, 0.0], [0.0, h310]], [[h310, 0.0], [h310, h310]]]), kn310, kn310
+    )
+    np.testing.assert_allclose(
+        rg.surface_eval_vjp(s310, u310, u310, np.array([[1.0, 1.0]])).grad_u, [1.0], rtol=1e-10
+    )
+    np.testing.assert_allclose(
+        rg.surface_eval_grid_vjp(s310, u310, u310, np.array([[[1.0, 1.0]]])).grad_v,
+        [1.0],
+        rtol=1e-10,
+    )
+
+    kv_f8 = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    c_flat = rg.NurbsCurve(2, np.array([[0.0, 0.0], [0.5, 0.0], [1.5, 0.0]]), kv_f8)
+    t_flat = np.array([[0.625, 1e11]], dtype=np.float64)
+    pf8 = c_flat.project_points_batch(t_flat)
+    vf8 = rg.project_curve_vjp(c_flat, t_flat, pf8.params, grad_u=np.array([1.0]))
+    assert not bool(vf8.singular[0])
+    np.testing.assert_allclose(vf8.grad_targets[0], [2.0 / 3.0, 0.0], rtol=1e-12, atol=1e-12)
+    s_flat = rg.NurbsSurface(
+        2,
+        1,
+        np.array(
+            [
+                [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                [[0.5, 0.0, 0.0], [0.5, 1.0, 0.0]],
+                [[1.5, 0.0, 0.0], [1.5, 1.0, 0.0]],
+            ]
+        ),
+        kv_f8,
+        kv_s1,
+    )
+    st_flat = np.array([[0.625, 0.5, 1e11]], dtype=np.float64)
+    spf8 = s_flat.project_points_batch(st_flat)
+    svf8 = rg.project_surface_vjp(
+        s_flat, st_flat, spf8.params_u, spf8.params_v, grad_u=np.array([1.0]), grad_v=np.array([1.0])
+    )
+    assert not bool(svf8.singular[0])
+    np.testing.assert_allclose(svf8.grad_targets[0], [2.0 / 3.0, 1.0, 0.0], rtol=1e-12, atol=1e-12)
+
+    c_mix = rg.NurbsCurve(
+        1,
+        np.array([[0.0, 0.0], [1.0, 2.0], [3.0, 0.0]]),
+        np.array([0.0, 0.0, 0.5, 1.0, 1.0]),
+        np.array([1e200, 1e-200, 1e200]),
+    )
+    np.testing.assert_allclose(c_mix.eval(0.5), [1.0, 2.0], atol=1e-14)
+    v_mix = rg.curve_eval_vjp(c_mix, np.array([0.5]), np.array([[1.0, 1.0]]))
+    np.testing.assert_allclose(v_mix.grad_ctrlpts[1], [1.0, 1.0], atol=1e-14)
+    np.testing.assert_allclose(v_mix.grad_u, [0.0], atol=1e-14)
+
+    s10 = 1e-10
+    c_s10 = rg.NurbsCurve(2, np.array([[0.0, 0.0], [s10, 0.0], [s10, s10]]), kv_f8)
+    l_s10 = c_s10.arc_length()
+    np.testing.assert_allclose(c_s10.param_at_length(0.5 * l_s10), 0.5, rtol=1e-7, atol=1e-7)
+    cp_sharp = np.array([[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]])
+    w_sharp = np.array([1.0, 1e4, 1.0])
+    l1_sharp = rg.NurbsCurve(2, cp_sharp, kv_f8, w_sharp).arc_length()
+    ls_sharp = rg.NurbsCurve(2, cp_sharp * s10, kv_f8, w_sharp).arc_length()
+    np.testing.assert_allclose(ls_sharp / s10, l1_sharp, rtol=1e-7)
+
+    cp_arc = np.array([[0.0, 0.0], [1.0, 2.0], [3.0, 1.0], [4.0, 0.0]], dtype=np.float64)
+    kv_arc = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    ref_len = rg.NurbsCurve(3, cp_arc, kv_arc).arc_length()
+    l_ov = rg.NurbsCurve(3, cp_arc * 1e295, kv_arc * 1e-25).arc_length()
+    l_un = rg.NurbsCurve(3, cp_arc * 1e-300, kv_arc * 1e25).arc_length()
+    np.testing.assert_allclose(l_ov / 1e295, ref_len, rtol=1e-9)
+    np.testing.assert_allclose(l_un / 1e-300, ref_len, rtol=1e-9)
+
+    ku_sub = kv_arc * 1e-310
+    base_x = [0.0, 0.3, 0.7, 1.0]
+    base_z = [0.0, 0.4, -0.2, 0.1]
+    srf_cp12 = np.zeros((4, 2, 3), dtype=np.float64)
+    for i in range(4):
+        for j, y in enumerate([0.0, 1.0]):
+            srf_cp12[i, j] = [base_x[i], y, base_z[i]]
+    srf_sub = rg.NurbsSurface(3, 1, srf_cp12, ku_sub, kv_s1)
+    srf_unit = rg.NurbsSurface(3, 1, srf_cp12, kv_arc, kv_s1)
+    t3d = np.array([0.42, 0.37, 0.25], dtype=np.float64)
+    rs_sub = srf_sub.project_point(t3d)
+    rs_unit = srf_unit.project_point(t3d)
+    assert rs_sub.converged
+    np.testing.assert_allclose(rs_sub.distance, rs_unit.distance, atol=1e-12)
+    assert not srf_sub.curvature(0.5e-310, 0.5).degenerate
+    crv_sub = rg.NurbsCurve(3, np.ascontiguousarray(np.column_stack([base_x, base_z])), ku_sub)
+    crv_unit = rg.NurbsCurve(3, np.ascontiguousarray(np.column_stack([base_x, base_z])), kv_arc)
+    rc_sub = crv_sub.project_point(np.array([0.42, 0.25]))
+    rc_unit = crv_unit.project_point(np.array([0.42, 0.25]))
+    assert rc_sub.converged
+    np.testing.assert_allclose(rc_sub.distance, rc_unit.distance, atol=1e-12)
+    np.testing.assert_allclose(crv_sub.tangent(0.5e-310), crv_unit.tangent(0.5), atol=1e-12)
+
+    c_f13 = rg.NurbsCurve(1, np.array([[0.0, 0.0], [h310, 0.0]]), kv_s1)
+    r_f13 = c_f13.project_point(np.array([0.7 * h310, 0.2 * h310]), init_u=0.1)
+    assert r_f13.converged
+    np.testing.assert_allclose(r_f13.u, 0.7, atol=1e-6)
+
+    for exp in (0, 6, 11, 50):
+        sc = 10.0 ** exp
+        arc = rg.make_nurbs_circle(
+            np.array([0.0, 0.0]), np.array([1.0, 0.0]), np.array([0.0, 1.0]), sc, 0.0, math.pi / 2.0
+        )
+        _, rem = arc.insert_knot(0.5, 1).remove_knot(0.5, 1, 1e-6 * sc)
+        assert rem == 1
+        elev = arc.elevate_degree(1)
+        _, err_def = elev.degree_reduce()
+        assert err_def <= 1e-10 * sc
+
+    assert compat_kv.normalize([0.0, 0.0, 5e-324, 5e-324]) == [0.0, 0.0, 1.0, 1.0]
+    np.testing.assert_allclose(
+        compat_kv.normalize([0.0, 0.0, 5e-324, 1.5e-323, 1.5e-323]),
+        [0.0, 0.0, 1.0 / 3.0, 1.0, 1.0],
+        atol=1e-15,
+    )

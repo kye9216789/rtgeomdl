@@ -74,41 +74,112 @@ fn scaled_ratio(coeff: f64, num: f64, den: f64) -> f64 {
 }
 
 #[inline]
+fn scaled_step(x_tilde: f64, dist_val: f64, tan_norm_tilde: f64, scale_h: f64) -> f64 {
+    let dt = scaled_ratio(x_tilde, dist_val, tan_norm_tilde);
+    if scale_h == 1.0 {
+        return dt;
+    }
+    let s = dt * scale_h;
+    if s.is_finite() {
+        s
+    } else {
+        scaled_ratio(x_tilde * scale_h, dist_val, tan_norm_tilde)
+    }
+}
+
+#[inline]
+fn scaled_step_dist(step: f64, scale_h: f64, tan_norm_tilde: f64) -> f64 {
+    let scaled_du = if scale_h > 0.0 && scale_h.is_finite() {
+        step.abs() / scale_h
+    } else {
+        step.abs()
+    };
+    scaled_du * tan_norm_tilde
+}
+
+#[inline]
+fn safe_unit_vec_or_nonfinite(v: &[f64], out: &mut [f64]) -> f64 {
+    if let Some(n) = safe_unit_vec(v, out) {
+        return n;
+    }
+    if v.iter().any(|x| x.is_nan()) {
+        f64::NAN
+    } else if v.iter().any(|x| x.is_infinite()) {
+        f64::INFINITY
+    } else {
+        0.0
+    }
+}
+
+#[inline]
 fn safe_unit_diff(a: &[f64], b: &[f64], out: &mut [f64]) -> Option<f64> {
-    let half = half_dist(a, b);
-    if !half.is_finite() || half == 0.0 {
+    let mut max_abs = 0.0_f64;
+    let mut overflow = false;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = (x - y).abs();
+        if d.is_nan() {
+            out.fill(0.0);
+            return None;
+        }
+        if d.is_infinite() {
+            overflow = true;
+            break;
+        }
+        if d > max_abs {
+            max_abs = d;
+        }
+    }
+    if !overflow {
+        if max_abs == 0.0 {
+            out.fill(0.0);
+            return None;
+        }
+        let mut sum = 0.0_f64;
+        for ((&x, &y), dst) in a.iter().zip(b.iter()).zip(out.iter_mut()) {
+            let s = (x - y) / max_abs;
+            *dst = s;
+            sum += s * s;
+        }
+        let sn = sum.sqrt();
+        if sn == 0.0 || !sn.is_finite() {
+            out.fill(0.0);
+            return None;
+        }
+        for dst in out.iter_mut().take(a.len()) {
+            *dst /= sn;
+        }
+        return Some(max_abs * sn);
+    }
+    let mut half_max = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let dh = (0.5 * x - 0.5 * y).abs();
+        if !dh.is_finite() {
+            out.fill(0.0);
+            return None;
+        }
+        if dh > half_max {
+            half_max = dh;
+        }
+    }
+    if half_max == 0.0 {
         out.fill(0.0);
         return None;
     }
-    let full = 2.0 * half;
-    if full.is_finite() {
-        let inv = 1.0 / full;
-        if inv.is_finite() {
-            for i in 0..a.len() {
-                let d = a[i] - b[i];
-                out[i] = if d.is_finite() {
-                    d * inv
-                } else {
-                    (0.5 * a[i] - 0.5 * b[i]) / half
-                };
-            }
-        } else {
-            for i in 0..a.len() {
-                let d = a[i] - b[i];
-                out[i] = if d.is_finite() {
-                    d / full
-                } else {
-                    (0.5 * a[i] - 0.5 * b[i]) / half
-                };
-            }
-        }
-        Some(full)
-    } else {
-        for i in 0..a.len() {
-            out[i] = (0.5 * a[i] - 0.5 * b[i]) / half;
-        }
-        Some(f64::INFINITY)
+    let mut sum = 0.0_f64;
+    for ((&x, &y), dst) in a.iter().zip(b.iter()).zip(out.iter_mut()) {
+        let s = (0.5 * x - 0.5 * y) / half_max;
+        *dst = s;
+        sum += s * s;
     }
+    let sn = sum.sqrt();
+    if sn == 0.0 || !sn.is_finite() {
+        out.fill(0.0);
+        return None;
+    }
+    for dst in out.iter_mut().take(a.len()) {
+        *dst /= sn;
+    }
+    Some(2.0 * (half_max * sn))
 }
 
 fn surface_geom_scale(surface: &NurbsSurface) -> f64 {
@@ -170,12 +241,26 @@ fn surface_axis_scales(surface: &NurbsSurface) -> (f64, f64) {
 }
 
 #[inline]
-fn axis_is_collapsed(tan_norm: f64, axis_scale: f64, dom_width: f64, tol: f64) -> bool {
-    if !tan_norm.is_finite() || tan_norm == 0.0 {
+fn rescaled_axis_is_collapsed(
+    tan_norm_tilde: f64,
+    axis_scale: f64,
+    dom_width: f64,
+    scale_h: f64,
+    tol: f64,
+) -> bool {
+    if !tan_norm_tilde.is_finite() {
+        return false;
+    }
+    if tan_norm_tilde == 0.0 {
         return true;
     }
-    if axis_scale > 0.0 && dom_width > 0.0 {
-        scaled_ratio(1.0, tan_norm, axis_scale) * dom_width <= tol
+    if axis_scale > 0.0 && dom_width > 0.0 && scale_h > 0.0 && scale_h.is_finite() {
+        let dom_ratio = dom_width / scale_h;
+        if dom_ratio.is_finite() {
+            scaled_ratio(1.0, tan_norm_tilde, axis_scale) * dom_ratio <= tol
+        } else {
+            false
+        }
     } else {
         false
     }
@@ -367,7 +452,12 @@ impl<'a> SurfaceProjectionCache<'a> {
             Some(opts) => opts.point_tol,
             None => {
                 if geom_scale > 0.0 && geom_scale.is_finite() {
-                    (1e-12 * geom_scale).max(f64::MIN_POSITIVE)
+                    let tol = 1e-12 * geom_scale;
+                    if tol > 0.0 {
+                        tol
+                    } else {
+                        (geom_scale * 1e-3).max(f64::from_bits(1))
+                    }
                 } else {
                     1e-12
                 }
@@ -508,6 +598,8 @@ struct SurfaceEval2 {
     k_vv: f64,
     a_uu_proj: f64,
     a_vv_proj: f64,
+    scale_hu: f64,
+    scale_hv: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -573,7 +665,15 @@ fn eval_surface_newton(
     let dim = surface.dim();
     let side_u = cell.side_u(u);
     let side_v = cell.side_v(v);
-    let d = surface.eval_ders_into_scratch(u, v, 2, side_u, side_v, &mut ws.ders_scratch)?;
+    let (scale_hu, scale_hv) = surface.eval_ders_rescaled_side_into_with_scratch(
+        u,
+        v,
+        2,
+        side_u,
+        side_v,
+        &mut ws.ders_scratch,
+    )?;
+    let d = &ws.ders_scratch.out_buf;
     let (s, sv, svv) = (&d[0..dim], &d[dim..2 * dim], &d[2 * dim..3 * dim]);
     let (su, suv, suu) = (
         &d[3 * dim..4 * dim],
@@ -581,27 +681,29 @@ fn eval_surface_newton(
         &d[6 * dim..7 * dim],
     );
 
-    let dist_val = safe_unit_diff(s, target, &mut ws.u_r).unwrap_or(0.0);
-    let su_norm = safe_unit_vec(su, &mut ws.u_su).unwrap_or(0.0);
-    let sv_norm = safe_unit_vec(sv, &mut ws.u_sv).unwrap_or(0.0);
+    let dist_val = safe_unit_diff(s, target, &mut ws.u_r).unwrap_or_else(|| dist(s, target));
+    let su_norm = safe_unit_vec_or_nonfinite(su, &mut ws.u_su);
+    let sv_norm = safe_unit_vec_or_nonfinite(sv, &mut ws.u_sv);
+    let su_ok = su_norm > 0.0 && su_norm.is_finite();
+    let sv_ok = sv_norm > 0.0 && sv_norm.is_finite();
 
-    let cos_u = if dist_val > 0.0 && su_norm > 0.0 {
+    let cos_u = if dist_val > 0.0 && dist_val.is_finite() && su_ok {
         dot(&ws.u_r, &ws.u_su)
     } else {
         0.0
     };
-    let cos_v = if dist_val > 0.0 && sv_norm > 0.0 {
+    let cos_v = if dist_val > 0.0 && dist_val.is_finite() && sv_ok {
         dot(&ws.u_r, &ws.u_sv)
     } else {
         0.0
     };
-    let g_uv = if su_norm > 0.0 && sv_norm > 0.0 {
+    let g_uv = if su_ok && sv_ok {
         dot(&ws.u_su, &ws.u_sv)
     } else {
         0.0
     };
 
-    let (k_uu, a_uu_proj) = if dist_val.is_finite() && dist_val > 0.0 && su_norm > 0.0 {
+    let (k_uu, a_uu_proj) = if dist_val.is_finite() && dist_val > 0.0 && su_ok {
         let r_suu = dot(&ws.u_r, suu);
         let k = scaled_ratio(r_suu / su_norm, dist_val, su_norm);
         let a_proj = dot(&ws.u_su, suu) / su_norm;
@@ -609,7 +711,7 @@ fn eval_surface_newton(
     } else {
         (0.0, 0.0)
     };
-    let (k_vv, a_vv_proj) = if dist_val.is_finite() && dist_val > 0.0 && sv_norm > 0.0 {
+    let (k_vv, a_vv_proj) = if dist_val.is_finite() && dist_val > 0.0 && sv_ok {
         let r_svv = dot(&ws.u_r, svv);
         let k = scaled_ratio(r_svv / sv_norm, dist_val, sv_norm);
         let a_proj = dot(&ws.u_sv, svv) / sv_norm;
@@ -617,7 +719,7 @@ fn eval_surface_newton(
     } else {
         (0.0, 0.0)
     };
-    let k_uv = if dist_val.is_finite() && dist_val > 0.0 && su_norm > 0.0 && sv_norm > 0.0 {
+    let k_uv = if dist_val.is_finite() && dist_val > 0.0 && su_ok && sv_ok {
         let r_suv = dot(&ws.u_r, suv);
         scaled_ratio(r_suv / su_norm, dist_val, sv_norm)
     } else {
@@ -636,6 +738,8 @@ fn eval_surface_newton(
         k_vv,
         a_uu_proj,
         a_vv_proj,
+        scale_hu,
+        scale_hv,
     })
 }
 
@@ -647,14 +751,16 @@ fn is_kkt_stationary(
     cell: SurfaceCell,
     cache: &SurfaceProjectionCache<'_>,
 ) -> bool {
-    if !ev.dist.is_finite() {
+    if !ev.dist.is_finite() || !ev.su_norm.is_finite() || !ev.sv_norm.is_finite() {
         return false;
     }
     if ev.dist <= cache.eff_point_tol {
         return true;
     }
-    let u_deg = axis_is_collapsed(ev.su_norm, cache.scale_u, cache.du_dom, 1e-13);
-    let v_deg = axis_is_collapsed(ev.sv_norm, cache.scale_v, cache.dv_dom, 1e-13);
+    let u_deg =
+        rescaled_axis_is_collapsed(ev.su_norm, cache.scale_u, cache.du_dom, ev.scale_hu, 1e-13);
+    let v_deg =
+        rescaled_axis_is_collapsed(ev.sv_norm, cache.scale_v, cache.dv_dom, ev.scale_hv, 1e-13);
     let u_orth = u_deg || ev.cos_u.abs() <= cache.options.cosine_tol;
     let v_orth = v_deg || ev.cos_v.abs() <= cache.options.cosine_tol;
     let u_ok = u_orth
@@ -673,15 +779,29 @@ fn eval_boundary_1d(
     cell: SurfaceCell,
     target: &[f64],
     ws: &mut ProjectionScratch,
-) -> Result<(f64, f64, f64, f64, f64), NurbsError> {
+) -> Result<(f64, f64, f64, f64, f64, f64), NurbsError> {
     let (u, v) = match edge {
         BoundaryEdge::FixedU(u_fix) => (u_fix, t),
         BoundaryEdge::FixedV(v_fix) => (t, v_fix),
     };
     let ev = eval_surface_newton(surface, u, v, cell, target, ws)?;
     Ok(match edge {
-        BoundaryEdge::FixedU(_) => (ev.dist, ev.cos_v, ev.k_vv, ev.sv_norm, ev.a_vv_proj),
-        BoundaryEdge::FixedV(_) => (ev.dist, ev.cos_u, ev.k_uu, ev.su_norm, ev.a_uu_proj),
+        BoundaryEdge::FixedU(_) => (
+            ev.dist,
+            ev.cos_v,
+            ev.k_vv,
+            ev.sv_norm,
+            ev.a_vv_proj,
+            ev.scale_hv,
+        ),
+        BoundaryEdge::FixedV(_) => (
+            ev.dist,
+            ev.cos_u,
+            ev.k_uu,
+            ev.su_norm,
+            ev.a_uu_proj,
+            ev.scale_hu,
+        ),
     })
 }
 
@@ -699,14 +819,14 @@ fn refine_boundary_1d(
     };
     let width = safe_span_width(t_min, t_max);
     let mut t = t_init.clamp(t_min, t_max);
-    let (mut cur_dist, mut cos_t, mut k_tt, mut tan_norm, _) =
+    let (mut cur_dist, mut cos_t, mut k_tt, mut tan_norm, _, mut scale_h) =
         eval_boundary_1d(cache.surface, edge, t, cell, target, ws)?;
 
     for iter in 0..cache.options.max_iter {
-        if !cur_dist.is_finite() {
+        if !cur_dist.is_finite() || !tan_norm.is_finite() {
             return Ok((t, cur_dist, iter));
         }
-        let tan_deg = axis_is_collapsed(tan_norm, axis_scale, full_dom, 1e-13);
+        let tan_deg = rescaled_axis_is_collapsed(tan_norm, axis_scale, full_dom, scale_h, 1e-13);
         if cur_dist <= cache.eff_point_tol
             || tan_deg
             || cos_t.abs() <= cache.options.cosine_tol
@@ -721,7 +841,7 @@ fn refine_boundary_1d(
         } else {
             -cos_t
         };
-        let step = scaled_ratio(step_tilde, cur_dist, tan_norm);
+        let step = scaled_step(step_tilde, cur_dist, tan_norm, scale_h);
         if !step.is_finite() {
             return Ok((t, cur_dist, iter));
         }
@@ -732,7 +852,7 @@ fn refine_boundary_1d(
         let flat_tol = 32.0 * f64::EPSILON * cur_dist.max(target_scale);
         for _ in 0..24 {
             let cand = (t + alpha * step).clamp(t_min, t_max);
-            let (c_dist, c_cos, c_k, c_tn, _) =
+            let (c_dist, c_cos, c_k, c_tn, _, c_sh) =
                 eval_boundary_1d(cache.surface, edge, cand, cell, target, ws)?;
             let (lo, hi, f_lo, f_hi) = if cand < t {
                 (cand, t, c_cos, cos_t)
@@ -740,11 +860,51 @@ fn refine_boundary_1d(
                 (t, cand, cos_t, c_cos)
             };
             if hi > lo && f_lo < 0.0 && f_hi > 0.0 {
+                let raw_bw = hi - lo;
+                let (half_mode, step_w) = if raw_bw.is_finite() {
+                    (false, raw_bw)
+                } else {
+                    (true, 0.5 * hi - 0.5 * lo)
+                };
+                let map_x = |u_t: f64| -> f64 {
+                    if u_t <= 0.0 {
+                        lo
+                    } else if u_t >= 1.0 {
+                        hi
+                    } else if half_mode {
+                        let delta = u_t * step_w;
+                        ((lo + delta) + delta).clamp(lo, hi)
+                    } else {
+                        (lo + u_t * step_w).clamp(lo, hi)
+                    }
+                };
+                let t0 = if step_w > 0.0 && step_w.is_finite() {
+                    if half_mode {
+                        ((0.5 * cand - 0.5 * lo) / step_w).clamp(0.0, 1.0)
+                    } else {
+                        ((cand - lo) / step_w).clamp(0.0, 1.0)
+                    }
+                } else {
+                    0.5
+                };
+                let tol_t = if step_w > 0.0 && step_w.is_finite() {
+                    let denom = if half_mode { 2.0 * step_w } else { step_w };
+                    let raw_t = if denom.is_finite() {
+                        (1e-13 * width) / denom
+                    } else {
+                        (0.5e-13 * width) / step_w
+                    };
+                    raw_t.clamp(4.0 * f64::EPSILON, 0.25)
+                } else {
+                    4.0 * f64::EPSILON
+                };
                 let root = safeguarded_newton_1d(
-                    |x| {
-                        let (dx, cx, kx, tnx, ax) =
+                    |u_t| {
+                        let x = map_x(u_t);
+                        let (dx, cx, kx, tnx, ax, shx) =
                             eval_boundary_1d(cache.surface, edge, x, cell, target, ws)?;
-                        let dc = if dx > 0.0 && dx.is_finite() && tnx > 0.0 {
+                        let dc_tilde = if dx > 0.0 && dx.is_finite() && tnx > 0.0 && tnx.is_finite()
+                        {
                             let num = if kx.is_finite() {
                                 (1.0 + kx - cx * cx).max(1e-14)
                             } else {
@@ -761,17 +921,32 @@ fn refine_boundary_1d(
                         } else {
                             0.0
                         };
+                        let dc = if shx > 0.0 && shx.is_finite() && step_w > 0.0 && step_w.is_finite()
+                        {
+                            let ratio = if half_mode {
+                                2.0 * (step_w / shx)
+                            } else {
+                                step_w / shx
+                            };
+                            if ratio.is_finite() {
+                                dc_tilde * ratio
+                            } else {
+                                dc_tilde
+                            }
+                        } else {
+                            dc_tilde
+                        };
                         Ok((cx, dc))
                     },
-                    lo,
-                    hi,
-                    cand,
-                    1e-13 * width,
+                    0.0,
+                    1.0,
+                    t0,
+                    tol_t,
                     cache.options.cosine_tol,
                     cache.options.max_iter,
                 )?;
-                let xr = root.x.clamp(t_min, t_max);
-                let (xr_dist, _, _, _, _) =
+                let xr = map_x(root.x).clamp(t_min, t_max);
+                let (xr_dist, _, _, _, _, _) =
                     eval_boundary_1d(cache.surface, edge, xr, cell, target, ws)?;
                 if xr_dist <= cur_dist + flat_tol {
                     return Ok((xr, xr_dist, iter + 1 + root.iterations));
@@ -779,9 +954,10 @@ fn refine_boundary_1d(
             }
             if c_dist < cur_dist || (c_dist <= cur_dist + flat_tol && c_cos.abs() < cos_t.abs()) {
                 let dt = (cand - t).abs();
-                (t, cur_dist, cos_t, k_tt, tan_norm, accepted) =
-                    (cand, c_dist, c_cos, c_k, c_tn, true);
-                if dt * tan_norm <= cache.eff_point_tol && dt <= 1e-12 * width {
+                let dt_spatial = scaled_step_dist(dt, scale_h, tan_norm);
+                (t, cur_dist, cos_t, k_tt, tan_norm, scale_h, accepted) =
+                    (cand, c_dist, c_cos, c_k, c_tn, c_sh, true);
+                if dt_spatial <= cache.eff_point_tol && dt <= 1e-12 * width {
                     return Ok((t, cur_dist, iter + 1));
                 }
                 break;
@@ -814,7 +990,7 @@ fn compute_newton_direction(ev: &SurfaceEval2) -> (f64, f64) {
         } else {
             -ev.cos_v
         };
-        return (0.0, scaled_ratio(y_tilde, ev.dist, ev.sv_norm));
+        return (0.0, scaled_step(y_tilde, ev.dist, ev.sv_norm, ev.scale_hv));
     }
     if !has_v {
         let j00 = 1.0 + ev.k_uu;
@@ -823,7 +999,7 @@ fn compute_newton_direction(ev: &SurfaceEval2) -> (f64, f64) {
         } else {
             -ev.cos_u
         };
-        return (scaled_ratio(x_tilde, ev.dist, ev.su_norm), 0.0);
+        return (scaled_step(x_tilde, ev.dist, ev.su_norm, ev.scale_hu), 0.0);
     }
 
     let j00 = 1.0 + ev.k_uu;
@@ -857,16 +1033,16 @@ fn compute_newton_direction(ev: &SurfaceEval2) -> (f64, f64) {
     ];
     for (x_tilde, y_tilde) in tries.into_iter().flatten() {
         if ev.cos_u * x_tilde + ev.cos_v * y_tilde < 0.0 {
-            let du = scaled_ratio(x_tilde, ev.dist, ev.su_norm);
-            let dv = scaled_ratio(y_tilde, ev.dist, ev.sv_norm);
+            let du = scaled_step(x_tilde, ev.dist, ev.su_norm, ev.scale_hu);
+            let dv = scaled_step(y_tilde, ev.dist, ev.sv_norm, ev.scale_hv);
             if du.is_finite() && dv.is_finite() {
                 return (du, dv);
             }
         }
     }
     (
-        scaled_ratio(-ev.cos_u, ev.dist, ev.su_norm),
-        scaled_ratio(-ev.cos_v, ev.dist, ev.sv_norm),
+        scaled_step(-ev.cos_u, ev.dist, ev.su_norm, ev.scale_hu),
+        scaled_step(-ev.cos_v, ev.dist, ev.sv_norm, ev.scale_hv),
     )
 }
 
@@ -1028,13 +1204,14 @@ fn refine_2d_newton(
             if rescued {
                 continue;
             }
-            let converged =
-                is_kkt_stationary(&ev, u, v, cell, cache) || ev.dist <= machine_dist;
+            let converged = is_kkt_stationary(&ev, u, v, cell, cache)
+                || (ev.su_norm.is_finite() && ev.sv_norm.is_finite() && ev.dist <= machine_dist);
             return Ok(done(u, v, ev.dist, total_iters + 1, converged));
         }
 
         let (step_u, step_v) = ((next_u - u).abs(), (next_v - v).abs());
-        let step_spatial = step_u * ev.su_norm + step_v * ev.sv_norm;
+        let step_spatial = scaled_step_dist(step_u, ev.scale_hu, ev.su_norm)
+            + scaled_step_dist(step_v, ev.scale_hv, ev.sv_norm);
         (u, v) = (next_u, next_v);
         if let Some(edge) = hit_u
             .then_some(BoundaryEdge::FixedU(u))
@@ -1044,9 +1221,10 @@ fn refine_2d_newton(
         }
         ev = eval_surface_newton(cache.surface, u, v, cell, target, ws)?;
         let norm_param_step = (step_u / du_cell).hypot(step_v / dv_cell);
+        let finite_tan = ev.su_norm.is_finite() && ev.sv_norm.is_finite();
         if is_kkt_stationary(&ev, u, v, cell, cache)
-            || (step_spatial <= cache.eff_point_tol && norm_param_step <= 1e-12)
-            || (norm_param_step <= 8.0 * f64::EPSILON && ev.dist <= machine_dist)
+            || (finite_tan && step_spatial <= cache.eff_point_tol && norm_param_step <= 1e-12)
+            || (finite_tan && norm_param_step <= 8.0 * f64::EPSILON && ev.dist <= machine_dist)
         {
             return Ok(done(u, v, ev.dist, total_iters + 1, true));
         }
@@ -1237,18 +1415,24 @@ impl NurbsSurface {
         if self.dim != 3 {
             return Err(NurbsError::InvalidDimension { dim: self.dim });
         }
-        let d1 = self.eval_ders_into_scratch(u, v, 1, side_u, side_v, scratch)?;
-        let (sv, su) = ([d1[3], d1[4], d1[5]], [d1[6], d1[7], d1[8]]);
+        let (scale_hu, scale_hv) =
+            self.eval_ders_rescaled_side_into_with_scratch(u, v, 1, side_u, side_v, scratch)?;
+        let (sv, su) = (
+            [scratch.out_buf[3], scratch.out_buf[4], scratch.out_buf[5]],
+            [scratch.out_buf[6], scratch.out_buf[7], scratch.out_buf[8]],
+        );
         let (su_norm, sv_norm) = (norm(&su), norm(&sv));
-        let su_collapsed = axis_is_collapsed(su_norm, scale_u, du_dom, 1e-12);
-        let sv_collapsed = axis_is_collapsed(sv_norm, scale_v, dv_dom, 1e-12);
+        let su_collapsed = rescaled_axis_is_collapsed(su_norm, scale_u, du_dom, scale_hu, 1e-12);
+        let sv_collapsed = rescaled_axis_is_collapsed(sv_norm, scale_v, dv_dom, scale_hv, 1e-12);
         if !su_collapsed && !sv_collapsed {
             if let Some(unit) = unit_cross3(&su, &sv) {
                 return Ok(unit);
             }
         }
 
-        let d2 = self.eval_ders_into_scratch(u, v, 2, side_u, side_v, scratch)?;
+        let (_scale_hu2, _scale_hv2) =
+            self.eval_ders_rescaled_side_into_with_scratch(u, v, 2, side_u, side_v, scratch)?;
+        let d2 = &scratch.out_buf;
         let (sv2, svv, su2, suv, suu) = (
             &d2[3..6],
             &d2[6..9],
@@ -1374,7 +1558,16 @@ impl NurbsSurface {
         if self.dim != 3 {
             return Err(NurbsError::InvalidDimension { dim: self.dim });
         }
-        let d = self.eval_ders(u, v, 2)?;
+        let mut scratch = self.new_ders_scratch(2)?;
+        let (scale_hu, scale_hv) = self.eval_ders_rescaled_side_into_with_scratch(
+            u,
+            v,
+            2,
+            Side::Right,
+            Side::Right,
+            &mut scratch,
+        )?;
+        let d = &scratch.out_buf;
         let (sv, svv, su, suv, suu) = (
             &d[3..6],
             &d[6..9],
@@ -1390,15 +1583,15 @@ impl NurbsSurface {
 
         let mut u_su = [0.0_f64; 3];
         let mut u_sv = [0.0_f64; 3];
-        let nu = safe_unit_vec(su, &mut u_su).unwrap_or(0.0);
-        let nv = safe_unit_vec(sv, &mut u_sv).unwrap_or(0.0);
-        let su_collapsed = axis_is_collapsed(nu, scale_u, du_dom, 1e-12);
-        let sv_collapsed = axis_is_collapsed(nv, scale_v, dv_dom, 1e-12);
+        let nu = safe_unit_vec_or_nonfinite(su, &mut u_su);
+        let nv = safe_unit_vec_or_nonfinite(sv, &mut u_sv);
+        let su_collapsed = rescaled_axis_is_collapsed(nu, scale_u, du_dom, scale_hu, 1e-12);
+        let sv_collapsed = rescaled_axis_is_collapsed(nv, scale_v, dv_dom, scale_hv, 1e-12);
 
         let raw_n = cross3(&u_su, &u_sv);
         let mut n = [0.0_f64; 3];
         let sin_uv = safe_unit_vec(&raw_n, &mut n).unwrap_or(0.0);
-        if su_collapsed || sv_collapsed || sin_uv <= 1e-12 {
+        if !nu.is_finite() || !nv.is_finite() || su_collapsed || sv_collapsed || sin_uv <= 1e-12 {
             return Ok(SurfaceCurvature {
                 gaussian: 0.0,
                 mean: 0.0,
@@ -1478,7 +1671,16 @@ impl NurbsSurface {
                 });
             }
         }
-        let ders = self.eval_ders(u, v, 1)?;
+        let mut scratch = self.new_ders_scratch(1)?;
+        let (scale_hu, scale_hv) = self.eval_ders_rescaled_side_into_with_scratch(
+            u,
+            v,
+            1,
+            Side::Right,
+            Side::Right,
+            &mut scratch,
+        )?;
+        let ders = &scratch.out_buf;
         let (sv, su) = (&ders[dim..2 * dim], &ders[2 * dim..3 * dim]);
         let (scale_u, scale_v) = surface_axis_scales(self);
         let (u_min, u_max) = self.domain_u();
@@ -1491,8 +1693,8 @@ impl NurbsSurface {
         let norm_u = safe_unit_vec(su, &mut q1).ok_or(NurbsError::SingularSystem { rcond: 0.0 })?;
         let norm_v =
             safe_unit_vec(sv, &mut u_sv).ok_or(NurbsError::SingularSystem { rcond: 0.0 })?;
-        if axis_is_collapsed(norm_u, scale_u, du_dom, 1e-14)
-            || axis_is_collapsed(norm_v, scale_v, dv_dom, 1e-14)
+        if rescaled_axis_is_collapsed(norm_u, scale_u, du_dom, scale_hu, 1e-14)
+            || rescaled_axis_is_collapsed(norm_v, scale_v, dv_dom, scale_hv, 1e-14)
         {
             return Err(NurbsError::SingularSystem { rcond: 0.0 });
         }
@@ -1529,8 +1731,8 @@ impl NurbsSurface {
         let p2 = dot(&q2, &u_t);
         let beta_u = p2 * inv_sin;
         let alpha_u = p1 - c12 * beta_u;
-        let du = scaled_ratio(alpha_u, t_norm, norm_u);
-        let dv = scaled_ratio(beta_u, t_norm, norm_v);
+        let du = scaled_step(alpha_u, t_norm, norm_u, scale_hu);
+        let dv = scaled_step(beta_u, t_norm, norm_v, scale_hv);
         if !du.is_finite() || !dv.is_finite() {
             return Err(NurbsError::SingularSystem { rcond: sin_theta });
         }
@@ -1706,4 +1908,168 @@ fn project_surface_chunk(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod geometry_scale_tests {
+    use super::*;
+
+    fn make_cubic_surface(h_u: f64) -> NurbsSurface {
+        let mut pts = Vec::with_capacity(16 * 3);
+        for i in 0..4 {
+            let x = i as f64 / 3.0;
+            for j in 0..4 {
+                let y = j as f64 / 3.0;
+                let z = 0.25 * (x - 0.5).powi(2) + 0.4 * y * (1.0 - x) - 0.15 * y * y;
+                pts.extend_from_slice(&[x, y, z]);
+            }
+        }
+        NurbsSurface::new(
+            3,
+            3,
+            4,
+            4,
+            3,
+            pts,
+            vec![0.0, 0.0, 0.0, 0.0, h_u, h_u, h_u, h_u],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_f12_rescaled_surface_normal_curvature_invert_and_projection() {
+        let unit = make_cubic_surface(1.0);
+        let n_ref = unit.normal(0.5, 0.5).unwrap();
+        let k_ref = unit.curvature(0.5, 0.5).unwrap();
+        assert!(!k_ref.degenerate);
+        let t_vec = [0.3, -0.2, 0.0];
+        let inv_ref = unit.invert_tangent(0.5, 0.5, &t_vec).unwrap();
+
+        let target = [0.38, 0.62, 0.35];
+        let proj_ref = unit.project_point(&target, None).unwrap();
+        assert!(proj_ref.converged);
+
+        let b_target = [-0.2, 0.45, 0.1];
+        let b_ref = unit.project_point(&b_target, None).unwrap();
+        assert!(b_ref.converged);
+
+        for &h_u in &[1e-310_f64, 1e-154_f64, 1e300_f64] {
+            let srf = make_cubic_surface(h_u);
+            let n_s = srf.normal(0.5 * h_u, 0.5).unwrap();
+            let k_s = srf.curvature(0.5 * h_u, 0.5).unwrap();
+            assert!(!k_s.degenerate, "h_u={h_u} falsely degenerate");
+            for d in 0..3 {
+                assert!(
+                    (n_s[d] - n_ref[d]).abs() < 1e-12,
+                    "h_u={h_u} normal[{d}]={} vs {}",
+                    n_s[d],
+                    n_ref[d]
+                );
+                assert!(
+                    (k_s.normal[d] - k_ref.normal[d]).abs() < 1e-12,
+                    "h_u={h_u} k.normal[{d}]={} vs {}",
+                    k_s.normal[d],
+                    k_ref.normal[d]
+                );
+            }
+            assert!((k_s.gaussian - k_ref.gaussian).abs() < 1e-11);
+            assert!((k_s.mean - k_ref.mean).abs() < 1e-11);
+            assert!((k_s.principal_min - k_ref.principal_min).abs() < 1e-11);
+            assert!((k_s.principal_max - k_ref.principal_max).abs() < 1e-11);
+
+            let inv_s = srf.invert_tangent(0.5 * h_u, 0.5, &t_vec).unwrap();
+            assert!(
+                ((inv_s.du / h_u) - inv_ref.du).abs() < 1e-12,
+                "h_u={h_u} inv du/h={} vs {}",
+                inv_s.du / h_u,
+                inv_ref.du
+            );
+            assert!((inv_s.dv - inv_ref.dv).abs() < 1e-12);
+            assert!((inv_s.normal_residual - inv_ref.normal_residual).abs() < 1e-12);
+
+            let proj_s = srf.project_point(&target, None).unwrap();
+            assert!(proj_s.converged, "h_u={h_u} not converged");
+            assert!(
+                ((proj_s.u / h_u) - proj_ref.u).abs() < 1e-12,
+                "h_u={h_u} u/h={} vs {}",
+                proj_s.u / h_u,
+                proj_ref.u
+            );
+            assert!((proj_s.v - proj_ref.v).abs() < 1e-12);
+            assert!((proj_s.distance - proj_ref.distance).abs() < 1e-12);
+
+            let warm_opts = SurfaceProjectionOptions {
+                init_uv: Some((0.15 * h_u, 0.2)),
+                ..Default::default()
+            };
+            let warm_s = srf.project_point(&target, Some(warm_opts)).unwrap();
+            assert!(warm_s.converged, "h_u={h_u} warm not converged");
+            assert!(((warm_s.u / h_u) - proj_ref.u).abs() < 1e-12);
+            assert!((warm_s.v - proj_ref.v).abs() < 1e-12);
+
+            let b_s = srf.project_point(&b_target, None).unwrap();
+            assert!(b_s.converged, "h_u={h_u} boundary not converged");
+            assert!(((b_s.u / h_u) - b_ref.u).abs() < 1e-12);
+            assert!((b_s.v - b_ref.v).abs() < 1e-12);
+            assert!((b_s.distance - b_ref.distance).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_f13_subnormal_surface_point_tol_not_clamped() {
+        let s = 1e-310_f64;
+        let srf = NurbsSurface::new(
+            1,
+            1,
+            2,
+            2,
+            3,
+            vec![
+                0.0, 0.0, 0.0, 0.0, s, 0.0, s, 0.0, 0.0, s, s, 0.0,
+            ],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            None,
+        )
+        .unwrap();
+        let tgt = [0.7 * s, 0.6 * s, 0.2 * s];
+
+        let default_res = srf.project_point(&tgt, None).unwrap();
+        assert!(default_res.converged);
+        assert!(
+            (default_res.u - 0.7).abs() < 1e-11,
+            "default u={}",
+            default_res.u
+        );
+        assert!(
+            (default_res.v - 0.6).abs() < 1e-11,
+            "default v={}",
+            default_res.v
+        );
+        assert!(
+            (default_res.distance / s - 0.2).abs() < 1e-11,
+            "default dist/s={}",
+            default_res.distance / s
+        );
+
+        for &pt_tol in &[1e-12 * s, 1e-3 * s] {
+            let opts = SurfaceProjectionOptions {
+                point_tol: pt_tol,
+                init_uv: Some((0.1, 0.1)),
+                ..Default::default()
+            };
+            let res = srf.project_point(&tgt, Some(opts)).unwrap();
+            assert!(res.converged);
+            assert!(res.iterations > 0, "pt_tol={pt_tol} halted at iter 0");
+            assert!((res.u - 0.7).abs() < 1e-11, "pt_tol={pt_tol} u={}", res.u);
+            assert!((res.v - 0.6).abs() < 1e-11, "pt_tol={pt_tol} v={}", res.v);
+            assert!(
+                (res.distance / s - 0.2).abs() < 1e-11,
+                "pt_tol={pt_tol} dist/s={}",
+                res.distance / s
+            );
+        }
+    }
 }

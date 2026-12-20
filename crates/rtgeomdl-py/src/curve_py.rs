@@ -5,8 +5,9 @@ use crate::convert::{
     opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3, PyCsrTuple,
 };
 use crate::query_py::{
-    project_point as query_project_point, project_points_batch as query_project_points_batch,
-    PyAabb, PyBatchProjection, PyProjectionResult,
+    aabb_geom_scale, default_relative_tol, project_point as query_project_point,
+    project_points_batch as query_project_points_batch, PyAabb, PyBatchProjection,
+    PyProjectionResult,
 };
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -397,57 +398,77 @@ impl PyNurbsCurve {
         Ok(PyArray1::from_vec(py, values))
     }
 
-    #[pyo3(signature = (u0 = None, u1 = None, tol = 1e-10))]
+    #[pyo3(signature = (u0 = None, u1 = None, tol = None))]
     fn arc_length(
         &self,
         py: Python<'_>,
         u0: Option<f64>,
         u1: Option<f64>,
-        tol: f64,
+        tol: Option<f64>,
     ) -> PyResult<f64> {
         let (d0, d1) = self.inner.domain();
         let a = u0.unwrap_or(d0);
         let b = u1.unwrap_or(d1);
+        let resolved_tol = tol.unwrap_or_else(|| {
+            default_relative_tol(aabb_geom_scale(&self.inner.hull_aabb()), 1e-10)
+        });
         py.detach(|| match self.cached_prep_ders() {
-            Some(prep) => self.inner.arc_length_with_prepared(prep, a, b, tol),
-            None => self.inner.arc_length(a, b, tol),
+            Some(prep) => self
+                .inner
+                .arc_length_with_prepared(prep, a, b, resolved_tol),
+            None => self.inner.arc_length(a, b, resolved_tol),
         })
         .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (target_length, tol = 1e-10))]
-    fn param_at_length(&self, py: Python<'_>, target_length: f64, tol: f64) -> PyResult<f64> {
-        py.detach(|| self.inner.param_at_length(target_length, tol))
+    #[pyo3(signature = (target_length, tol = None))]
+    fn param_at_length(
+        &self,
+        py: Python<'_>,
+        target_length: f64,
+        tol: Option<f64>,
+    ) -> PyResult<f64> {
+        let resolved_tol = tol.unwrap_or_else(|| {
+            default_relative_tol(aabb_geom_scale(&self.inner.hull_aabb()), 1e-10)
+        });
+        py.detach(|| self.inner.param_at_length(target_length, resolved_tol))
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (num_samples, tol = 1e-10))]
+    #[pyo3(signature = (num_samples, tol = None))]
     fn arc_length_params<'py>(
         &self,
         py: Python<'py>,
         num_samples: usize,
-        tol: f64,
+        tol: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let resolved_tol = tol.unwrap_or_else(|| {
+            default_relative_tol(aabb_geom_scale(&self.inner.hull_aabb()), 1e-10)
+        });
         let params = py
-            .detach(|| self.inner.arc_length_params(num_samples, tol))
+            .detach(|| self.inner.arc_length_params(num_samples, resolved_tol))
             .map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, params))
     }
 
-    #[pyo3(signature = (num_samples, tol = 1e-10))]
+    #[pyo3(signature = (num_samples, tol = None))]
     fn resample_arc_length<'py>(
         &self,
         py: Python<'py>,
         num_samples: usize,
-        tol: f64,
+        tol: Option<f64>,
     ) -> PyResult<ResampledArc<'py>> {
         let dim = self.inner.dim();
+        let resolved_tol = tol.unwrap_or_else(|| {
+            default_relative_tol(aabb_geom_scale(&self.inner.hull_aabb()), 1e-10)
+        });
         let (params, flat_points) = py
             .detach(|| match self.cached_prep_ders() {
-                Some(prep) => self
-                    .inner
-                    .resample_arc_length_with_prepared(prep, num_samples, tol),
-                None => self.inner.resample_arc_length(num_samples, tol),
+                Some(prep) => {
+                    self.inner
+                        .resample_arc_length_with_prepared(prep, num_samples, resolved_tol)
+                }
+                None => self.inner.resample_arc_length(num_samples, resolved_tol),
             })
             .map_err(to_py_err)?;
         let points = vec_to_pyarray2(py, params.len(), dim, flat_points)?;
@@ -486,9 +507,15 @@ impl PyNurbsCurve {
         Ok(segs.into_iter().map(Self::from_core).collect())
     }
 
-    #[pyo3(signature = (u, num = 1, tol = 1e-10))]
-    fn remove_knot(&self, u: f64, num: usize, tol: f64) -> PyResult<(Self, usize)> {
-        let (inner, removed) = self.inner.remove_knot(u, num, tol).map_err(to_py_err)?;
+    #[pyo3(signature = (u, num = 1, tol = None))]
+    fn remove_knot(&self, u: f64, num: usize, tol: Option<f64>) -> PyResult<(Self, usize)> {
+        let resolved_tol = tol.unwrap_or_else(|| {
+            default_relative_tol(aabb_geom_scale(&self.inner.hull_aabb()), 1e-10)
+        });
+        let (inner, removed) = self
+            .inner
+            .remove_knot(u, num, resolved_tol)
+            .map_err(to_py_err)?;
         Ok((Self::from_core(inner), removed))
     }
 
@@ -498,9 +525,12 @@ impl PyNurbsCurve {
         Ok(Self::from_core(inner))
     }
 
-    #[pyo3(signature = (tol = 1e-10))]
-    fn degree_reduce(&self, tol: f64) -> PyResult<(Self, f64)> {
-        let (inner, err) = self.inner.degree_reduce(tol).map_err(to_py_err)?;
+    #[pyo3(signature = (tol = None))]
+    fn degree_reduce(&self, tol: Option<f64>) -> PyResult<(Self, f64)> {
+        let resolved_tol = tol.unwrap_or_else(|| {
+            default_relative_tol(aabb_geom_scale(&self.inner.hull_aabb()), 1e-10)
+        });
+        let (inner, err) = self.inner.degree_reduce(resolved_tol).map_err(to_py_err)?;
         Ok((Self::from_core(inner), err))
     }
 

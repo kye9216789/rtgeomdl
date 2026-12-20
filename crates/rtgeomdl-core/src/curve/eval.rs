@@ -1,12 +1,48 @@
 use super::{NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
     basis_funs_cached, basis_funs_into, basis_funs_unchecked, basis_matrix_csr,
-    ders_basis_funs_with_scratch, find_span_from_hint, span_recip_len, CsrMatrix, DersBasisScratch,
-    MAX_DERIV_ORDER,
+    ders_basis_funs_rescaled_with_scratch, div_pow_k, find_span_from_hint, span_recip_len,
+    CsrMatrix, DersBasisScratch, MAX_DERIV_ORDER,
 };
 use crate::error::NurbsError;
 use crate::homog::{pow2_max_scale, rat_deriv_quotient_1d_unchecked};
 use crate::parallel::try_for_each_chunk_1;
+
+#[inline]
+fn active_weight_scale(basis: &[f64], weights: &[f64], first: usize) -> Option<f64> {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (j, &n_j) in basis.iter().enumerate() {
+        if n_j != 0.0 {
+            let wj = weights[first + j];
+            if wj < w_min {
+                w_min = wj;
+            }
+            if wj > w_max {
+                w_max = wj;
+            }
+        }
+    }
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
+    }
+    Some(if w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
+    } else {
+        pow2_max_scale(w_max)
+    })
+}
+
+#[inline]
+fn scale_w(w: f64, scale: f64, inv_scale: f64, use_mul: bool) -> f64 {
+    if scale == 1.0 {
+        w
+    } else if use_mul {
+        w * inv_scale
+    } else {
+        w / scale
+    }
+}
 
 impl NurbsCurve {
     pub fn eval(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
@@ -109,38 +145,17 @@ impl NurbsCurve {
                 hint = span;
                 basis_funs_into(span, u, p, &self.knots, &mut basis, &mut left, &mut right)?;
                 let first = span - p;
-                let mut w_min = f64::INFINITY;
-                let mut w_max = 0.0_f64;
-                for (j, &nb) in basis.iter().enumerate() {
-                    if nb != 0.0 {
-                        let wj = weights[first + j];
-                        if wj < w_min {
-                            w_min = wj;
-                        }
-                        if wj > w_max {
-                            w_max = wj;
-                        }
-                    }
-                }
-                if !w_max.is_finite() || w_max <= 0.0 {
+                let Some(scale) = active_weight_scale(&basis, weights, first) else {
                     return Err(NurbsError::ZeroRationalDenominator { u });
-                }
-                let scale = if w_min >= 1e-30 && w_max <= 1e30 {
-                    1.0
-                } else {
-                    pow2_max_scale(w_max)
                 };
                 let inv_scale = 1.0 / scale;
                 let use_mul = inv_scale.is_finite();
                 let mut w_sum = 0.0_f64;
                 for (j, &nb) in basis.iter().enumerate() {
-                    let wj = if scale == 1.0 {
-                        weights[first + j]
-                    } else if use_mul {
-                        weights[first + j] * inv_scale
-                    } else {
-                        weights[first + j] / scale
-                    };
+                    if nb == 0.0 {
+                        continue;
+                    }
+                    let wj = scale_w(weights[first + j], scale, inv_scale, use_mul);
                     w_sum += nb * wj;
                 }
                 if w_sum <= 0.0 || !w_sum.is_finite() {
@@ -149,15 +164,13 @@ impl NurbsCurve {
                 let inv_w = 1.0 / w_sum;
                 let use_inv_w = inv_w.is_finite();
                 for (j, &nb) in basis.iter().enumerate() {
-                    let wj = if scale == 1.0 {
-                        weights[first + j]
-                    } else if use_mul {
-                        weights[first + j] * inv_scale
+                    if nb == 0.0 {
+                        data.push(0.0);
                     } else {
-                        weights[first + j] / scale
-                    };
-                    let nw = nb * wj;
-                    data.push(if use_inv_w { nw * inv_w } else { nw / w_sum });
+                        let wj = scale_w(weights[first + j], scale, inv_scale, use_mul);
+                        let nw = nb * wj;
+                        data.push(if use_inv_w { nw * inv_w } else { nw / w_sum });
+                    }
                     indices.push(first + j);
                 }
                 indptr.push(data.len());
@@ -174,7 +187,7 @@ impl NurbsCurve {
             for &u in params {
                 let span = find_span_from_hint(n, p, u, &self.knots, hint);
                 hint = span;
-                ders_basis_funs_with_scratch(
+                let scale_h = ders_basis_funs_rescaled_with_scratch(
                     span,
                     u,
                     p,
@@ -184,23 +197,8 @@ impl NurbsCurve {
                     &mut scratch,
                 );
                 let first = span - p;
-                let mut w_min = f64::INFINITY;
-                let mut w_max = 0.0_f64;
-                for &wj in &weights[first..first + p1] {
-                    if wj < w_min {
-                        w_min = wj;
-                    }
-                    if wj > w_max {
-                        w_max = wj;
-                    }
-                }
-                if !w_max.is_finite() || w_max <= 0.0 {
+                let Some(scale) = active_weight_scale(&nders[..p1], weights, first) else {
                     return Err(NurbsError::ZeroRationalDenominator { u });
-                }
-                let scale = if w_min >= 1e-30 && w_max <= 1e30 {
-                    1.0
-                } else {
-                    pow2_max_scale(w_max)
                 };
                 let inv_scale = 1.0 / scale;
                 let use_mul = inv_scale.is_finite();
@@ -209,21 +207,40 @@ impl NurbsCurve {
                 for k in 0..=du {
                     let mut w_k = 0.0_f64;
                     for j in 0..p1 {
-                        let wj = if scale == 1.0 {
-                            weights[first + j]
-                        } else if use_mul {
-                            weights[first + j] * inv_scale
-                        } else {
-                            weights[first + j] / scale
-                        };
-                        let wn = nders[k * p1 + j] * wj;
+                        let nd = nders[k * p1 + j];
+                        if nd == 0.0 {
+                            continue;
+                        }
+                        let wj = scale_w(weights[first + j], scale, inv_scale, use_mul);
+                        if !wj.is_finite() {
+                            return Err(NurbsError::NonFiniteValue {
+                                context: "basis_matrix_csr",
+                                index: first + j,
+                                value: wj,
+                            });
+                        }
+                        let wn = nd * wj;
                         ad[k * p1 + j] = wn;
                         w_k += wn;
                     }
                     wd[k] = w_k;
                 }
                 rat_deriv_quotient_1d_unchecked(&ad, &wd, p1, deriv_order, u, &mut rd)?;
-                data.extend_from_slice(&rd[row_off..row_off + p1]);
+                if scale_h == 1.0 {
+                    data.extend_from_slice(&rd[row_off..row_off + p1]);
+                } else {
+                    for j in 0..p1 {
+                        let unscaled = div_pow_k(rd[row_off + j], scale_h, deriv_order);
+                        if !unscaled.is_finite() {
+                            return Err(NurbsError::NonFiniteValue {
+                                context: "basis_matrix_csr",
+                                index: j,
+                                value: unscaled,
+                            });
+                        }
+                        data.push(unscaled);
+                    }
+                }
                 for j in 0..p1 {
                     indices.push(first + j);
                 }
@@ -504,39 +521,18 @@ impl NurbsCurve {
                 }
             }
             (Some(weights), 3) => {
-                let mut w_min = f64::INFINITY;
-                let mut w_max = 0.0_f64;
-                for (j, &n_j) in basis_slice.iter().enumerate() {
-                    if n_j != 0.0 {
-                        let wj = weights[first_cp + j];
-                        if wj < w_min {
-                            w_min = wj;
-                        }
-                        if wj > w_max {
-                            w_max = wj;
-                        }
-                    }
-                }
-                if !w_max.is_finite() || w_max <= 0.0 {
+                let Some(scale) = active_weight_scale(basis_slice, weights, first_cp) else {
                     return Err(NurbsError::ZeroRationalDenominator { u });
-                }
-                let scale = if w_min >= 1e-30 && w_max <= 1e30 {
-                    1.0
-                } else {
-                    pow2_max_scale(w_max)
                 };
                 let inv_scale = 1.0 / scale;
                 let use_mul = inv_scale.is_finite();
                 let (mut x, mut y, mut z, mut w_sum) = (0.0, 0.0, 0.0, 0.0);
                 for (j, &n_j) in basis_slice.iter().enumerate() {
+                    if n_j == 0.0 {
+                        continue;
+                    }
                     let cp_idx = first_cp + j;
-                    let wj = if scale == 1.0 {
-                        weights[cp_idx]
-                    } else if use_mul {
-                        weights[cp_idx] * inv_scale
-                    } else {
-                        weights[cp_idx] / scale
-                    };
+                    let wj = scale_w(weights[cp_idx], scale, inv_scale, use_mul);
                     let nw = n_j * wj;
                     w_sum += nw;
                     let off = cp_idx * 3;
@@ -559,39 +555,18 @@ impl NurbsCurve {
                 }
             }
             (Some(weights), 2) => {
-                let mut w_min = f64::INFINITY;
-                let mut w_max = 0.0_f64;
-                for (j, &n_j) in basis_slice.iter().enumerate() {
-                    if n_j != 0.0 {
-                        let wj = weights[first_cp + j];
-                        if wj < w_min {
-                            w_min = wj;
-                        }
-                        if wj > w_max {
-                            w_max = wj;
-                        }
-                    }
-                }
-                if !w_max.is_finite() || w_max <= 0.0 {
+                let Some(scale) = active_weight_scale(basis_slice, weights, first_cp) else {
                     return Err(NurbsError::ZeroRationalDenominator { u });
-                }
-                let scale = if w_min >= 1e-30 && w_max <= 1e30 {
-                    1.0
-                } else {
-                    pow2_max_scale(w_max)
                 };
                 let inv_scale = 1.0 / scale;
                 let use_mul = inv_scale.is_finite();
                 let (mut x, mut y, mut w_sum) = (0.0, 0.0, 0.0);
                 for (j, &n_j) in basis_slice.iter().enumerate() {
+                    if n_j == 0.0 {
+                        continue;
+                    }
                     let cp_idx = first_cp + j;
-                    let wj = if scale == 1.0 {
-                        weights[cp_idx]
-                    } else if use_mul {
-                        weights[cp_idx] * inv_scale
-                    } else {
-                        weights[cp_idx] / scale
-                    };
+                    let wj = scale_w(weights[cp_idx], scale, inv_scale, use_mul);
                     let nw = n_j * wj;
                     w_sum += nw;
                     let off = cp_idx * 2;
@@ -611,40 +586,19 @@ impl NurbsCurve {
                 }
             }
             (Some(weights), _) => {
-                let mut w_min = f64::INFINITY;
-                let mut w_max = 0.0_f64;
-                for (j, &n_j) in basis_slice.iter().enumerate() {
-                    if n_j != 0.0 {
-                        let wj = weights[first_cp + j];
-                        if wj < w_min {
-                            w_min = wj;
-                        }
-                        if wj > w_max {
-                            w_max = wj;
-                        }
-                    }
-                }
-                if !w_max.is_finite() || w_max <= 0.0 {
+                let Some(scale) = active_weight_scale(basis_slice, weights, first_cp) else {
                     return Err(NurbsError::ZeroRationalDenominator { u });
-                }
-                let scale = if w_min >= 1e-30 && w_max <= 1e30 {
-                    1.0
-                } else {
-                    pow2_max_scale(w_max)
                 };
                 let inv_scale = 1.0 / scale;
                 let use_mul = inv_scale.is_finite();
                 out.fill(0.0);
                 let mut w_sum = 0.0;
                 for (j, &n_j) in basis_slice.iter().enumerate() {
+                    if n_j == 0.0 {
+                        continue;
+                    }
                     let cp_idx = first_cp + j;
-                    let wj = if scale == 1.0 {
-                        weights[cp_idx]
-                    } else if use_mul {
-                        weights[cp_idx] * inv_scale
-                    } else {
-                        weights[cp_idx] / scale
-                    };
+                    let wj = scale_w(weights[cp_idx], scale, inv_scale, use_mul);
                     let nw = n_j * wj;
                     w_sum += nw;
                     let cp_offset = cp_idx * dim;

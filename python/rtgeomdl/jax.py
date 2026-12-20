@@ -151,6 +151,110 @@ def basis_matrix_jax_bcoo(
     return jsparse.BCOO((vals, coords), shape=shape)
 
 
+_DENSE_BASIS_MAX_CTRL = 128
+_DENSE_BASIS_MAX_ELEMS = 262_144
+
+
+def _build_dense_basis(
+    col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
+) -> np.ndarray | None:
+    m, k1, _ = basis_np.shape
+    if m == 0 or n_ctrl == 0 or n_ctrl > _DENSE_BASIS_MAX_CTRL:
+        return None
+    if m * k1 * n_ctrl > _DENSE_BASIS_MAX_ELEMS:
+        return None
+    rows = np.arange(m, dtype=np.int64)[:, None]
+    if k1 == 1:
+        dense = np.zeros((m, n_ctrl), dtype=np.float64)
+        dense[rows, col_idx_np] = basis_np[:, 0, :]
+        return dense
+    dense = np.zeros((k1, m, n_ctrl), dtype=np.float64)
+    for k in range(k1):
+        dense[k, rows, col_idx_np] = basis_np[:, k, :]
+    return np.ascontiguousarray(dense.reshape(k1 * m, n_ctrl))
+
+
+def _dtype_eps_f64(dtype: Any) -> float | None:
+    dt = jnp.dtype(dtype)
+    if dt == jnp.float64:
+        return None
+    if dt == jnp.bfloat16:
+        return float(2.0**-7)
+    if jnp.issubdtype(dt, jnp.floating):
+        return float(jnp.finfo(dt).eps)
+    return None
+
+
+def _snap_params_to_domain(
+    u_f64: np.ndarray, knots_np: np.ndarray, degree: int, src_dtype: Any
+) -> np.ndarray:
+    eps = _dtype_eps_f64(src_dtype)
+    if eps is None or u_f64.size == 0:
+        return u_f64
+    n_ctrl = knots_np.shape[0] - degree - 1
+    if n_ctrl <= degree or degree < 0:
+        return u_f64
+    u_min = float(knots_np[degree])
+    u_max = float(knots_np[n_ctrl])
+    if not (math.isfinite(u_min) and math.isfinite(u_max) and u_min < u_max):
+        return u_f64
+    tol_scale = 2.0 * eps
+    span = u_max - u_min
+    span_f = span if math.isfinite(span) else 0.0
+    tol_lo = tol_scale * max(abs(u_min), span_f)
+    tol_hi = tol_scale * max(abs(u_max), span_f)
+    lo_mask = (u_f64 < u_min) & (u_f64 >= u_min - tol_lo)
+    hi_mask = (u_f64 > u_max) & (u_f64 <= u_max + tol_hi)
+    if not (np.any(lo_mask) or np.any(hi_mask)):
+        return u_f64
+    out = u_f64.copy()
+    out[lo_mask] = u_min
+    out[hi_mask] = u_max
+    return out
+
+
+def _normalize_weights_jax(w_w: jax.Array, axis: int | tuple[int, ...]) -> jax.Array:
+    w_abs = jax.lax.stop_gradient(jnp.abs(w_w))
+    w_max = jnp.max(w_abs, axis=axis, keepdims=True)
+    w_min = jnp.min(w_abs, axis=axis, keepdims=True)
+    w_geo = jnp.sqrt(w_max) * jnp.sqrt(w_min)
+    w_scale = jnp.where(w_geo > 0, w_geo, jnp.where(w_max > 0, w_max, 1.0))
+    return w_w / w_scale
+
+
+def _broadcast_ctrl_and_weight(
+    ctrl_w: jax.Array, w_exp: jax.Array, ctrl_nd: int
+) -> tuple[jax.Array, jax.Array]:
+    c_batch = ctrl_w.shape[:-ctrl_nd]
+    w_batch = w_exp.shape[:-ctrl_nd]
+    if c_batch == w_batch:
+        return ctrl_w, w_exp
+    batch_shape = jnp.broadcast_shapes(c_batch, w_batch)
+    ctrl_b = (
+        jnp.broadcast_to(ctrl_w, (*batch_shape, *ctrl_w.shape[-ctrl_nd:]))
+        if c_batch != batch_shape
+        else ctrl_w
+    )
+    w_b = (
+        jnp.broadcast_to(w_exp, (*batch_shape, *w_exp.shape[-ctrl_nd:]))
+        if w_batch != batch_shape
+        else w_exp
+    )
+    return ctrl_b, w_b
+
+
+def _leibniz_derivs_jax(ad: jax.Array, wd: jax.Array, deriv_order: int) -> jax.Array:
+    w0 = wd[..., 0][..., None]
+    derivs: list[jax.Array] = [ad[..., 0, :] / w0]
+    for k in range(1, deriv_order + 1):
+        acc = ad[..., k, :]
+        for i in range(1, k + 1):
+            coeff = float(math.comb(k, i))
+            acc = acc - coeff * wd[..., i][..., None] * derivs[k - i]
+        derivs.append(acc / w0)
+    return jnp.stack(derivs, axis=-2)
+
+
 def make_curve_eval_fn(
     knots: npt.ArrayLike,
     degree: int,
@@ -161,7 +265,24 @@ def make_curve_eval_fn(
     col_idx_np, basis_np, n_ctrl = _extract_banded_basis(knots, int(degree), params, int(deriv_order))
     col_idx = jnp.asarray(col_idx_np, dtype=jnp.int32)
     basis_f64 = basis_np
+    dense_f64 = _build_dense_basis(col_idx_np, basis_np, n_ctrl)
     k_order = int(deriv_order)
+    m_samples = int(col_idx_np.shape[0])
+
+    def _contract(field: jax.Array) -> jax.Array:
+        if dense_f64 is not None:
+            dense = jnp.asarray(dense_f64, dtype=field.dtype)
+            out = jnp.matmul(dense, field)
+            if k_order == 0:
+                return out
+            batch = field.shape[:-2]
+            dim = field.shape[-1]
+            return jnp.swapaxes(out.reshape(*batch, k_order + 1, m_samples, dim), -3, -2)
+        basis = jnp.asarray(basis_f64, dtype=field.dtype)
+        gathered = field[..., col_idx, :]
+        if k_order == 0:
+            return jnp.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
+        return jnp.einsum("mkj,...mjd->...mkd", basis, gathered)
 
     def eval_fn(ctrlpts: jax.Array, weights: jax.Array | None = None) -> jax.Array:
         if ctrlpts.ndim < 2 or ctrlpts.shape[-2] != n_ctrl:
@@ -170,45 +291,29 @@ def make_curve_eval_fn(
             )
         work_dtype = _promote_jax_dtype(ctrlpts, weights)
         acc_dtype = _accum_jax_dtype(work_dtype)
-        basis = jnp.asarray(basis_f64, dtype=acc_dtype)
+        ctrl_w = ctrlpts.astype(acc_dtype)
         if weights is None:
-            ctrl_w = ctrlpts.astype(acc_dtype)
-            gathered = ctrl_w[..., col_idx, :]
-            if k_order == 0:
-                out = jnp.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
-            else:
-                out = jnp.einsum("mkj,...mjd->...mkd", basis, gathered)
-            return out.astype(work_dtype)
+            return _contract(ctrl_w).astype(work_dtype)
 
         if weights.ndim < 1 or weights.shape[-1] != n_ctrl:
             raise ValueError(
                 f"expected weights.shape[-1] == {n_ctrl}, got shape {weights.shape}"
             )
-        ctrl_w = ctrlpts.astype(acc_dtype)
         w_w = weights.astype(acc_dtype)
-        w_scale = jax.lax.stop_gradient(jnp.max(jnp.abs(w_w), axis=-1, keepdims=True))
-        w_scale = jnp.where(w_scale > 0, w_scale, jnp.ones_like(w_scale))
-        w_norm = w_w / w_scale
-        homog = ctrl_w * w_norm[..., None]
-        gathered_a = homog[..., col_idx, :]
-        gathered_w = w_norm[..., col_idx]
-
+        w_exp = _normalize_weights_jax(w_w, -1)[..., None]
+        ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
+        if m_samples == 0:
+            shape = (
+                (*ctrl_b.shape[:-2], 0, ctrl_b.shape[-1])
+                if k_order == 0
+                else (*ctrl_b.shape[:-2], 0, k_order + 1, ctrl_b.shape[-1])
+            )
+            return jnp.empty(shape, dtype=work_dtype)
+        homog = jnp.concatenate([ctrl_b * w_b, w_b], axis=-1)
+        out_h = _contract(homog)
         if k_order == 0:
-            a0 = jnp.einsum("mj,...mjd->...md", basis[:, 0, :], gathered_a)
-            w0 = jnp.einsum("mj,...mj->...m", basis[:, 0, :], gathered_w)
-            return (a0 / w0[..., None]).astype(work_dtype)
-
-        ad = jnp.einsum("mkj,...mjd->...mkd", basis, gathered_a)
-        wd = jnp.einsum("mkj,...mj->...mk", basis, gathered_w)
-        inv_w0 = 1.0 / wd[..., 0][..., None]
-        derivs: list[jax.Array] = [ad[..., 0, :] * inv_w0]
-        for k in range(1, k_order + 1):
-            acc = ad[..., k, :]
-            for i in range(1, k + 1):
-                coeff = float(math.comb(k, i))
-                acc = acc - coeff * wd[..., i][..., None] * derivs[k - i]
-            derivs.append(acc * inv_w0)
-        return jnp.stack(derivs, axis=-2).astype(work_dtype)
+            return (out_h[..., :-1] / out_h[..., -1:]).astype(work_dtype)
+        return _leibniz_derivs_jax(out_h[..., :-1], out_h[..., -1], k_order).astype(work_dtype)
 
     return eval_fn
 
@@ -229,14 +334,35 @@ def make_surface_eval_fn(
         raise ValueError(
             f"scattered surface evaluator requires len(us) == len(vs), got {u_idx_np.shape[0]} vs {v_idx_np.shape[0]}"
         )
+    mu = int(u_idx_np.shape[0])
+    mv = int(v_idx_np.shape[0])
     u_idx = jnp.asarray(u_idx_np, dtype=jnp.int32)
     v_idx = jnp.asarray(v_idx_np, dtype=jnp.int32)
     u_vals_f64 = u_vals_np[:, 0, :]
     v_vals_f64 = v_vals_np[:, 0, :]
     is_grid = bool(grid)
+    u_dense_f64 = _build_dense_basis(u_idx_np, u_vals_np, nu) if is_grid else None
+    v_dense_f64 = _build_dense_basis(v_idx_np, v_vals_np, nv) if is_grid else None
+    if u_dense_f64 is None or v_dense_f64 is None:
+        u_dense_f64 = None
+        v_dense_f64 = None
     flat_idx = None if is_grid else (u_idx[:, :, None] * nv + v_idx[:, None, :])
 
     def _contract(field: jax.Array) -> jax.Array:
+        if is_grid and u_dense_f64 is not None and v_dense_f64 is not None:
+            u_mat = jnp.asarray(u_dense_f64, dtype=field.dtype)
+            v_mat = jnp.asarray(v_dense_f64, dtype=field.dtype)
+            batch_shape = field.shape[:-3]
+            dim = field.shape[-1]
+            if nu * mv <= mu * nv:
+                tmp = jnp.matmul(v_mat, field)
+                return jnp.matmul(u_mat, tmp.reshape(*batch_shape, nu, mv * dim)).reshape(
+                    *batch_shape, mu, mv, dim
+                )
+            tmp = jnp.matmul(u_mat, field.reshape(*batch_shape, nu, nv * dim)).reshape(
+                *batch_shape, mu, nv, dim
+            )
+            return jnp.matmul(v_mat, tmp)
         u_val = jnp.asarray(u_vals_f64, dtype=field.dtype)
         v_val = jnp.asarray(v_vals_f64, dtype=field.dtype)
         if is_grid:
@@ -258,18 +384,22 @@ def make_surface_eval_fn(
             )
         work_dtype = _promote_jax_dtype(ctrlpts, weights)
         acc_dtype = _accum_jax_dtype(work_dtype)
+        ctrl_w = ctrlpts.astype(acc_dtype)
         if weights is None:
-            return _contract(ctrlpts.astype(acc_dtype)).astype(work_dtype)
+            return _contract(ctrl_w).astype(work_dtype)
         if weights.ndim < 2 or weights.shape[-2] != nu or weights.shape[-1] != nv:
             raise ValueError(
                 f"expected weights.shape[-2:] == ({nu}, {nv}), got shape {weights.shape}"
             )
-        ctrl_w = ctrlpts.astype(acc_dtype)
         w_w = weights.astype(acc_dtype)
-        w_scale = jax.lax.stop_gradient(jnp.max(jnp.abs(w_w), axis=(-2, -1), keepdims=True))
-        w_scale = jnp.where(w_scale > 0, w_scale, jnp.ones_like(w_scale))
-        w_exp = (w_w / w_scale)[..., None]
-        homog = jnp.concatenate([ctrl_w * w_exp, w_exp], axis=-1)
+        w_exp = _normalize_weights_jax(w_w, (-2, -1))[..., None]
+        ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 3)
+        if mu == 0 or (is_grid and mv == 0):
+            batch_shape = ctrl_b.shape[:-3]
+            dim = ctrl_b.shape[-1]
+            out_shape = (*batch_shape, mu, mv, dim) if is_grid else (*batch_shape, mu, dim)
+            return jnp.empty(out_shape, dtype=work_dtype)
+        homog = jnp.concatenate([ctrl_b * w_b, w_b], axis=-1)
         out_h = _contract(homog)
         return (out_h[..., :-1] / out_h[..., -1:]).astype(work_dtype)
 
@@ -303,7 +433,8 @@ def eval_curve(
         def _fn(u_in: jax.Array, p_in: jax.Array) -> jax.Array:
             def _host_fwd(u_h: Any, p_h: Any) -> np.ndarray:
                 crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
-                return _cast_out(crv.eval_batch(_host_f64(u_h)), out_dtype)
+                u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+                return _cast_out(crv.eval_batch(u_s), out_dtype)
 
             return _pure_callback(
                 _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, p_in
@@ -319,7 +450,8 @@ def eval_curve(
 
             def _host_bwd(u_h: Any, p_h: Any, g_h: Any) -> tuple[np.ndarray, np.ndarray]:
                 crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
-                vjp = curve_eval_vjp(crv, _host_f64(u_h), _host_f64(g_h))
+                u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+                vjp = curve_eval_vjp(crv, u_s, _host_f64(g_h))
                 return _cast_out(vjp.grad_u, u_in.dtype), _cast_out(vjp.grad_ctrlpts, p_in.dtype)
 
             return _pure_callback(
@@ -340,7 +472,8 @@ def eval_curve(
     def _fn_rat(u_in: jax.Array, p_in: jax.Array, w_in: jax.Array) -> jax.Array:
         def _host_fwd(u_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
             crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
-            return _cast_out(crv.eval_batch(_host_f64(u_h)), out_dtype)
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+            return _cast_out(crv.eval_batch(u_s), out_dtype)
 
         return _pure_callback(
             _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, p_in, w_in
@@ -360,7 +493,8 @@ def eval_curve(
             u_h: Any, p_h: Any, w_h: Any, g_h: Any
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
-            vjp = curve_eval_vjp(crv, _host_f64(u_h), _host_f64(g_h))
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+            vjp = curve_eval_vjp(crv, u_s, _host_f64(g_h))
             assert vjp.grad_weights is not None
             return (
                 _cast_out(vjp.grad_u, u_in.dtype),
@@ -414,7 +548,8 @@ def eval_curve_ders(
         def _fn(u_in: jax.Array, p_in: jax.Array) -> jax.Array:
             def _host_fwd(u_h: Any, p_h: Any) -> np.ndarray:
                 crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
-                return _cast_out(crv.eval_ders_batch(_host_f64(u_h), k_order), out_dtype)
+                u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+                return _cast_out(crv.eval_ders_batch(u_s, k_order), out_dtype)
 
             return _pure_callback(
                 _host_fwd, jax.ShapeDtypeStruct((m, k_order + 1, dim), out_dtype), u_in, p_in
@@ -430,7 +565,8 @@ def eval_curve_ders(
 
             def _host_bwd(u_h: Any, p_h: Any, g_h: Any) -> tuple[np.ndarray, np.ndarray]:
                 crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
-                vjp = curve_eval_ders_vjp(crv, _host_f64(u_h), k_order, _host_f64(g_h))
+                u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+                vjp = curve_eval_ders_vjp(crv, u_s, k_order, _host_f64(g_h))
                 return _cast_out(vjp.grad_u, u_in.dtype), _cast_out(vjp.grad_ctrlpts, p_in.dtype)
 
             return _pure_callback(
@@ -451,7 +587,8 @@ def eval_curve_ders(
     def _fn_rat(u_in: jax.Array, p_in: jax.Array, w_in: jax.Array) -> jax.Array:
         def _host_fwd(u_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
             crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
-            return _cast_out(crv.eval_ders_batch(_host_f64(u_h), k_order), out_dtype)
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+            return _cast_out(crv.eval_ders_batch(u_s, k_order), out_dtype)
 
         return _pure_callback(
             _host_fwd,
@@ -475,7 +612,8 @@ def eval_curve_ders(
             u_h: Any, p_h: Any, w_h: Any, g_h: Any
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
-            vjp = curve_eval_ders_vjp(crv, _host_f64(u_h), k_order, _host_f64(g_h))
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
+            vjp = curve_eval_ders_vjp(crv, u_s, k_order, _host_f64(g_h))
             assert vjp.grad_weights is not None
             return (
                 _cast_out(vjp.grad_u, u_in.dtype),
@@ -533,7 +671,9 @@ def eval_surface(
         def _fn(u_in: jax.Array, v_in: jax.Array, p_in: jax.Array) -> jax.Array:
             def _host_fwd(u_h: Any, v_h: Any, p_h: Any) -> np.ndarray:
                 surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
-                return _cast_out(surf.eval_batch(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+                u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+                v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+                return _cast_out(surf.eval_batch(u_s, v_s), out_dtype)
 
             return _pure_callback(
                 _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, v_in, p_in
@@ -553,7 +693,9 @@ def eval_surface(
                 u_h: Any, v_h: Any, p_h: Any, g_h: Any
             ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                 surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
-                vjp = surface_eval_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+                u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+                v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+                vjp = surface_eval_vjp(surf, u_s, v_s, _host_f64(g_h))
                 return (
                     _cast_out(vjp.grad_u, u_in.dtype),
                     _cast_out(vjp.grad_v, v_in.dtype),
@@ -582,7 +724,9 @@ def eval_surface(
     ) -> jax.Array:
         def _host_fwd(u_h: Any, v_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
             surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
-            return _cast_out(surf.eval_batch(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+            return _cast_out(surf.eval_batch(u_s, v_s), out_dtype)
 
         return _pure_callback(
             _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, v_in, p_in, w_in
@@ -602,7 +746,9 @@ def eval_surface(
             u_h: Any, v_h: Any, p_h: Any, w_h: Any, g_h: Any
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
-            vjp = surface_eval_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+            vjp = surface_eval_vjp(surf, u_s, v_s, _host_f64(g_h))
             assert vjp.grad_weights is not None
             return (
                 _cast_out(vjp.grad_u, u_in.dtype),
@@ -663,7 +809,9 @@ def eval_surface_grid(
         def _fn(u_in: jax.Array, v_in: jax.Array, p_in: jax.Array) -> jax.Array:
             def _host_fwd(u_h: Any, v_h: Any, p_h: Any) -> np.ndarray:
                 surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
-                return _cast_out(surf.eval_grid(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+                u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+                v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+                return _cast_out(surf.eval_grid(u_s, v_s), out_dtype)
 
             return _pure_callback(
                 _host_fwd, jax.ShapeDtypeStruct((mu, mv, dim), out_dtype), u_in, v_in, p_in
@@ -683,7 +831,9 @@ def eval_surface_grid(
                 u_h: Any, v_h: Any, p_h: Any, g_h: Any
             ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                 surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
-                vjp = surface_eval_grid_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+                u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+                v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+                vjp = surface_eval_grid_vjp(surf, u_s, v_s, _host_f64(g_h))
                 return (
                     _cast_out(vjp.grad_u, u_in.dtype),
                     _cast_out(vjp.grad_v, v_in.dtype),
@@ -712,7 +862,9 @@ def eval_surface_grid(
     ) -> jax.Array:
         def _host_fwd(u_h: Any, v_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
             surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
-            return _cast_out(surf.eval_grid(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+            return _cast_out(surf.eval_grid(u_s, v_s), out_dtype)
 
         return _pure_callback(
             _host_fwd, jax.ShapeDtypeStruct((mu, mv, dim), out_dtype), u_in, v_in, p_in, w_in
@@ -732,7 +884,9 @@ def eval_surface_grid(
             u_h: Any, v_h: Any, p_h: Any, w_h: Any, g_h: Any
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
-            vjp = surface_eval_grid_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_in.dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_in.dtype)
+            vjp = surface_eval_grid_vjp(surf, u_s, v_s, _host_f64(g_h))
             assert vjp.grad_weights is not None
             return (
                 _cast_out(vjp.grad_u, u_in.dtype),

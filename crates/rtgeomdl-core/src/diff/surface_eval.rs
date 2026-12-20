@@ -1,9 +1,12 @@
-use super::curve_eval::scale_w;
+use super::curve_eval::{safe_rat_weighted_term, scale_w};
 use super::{
     checked_product_2, checked_product_3, validate_finite_slice, validate_tangent_inputs,
     SurfaceEvalVjp,
 };
-use crate::basis::{ders_basis_funs_with_scratch, find_span_from_hint, DersBasisScratch, Side};
+use crate::basis::{
+    ders_basis_funs_rescaled_with_scratch, div_pow_k, find_span_from_hint, find_span_side,
+    DersBasisScratch, Side,
+};
 use crate::error::NurbsError;
 use crate::homog::pow2_max_scale;
 use crate::parallel::try_map_range_chunks;
@@ -48,20 +51,26 @@ fn surface_vjp_work_per_item(surface: &NurbsSurface) -> usize {
 }
 
 #[inline]
-pub(super) fn patch_surface_weight_divisor(
+pub(super) fn active_patch_weight_divisor(
+    nu0: &[f64],
+    nv0: &[f64],
     weights: &[f64],
     first_u: usize,
     first_v: usize,
-    pu1: usize,
-    pv1: usize,
     nv: usize,
-) -> f64 {
+) -> Option<f64> {
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
-    for a in 0..pu1 {
+    for (a, &na) in nu0.iter().enumerate() {
+        if na == 0.0 {
+            continue;
+        }
         let row_base = (first_u + a) * nv + first_v;
-        for &w in &weights[row_base..row_base + pv1] {
-            let av = w.abs();
+        for (b, &mb) in nv0.iter().enumerate() {
+            if mb == 0.0 {
+                continue;
+            }
+            let av = weights[row_base + b].abs();
             if av < w_min {
                 w_min = av;
             }
@@ -70,11 +79,61 @@ pub(super) fn patch_surface_weight_divisor(
             }
         }
     }
-    if w_min >= 1e-30 && w_max <= 1e30 {
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
+    }
+    Some(if w_min >= 1e-30 && w_max <= 1e30 {
         1.0
     } else {
         pow2_max_scale(w_max)
+    })
+}
+
+#[inline]
+fn div_pow_kl(mut val: f64, hu: f64, k: usize, hv: f64, l: usize) -> f64 {
+    if val == 0.0 || (hu == 1.0 && hv == 1.0) {
+        return val;
     }
+    let mut ru = if hu == 1.0 { 0 } else { k };
+    let mut rv = if hv == 1.0 { 0 } else { l };
+    while ru > 0 && rv > 0 {
+        let pick_u = if val.abs() >= 1.0 { hu >= hv } else { hu <= hv };
+        if pick_u {
+            val /= hu;
+            ru -= 1;
+        } else {
+            val /= hv;
+            rv -= 1;
+        }
+    }
+    div_pow_k(div_pow_k(val, hu, ru), hv, rv)
+}
+
+#[inline]
+fn patch_shift_finite(
+    ctrlpts: &[f64],
+    first_u: usize,
+    first_v: usize,
+    pu1: usize,
+    pv1: usize,
+    nv: usize,
+    dim: usize,
+) -> bool {
+    let base0 = (first_u * nv + first_v) * dim;
+    let cp0 = &ctrlpts[base0..base0 + dim];
+    for a in 0..pu1 {
+        let row_base = (first_u + a) * nv + first_v;
+        for b in 0..pv1 {
+            let off = (row_base + b) * dim;
+            let cp = &ctrlpts[off..off + dim];
+            for d in 0..dim {
+                if !(cp[d] - cp0[d]).is_finite() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 #[inline]
@@ -134,8 +193,10 @@ pub(crate) fn accumulate_surface_point_vjp(
     let span_v = find_span_from_hint(nv - 1, pv, v, knots_v, *hint_v);
     *hint_u = span_u;
     *hint_v = span_v;
-    ders_basis_funs_with_scratch(span_u, u, pu, 1, knots_u, nders_u, scratch_u);
-    ders_basis_funs_with_scratch(span_v, v, pv, 1, knots_v, nders_v, scratch_v);
+    let scale_hu =
+        ders_basis_funs_rescaled_with_scratch(span_u, u, pu, 1, knots_u, nders_u, scratch_u);
+    let scale_hv =
+        ders_basis_funs_rescaled_with_scratch(span_v, v, pv, 1, knots_v, nders_v, scratch_v);
 
     let first_u = span_u - pu;
     let first_v = span_v - pv;
@@ -143,12 +204,17 @@ pub(crate) fn accumulate_surface_point_vjp(
     let nu1 = &nders_u[pu1..2 * pu1];
     let nv0 = &nders_v[0..pv1];
     let nv1 = &nders_v[pv1..2 * pv1];
+    let shift = (scale_hu != 1.0 || scale_hv != 1.0)
+        && patch_shift_finite(ctrlpts, first_u, first_v, pu1, pv1, nv, dim);
+    let base0 = (first_u * nv + first_v) * dim;
+    let cp0 = &ctrlpts[base0..base0 + dim];
 
     match surface.weights() {
         None => {
             let mut du_acc = 0.0_f64;
             let mut dv_acc = 0.0_f64;
             for (d, &gd) in grad_s.iter().enumerate() {
+                let base_d = if shift { cp0[d] } else { 0.0 };
                 let mut su_d = 0.0_f64;
                 let mut sv_d = 0.0_f64;
                 for a in 0..pu1 {
@@ -160,113 +226,135 @@ pub(crate) fn accumulate_surface_point_vjp(
                     for b in 0..pv1 {
                         let col = first_v + b;
                         let cp_off = (row * nv + col) * dim + d;
-                        let p_d = ctrlpts[cp_off];
-                        rv0 += nv0[b] * p_d;
-                        rv1 += nv1[b] * p_d;
-                        grad_ctrlpts[cp_off] += (n_a0 * nv0[b]) * gd;
+                        let p_d = ctrlpts[cp_off] - base_d;
+                        if nv0[b] != 0.0 {
+                            rv0 += nv0[b] * p_d;
+                            if n_a0 != 0.0 {
+                                grad_ctrlpts[cp_off] += (n_a0 * nv0[b]) * gd;
+                            }
+                        }
+                        if nv1[b] != 0.0 {
+                            rv1 += nv1[b] * p_d;
+                        }
                     }
-                    su_d += n_a1 * rv0;
-                    sv_d += n_a0 * rv1;
+                    if n_a1 != 0.0 {
+                        su_d += n_a1 * rv0;
+                    }
+                    if n_a0 != 0.0 {
+                        sv_d += n_a0 * rv1;
+                    }
                 }
                 du_acc += gd * su_d;
                 dv_acc += gd * sv_d;
             }
-            Ok((du_acc, dv_acc))
+            Ok((
+                div_pow_k(du_acc, scale_hu, 1),
+                div_pow_k(dv_acc, scale_hv, 1),
+            ))
         }
         Some(weights) => {
-            let w_div = patch_surface_weight_divisor(weights, first_u, first_v, pu1, pv1, nv);
+            let w_div = active_patch_weight_divisor(nu0, nv0, weights, first_u, first_v, nv)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let mut w0 = 0.0_f64;
-            let mut wu = 0.0_f64;
-            let mut wv = 0.0_f64;
-            for a in 0..pu1 {
+            for (a, &n_a0) in nu0.iter().enumerate() {
+                if n_a0 == 0.0 {
+                    continue;
+                }
                 let row = first_u + a;
                 let mut rw0 = 0.0_f64;
-                let mut rw1 = 0.0_f64;
-                for b in 0..pv1 {
+                for (b, &m_b0) in nv0.iter().enumerate() {
+                    if m_b0 == 0.0 {
+                        continue;
+                    }
                     let w_ij = scale_w(weights[row * nv + first_v + b], w_div);
-                    rw0 += nv0[b] * w_ij;
-                    rw1 += nv1[b] * w_ij;
+                    rw0 += m_b0 * w_ij;
                 }
-                w0 += nu0[a] * rw0;
-                wu += nu1[a] * rw0;
-                wv += nu0[a] * rw1;
+                w0 += n_a0 * rw0;
             }
             if !w0.is_finite() || w0 == 0.0 {
                 return Err(NurbsError::ZeroRationalDenominator { u });
             }
-            let inv_w0 = 1.0 / w0;
-            let use_inv = inv_w0.is_finite();
+
+            let mut s_pt = vec![0.0_f64; dim];
+            for (d, s_d) in s_pt.iter_mut().enumerate() {
+                let base_d = if shift { cp0[d] } else { 0.0 };
+                let mut a0_d = 0.0_f64;
+                for (a, &n_a0) in nu0.iter().enumerate() {
+                    if n_a0 == 0.0 {
+                        continue;
+                    }
+                    let row = first_u + a;
+                    let mut ra0 = 0.0_f64;
+                    for (b, &m_b0) in nv0.iter().enumerate() {
+                        if m_b0 == 0.0 {
+                            continue;
+                        }
+                        let cidx = row * nv + first_v + b;
+                        let wp = scale_w(weights[cidx], w_div) * (ctrlpts[cidx * dim + d] - base_d);
+                        ra0 += m_b0 * wp;
+                    }
+                    a0_d += n_a0 * ra0;
+                }
+                *s_d = a0_d / w0;
+            }
 
             let mut du_acc = 0.0_f64;
             let mut dv_acc = 0.0_f64;
-            let mut g_dot_s = 0.0_f64;
+            let mut gw_opt = grad_weights;
 
-            for (d, &gd) in grad_s.iter().enumerate() {
-                let mut a0_d = 0.0_f64;
-                let mut au_d = 0.0_f64;
-                let mut av_d = 0.0_f64;
-                for a in 0..pu1 {
-                    let row = first_u + a;
-                    let mut ra0 = 0.0_f64;
-                    let mut ra1 = 0.0_f64;
-                    for b in 0..pv1 {
-                        let cidx = row * nv + first_v + b;
-                        let wp = scale_w(weights[cidx], w_div) * ctrlpts[cidx * dim + d];
-                        ra0 += nv0[b] * wp;
-                        ra1 += nv1[b] * wp;
-                    }
-                    a0_d += nu0[a] * ra0;
-                    au_d += nu1[a] * ra0;
-                    av_d += nu0[a] * ra1;
+            for a in 0..pu1 {
+                let row = first_u + a;
+                let n_a0 = nu0[a];
+                let n_a1 = nu1[a];
+                if n_a0 == 0.0 && n_a1 == 0.0 {
+                    continue;
                 }
-                let s_d = if use_inv { a0_d * inv_w0 } else { a0_d / w0 };
-                let su_d = if use_inv {
-                    (au_d - wu * s_d) * inv_w0
-                } else {
-                    (au_d - wu * s_d) / w0
-                };
-                let sv_d = if use_inv {
-                    (av_d - wv * s_d) * inv_w0
-                } else {
-                    (av_d - wv * s_d) / w0
-                };
-                du_acc += gd * su_d;
-                dv_acc += gd * sv_d;
-                g_dot_s += gd * s_d;
-
-                for (a, &n_a0) in nu0.iter().enumerate() {
-                    let row = first_u + a;
-                    for (b, &m_b0) in nv0.iter().enumerate() {
-                        let cidx = row * nv + first_v + b;
-                        let w_ij = scale_w(weights[cidx], w_div);
-                        let r_ab = if use_inv {
-                            (n_a0 * m_b0 * w_ij) * inv_w0
-                        } else {
-                            (n_a0 * m_b0 * w_ij) / w0
-                        };
-                        grad_ctrlpts[cidx * dim + d] += r_ab * gd;
+                for b in 0..pv1 {
+                    let m_b0 = nv0[b];
+                    let m_b1 = nv1[b];
+                    let n00 = n_a0 * m_b0;
+                    let n10 = n_a1 * m_b0;
+                    let n01 = n_a0 * m_b1;
+                    if n00 == 0.0 && n10 == 0.0 && n01 == 0.0 {
+                        continue;
                     }
-                }
-            }
-
-            if let Some(gw) = grad_weights {
-                for (a, &n_a0) in nu0.iter().enumerate() {
-                    let row = first_u + a;
-                    for (b, &m_b0) in nv0.iter().enumerate() {
-                        let cidx = row * nv + first_v + b;
-                        let base = cidx * dim;
-                        let mut g_dot_p = 0.0_f64;
+                    let cidx = row * nv + first_v + b;
+                    let base = cidx * dim;
+                    let w_raw = weights[cidx];
+                    if n00 != 0.0 {
+                        let r_ab = safe_rat_weighted_term(n00, w_raw, w_div, w0);
                         for (d, &gd) in grad_s.iter().enumerate() {
-                            g_dot_p += gd * ctrlpts[base + d];
+                            grad_ctrlpts[base + d] += r_ab * gd;
                         }
-                        let num = (n_a0 * m_b0) * (g_dot_p - g_dot_s);
-                        let contrib = if use_inv { num * inv_w0 } else { num / w0 };
-                        gw[cidx] += scale_w(contrib, w_div);
+                    }
+                    let mut g_dot_diff = 0.0_f64;
+                    for (d, &gd) in grad_s.iter().enumerate() {
+                        if gd == 0.0 {
+                            continue;
+                        }
+                        let base_d = if shift { cp0[d] } else { 0.0 };
+                        g_dot_diff += gd * ((ctrlpts[base + d] - base_d) - s_pt[d]);
+                    }
+                    if g_dot_diff != 0.0 {
+                        if n10 != 0.0 {
+                            du_acc += safe_rat_weighted_term(n10 * g_dot_diff, w_raw, w_div, w0);
+                        }
+                        if n01 != 0.0 {
+                            dv_acc += safe_rat_weighted_term(n01 * g_dot_diff, w_raw, w_div, w0);
+                        }
+                        if n00 != 0.0 {
+                            if let Some(gw) = gw_opt.as_deref_mut() {
+                                gw[cidx] += scale_w((n00 * g_dot_diff) / w0, w_div);
+                            }
+                        }
                     }
                 }
             }
 
-            Ok((du_acc, dv_acc))
+            Ok((
+                div_pow_k(du_acc, scale_hu, 1),
+                div_pow_k(dv_acc, scale_hv, 1),
+            ))
         }
     }
 }
@@ -276,6 +364,8 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
     surface: &NurbsSurface,
     u: f64,
     v: f64,
+    side_u: Side,
+    side_v: Side,
     grad_s: &[f64],
     grad_su: &[f64],
     grad_sv: &[f64],
@@ -299,12 +389,20 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
     let knots_v = surface.knots_v();
     let ctrlpts = surface.ctrlpts();
 
-    let span_u = find_span_from_hint(nu - 1, pu, u, knots_u, *hint_u);
-    let span_v = find_span_from_hint(nv - 1, pv, v, knots_v, *hint_v);
+    let span_u = match side_u {
+        Side::Right => find_span_from_hint(nu - 1, pu, u, knots_u, *hint_u),
+        Side::Left => find_span_side(nu - 1, pu, u, knots_u, Side::Left)?,
+    };
+    let span_v = match side_v {
+        Side::Right => find_span_from_hint(nv - 1, pv, v, knots_v, *hint_v),
+        Side::Left => find_span_side(nv - 1, pv, v, knots_v, Side::Left)?,
+    };
     *hint_u = span_u;
     *hint_v = span_v;
-    ders_basis_funs_with_scratch(span_u, u, pu, 1, knots_u, nders_u, scratch_u);
-    ders_basis_funs_with_scratch(span_v, v, pv, 1, knots_v, nders_v, scratch_v);
+    let scale_hu =
+        ders_basis_funs_rescaled_with_scratch(span_u, u, pu, 1, knots_u, nders_u, scratch_u);
+    let scale_hv =
+        ders_basis_funs_rescaled_with_scratch(span_v, v, pv, 1, knots_v, nders_v, scratch_v);
 
     let first_u = span_u - pu;
     let first_v = span_v - pv;
@@ -312,6 +410,12 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
     let nu1 = &nders_u[pu1..2 * pu1];
     let nv0 = &nders_v[0..pv1];
     let nv1 = &nders_v[pv1..2 * pv1];
+    let has_gsu = grad_su.iter().any(|&val| val != 0.0);
+    let has_gsv = grad_sv.iter().any(|&val| val != 0.0);
+    let shift = (scale_hu != 1.0 || scale_hv != 1.0)
+        && patch_shift_finite(ctrlpts, first_u, first_v, pu1, pv1, nv, dim);
+    let base0 = (first_u * nv + first_v) * dim;
+    let cp0 = &ctrlpts[base0..base0 + dim];
 
     match surface.weights() {
         None => {
@@ -326,15 +430,25 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
                     let b10 = n1_a * nv0[b];
                     let b01 = n0_a * nv1[b];
                     for d in 0..dim {
-                        grad_ctrlpts[base + d] +=
-                            b00 * grad_s[d] + b10 * grad_su[d] + b01 * grad_sv[d];
+                        let mut contrib = 0.0_f64;
+                        if b00 != 0.0 && grad_s[d] != 0.0 {
+                            contrib += b00 * grad_s[d];
+                        }
+                        if b10 != 0.0 && grad_su[d] != 0.0 {
+                            contrib += b10 * div_pow_k(grad_su[d], scale_hu, 1);
+                        }
+                        if b01 != 0.0 && grad_sv[d] != 0.0 {
+                            contrib += b01 * div_pow_k(grad_sv[d], scale_hv, 1);
+                        }
+                        grad_ctrlpts[base + d] += contrib;
                     }
                 }
             }
             Ok(())
         }
         Some(weights) => {
-            let w_div = patch_surface_weight_divisor(weights, first_u, first_v, pu1, pv1, nv);
+            let w_div = active_patch_weight_divisor(nu0, nv0, weights, first_u, first_v, nv)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let mut w0 = 0.0_f64;
             let mut wu = 0.0_f64;
             let mut wv = 0.0_f64;
@@ -344,20 +458,38 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
                 let mut rw1 = 0.0_f64;
                 for b in 0..pv1 {
                     let w_ij = scale_w(weights[row * nv + first_v + b], w_div);
-                    rw0 += nv0[b] * w_ij;
-                    rw1 += nv1[b] * w_ij;
+                    if nv0[b] != 0.0 {
+                        rw0 += nv0[b] * w_ij;
+                    }
+                    if has_gsv && nv1[b] != 0.0 {
+                        rw1 += nv1[b] * w_ij;
+                    }
                 }
-                w0 += nu0[a] * rw0;
-                wu += nu1[a] * rw0;
-                wv += nu0[a] * rw1;
+                if nu0[a] != 0.0 {
+                    w0 += nu0[a] * rw0;
+                    if has_gsv {
+                        wv += nu0[a] * rw1;
+                    }
+                }
+                if has_gsu && nu1[a] != 0.0 {
+                    wu += nu1[a] * rw0;
+                }
             }
             if !w0.is_finite() || w0 == 0.0 {
                 return Err(NurbsError::ZeroRationalDenominator { u });
             }
             let inv_w0 = 1.0 / w0;
             let use_inv = inv_w0.is_finite();
-            let wu_inv = if use_inv { wu * inv_w0 } else { wu / w0 };
-            let wv_inv = if use_inv { wv * inv_w0 } else { wv / w0 };
+            let wu_inv = if has_gsu {
+                if use_inv { wu * inv_w0 } else { wu / w0 }
+            } else {
+                0.0
+            };
+            let wv_inv = if has_gsv {
+                if use_inv { wv * inv_w0 } else { wv / w0 }
+            } else {
+                0.0
+            };
 
             let mut bar_a = vec![0.0_f64; dim];
             let mut bar_au = vec![0.0_f64; dim];
@@ -367,6 +499,7 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
             let mut bar_wv = 0.0_f64;
 
             for d in 0..dim {
+                let base_d = if shift { cp0[d] } else { 0.0 };
                 let mut a0_d = 0.0_f64;
                 let mut au_d = 0.0_f64;
                 let mut av_d = 0.0_f64;
@@ -376,49 +509,90 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
                     let mut ra1 = 0.0_f64;
                     for b in 0..pv1 {
                         let cidx = row * nv + first_v + b;
-                        let wp = scale_w(weights[cidx], w_div) * ctrlpts[cidx * dim + d];
-                        ra0 += nv0[b] * wp;
-                        ra1 += nv1[b] * wp;
+                        let wp = scale_w(weights[cidx], w_div) * (ctrlpts[cidx * dim + d] - base_d);
+                        if nv0[b] != 0.0 {
+                            ra0 += nv0[b] * wp;
+                        }
+                        if has_gsv && nv1[b] != 0.0 {
+                            ra1 += nv1[b] * wp;
+                        }
                     }
-                    a0_d += nu0[a] * ra0;
-                    au_d += nu1[a] * ra0;
-                    av_d += nu0[a] * ra1;
+                    if nu0[a] != 0.0 {
+                        a0_d += nu0[a] * ra0;
+                        if has_gsv {
+                            av_d += nu0[a] * ra1;
+                        }
+                    }
+                    if has_gsu && nu1[a] != 0.0 {
+                        au_d += nu1[a] * ra0;
+                    }
                 }
                 let s_d = if use_inv { a0_d * inv_w0 } else { a0_d / w0 };
-                let su_d = if use_inv {
-                    (au_d - wu * s_d) * inv_w0
-                } else {
-                    (au_d - wu * s_d) / w0
-                };
-                let sv_d = if use_inv {
-                    (av_d - wv * s_d) * inv_w0
-                } else {
-                    (av_d - wv * s_d) / w0
-                };
-
                 let gs = grad_s[d];
-                let gsu = grad_su[d];
-                let gsv = grad_sv[d];
-                let gs_eff = gs - wu_inv * gsu - wv_inv * gsv;
+                let gsu = if grad_su[d] != 0.0 {
+                    div_pow_k(grad_su[d], scale_hu, 1)
+                } else {
+                    0.0
+                };
+                let gsv = if grad_sv[d] != 0.0 {
+                    div_pow_k(grad_sv[d], scale_hv, 1)
+                } else {
+                    0.0
+                };
+                let mut gs_eff = gs;
+                if gsu != 0.0 {
+                    gs_eff -= wu_inv * gsu;
+                }
+                if gsv != 0.0 {
+                    gs_eff -= wv_inv * gsv;
+                }
 
-                bar_au[d] = if use_inv { gsu * inv_w0 } else { gsu / w0 };
-                bar_av[d] = if use_inv { gsv * inv_w0 } else { gsv / w0 };
-                bar_a[d] = if use_inv { gs_eff * inv_w0 } else { gs_eff / w0 };
-                bar_wu -= if use_inv {
-                    (gsu * s_d) * inv_w0
+                bar_au[d] = if gsu != 0.0 {
+                    if use_inv { gsu * inv_w0 } else { gsu / w0 }
                 } else {
-                    (gsu * s_d) / w0
+                    0.0
                 };
-                bar_wv -= if use_inv {
-                    (gsv * s_d) * inv_w0
+                bar_av[d] = if gsv != 0.0 {
+                    if use_inv { gsv * inv_w0 } else { gsv / w0 }
                 } else {
-                    (gsv * s_d) / w0
+                    0.0
                 };
-                bar_w -= if use_inv {
-                    (gs_eff * s_d + gsu * su_d + gsv * sv_d) * inv_w0
+                bar_a[d] = if gs_eff != 0.0 {
+                    if use_inv { gs_eff * inv_w0 } else { gs_eff / w0 }
                 } else {
-                    (gs_eff * s_d + gsu * su_d + gsv * sv_d) / w0
+                    0.0
                 };
+
+                let mut w_term = if gs_eff != 0.0 { gs_eff * s_d } else { 0.0 };
+                if gsu != 0.0 {
+                    let su_d = if use_inv {
+                        (au_d - wu * s_d) * inv_w0
+                    } else {
+                        (au_d - wu * s_d) / w0
+                    };
+                    bar_wu -= if use_inv {
+                        (gsu * s_d) * inv_w0
+                    } else {
+                        (gsu * s_d) / w0
+                    };
+                    w_term += gsu * su_d;
+                }
+                if gsv != 0.0 {
+                    let sv_d = if use_inv {
+                        (av_d - wv * s_d) * inv_w0
+                    } else {
+                        (av_d - wv * s_d) / w0
+                    };
+                    bar_wv -= if use_inv {
+                        (gsv * s_d) * inv_w0
+                    } else {
+                        (gsv * s_d) / w0
+                    };
+                    w_term += gsv * sv_d;
+                }
+                if w_term != 0.0 {
+                    bar_w -= if use_inv { w_term * inv_w0 } else { w_term / w0 };
+                }
             }
 
             for a in 0..pu1 {
@@ -436,19 +610,45 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
                     let mut dotu = 0.0_f64;
                     let mut dotv = 0.0_f64;
                     for d in 0..dim {
+                        let base_d = if shift { cp0[d] } else { 0.0 };
+                        let pd = ctrlpts[base + d] - base_d;
                         let ba = bar_a[d];
                         let bau = bar_au[d];
                         let bav = bar_av[d];
-                        grad_ctrlpts[base + d] += w_ij * (b00 * ba + b10 * bau + b01 * bav);
-                        let pd = ctrlpts[base + d];
-                        dot0 += ba * pd;
-                        dotu += bau * pd;
-                        dotv += bav * pd;
+                        let mut gc = 0.0_f64;
+                        if b00 != 0.0 && ba != 0.0 {
+                            gc += b00 * ba;
+                        }
+                        if b10 != 0.0 && bau != 0.0 {
+                            gc += b10 * bau;
+                        }
+                        if b01 != 0.0 && bav != 0.0 {
+                            gc += b01 * bav;
+                        }
+                        if gc != 0.0 {
+                            grad_ctrlpts[base + d] += w_ij * gc;
+                        }
+                        if ba != 0.0 {
+                            dot0 += ba * pd;
+                        }
+                        if bau != 0.0 {
+                            dotu += bau * pd;
+                        }
+                        if bav != 0.0 {
+                            dotv += bav * pd;
+                        }
                     }
                     if let Some(gw) = grad_weights.as_deref_mut() {
-                        let contrib = b00 * (dot0 + bar_w)
-                            + b10 * (dotu + bar_wu)
-                            + b01 * (dotv + bar_wv);
+                        let mut contrib = 0.0_f64;
+                        if b00 != 0.0 {
+                            contrib += b00 * (dot0 + bar_w);
+                        }
+                        if has_gsu && b10 != 0.0 {
+                            contrib += b10 * (dotu + bar_wu);
+                        }
+                        if has_gsv && b01 != 0.0 {
+                            contrib += b01 * (dotv + bar_wv);
+                        }
                         gw[cidx] += scale_w(contrib, w_div);
                     }
                 }
@@ -647,8 +847,24 @@ pub fn surface_eval_jvp(
             let span_v = find_span_from_hint(nv - 1, pv, v, knots_v, hint_v);
             hint_u = span_u;
             hint_v = span_v;
-            ders_basis_funs_with_scratch(span_u, u, pu, 1, knots_u, &mut nders_u, &mut scratch_u);
-            ders_basis_funs_with_scratch(span_v, v, pv, 1, knots_v, &mut nders_v, &mut scratch_v);
+            let scale_hu = ders_basis_funs_rescaled_with_scratch(
+                span_u,
+                u,
+                pu,
+                1,
+                knots_u,
+                &mut nders_u,
+                &mut scratch_u,
+            );
+            let scale_hv = ders_basis_funs_rescaled_with_scratch(
+                span_v,
+                v,
+                pv,
+                1,
+                knots_v,
+                &mut nders_v,
+                &mut scratch_v,
+            );
 
             let first_u = span_u - pu;
             let first_v = span_v - pv;
@@ -656,11 +872,16 @@ pub fn surface_eval_jvp(
             let nu1 = &nders_u[pu1..2 * pu1];
             let nv0 = &nders_v[0..pv1];
             let nv1 = &nders_v[pv1..2 * pv1];
+            let shift = (scale_hu != 1.0 || scale_hv != 1.0)
+                && patch_shift_finite(ctrlpts, first_u, first_v, pu1, pv1, nv, dim);
+            let base0 = (first_u * nv + first_v) * dim;
+            let cp0 = &ctrlpts[base0..base0 + dim];
             let slot = &mut out[local * dim..(local + 1) * dim];
 
             match weights {
                 None => {
                     for (d, dst) in slot.iter_mut().enumerate() {
+                        let base_d = if shift { cp0[d] } else { 0.0 };
                         let mut su_d = 0.0_f64;
                         let mut sv_d = 0.0_f64;
                         let mut dp_d = 0.0_f64;
@@ -671,44 +892,59 @@ pub fn surface_eval_jvp(
                             let mut rdp = 0.0_f64;
                             for b in 0..pv1 {
                                 let cp_off = (row * nv + first_v + b) * dim + d;
-                                let p_d = ctrlpts[cp_off];
-                                rv0 += nv0[b] * p_d;
-                                rv1 += nv1[b] * p_d;
-                                if let Some(tp) = tan_ctrlpts {
-                                    rdp += nv0[b] * tp[cp_off];
+                                let p_d = ctrlpts[cp_off] - base_d;
+                                if nv0[b] != 0.0 {
+                                    if du != 0.0 {
+                                        rv0 += nv0[b] * p_d;
+                                    }
+                                    if let Some(tp) = tan_ctrlpts {
+                                        rdp += nv0[b] * tp[cp_off];
+                                    }
+                                }
+                                if dv != 0.0 && nv1[b] != 0.0 {
+                                    rv1 += nv1[b] * p_d;
                                 }
                             }
-                            su_d += nu1[a] * rv0;
-                            sv_d += nu0[a] * rv1;
-                            dp_d += nu0[a] * rdp;
+                            if du != 0.0 && nu1[a] != 0.0 {
+                                su_d += nu1[a] * rv0;
+                            }
+                            if nu0[a] != 0.0 {
+                                if dv != 0.0 {
+                                    sv_d += nu0[a] * rv1;
+                                }
+                                dp_d += nu0[a] * rdp;
+                            }
                         }
-                        *dst = su_d * du + sv_d * dv + dp_d;
+                        *dst = div_pow_k(su_d * du, scale_hu, 1)
+                            + div_pow_k(sv_d * dv, scale_hv, 1)
+                            + dp_d;
                     }
                 }
                 Some(ws) => {
-                    let w_div = patch_surface_weight_divisor(ws, first_u, first_v, pu1, pv1, nv);
+                    let w_div = active_patch_weight_divisor(nu0, nv0, ws, first_u, first_v, nv)
+                        .ok_or(NurbsError::ZeroRationalDenominator { u })?;
                     let mut w0 = 0.0_f64;
-                    let mut wu = 0.0_f64;
-                    let mut wv = 0.0_f64;
                     let mut dw0 = 0.0_f64;
-                    for a in 0..pu1 {
+                    for (a, &n_a0) in nu0.iter().enumerate() {
+                        if n_a0 == 0.0 {
+                            continue;
+                        }
                         let row = first_u + a;
                         let mut rw0 = 0.0_f64;
-                        let mut rw1 = 0.0_f64;
                         let mut rdw = 0.0_f64;
-                        for b in 0..pv1 {
+                        for (b, &m_b0) in nv0.iter().enumerate() {
+                            if m_b0 == 0.0 {
+                                continue;
+                            }
                             let cidx = row * nv + first_v + b;
                             let w_ij = scale_w(ws[cidx], w_div);
-                            rw0 += nv0[b] * w_ij;
-                            rw1 += nv1[b] * w_ij;
+                            rw0 += m_b0 * w_ij;
                             if let Some(tw) = tan_weights {
-                                rdw += nv0[b] * scale_w(tw[cidx], w_div);
+                                rdw += m_b0 * scale_w(tw[cidx], w_div);
                             }
                         }
-                        w0 += nu0[a] * rw0;
-                        wu += nu1[a] * rw0;
-                        wv += nu0[a] * rw1;
-                        dw0 += nu0[a] * rdw;
+                        w0 += n_a0 * rw0;
+                        dw0 += n_a0 * rdw;
                     }
                     if !w0.is_finite() || w0 == 0.0 {
                         return Err(NurbsError::ZeroRationalDenominator { u });
@@ -716,52 +952,82 @@ pub fn surface_eval_jvp(
                     let inv_w0 = 1.0 / w0;
                     let use_inv = inv_w0.is_finite();
                     for (d, dst) in slot.iter_mut().enumerate() {
+                        let base_d = if shift { cp0[d] } else { 0.0 };
                         let mut a0_d = 0.0_f64;
-                        let mut au_d = 0.0_f64;
-                        let mut av_d = 0.0_f64;
                         let mut da_d = 0.0_f64;
-                        for a in 0..pu1 {
+                        for (a, &n_a0) in nu0.iter().enumerate() {
+                            if n_a0 == 0.0 {
+                                continue;
+                            }
                             let row = first_u + a;
                             let mut ra0 = 0.0_f64;
-                            let mut ra1 = 0.0_f64;
                             let mut rda = 0.0_f64;
-                            for b in 0..pv1 {
+                            for (b, &m_b0) in nv0.iter().enumerate() {
+                                if m_b0 == 0.0 {
+                                    continue;
+                                }
                                 let cidx = row * nv + first_v + b;
                                 let cp_off = cidx * dim + d;
                                 let w_ij = scale_w(ws[cidx], w_div);
-                                let p_d = ctrlpts[cp_off];
-                                let wp = w_ij * p_d;
-                                ra0 += nv0[b] * wp;
-                                ra1 += nv1[b] * wp;
+                                let p_d = ctrlpts[cp_off] - base_d;
+                                ra0 += m_b0 * (w_ij * p_d);
                                 if let Some(tp) = tan_ctrlpts {
-                                    rda += (nv0[b] * w_ij) * tp[cp_off];
+                                    rda += (m_b0 * w_ij) * tp[cp_off];
                                 }
                                 if let Some(tw) = tan_weights {
-                                    rda += (nv0[b] * scale_w(tw[cidx], w_div)) * p_d;
+                                    rda += (m_b0 * scale_w(tw[cidx], w_div)) * p_d;
                                 }
                             }
-                            a0_d += nu0[a] * ra0;
-                            au_d += nu1[a] * ra0;
-                            av_d += nu0[a] * ra1;
-                            da_d += nu0[a] * rda;
+                            a0_d += n_a0 * ra0;
+                            da_d += n_a0 * rda;
                         }
                         let s_d = if use_inv { a0_d * inv_w0 } else { a0_d / w0 };
-                        let su_d = if use_inv {
-                            (au_d - wu * s_d) * inv_w0
-                        } else {
-                            (au_d - wu * s_d) / w0
-                        };
-                        let sv_d = if use_inv {
-                            (av_d - wv * s_d) * inv_w0
-                        } else {
-                            (av_d - wv * s_d) / w0
-                        };
+                        let mut su_term = 0.0_f64;
+                        let mut sv_term = 0.0_f64;
+                        if du != 0.0 || dv != 0.0 {
+                            for a in 0..pu1 {
+                                let row = first_u + a;
+                                let n_a0 = nu0[a];
+                                let n_a1 = nu1[a];
+                                for b in 0..pv1 {
+                                    let n10 = n_a1 * nv0[b];
+                                    let n01 = n_a0 * nv1[b];
+                                    if (du == 0.0 || n10 == 0.0) && (dv == 0.0 || n01 == 0.0) {
+                                        continue;
+                                    }
+                                    let cidx = row * nv + first_v + b;
+                                    let diff_d = (ctrlpts[cidx * dim + d] - base_d) - s_d;
+                                    if diff_d == 0.0 {
+                                        continue;
+                                    }
+                                    let w_raw = ws[cidx];
+                                    if du != 0.0 && n10 != 0.0 {
+                                        su_term += safe_rat_weighted_term(
+                                            (n10 * du) * diff_d,
+                                            w_raw,
+                                            w_div,
+                                            w0,
+                                        );
+                                    }
+                                    if dv != 0.0 && n01 != 0.0 {
+                                        sv_term += safe_rat_weighted_term(
+                                            (n01 * dv) * diff_d,
+                                            w_raw,
+                                            w_div,
+                                            w0,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let ds_pw = if use_inv {
                             (da_d - dw0 * s_d) * inv_w0
                         } else {
                             (da_d - dw0 * s_d) / w0
                         };
-                        *dst = su_d * du + sv_d * dv + ds_pw;
+                        *dst = div_pow_k(su_term, scale_hu, 1)
+                            + div_pow_k(sv_term, scale_hv, 1)
+                            + ds_pw;
                     }
                 }
             }
@@ -821,6 +1087,7 @@ pub fn surface_eval_grid_vjp(
     let ncomp = dim + usize::from(is_rat);
 
     let mut u_spans = vec![0usize; mu];
+    let mut u_scales = vec![1.0_f64; mu];
     let mut u_ders = vec![0.0_f64; mu * 2 * pu1];
     {
         let mut scratch = DersBasisScratch::new(pu);
@@ -829,7 +1096,7 @@ pub fn surface_eval_grid_vjp(
             let span = find_span_from_hint(nu - 1, pu, u, knots_u, hint);
             hint = span;
             u_spans[r] = span;
-            ders_basis_funs_with_scratch(
+            u_scales[r] = ders_basis_funs_rescaled_with_scratch(
                 span,
                 u,
                 pu,
@@ -842,6 +1109,7 @@ pub fn surface_eval_grid_vjp(
     }
 
     let mut v_spans = vec![0usize; mv];
+    let mut has_extreme_v_scale = false;
     let mut v_ders = vec![0.0_f64; mv * 2 * pv1];
     {
         let mut scratch = DersBasisScratch::new(pv);
@@ -850,7 +1118,7 @@ pub fn surface_eval_grid_vjp(
             let span = find_span_from_hint(nv - 1, pv, v, knots_v, hint);
             hint = span;
             v_spans[c] = span;
-            ders_basis_funs_with_scratch(
+            let scale_hv = ders_basis_funs_rescaled_with_scratch(
                 span,
                 v,
                 pv,
@@ -859,6 +1127,9 @@ pub fn surface_eval_grid_vjp(
                 &mut v_ders[c * 2 * pv1..(c + 1) * 2 * pv1],
                 &mut scratch,
             );
+            if scale_hv != 1.0 {
+                has_extreme_v_scale = true;
+            }
         }
     }
 
@@ -897,7 +1168,7 @@ pub fn surface_eval_grid_vjp(
             let nu1 = &u_ders[r * 2 * pu1 + pu1..(r + 1) * 2 * pu1];
 
             let strip_w_div = weights.and_then(|ws| strip_weight_divisor_if_safe(ws, first_u, pu1, nv));
-            if is_rat && strip_w_div.is_none() {
+            if u_scales[r] != 1.0 || has_extreme_v_scale || (is_rat && strip_w_div.is_none()) {
                 let mut gu_r = 0.0_f64;
                 for c in 0..mv {
                     let gs = &grad_out[(r * mv + c) * dim..(r * mv + c + 1) * dim];
@@ -1197,6 +1468,8 @@ pub fn surface_eval_ders1_vjp(
                 surface,
                 u,
                 v,
+                Side::Right,
+                Side::Right,
                 gs,
                 gsu,
                 gsv,
@@ -1210,7 +1483,7 @@ pub fn surface_eval_ders1_vjp(
                 grad_w.as_deref_mut(),
             )?;
 
-            let d2 = surface.eval_ders_into_scratch(
+            let (scale_hu, scale_hv) = surface.eval_ders_rescaled_side_into_with_scratch(
                 u,
                 v,
                 2,
@@ -1218,6 +1491,7 @@ pub fn surface_eval_ders1_vjp(
                 Side::Right,
                 &mut ders_scratch,
             )?;
+            let d2 = &ders_scratch.out_buf;
             let sv = &d2[dim..2 * dim];
             let svv = &d2[2 * dim..3 * dim];
             let su = &d2[3 * dim..4 * dim];
@@ -1227,8 +1501,21 @@ pub fn surface_eval_ders1_vjp(
             let mut gu = 0.0_f64;
             let mut gv = 0.0_f64;
             for d in 0..dim {
-                gu += gs[d] * su[d] + gsu[d] * suu[d] + gsv[d] * suv[d];
-                gv += gs[d] * sv[d] + gsu[d] * suv[d] + gsv[d] * svv[d];
+                let gs_d = gs[d];
+                let gsu_d = gsu[d];
+                let gsv_d = gsv[d];
+                if gs_d != 0.0 {
+                    gu += div_pow_k(gs_d * su[d], scale_hu, 1);
+                    gv += div_pow_k(gs_d * sv[d], scale_hv, 1);
+                }
+                if gsu_d != 0.0 {
+                    gu += div_pow_k(gsu_d * suu[d], scale_hu, 2);
+                    gv += div_pow_kl(gsu_d * suv[d], scale_hu, 1, scale_hv, 1);
+                }
+                if gsv_d != 0.0 {
+                    gu += div_pow_kl(gsv_d * suv[d], scale_hu, 1, scale_hv, 1);
+                    gv += div_pow_k(gsv_d * svv[d], scale_hv, 2);
+                }
             }
             grad_u[local] = gu;
             grad_v[local] = gv;

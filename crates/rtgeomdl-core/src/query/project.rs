@@ -31,6 +31,16 @@ struct RefineDomain {
     allow_wrap: bool,
 }
 
+#[inline]
+fn scaled_step_dist(du: f64, scale_h: f64, c1_norm: f64) -> f64 {
+    let scaled_du = if scale_h > 0.0 && scale_h.is_finite() {
+        du.abs() / scale_h
+    } else {
+        du.abs()
+    };
+    scaled_du * c1_norm
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refine_bracket_in_span(
     cache: &CurveProjectionCache<'_>,
@@ -45,23 +55,75 @@ fn refine_bracket_in_span(
     let options = &cache.options;
     let span_w = safe_span_width(span_a, span_b);
     let ulp_floor = 4.0 * f64::EPSILON * span_a.abs().max(span_b.abs());
-    let tol_x = (1e-13 * span_w).max(ulp_floor).max(f64::MIN_POSITIVE);
+    let tol_x = (1e-13 * span_w).max(ulp_floor).max(f64::from_bits(1));
+    let raw_bw = hi - lo;
+    let (half_mode, step_w) = if raw_bw.is_finite() {
+        (false, raw_bw)
+    } else {
+        (true, 0.5 * hi - 0.5 * lo)
+    };
+    let map_u = |t: f64| -> f64 {
+        if t <= 0.0 {
+            lo
+        } else if t >= 1.0 {
+            hi
+        } else if half_mode {
+            let delta = t * step_w;
+            ((lo + delta) + delta).clamp(lo, hi)
+        } else {
+            (lo + t * step_w).clamp(lo, hi)
+        }
+    };
+    let t0 = if step_w > 0.0 && step_w.is_finite() {
+        if half_mode {
+            ((0.5 * x0 - 0.5 * lo) / step_w).clamp(0.0, 1.0)
+        } else {
+            ((x0 - lo) / step_w).clamp(0.0, 1.0)
+        }
+    } else {
+        0.5
+    };
+    let tol_t = if step_w > 0.0 && step_w.is_finite() {
+        let denom = if half_mode { 2.0 * step_w } else { step_w };
+        let raw_t = if denom.is_finite() {
+            tol_x / denom
+        } else {
+            (0.5 * tol_x) / step_w
+        };
+        raw_t.clamp(4.0 * f64::EPSILON, 0.25)
+    } else {
+        4.0 * f64::EPSILON
+    };
     let root = safeguarded_newton_1d(
-        |u| {
-            let u_clamped = u.clamp(span_a, span_b);
+        |t| {
+            let u_clamped = map_u(t).clamp(span_a, span_b);
             let side = side_in_span(u_clamped, span_a, span_b);
             let ev = eval_point_ders(cache, u_clamped, side, target, ws)?;
-            Ok((ev.f, ev.df))
+            let f_t = if step_w > 0.0 && step_w.is_finite() {
+                let ratio = if half_mode {
+                    0.5 * (ev.scale_h / step_w)
+                } else {
+                    ev.scale_h / step_w
+                };
+                if ratio.is_finite() {
+                    ev.f * ratio
+                } else {
+                    ev.f
+                }
+            } else {
+                ev.f
+            };
+            Ok((f_t, ev.df))
         },
-        lo,
-        hi,
-        x0,
-        tol_x,
+        0.0,
+        1.0,
+        t0,
+        tol_t,
         0.0,
         options.max_iter,
     )?;
 
-    let u_r = root.x.clamp(span_a, span_b);
+    let u_r = map_u(root.x).clamp(span_a, span_b);
     let side_r = side_in_span(u_r, span_a, span_b);
     let ev_r = eval_point_ders(cache, u_r, side_r, target, ws)?;
     let side_lo = side_in_span(lo, span_a, span_b);
@@ -73,7 +135,7 @@ fn refine_bracket_in_span(
     let mut best_side = side_r;
     let mut best_ev = ev_r;
     let mut picked_root = true;
-    let span_scale = span_w * best_ev.c1_norm;
+    let span_scale = scaled_step_dist(span_w, best_ev.scale_h, best_ev.c1_norm);
     let tie_eps = 16.0 * f64::EPSILON * (best_ev.dist + span_scale);
     if ev_lo.dist + tie_eps < best_ev.dist {
         best_u = lo;
@@ -96,6 +158,7 @@ fn refine_bracket_in_span(
         dist: best_ev.dist,
         iterations: root.iterations,
         converged: best_ev.dist.is_finite()
+            && best_ev.c1_norm.is_finite()
             && ((picked_root && root.converged)
                 || is_stationary_minimum(&best_ev, cache)
                 || boundary_min),
@@ -111,7 +174,7 @@ fn refine_damped_newton(
 ) -> Result<LocalResult, NurbsError> {
     let curve = cache.curve;
     let options = &cache.options;
-    let width = safe_span_width(domain.bound_a, domain.bound_b).max(f64::MIN_POSITIVE);
+    let width = safe_span_width(domain.bound_a, domain.bound_b).max(f64::from_bits(1));
     let clamp_u = |val: f64| -> f64 {
         if domain.allow_wrap {
             cache.wrap_or_clamp(val)
@@ -222,10 +285,18 @@ fn refine_damped_newton(
             });
         }
 
-        let mut step = if ev.df > 1e-14 {
-            -ev.f / ev.df
+        let mut step = if !ev.c1_norm.is_finite() {
+            return Ok(LocalResult {
+                u,
+                side: active_side,
+                dist: ev.dist,
+                iterations: iter,
+                converged: false,
+            });
+        } else if ev.df > 1e-14 {
+            (-ev.f / ev.df) * ev.scale_h
         } else if ev.f != 0.0 {
-            -ev.f
+            -ev.f * ev.scale_h
         } else {
             let probe = 1e-4 * width;
             let u_plus = clamp_u(u + probe);
@@ -242,7 +313,7 @@ fn refine_damped_newton(
                     side: active_side,
                     dist: ev.dist,
                     iterations: iter,
-                    converged: ev.dist.is_finite(),
+                    converged: ev.dist.is_finite() && ev.c1_norm.is_finite(),
                 });
             }
         };
@@ -368,9 +439,10 @@ fn refine_damped_newton(
                 ev_next = cand_ev;
                 ev_next_left = cand_ev_l;
                 accepted = true;
-                if actual_du.abs() * ev.c1_norm <= cache.eff_point_tol
+                if scaled_step_dist(actual_du, ev.scale_h, ev.c1_norm) <= cache.eff_point_tol
                     && actual_du.abs() <= 1e-12 * width
                     && ev_next.dist.is_finite()
+                    && ev_next.c1_norm.is_finite()
                 {
                     return Ok(LocalResult {
                         u: u_next,
@@ -383,7 +455,7 @@ fn refine_damped_newton(
                 break;
             }
 
-            if actual_du.abs() * ev.c1_norm <= cache.eff_point_tol
+            if scaled_step_dist(actual_du, ev.scale_h, ev.c1_norm) <= cache.eff_point_tol
                 && actual_du.abs() <= 1e-13 * width
             {
                 if cand_ev.dist <= ev.dist {
@@ -396,14 +468,15 @@ fn refine_damped_newton(
                     side: active_side,
                     dist: ev.dist,
                     iterations: iter + 1,
-                    converged: ev.dist.is_finite(),
+                    converged: ev.dist.is_finite() && ev.c1_norm.is_finite(),
                 });
             }
             alpha *= 0.5;
         }
 
         let target_norm = safe_norm(target);
-        let machine_dist = 64.0 * f64::EPSILON * (ev.c1_norm * width + target_norm);
+        let machine_dist =
+            64.0 * f64::EPSILON * (scaled_step_dist(width, ev.scale_h, ev.c1_norm) + target_norm);
         if !accepted {
             return Ok(LocalResult {
                 u,
@@ -411,6 +484,7 @@ fn refine_damped_newton(
                 dist: ev.dist,
                 iterations: iter + 1,
                 converged: ev.dist.is_finite()
+                    && ev.c1_norm.is_finite()
                     && (is_stationary_minimum(&ev, cache) || ev.dist <= machine_dist),
             });
         }
@@ -420,13 +494,14 @@ fn refine_damped_newton(
         } else {
             (u_next - u).abs()
         };
-        let step_dist = param_step * ev.c1_norm;
+        let step_dist = scaled_step_dist(param_step, ev.scale_h, ev.c1_norm);
         u = u_next;
         active_side = side_next;
         ev = ev_next;
         ev_left_opt = ev_next_left;
 
         if ev.dist.is_finite()
+            && ev.c1_norm.is_finite()
             && ((step_dist <= cache.eff_point_tol && is_stationary_minimum(&ev, cache))
                 || (param_step <= 8.0 * f64::EPSILON * width && ev.dist <= machine_dist))
         {
@@ -482,7 +557,9 @@ fn refine_span_candidate(
         target,
         ws,
     )?;
-    let span_scale = safe_span_width(span_a, span_b) * ev_l.c1_norm.max(ev_r.c1_norm);
+    let span_w = safe_span_width(span_a, span_b);
+    let span_scale = scaled_step_dist(span_w, ev_l.scale_h, ev_l.c1_norm)
+        .max(scaled_step_dist(span_w, ev_r.scale_h, ev_r.c1_norm));
     let tie_eps = 16.0 * f64::EPSILON * (res.dist + span_scale);
     if ev_l.dist + tie_eps < res.dist {
         res = LocalResult {
@@ -523,7 +600,7 @@ fn project_single_global(
         converged: best_sample_dist.is_finite() && best_sample_dist <= cache.eff_point_tol,
     };
 
-    let boundary_dedup_tol = (1e-14 * cache.dom_width).max(f64::MIN_POSITIVE);
+    let boundary_dedup_tol = (1e-14 * cache.dom_width).max(f64::from_bits(1));
     let dist_jump_tol = 1e-12 * cache.geom_scale;
     let mut refined_count = 0usize;
     let mut prev_boundary: Option<(f64, f64)> = None;

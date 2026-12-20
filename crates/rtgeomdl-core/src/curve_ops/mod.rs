@@ -142,32 +142,48 @@ impl ChunkMetric {
 
     #[inline]
     pub fn homog_tol(&self, tol: f64) -> f64 {
-        if self.rational {
-            (tol / (1.0 + self.global_max_p)) * self.global_w_min
-        } else {
-            tol
-        }
+        tol
     }
 
     #[inline]
     pub fn euclidean_err_bound(&self, homog_err: f64) -> f64 {
-        if self.rational {
-            (homog_err / self.global_w_min) * (1.0 + self.global_max_p)
-        } else {
-            homog_err
-        }
+        homog_err
     }
 
     #[inline]
     pub fn max_chunk_distance(&self, a: &[f64], b: &[f64]) -> f64 {
         let mut max_d = 0.0_f64;
-        for (ca, cb) in a
-            .chunks_exact(self.chunk_len)
-            .zip(b.chunks_exact(self.chunk_len))
-        {
-            let d = safe_dist(ca, cb);
-            if d > max_d {
-                max_d = d;
+        if self.rational {
+            let dim = self.chunk_len - 1;
+            for (ca, cb) in a
+                .chunks_exact(self.chunk_len)
+                .zip(b.chunks_exact(self.chunk_len))
+            {
+                let d_sp = safe_dist(&ca[..dim], &cb[..dim]);
+                let dw = (ca[dim] - cb[dim]).abs();
+                let d = if d_sp == 0.0 && dw == 0.0 {
+                    0.0
+                } else {
+                    let w_denom = if ca[dim] > 0.0 && cb[dim] > 0.0 {
+                        self.global_w_min.min(ca[dim]).min(cb[dim])
+                    } else {
+                        self.global_w_min
+                    };
+                    (d_sp / w_denom) + (dw / w_denom) * self.global_max_p
+                };
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+        } else {
+            for (ca, cb) in a
+                .chunks_exact(self.chunk_len)
+                .zip(b.chunks_exact(self.chunk_len))
+            {
+                let d = safe_dist(ca, cb);
+                if d > max_d {
+                    max_d = d;
+                }
             }
         }
         max_d

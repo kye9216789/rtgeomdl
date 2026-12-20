@@ -222,7 +222,12 @@ pub(crate) fn aabb_geom_scale(aabb: &CoreAabb) -> f64 {
 
 pub(crate) fn default_relative_tol(scale: f64, rel: f64) -> f64 {
     if scale > 0.0 && scale.is_finite() {
-        (rel * scale).max(f64::MIN_POSITIVE)
+        let t = rel * scale;
+        if t > 0.0 {
+            t
+        } else {
+            (scale * 1e-3).max(f64::from_bits(1))
+        }
     } else {
         rel
     }

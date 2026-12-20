@@ -545,30 +545,44 @@ impl PyNurbsSurface {
             .collect())
     }
 
-    #[pyo3(signature = (u, num = 1, tol = 1e-12))]
+    #[pyo3(signature = (u, num = 1, tol = None))]
     fn remove_knot_u(
         &self,
         py: Python<'_>,
         u: f64,
         num: usize,
-        tol: f64,
+        tol: Option<f64>,
     ) -> PyResult<(Self, usize)> {
+        let resolved_tol = match tol {
+            Some(t) => t,
+            None => default_relative_tol(
+                aabb_geom_scale(&self.inner.hull_aabb().map_err(to_py_err)?),
+                1e-10,
+            ),
+        };
         let (inner, removed) = py
-            .detach(|| self.inner.remove_knot_u(u, num, tol))
+            .detach(|| self.inner.remove_knot_u(u, num, resolved_tol))
             .map_err(to_py_err)?;
         Ok((Self { inner }, removed))
     }
 
-    #[pyo3(signature = (v, num = 1, tol = 1e-12))]
+    #[pyo3(signature = (v, num = 1, tol = None))]
     fn remove_knot_v(
         &self,
         py: Python<'_>,
         v: f64,
         num: usize,
-        tol: f64,
+        tol: Option<f64>,
     ) -> PyResult<(Self, usize)> {
+        let resolved_tol = match tol {
+            Some(t) => t,
+            None => default_relative_tol(
+                aabb_geom_scale(&self.inner.hull_aabb().map_err(to_py_err)?),
+                1e-10,
+            ),
+        };
         let (inner, removed) = py
-            .detach(|| self.inner.remove_knot_v(v, num, tol))
+            .detach(|| self.inner.remove_knot_v(v, num, resolved_tol))
             .map_err(to_py_err)?;
         Ok((Self { inner }, removed))
     }
@@ -589,18 +603,32 @@ impl PyNurbsSurface {
         Ok(Self { inner })
     }
 
-    #[pyo3(signature = (tol = 1e-9))]
-    fn degree_reduce_u(&self, py: Python<'_>, tol: f64) -> PyResult<(Self, f64)> {
+    #[pyo3(signature = (tol = None))]
+    fn degree_reduce_u(&self, py: Python<'_>, tol: Option<f64>) -> PyResult<(Self, f64)> {
+        let resolved_tol = match tol {
+            Some(t) => t,
+            None => default_relative_tol(
+                aabb_geom_scale(&self.inner.hull_aabb().map_err(to_py_err)?),
+                1e-9,
+            ),
+        };
         let (inner, err) = py
-            .detach(|| self.inner.degree_reduce_u(tol))
+            .detach(|| self.inner.degree_reduce_u(resolved_tol))
             .map_err(to_py_err)?;
         Ok((Self { inner }, err))
     }
 
-    #[pyo3(signature = (tol = 1e-9))]
-    fn degree_reduce_v(&self, py: Python<'_>, tol: f64) -> PyResult<(Self, f64)> {
+    #[pyo3(signature = (tol = None))]
+    fn degree_reduce_v(&self, py: Python<'_>, tol: Option<f64>) -> PyResult<(Self, f64)> {
+        let resolved_tol = match tol {
+            Some(t) => t,
+            None => default_relative_tol(
+                aabb_geom_scale(&self.inner.hull_aabb().map_err(to_py_err)?),
+                1e-9,
+            ),
+        };
         let (inner, err) = py
-            .detach(|| self.inner.degree_reduce_v(tol))
+            .detach(|| self.inner.degree_reduce_v(resolved_tol))
             .map_err(to_py_err)?;
         Ok((Self { inner }, err))
     }

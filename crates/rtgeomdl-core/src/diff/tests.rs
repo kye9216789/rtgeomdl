@@ -1,4 +1,5 @@
 use super::*;
+use crate::basis::Side;
 use crate::conics::make_nurbs_circle;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
@@ -1480,4 +1481,663 @@ fn test_carbon_audit_p0_and_p1_regressions() {
     .unwrap();
     assert_eq!(r_disc.clamped, vec![true]);
     assert!(r_disc.grad_targets.iter().all(|&v| v.abs() <= 1e-15));
+}
+
+#[test]
+fn test_f1_carbon1_rescaled_ders_batch_vs_single_parity() {
+    let knots = vec![-1.0, -1.0, -1.0, -1.0, 0.0, 1e-40, 1e-40, 1e-40, 1e-40];
+    let ctrlpts = vec![0.0, 0.0, 0.25, 1.0, 0.5, -0.4, 0.75, 0.8, 1.0, 0.2];
+    let weights = vec![1.0, 1.7, 0.8, 2.3, 1.1];
+    let params = [-0.5, 0.5e-40];
+    let params_rev = [0.5e-40, -0.5];
+
+    for &rational in &[false, true] {
+        let crv = NurbsCurve::new(
+            3,
+            2,
+            ctrlpts.clone(),
+            knots.clone(),
+            rational.then(|| weights.clone()),
+        )
+        .unwrap();
+        for &order in &[1usize, 2, 3] {
+            let stride = (order + 1) * 2;
+            let grad_out: Vec<f64> = (0..params.len() * stride)
+                .map(|i| {
+                    let k = (i % stride) / 2;
+                    if k == 0 {
+                        ((i as f64 + 1.0) * 0.71).sin()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let tan_u = [0.6, -0.3];
+            let tan_p: Vec<f64> = (0..ctrlpts.len())
+                .map(|i| ((i as f64 + 2.0) * 0.37).cos())
+                .collect();
+            let tan_w = rational.then(|| {
+                (0..weights.len())
+                    .map(|i| ((i as f64 + 1.0) * 0.29).sin())
+                    .collect::<Vec<_>>()
+            });
+
+            let vjp_batch = curve_eval_ders_vjp(&crv, &params, order, &grad_out).unwrap();
+            let vjp_0 = curve_eval_ders_vjp(&crv, &[params[0]], order, &grad_out[..stride]).unwrap();
+            let vjp_1 = curve_eval_ders_vjp(&crv, &[params[1]], order, &grad_out[stride..]).unwrap();
+            assert_eq!(vjp_batch.grad_u[0].to_bits(), vjp_0.grad_u[0].to_bits());
+            assert_eq!(vjp_batch.grad_u[1].to_bits(), vjp_1.grad_u[0].to_bits());
+            for j in 0..ctrlpts.len() {
+                assert_eq!(
+                    vjp_batch.grad_ctrlpts[j].to_bits(),
+                    (vjp_0.grad_ctrlpts[j] + vjp_1.grad_ctrlpts[j]).to_bits()
+                );
+            }
+            if let Some(gw) = vjp_batch.grad_weights.as_deref() {
+                let gw0 = vjp_0.grad_weights.as_deref().unwrap();
+                let gw1 = vjp_1.grad_weights.as_deref().unwrap();
+                for j in 0..weights.len() {
+                    assert_eq!(gw[j].to_bits(), (gw0[j] + gw1[j]).to_bits());
+                }
+            }
+
+            let jvp_batch = curve_eval_ders_jvp(
+                &crv,
+                &params,
+                order,
+                Some(&tan_u),
+                Some(&tan_p),
+                tan_w.as_deref(),
+            )
+            .unwrap();
+            let jvp_0 = curve_eval_ders_jvp(
+                &crv,
+                &[params[0]],
+                order,
+                Some(&[tan_u[0]]),
+                Some(&tan_p),
+                tan_w.as_deref(),
+            )
+            .unwrap();
+            let jvp_1 = curve_eval_ders_jvp(
+                &crv,
+                &[params[1]],
+                order,
+                Some(&[tan_u[1]]),
+                Some(&tan_p),
+                tan_w.as_deref(),
+            )
+            .unwrap();
+            for i in 0..stride {
+                assert_eq!(jvp_batch[i].to_bits(), jvp_0[i].to_bits());
+                assert_eq!(jvp_batch[stride + i].to_bits(), jvp_1[i].to_bits());
+            }
+
+            let jvp_rev = curve_eval_ders_jvp(
+                &crv,
+                &params_rev,
+                order,
+                Some(&[tan_u[1], tan_u[0]]),
+                Some(&tan_p),
+                tan_w.as_deref(),
+            )
+            .unwrap();
+            for i in 0..stride {
+                assert_eq!(jvp_rev[i].to_bits(), jvp_1[i].to_bits());
+                assert_eq!(jvp_rev[stride + i].to_bits(), jvp_0[i].to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn test_f2_c_minus_1_jump_selects_closest_branch_all_4_vjps() {
+    let disc_crv = NurbsCurve::new(
+        1,
+        2,
+        vec![-2.0, 0.0, 0.0, 0.0, 0.0, 10.0, 2.0, 10.0],
+        vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+
+    let t_left_int = [0.0, 0.5];
+    let dist_l = project_curve_distance_vjp(&disc_crv, &t_left_int, &[0.5], &[1.0], false).unwrap();
+    assert!((dist_l.grad_targets[0]).abs() <= 1e-14);
+    assert!((dist_l.grad_targets[1] - 1.0).abs() <= 1e-14);
+    assert!(dist_l.grad_ctrlpts[..2].iter().all(|&v| v.abs() <= 1e-14));
+    assert!((dist_l.grad_ctrlpts[2]).abs() <= 1e-14);
+    assert!((dist_l.grad_ctrlpts[3] - (-1.0)).abs() <= 1e-14);
+    assert!(dist_l.grad_ctrlpts[4..].iter().all(|&v| v == 0.0));
+
+    let ift_l = project_curve_vjp(
+        &disc_crv,
+        &t_left_int,
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ift_l.clamped, vec![false]);
+    assert_eq!(ift_l.singular, vec![false]);
+    assert!((ift_l.grad_targets[0] - 0.25).abs() <= 1e-14);
+    assert!((ift_l.grad_targets[1] - 1.0).abs() <= 1e-14);
+    assert!(ift_l.grad_ctrlpts[4..].iter().all(|&v| v == 0.0));
+
+    let t_left_clamp = [1.0, 0.0];
+    let ift_lc = project_curve_vjp(
+        &disc_crv,
+        &t_left_clamp,
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ift_lc.clamped, vec![true]);
+    assert!((ift_lc.grad_targets[0] - 1.0).abs() <= 1e-14);
+    assert!((ift_lc.grad_targets[1]).abs() <= 1e-14);
+    assert!(ift_lc.grad_ctrlpts[4..].iter().all(|&v| v == 0.0));
+
+    let t_right_int = [0.0, 9.5];
+    let dist_r = project_curve_distance_vjp(&disc_crv, &t_right_int, &[0.5], &[1.0], false).unwrap();
+    assert!((dist_r.grad_targets[0]).abs() <= 1e-14);
+    assert!((dist_r.grad_targets[1] - (-1.0)).abs() <= 1e-14);
+    assert!(dist_r.grad_ctrlpts[..4].iter().all(|&v| v == 0.0));
+    assert!((dist_r.grad_ctrlpts[5] - 1.0).abs() <= 1e-14);
+
+    let ift_r = project_curve_vjp(
+        &disc_crv,
+        &t_right_int,
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ift_r.clamped, vec![false]);
+    assert!((ift_r.grad_targets[0] - 0.25).abs() <= 1e-14);
+    assert!((ift_r.grad_targets[1] - (-1.0)).abs() <= 1e-14);
+    assert!(ift_r.grad_ctrlpts[..4].iter().all(|&v| v == 0.0));
+
+    let disc_p2 = NurbsCurve::new(
+        2,
+        2,
+        vec![
+            -2.0, 0.0, -1.0, 1.0, 0.0, 0.0,
+            0.0, 10.0, 1.0, 11.0, 2.0, 10.0,
+        ],
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let t_p2_l = [0.2, 0.2];
+    let pr_p2_l = project_curve_vjp(
+        &disc_p2,
+        &t_p2_l,
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(pr_p2_l.grad_ctrlpts[6..].iter().all(|&v| v == 0.0));
+    assert_eq!(pr_p2_l.clamped, vec![false]);
+    let eps = 1e-6;
+    let c0 = disc_p2.eval_ders_side(0.5, 2, Side::Left).unwrap();
+    let r_p2 = [c0[0] - t_p2_l[0], c0[1] - t_p2_l[1]];
+    let h_p2 = c0[2] * c0[2] + c0[3] * c0[3] + r_p2[0] * c0[4] + r_p2[1] * c0[5];
+    assert!((pr_p2_l.grad_targets[0] - c0[2] / h_p2).abs() <= 1e-12);
+    assert!((pr_p2_l.grad_targets[1] - c0[3] / h_p2).abs() <= 1e-12);
+    let cp_plus = {
+        let mut cp = disc_p2.ctrlpts().to_vec();
+        cp[4] += eps;
+        NurbsCurve::new(2, 2, cp, disc_p2.knots().to_vec(), None).unwrap()
+    };
+    let u_plus = cp_plus
+        .project_points_batch(&t_p2_l, Some(&[0.5 - 1e-6]), None)
+        .unwrap()
+        .params[0];
+    assert!(u_plus < 0.5);
+    let fd_p = (u_plus - 0.5) / eps;
+    assert!(
+        (pr_p2_l.grad_ctrlpts[4] - fd_p).abs() <= 1e-4,
+        "f2 p2 grad_p[4]={} fd_p={fd_p} u_plus={u_plus}",
+        pr_p2_l.grad_ctrlpts[4]
+    );
+    let left_only = NurbsCurve::new(
+        2,
+        2,
+        vec![-2.0, 0.0, -1.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.5],
+        None,
+    )
+    .unwrap();
+    let pr_left_only = project_curve_vjp(
+        &left_only,
+        &t_p2_l,
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    for j in 0..6 {
+        assert!((pr_p2_l.grad_ctrlpts[j] - pr_left_only.grad_ctrlpts[j]).abs() <= 1e-14);
+    }
+
+    let ku = vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+    let kv = vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+    let nu = 4usize;
+    let nv = 4usize;
+    let mut s_cp = vec![0.0_f64; nu * nv * 3];
+    for i in 0..nu {
+        for j in 0..nv {
+            let x = match i {
+                0 => -2.0,
+                1 => 0.0,
+                2 => 0.0,
+                _ => 2.0,
+            };
+            let y = match j {
+                0 => -2.0,
+                1 => 0.0,
+                2 => 0.0,
+                _ => 2.0,
+            };
+            let z = (if i >= 2 { 10.0 } else { 0.0 }) + (if j >= 2 { 20.0 } else { 0.0 });
+            let off = (i * nv + j) * 3;
+            s_cp[off] = x;
+            s_cp[off + 1] = y;
+            s_cp[off + 2] = z;
+        }
+    }
+    let disc_surf = NurbsSurface::new(1, 1, nu, nv, 3, s_cp, ku, kv, None).unwrap();
+
+    let quad_targets = [
+        ([0.0, 0.0, 1.0], 0usize, 0usize, 1.0),
+        ([0.0, 0.0, 21.0], 0usize, 2usize, 1.0),
+        ([0.0, 0.0, 9.0], 2usize, 0usize, -1.0),
+        ([0.0, 0.0, 29.0], 2usize, 2usize, -1.0),
+    ];
+    for (target, qi, qj, expected_gz) in quad_targets {
+        let env = project_surface_distance_vjp(&disc_surf, &target, &[0.5], &[0.5], &[1.0], false)
+            .unwrap();
+        assert!((env.grad_targets[0]).abs() <= 1e-14);
+        assert!((env.grad_targets[1]).abs() <= 1e-14);
+        assert!((env.grad_targets[2] - expected_gz).abs() <= 1e-14);
+        let mut outside_max = 0.0_f64;
+        for i in 0..nu {
+            for j in 0..nv {
+                let in_quad = i >= qi && i < qi + 2 && j >= qj && j < qj + 2;
+                if !in_quad {
+                    let off = (i * nv + j) * 3;
+                    for d in 0..3 {
+                        outside_max = outside_max.max(env.grad_ctrlpts[off + d].abs());
+                    }
+                }
+            }
+        }
+        assert_eq!(outside_max, 0.0);
+
+        let ift = project_surface_vjp(
+            &disc_surf,
+            &target,
+            &[0.5],
+            &[0.5],
+            Some(&[1.0]),
+            Some(&[2.0]),
+            None,
+            Some(&[1.0]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ift.clamped_u, vec![false]);
+        assert_eq!(ift.clamped_v, vec![false]);
+        assert_eq!(ift.singular, vec![false]);
+        assert!((ift.grad_targets[0] - 0.25).abs() <= 1e-14);
+        assert!((ift.grad_targets[1] - 0.5).abs() <= 1e-14);
+        assert!((ift.grad_targets[2] - expected_gz).abs() <= 1e-14);
+        let mut ift_outside = 0.0_f64;
+        for i in 0..nu {
+            for j in 0..nv {
+                let in_quad = i >= qi && i < qi + 2 && j >= qj && j < qj + 2;
+                if !in_quad {
+                    let off = (i * nv + j) * 3;
+                    for d in 0..3 {
+                        ift_outside = ift_outside.max(ift.grad_ctrlpts[off + d].abs());
+                    }
+                }
+            }
+        }
+        assert_eq!(ift_outside, 0.0);
+    }
+}
+
+#[test]
+fn test_f7_subnormal_unit_rate_and_constant_surface_ders1() {
+    let h = 1e-310_f64;
+    let crv = NurbsCurve::new(1, 2, vec![0.0, 0.0, h, 0.0], vec![0.0, 0.0, h, h], None).unwrap();
+    let vjp_c = curve_eval_vjp(&crv, &[0.5 * h], &[1.0, 0.0]).unwrap();
+    assert!((vjp_c.grad_u[0] - 1.0).abs() <= 1e-14);
+    assert!((vjp_c.grad_ctrlpts[0] - 0.5).abs() <= 1e-12);
+    assert_eq!(vjp_c.grad_ctrlpts[1], 0.0);
+    assert!((vjp_c.grad_ctrlpts[2] - 0.5).abs() <= 1e-12);
+    assert_eq!(vjp_c.grad_ctrlpts[3], 0.0);
+    let jvp_c = curve_eval_jvp(&crv, &[0.5 * h], Some(&[1.0]), None, None).unwrap();
+    assert!((jvp_c[0] - 1.0).abs() <= 1e-14);
+    assert_eq!(jvp_c[1], 0.0);
+
+    let rcrv = NurbsCurve::new(
+        1,
+        2,
+        vec![0.0, 0.0, h, 0.0],
+        vec![0.0, 0.0, h, h],
+        Some(vec![1.0, 1.0]),
+    )
+    .unwrap();
+    let vjp_rc = curve_eval_vjp(&rcrv, &[0.5 * h], &[1.0, 0.0]).unwrap();
+    assert!((vjp_rc.grad_u[0] - 1.0).abs() <= 1e-14);
+    let jvp_rc = curve_eval_jvp(&rcrv, &[0.5 * h], Some(&[1.0]), None, None).unwrap();
+    assert!((jvp_rc[0] - 1.0).abs() <= 1e-14);
+
+    let surf = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, h, 0.0, h, 0.0, 0.0, h, h, 0.0],
+        vec![0.0, 0.0, h, h],
+        vec![0.0, 0.0, h, h],
+        None,
+    )
+    .unwrap();
+    let sv = surface_eval_vjp(&surf, &[0.5 * h], &[0.5 * h], &[1.0, 2.0, 0.0]).unwrap();
+    assert!((sv.grad_u[0] - 1.0).abs() <= 1e-14);
+    assert!((sv.grad_v[0] - 2.0).abs() <= 1e-14);
+    let sg = surface_eval_grid_vjp(&surf, &[0.5 * h], &[0.5 * h], &[1.0, 2.0, 0.0]).unwrap();
+    assert!((sg.grad_u[0] - 1.0).abs() <= 1e-14);
+    assert!((sg.grad_v[0] - 2.0).abs() <= 1e-14);
+    let sj = surface_eval_jvp(
+        &surf,
+        &[0.5 * h],
+        &[0.5 * h],
+        Some(&[1.0]),
+        Some(&[1.0]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!((sj[0] - 1.0).abs() <= 1e-14);
+    assert!((sj[1] - 1.0).abs() <= 1e-14);
+    assert_eq!(sj[2], 0.0);
+    let sd = surface_eval_ders1_vjp(
+        &surf,
+        &[0.5 * h],
+        &[0.5 * h],
+        &[1.0, 2.0, 0.0],
+        &[0.0, 0.0, 0.0],
+        &[0.0, 0.0, 0.0],
+    )
+    .unwrap();
+    assert!((sd.grad_u[0] - 1.0).abs() <= 1e-14);
+    assert!((sd.grad_v[0] - 2.0).abs() <= 1e-14);
+
+    let hc = 1e-160_f64;
+    let csurf = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        3,
+        vec![5.0, 6.0, 7.0, 5.0, 6.0, 7.0, 5.0, 6.0, 7.0, 5.0, 6.0, 7.0],
+        vec![0.0, 0.0, hc, hc],
+        vec![0.0, 0.0, hc, hc],
+        None,
+    )
+    .unwrap();
+    let cd = surface_eval_ders1_vjp(
+        &csurf,
+        &[0.5 * hc],
+        &[0.5 * hc],
+        &[1.0, 1.0, 1.0],
+        &[1.0, 1.0, 1.0],
+        &[1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    assert_eq!(cd.grad_u, vec![0.0]);
+    assert_eq!(cd.grad_v, vec![0.0]);
+    assert!(cd.grad_ctrlpts.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_f8_flat_line_and_plane_far_target_and_focal_singularity() {
+    let line = NurbsCurve::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.5, 0.0, 1.5, 0.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let line_res = project_curve_vjp(
+        &line,
+        &[0.625, 1e11],
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(line_res.singular, vec![false]);
+    assert!((line_res.grad_targets[0] - (2.0 / 3.0)).abs() <= 1e-12);
+    assert!(line_res.grad_targets[1].abs() <= 1e-12);
+
+    let th = 0.73_f64;
+    let (s, c) = th.sin_cos();
+    let rot2 = |x: f64, y: f64| [c * x - s * y, s * x + c * y];
+    let p0 = rot2(0.0, 0.0);
+    let p1 = rot2(0.5, 0.0);
+    let p2 = rot2(1.5, 0.0);
+    let rline = NurbsCurve::new(
+        2,
+        2,
+        vec![p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let rt = rot2(0.625, 1e11);
+    let rline_res = project_curve_vjp(&rline, &rt, &[0.5], Some(&[1.0]), None, None, false).unwrap();
+    assert_eq!(rline_res.singular, vec![false]);
+    let exp_g = rot2(2.0 / 3.0, 0.0);
+    assert!((rline_res.grad_targets[0] - exp_g[0]).abs() <= 1e-11);
+    assert!((rline_res.grad_targets[1] - exp_g[1]).abs() <= 1e-11);
+
+    let plane = NurbsSurface::new(
+        2,
+        1,
+        3,
+        2,
+        3,
+        vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            0.5, 0.0, 0.0, 0.5, 1.0, 0.0,
+            1.5, 0.0, 0.0, 1.5, 1.0, 0.0,
+        ],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let pl_res = project_surface_vjp(
+        &plane,
+        &[0.625, 0.5, 1e11],
+        &[0.5],
+        &[0.5],
+        Some(&[1.0]),
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(pl_res.singular, vec![false]);
+    assert!((pl_res.grad_targets[0] - (2.0 / 3.0)).abs() <= 1e-12);
+    assert!((pl_res.grad_targets[1] - 1.0).abs() <= 1e-12);
+    assert!(pl_res.grad_targets[2].abs() <= 1e-12);
+
+    let e_u = [1.0 / 3.0_f64.sqrt(), 1.0 / 3.0_f64.sqrt(), 1.0 / 3.0_f64.sqrt()];
+    let e_v = [-1.0 / 2.0_f64.sqrt(), 1.0 / 2.0_f64.sqrt(), 0.0];
+    let e_n = [-1.0 / 6.0_f64.sqrt(), -1.0 / 6.0_f64.sqrt(), 2.0 / 6.0_f64.sqrt()];
+    let rot3 = |x: f64, y: f64, z: f64| {
+        [
+            x * e_u[0] + y * e_v[0] + z * e_n[0],
+            x * e_u[1] + y * e_v[1] + z * e_n[1],
+            x * e_u[2] + y * e_v[2] + z * e_n[2],
+        ]
+    };
+    let mut rpl_cp = Vec::new();
+    for &(x, y) in &[(0.0, 0.0), (0.0, 1.0), (0.5, 0.0), (0.5, 1.0), (1.5, 0.0), (1.5, 1.0)] {
+        rpl_cp.extend_from_slice(&rot3(x, y, 0.0));
+    }
+    let rplane = NurbsSurface::new(
+        2,
+        1,
+        3,
+        2,
+        3,
+        rpl_cp,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let rpl_t = rot3(0.625, 0.5, 1e11);
+    let rpl_res = project_surface_vjp(
+        &rplane,
+        &rpl_t,
+        &[0.5],
+        &[0.5],
+        Some(&[1.0]),
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(rpl_res.singular, vec![false]);
+    let exp_p = rot3(2.0 / 3.0, 1.0, 0.0);
+    for (d, &exp_d) in exp_p.iter().enumerate() {
+        assert!((rpl_res.grad_targets[d] - exp_d).abs() <= 1e-5);
+    }
+
+    let circle = make_nurbs_circle(
+        &[0.0, 0.0, 0.0],
+        &[1.0, 0.0, 0.0],
+        &[0.0, 1.0, 0.0],
+        1.0,
+        0.0,
+        std::f64::consts::FRAC_PI_2,
+    )
+    .unwrap();
+    let cf = project_curve_vjp(
+        &circle,
+        &[0.0, 0.0, 0.0],
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(cf.singular, vec![true]);
+
+    let w_arc = 2.0_f64.sqrt() / 2.0;
+    let sphere_pts = vec![
+        1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+    ];
+    let sphere_ws = vec![1.0, w_arc, 1.0, w_arc, w_arc * w_arc, w_arc, 1.0, w_arc, 1.0];
+    let sphere = NurbsSurface::new(
+        2,
+        2,
+        3,
+        3,
+        3,
+        sphere_pts,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        Some(sphere_ws),
+    )
+    .unwrap();
+    let sf = project_surface_vjp(
+        &sphere,
+        &[0.0, 0.0, 0.0],
+        &[0.5],
+        &[0.5],
+        Some(&[1.0]),
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(sf.singular, vec![true]);
+}
+
+#[test]
+fn test_f9_active_basis_weight_scaling_extreme_inactive_weights() {
+    let crv = NurbsCurve::new(
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 2.0, 3.0, 0.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        Some(vec![1e200, 1e-200, 1e200]),
+    )
+    .unwrap();
+    let vjp = curve_eval_vjp(&crv, &[0.5], &[1.0, 1.0]).unwrap();
+    assert_eq!(vjp.grad_u, vec![0.0]);
+    assert_eq!(vjp.grad_ctrlpts, vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+    assert_eq!(vjp.grad_weights.as_deref().unwrap(), &[0.0, 0.0, 0.0]);
+
+    let proj = project_curve_distance_vjp(&crv, &[1.0, 1.0], &[0.5], &[1.0], false).unwrap();
+    assert_eq!(proj.grad_targets, vec![0.0, -1.0]);
+    assert_eq!(proj.grad_ctrlpts, vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(proj.grad_weights.as_deref().unwrap(), &[0.0, 0.0, 0.0]);
+
+    let surf = NurbsSurface::new(
+        1,
+        1,
+        3,
+        3,
+        3,
+        vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0,
+            1.0, 0.0, 0.0, 1.0, 1.0, 2.0, 1.0, 2.0, 0.0,
+            2.0, 0.0, 0.0, 2.0, 1.0, 0.0, 2.0, 2.0, 0.0,
+        ],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        Some(vec![1e200, 1e200, 1e200, 1e200, 1e-200, 1e200, 1e200, 1e200, 1e200]),
+    )
+    .unwrap();
+    let sv = surface_eval_vjp(&surf, &[0.5], &[0.5], &[2.0, 2.0, 1.0]).unwrap();
+    assert_eq!(sv.grad_u, vec![0.0]);
+    assert_eq!(sv.grad_v, vec![0.0]);
+    let sg = surface_eval_grid_vjp(&surf, &[0.5], &[0.5], &[2.0, 2.0, 1.0]).unwrap();
+    assert_eq!(sg.grad_u, vec![0.0]);
+    assert_eq!(sg.grad_v, vec![0.0]);
+    let sp = project_surface_distance_vjp(&surf, &[1.0, 1.0, 1.0], &[0.5], &[0.5], &[1.0], false)
+        .unwrap();
+    assert_eq!(sp.grad_targets, vec![0.0, 0.0, -1.0]);
 }

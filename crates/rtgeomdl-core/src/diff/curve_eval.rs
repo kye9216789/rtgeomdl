@@ -1,6 +1,7 @@
 use super::{checked_product_2, validate_finite_slice, validate_tangent_inputs, CurveEvalVjp};
 use crate::basis::{
-    ders_basis_funs_with_scratch, find_span_from_hint, DersBasisScratch, MAX_DERIV_ORDER,
+    ders_basis_funs_rescaled_with_scratch, div_pow_k, find_span_from_hint, find_span_side,
+    DersBasisScratch, Side, MAX_DERIV_ORDER,
 };
 use crate::bezier::binomial;
 use crate::curve::NurbsCurve;
@@ -33,11 +34,18 @@ fn curve_vjp_work_per_item(curve: &NurbsCurve, order: usize) -> usize {
 }
 
 #[inline]
-pub(super) fn local_curve_weight_divisor(weights: &[f64], first: usize, p1: usize) -> f64 {
+pub(super) fn active_curve_weight_divisor(
+    basis0: &[f64],
+    weights: &[f64],
+    first: usize,
+) -> Option<f64> {
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
-    for &w in &weights[first..first + p1] {
-        let a = w.abs();
+    for (j, &nb) in basis0.iter().enumerate() {
+        if nb == 0.0 {
+            continue;
+        }
+        let a = weights[first + j].abs();
         if a < w_min {
             w_min = a;
         }
@@ -45,11 +53,60 @@ pub(super) fn local_curve_weight_divisor(weights: &[f64], first: usize, p1: usiz
             w_max = a;
         }
     }
-    if w_min >= 1e-30 && w_max <= 1e30 {
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
+    }
+    Some(if w_min >= 1e-30 && w_max <= 1e30 {
         1.0
     } else {
         pow2_max_scale(w_max)
+    })
+}
+
+#[inline]
+pub(super) fn safe_rat_weighted_term(coeff: f64, w_raw: f64, w_div: f64, w0: f64) -> f64 {
+    if coeff == 0.0 || w_raw == 0.0 {
+        return 0.0;
     }
+    let wj = scale_w(w_raw, w_div);
+    if wj.is_finite() {
+        let ratio = wj / w0;
+        if ratio.is_finite() {
+            let prod = coeff * ratio;
+            if prod.is_finite() {
+                return prod;
+            }
+        }
+        let cw = coeff * wj;
+        if cw.is_finite() {
+            return cw / w0;
+        }
+        return (coeff / w0) * wj;
+    }
+    let w_scale = pow2_max_scale(w_raw.abs());
+    let w_norm = w_raw / w_scale;
+    let ratio_scale = w_scale / w_div;
+    let c_scaled = if ratio_scale.is_finite() {
+        coeff * ratio_scale
+    } else {
+        (coeff / w_div) * w_scale
+    };
+    (c_scaled / w0) * w_norm
+}
+
+#[inline]
+fn span_shift_finite(ctrlpts: &[f64], first_cp: usize, count: usize, dim: usize) -> bool {
+    let cp0 = &ctrlpts[first_cp * dim..(first_cp + 1) * dim];
+    for j in 1..count {
+        let off = (first_cp + j) * dim;
+        let cp = &ctrlpts[off..off + dim];
+        for d in 0..dim {
+            if !(cp[d] - cp0[d]).is_finite() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[inline]
@@ -59,64 +116,6 @@ pub(super) fn scale_w(w: f64, divisor: f64) -> f64 {
     } else {
         w / divisor
     }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn eval_ders_basis_rescaled(
-    span: usize,
-    u: f64,
-    p: usize,
-    du_eval: usize,
-    knots: &[f64],
-    nders: &mut [f64],
-    scratch: &mut DersBasisScratch,
-    local_knots: &mut [f64],
-) -> f64 {
-    let u0 = knots[span];
-    let h = knots[span + 1] - u0;
-    if h.is_finite() && (1e-30..=1e30).contains(&h) {
-        ders_basis_funs_with_scratch(span, u, p, du_eval, knots, nders, scratch);
-        return 1.0;
-    }
-    let scale_h = if h.is_finite() && h > 0.0 {
-        h
-    } else {
-        0.5 * knots[span + 1] - 0.5 * u0
-    };
-    if !scale_h.is_finite() || scale_h <= 0.0 {
-        ders_basis_funs_with_scratch(span, u, p, du_eval, knots, nders, scratch);
-        return 1.0;
-    }
-    let base = span - p;
-    for (i, slot) in local_knots.iter_mut().enumerate().take(2 * p + 2) {
-        let diff = knots[base + i] - u0;
-        *slot = if diff.is_finite() {
-            diff / scale_h
-        } else {
-            (0.5 * knots[base + i] - 0.5 * u0) / (0.5 * scale_h)
-        };
-    }
-    let u_diff = u - u0;
-    let u_loc = if u_diff.is_finite() {
-        u_diff / scale_h
-    } else {
-        (0.5 * u - 0.5 * u0) / (0.5 * scale_h)
-    };
-    let u_loc = u_loc.clamp(local_knots[p], local_knots[p + 1]);
-    ders_basis_funs_with_scratch(p, u_loc, p, du_eval, &local_knots[..2 * p + 2], nders, scratch);
-    scale_h
-}
-
-#[inline]
-fn div_pow_k(mut val: f64, h: f64, k: usize) -> f64 {
-    if h == 1.0 || val == 0.0 {
-        return val;
-    }
-    for _ in 0..k {
-        val /= h;
-    }
-    val
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,88 +138,102 @@ pub(crate) fn accumulate_curve_point_vjp(
 
     let span = find_span_from_hint(n, p, u, knots, *hint);
     *hint = span;
-    ders_basis_funs_with_scratch(span, u, p, 1, knots, nders, scratch);
+    let scale_h = ders_basis_funs_rescaled_with_scratch(span, u, p, 1, knots, nders, scratch);
     let first = span - p;
     let n0 = &nders[0..p1];
     let n1 = &nders[p1..2 * p1];
+    let shift = scale_h != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
+    let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
 
     match curve.weights() {
         None => {
             let mut du_acc = 0.0_f64;
             for (d, &gd) in grad_c.iter().enumerate() {
                 let mut c1_d = 0.0_f64;
+                let base_d = if shift { cp0[d] } else { 0.0 };
                 for j in 0..p1 {
                     let cp_idx = (first + j) * dim + d;
-                    c1_d += n1[j] * ctrlpts[cp_idx];
-                    grad_ctrlpts[cp_idx] += n0[j] * gd;
+                    if n1[j] != 0.0 {
+                        c1_d += n1[j] * (ctrlpts[cp_idx] - base_d);
+                    }
+                    if n0[j] != 0.0 {
+                        grad_ctrlpts[cp_idx] += n0[j] * gd;
+                    }
                 }
                 du_acc += gd * c1_d;
             }
-            Ok(du_acc)
+            Ok(div_pow_k(du_acc, scale_h, 1))
         }
         Some(weights) => {
-            let w_div = local_curve_weight_divisor(weights, first, p1);
+            let w_div = active_curve_weight_divisor(n0, weights, first)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let mut w0 = 0.0_f64;
-            let mut w1 = 0.0_f64;
-            for j in 0..p1 {
-                let wj = scale_w(weights[first + j], w_div);
-                w0 += n0[j] * wj;
-                w1 += n1[j] * wj;
+            for (j, &nb0) in n0.iter().enumerate() {
+                if nb0 == 0.0 {
+                    continue;
+                }
+                w0 += nb0 * scale_w(weights[first + j], w_div);
             }
             if !w0.is_finite() || w0 == 0.0 {
                 return Err(NurbsError::ZeroRationalDenominator { u });
             }
-            let inv_w0 = 1.0 / w0;
-            let use_inv = inv_w0.is_finite();
+
+            let mut c_pt = vec![0.0_f64; dim];
+            for (d, c_d) in c_pt.iter_mut().enumerate() {
+                let base_d = if shift { cp0[d] } else { 0.0 };
+                let mut a0_d = 0.0_f64;
+                for (j, &nb0) in n0.iter().enumerate() {
+                    if nb0 == 0.0 {
+                        continue;
+                    }
+                    let idx = first + j;
+                    let wj = scale_w(weights[idx], w_div);
+                    let p_d = ctrlpts[idx * dim + d] - base_d;
+                    a0_d += (nb0 * wj) * p_d;
+                }
+                *c_d = a0_d / w0;
+            }
 
             let mut du_acc = 0.0_f64;
-            let mut g_dot_c = 0.0_f64;
-            for (d, &gd) in grad_c.iter().enumerate() {
-                let mut a0_d = 0.0_f64;
-                let mut a1_d = 0.0_f64;
-                for j in 0..p1 {
-                    let idx = first + j;
-                    let wj = scale_w(weights[idx], w_div);
-                    let p_d = ctrlpts[idx * dim + d];
-                    a0_d += (n0[j] * wj) * p_d;
-                    a1_d += (n1[j] * wj) * p_d;
+            let mut gw_opt = grad_weights;
+            for j in 0..p1 {
+                let idx = first + j;
+                let base = idx * dim;
+                let nb0 = n0[j];
+                let nb1 = n1[j];
+                if nb0 == 0.0 && nb1 == 0.0 {
+                    continue;
                 }
-                let c_d = if use_inv { a0_d * inv_w0 } else { a0_d / w0 };
-                let c1_d = if use_inv {
-                    (a1_d - w1 * c_d) * inv_w0
-                } else {
-                    (a1_d - w1 * c_d) / w0
-                };
-                du_acc += gd * c1_d;
-                g_dot_c += gd * c_d;
-
-                for (j, &nb0) in n0.iter().enumerate() {
-                    let idx = first + j;
-                    let wj = scale_w(weights[idx], w_div);
-                    let rj = if use_inv {
-                        (nb0 * wj) * inv_w0
-                    } else {
-                        (nb0 * wj) / w0
-                    };
-                    grad_ctrlpts[idx * dim + d] += rj * gd;
-                }
-            }
-
-            if let Some(gw) = grad_weights {
-                for (j, &nb0) in n0.iter().enumerate() {
-                    let idx = first + j;
-                    let base = idx * dim;
-                    let mut g_dot_p = 0.0_f64;
+                let w_raw = weights[idx];
+                if nb0 != 0.0 {
+                    let rj = safe_rat_weighted_term(nb0, w_raw, w_div, w0);
                     for (d, &gd) in grad_c.iter().enumerate() {
-                        g_dot_p += gd * ctrlpts[base + d];
+                        grad_ctrlpts[base + d] += rj * gd;
                     }
-                    let num = nb0 * (g_dot_p - g_dot_c);
-                    let contrib = if use_inv { num * inv_w0 } else { num / w0 };
-                    gw[idx] += scale_w(contrib, w_div);
+                }
+                let mut g_dot_diff = 0.0_f64;
+                for (d, &gd) in grad_c.iter().enumerate() {
+                    if gd == 0.0 {
+                        continue;
+                    }
+                    let base_d = if shift { cp0[d] } else { 0.0 };
+                    let diff_d = (ctrlpts[base + d] - base_d) - c_pt[d];
+                    g_dot_diff += gd * diff_d;
+                }
+                if g_dot_diff != 0.0 {
+                    if nb1 != 0.0 {
+                        du_acc += safe_rat_weighted_term(nb1 * g_dot_diff, w_raw, w_div, w0);
+                    }
+                    if nb0 != 0.0 {
+                        if let Some(gw) = gw_opt.as_deref_mut() {
+                            let num = nb0 * g_dot_diff;
+                            gw[idx] += scale_w(num / w0, w_div);
+                        }
+                    }
                 }
             }
 
-            Ok(du_acc)
+            Ok(div_pow_k(du_acc, scale_h, 1))
         }
     }
 }
@@ -229,6 +242,7 @@ pub(crate) fn accumulate_curve_point_vjp(
 pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
     curve: &NurbsCurve,
     u: f64,
+    side: Side,
     grad_c0: &[f64],
     grad_c1: &[f64],
     scratch: &mut DersBasisScratch,
@@ -244,12 +258,18 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
     let knots = curve.knots();
     let ctrlpts = curve.ctrlpts();
 
-    let span = find_span_from_hint(n, p, u, knots, *hint);
+    let span = match side {
+        Side::Right => find_span_from_hint(n, p, u, knots, *hint),
+        Side::Left => find_span_side(n, p, u, knots, Side::Left)?,
+    };
     *hint = span;
-    ders_basis_funs_with_scratch(span, u, p, 1, knots, nders, scratch);
+    let scale_h = ders_basis_funs_rescaled_with_scratch(span, u, p, 1, knots, nders, scratch);
     let first = span - p;
     let n0 = &nders[0..p1];
     let n1 = &nders[p1..2 * p1];
+    let has_c1 = grad_c1.iter().any(|&v| v != 0.0);
+    let shift = scale_h != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
+    let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
 
     match curve.weights() {
         None => {
@@ -258,26 +278,42 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
                 let nb0 = n0[j];
                 let nb1 = n1[j];
                 for d in 0..dim {
-                    grad_ctrlpts[base + d] += nb0 * grad_c0[d] + nb1 * grad_c1[d];
+                    let mut contrib = 0.0_f64;
+                    if nb0 != 0.0 && grad_c0[d] != 0.0 {
+                        contrib += nb0 * grad_c0[d];
+                    }
+                    if nb1 != 0.0 && grad_c1[d] != 0.0 {
+                        contrib += nb1 * div_pow_k(grad_c1[d], scale_h, 1);
+                    }
+                    grad_ctrlpts[base + d] += contrib;
                 }
             }
             Ok(())
         }
         Some(weights) => {
-            let w_div = local_curve_weight_divisor(weights, first, p1);
+            let w_div = active_curve_weight_divisor(n0, weights, first)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let mut w0 = 0.0_f64;
             let mut w1 = 0.0_f64;
             for j in 0..p1 {
                 let wj = scale_w(weights[first + j], w_div);
-                w0 += n0[j] * wj;
-                w1 += n1[j] * wj;
+                if n0[j] != 0.0 {
+                    w0 += n0[j] * wj;
+                }
+                if has_c1 && n1[j] != 0.0 {
+                    w1 += n1[j] * wj;
+                }
             }
             if !w0.is_finite() || w0 == 0.0 {
                 return Err(NurbsError::ZeroRationalDenominator { u });
             }
             let inv_w0 = 1.0 / w0;
             let use_inv = inv_w0.is_finite();
-            let w1_inv = if use_inv { w1 * inv_w0 } else { w1 / w0 };
+            let w1_inv = if has_c1 {
+                if use_inv { w1 * inv_w0 } else { w1 / w0 }
+            } else {
+                0.0
+            };
 
             let mut bar_a0 = vec![0.0_f64; dim];
             let mut bar_a1 = vec![0.0_f64; dim];
@@ -285,42 +321,72 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
             let mut bar_w1 = 0.0_f64;
 
             for d in 0..dim {
+                let base_d = if shift { cp0[d] } else { 0.0 };
                 let mut a0_d = 0.0_f64;
                 let mut a1_d = 0.0_f64;
                 for j in 0..p1 {
                     let idx = first + j;
                     let wj = scale_w(weights[idx], w_div);
-                    let p_d = ctrlpts[idx * dim + d];
-                    a0_d += (n0[j] * wj) * p_d;
-                    a1_d += (n1[j] * wj) * p_d;
+                    let p_d = ctrlpts[idx * dim + d] - base_d;
+                    if n0[j] != 0.0 {
+                        a0_d += (n0[j] * wj) * p_d;
+                    }
+                    if has_c1 && n1[j] != 0.0 {
+                        a1_d += (n1[j] * wj) * p_d;
+                    }
                 }
                 let c0_d = if use_inv { a0_d * inv_w0 } else { a0_d / w0 };
-                let c1_d = if use_inv {
-                    (a1_d - w1 * c0_d) * inv_w0
+                let g1 = if grad_c1[d] != 0.0 {
+                    div_pow_k(grad_c1[d], scale_h, 1)
                 } else {
-                    (a1_d - w1 * c0_d) / w0
+                    0.0
                 };
-                let g1 = grad_c1[d];
-                let g0_eff = grad_c0[d] - w1_inv * g1;
-                bar_a1[d] = if use_inv { g1 * inv_w0 } else { g1 / w0 };
-                bar_a0[d] = if use_inv { g0_eff * inv_w0 } else { g0_eff / w0 };
-                bar_w1 -= if use_inv {
-                    (g1 * c0_d) * inv_w0
+                let g0_eff = if g1 != 0.0 {
+                    grad_c0[d] - w1_inv * g1
                 } else {
-                    (g1 * c0_d) / w0
+                    grad_c0[d]
                 };
-                bar_w0 -= if use_inv {
-                    (g0_eff * c0_d + g1 * c1_d) * inv_w0
+                bar_a1[d] = if g1 != 0.0 {
+                    if use_inv { g1 * inv_w0 } else { g1 / w0 }
                 } else {
-                    (g0_eff * c0_d + g1 * c1_d) / w0
+                    0.0
                 };
+                bar_a0[d] = if g0_eff != 0.0 {
+                    if use_inv { g0_eff * inv_w0 } else { g0_eff / w0 }
+                } else {
+                    0.0
+                };
+                if g1 != 0.0 {
+                    let c1_d = if use_inv {
+                        (a1_d - w1 * c0_d) * inv_w0
+                    } else {
+                        (a1_d - w1 * c0_d) / w0
+                    };
+                    bar_w1 -= if use_inv {
+                        (g1 * c0_d) * inv_w0
+                    } else {
+                        (g1 * c0_d) / w0
+                    };
+                    bar_w0 -= if use_inv {
+                        (g0_eff * c0_d + g1 * c1_d) * inv_w0
+                    } else {
+                        (g0_eff * c0_d + g1 * c1_d) / w0
+                    };
+                } else if g0_eff != 0.0 {
+                    bar_w0 -= if use_inv {
+                        (g0_eff * c0_d) * inv_w0
+                    } else {
+                        (g0_eff * c0_d) / w0
+                    };
+                }
             }
 
             let mut gw_opt = grad_weights;
             for j in 0..p1 {
                 let idx = first + j;
                 let base = idx * dim;
-                let wj = scale_w(weights[idx], w_div);
+                let w_raw = weights[idx];
+                let wj = scale_w(w_raw, w_div);
                 let nb0 = n0[j];
                 let nb1 = n1[j];
                 let mut dot0 = 0.0_f64;
@@ -328,13 +394,33 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
                 for d in 0..dim {
                     let ba0 = bar_a0[d];
                     let ba1 = bar_a1[d];
-                    grad_ctrlpts[base + d] += wj * (nb0 * ba0 + nb1 * ba1);
-                    let pd = ctrlpts[base + d];
-                    dot0 += ba0 * pd;
-                    dot1 += ba1 * pd;
+                    let base_d = if shift { cp0[d] } else { 0.0 };
+                    let pd = ctrlpts[base + d] - base_d;
+                    let mut gc = 0.0_f64;
+                    if nb0 != 0.0 && ba0 != 0.0 {
+                        gc += nb0 * ba0;
+                    }
+                    if nb1 != 0.0 && ba1 != 0.0 {
+                        gc += nb1 * ba1;
+                    }
+                    if gc != 0.0 {
+                        grad_ctrlpts[base + d] += wj * gc;
+                    }
+                    if ba0 != 0.0 {
+                        dot0 += ba0 * pd;
+                    }
+                    if ba1 != 0.0 {
+                        dot1 += ba1 * pd;
+                    }
                 }
                 if let Some(gw) = gw_opt.as_deref_mut() {
-                    let contrib = nb0 * (dot0 + bar_w0) + nb1 * (dot1 + bar_w1);
+                    let mut contrib = 0.0_f64;
+                    if nb0 != 0.0 {
+                        contrib += nb0 * (dot0 + bar_w0);
+                    }
+                    if has_c1 && nb1 != 0.0 {
+                        contrib += nb1 * (dot1 + bar_w1);
+                    }
                     gw[idx] += scale_w(contrib, w_div);
                 }
             }
@@ -482,40 +568,49 @@ pub fn curve_eval_jvp(
             let du = tan_u.map_or(0.0, |t| t[idx]);
             let span = find_span_from_hint(n, p, u, knots, hint);
             hint = span;
-            ders_basis_funs_with_scratch(span, u, p, 1, knots, &mut nders, &mut scratch);
+            let scale_h =
+                ders_basis_funs_rescaled_with_scratch(span, u, p, 1, knots, &mut nders, &mut scratch);
             let first = span - p;
             let n0 = &nders[0..p1];
             let n1 = &nders[p1..2 * p1];
+            let shift = scale_h != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
+            let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
             let slot = &mut out[local * dim..(local + 1) * dim];
 
             match weights {
                 None => {
                     for (d, dst) in slot.iter_mut().enumerate() {
+                        let base_d = if shift { cp0[d] } else { 0.0 };
                         let mut c1_d = 0.0_f64;
                         let mut dp_d = 0.0_f64;
                         for j in 0..p1 {
                             let cp_off = (first + j) * dim + d;
-                            if du != 0.0 {
-                                c1_d += n1[j] * ctrlpts[cp_off];
+                            if du != 0.0 && n1[j] != 0.0 {
+                                c1_d += n1[j] * (ctrlpts[cp_off] - base_d);
                             }
                             if let Some(tp) = tan_ctrlpts {
-                                dp_d += n0[j] * tp[cp_off];
+                                if n0[j] != 0.0 {
+                                    dp_d += n0[j] * tp[cp_off];
+                                }
                             }
                         }
-                        *dst = c1_d * du + dp_d;
+                        *dst = div_pow_k(c1_d * du, scale_h, 1) + dp_d;
                     }
                 }
                 Some(ws) => {
-                    let w_div = local_curve_weight_divisor(ws, first, p1);
+                    let w_div = active_curve_weight_divisor(n0, ws, first)
+                        .ok_or(NurbsError::ZeroRationalDenominator { u })?;
                     let mut w0 = 0.0_f64;
-                    let mut w1 = 0.0_f64;
                     let mut dw0 = 0.0_f64;
-                    for j in 0..p1 {
-                        let wj = scale_w(ws[first + j], w_div);
-                        w0 += n0[j] * wj;
-                        w1 += n1[j] * wj;
+                    for (j, &nb0) in n0.iter().enumerate() {
+                        if nb0 == 0.0 {
+                            continue;
+                        }
+                        let cidx = first + j;
+                        let wj = scale_w(ws[cidx], w_div);
+                        w0 += nb0 * wj;
                         if let Some(tw) = tan_weights {
-                            dw0 += n0[j] * scale_w(tw[first + j], w_div);
+                            dw0 += nb0 * scale_w(tw[cidx], w_div);
                         }
                     }
                     if !w0.is_finite() || w0 == 0.0 {
@@ -524,41 +619,51 @@ pub fn curve_eval_jvp(
                     let inv_w0 = 1.0 / w0;
                     let use_inv = inv_w0.is_finite();
                     for (d, dst) in slot.iter_mut().enumerate() {
+                        let base_d = if shift { cp0[d] } else { 0.0 };
                         let mut a0_d = 0.0_f64;
-                        let mut a1_d = 0.0_f64;
                         let mut da_d = 0.0_f64;
-                        for j in 0..p1 {
+                        for (j, &nb0) in n0.iter().enumerate() {
+                            if nb0 == 0.0 {
+                                continue;
+                            }
                             let cidx = first + j;
                             let cp_off = cidx * dim + d;
                             let wj = scale_w(ws[cidx], w_div);
-                            let p_d = ctrlpts[cp_off];
-                            a0_d += (n0[j] * wj) * p_d;
-                            if du != 0.0 {
-                                a1_d += (n1[j] * wj) * p_d;
-                            }
+                            let p_d = ctrlpts[cp_off] - base_d;
+                            a0_d += (nb0 * wj) * p_d;
                             if let Some(tp) = tan_ctrlpts {
-                                da_d += (n0[j] * wj) * tp[cp_off];
+                                da_d += (nb0 * wj) * tp[cp_off];
                             }
                             if let Some(tw) = tan_weights {
-                                da_d += (n0[j] * scale_w(tw[cidx], w_div)) * p_d;
+                                da_d += (nb0 * scale_w(tw[cidx], w_div)) * p_d;
                             }
                         }
                         let c_d = if use_inv { a0_d * inv_w0 } else { a0_d / w0 };
-                        let c1_d = if du != 0.0 {
-                            if use_inv {
-                                (a1_d - w1 * c_d) * inv_w0
-                            } else {
-                                (a1_d - w1 * c_d) / w0
+                        let mut c1_term = 0.0_f64;
+                        if du != 0.0 {
+                            for (j, &nb1) in n1.iter().enumerate() {
+                                if nb1 == 0.0 {
+                                    continue;
+                                }
+                                let cidx = first + j;
+                                let diff_d = (ctrlpts[cidx * dim + d] - base_d) - c_d;
+                                if diff_d == 0.0 {
+                                    continue;
+                                }
+                                c1_term += safe_rat_weighted_term(
+                                    (nb1 * du) * diff_d,
+                                    ws[cidx],
+                                    w_div,
+                                    w0,
+                                );
                             }
-                        } else {
-                            0.0
-                        };
+                        }
                         let dc_pw = if use_inv {
                             (da_d - dw0 * c_d) * inv_w0
                         } else {
                             (da_d - dw0 * c_d) / w0
                         };
-                        *dst = c1_d * du + dc_pw;
+                        *dst = div_pow_k(c1_term, scale_h, 1) + dc_pw;
                     }
                 }
             }
@@ -630,7 +735,6 @@ pub fn curve_eval_ders_vjp(
         let mut grad_w = is_rat.then(|| vec![0.0_f64; num_ctrlpts]);
         let mut scratch = DersBasisScratch::new(p);
         let mut nders = vec![0.0_f64; (du_eval + 1) * p1];
-        let mut local_knots = vec![0.0_f64; 2 * p + 2];
         let mut hint = p;
 
         let mut ad = vec![0.0_f64; (order + 2) * dim];
@@ -646,7 +750,7 @@ pub fn curve_eval_ders_vjp(
             let g_sample = &grad_out[idx * stride..(idx + 1) * stride];
             let span = find_span_from_hint(n, p, u, knots, hint);
             hint = span;
-            let h_scale = eval_ders_basis_rescaled(
+            let h_scale = ders_basis_funs_rescaled_with_scratch(
                 span,
                 u,
                 p,
@@ -654,9 +758,10 @@ pub fn curve_eval_ders_vjp(
                 knots,
                 &mut nders,
                 &mut scratch,
-                &mut local_knots,
             );
             let first = span - p;
+            let shift = h_scale != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
+            let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
 
             for k in 0..=order {
                 let dst = &mut bar_c[k * dim..(k + 1) * dim];
@@ -671,31 +776,41 @@ pub fn curve_eval_ders_vjp(
                     let mut gu_tau = 0.0_f64;
                     for k in 0..=du_vjp {
                         let gk = &bar_c[k * dim..(k + 1) * dim];
+                        let src_k = &g_sample[k * dim..(k + 1) * dim];
                         let nk = &nders[k * p1..(k + 1) * p1];
                         for (j, &nb) in nk.iter().enumerate() {
+                            if nb == 0.0 {
+                                continue;
+                            }
                             let base = (first + j) * dim;
                             for (d, &gd) in gk.iter().enumerate() {
-                                grad_p[base + d] += nb * gd;
+                                if gd != 0.0 {
+                                    grad_p[base + d] += nb * gd;
+                                }
                             }
                         }
                         if k < du_eval {
                             let nk1 = &nders[(k + 1) * p1..(k + 2) * p1];
-                            for (d, &gd) in gk.iter().enumerate() {
-                                if gd == 0.0 {
+                            for (d, &gd_raw) in src_k.iter().enumerate() {
+                                if gd_raw == 0.0 {
                                     continue;
                                 }
+                                let base_d = if shift { cp0[d] } else { 0.0 };
                                 let mut ck1_d = 0.0_f64;
                                 for (j, &nb1) in nk1.iter().enumerate() {
-                                    ck1_d += nb1 * ctrlpts[(first + j) * dim + d];
+                                    if nb1 != 0.0 {
+                                        ck1_d += nb1 * (ctrlpts[(first + j) * dim + d] - base_d);
+                                    }
                                 }
-                                gu_tau += gd * ck1_d;
+                                gu_tau += div_pow_k(gd_raw * ck1_d, h_scale, k + 1);
                             }
                         }
                     }
-                    *gu_slot = if h_scale == 1.0 { gu_tau } else { gu_tau / h_scale };
+                    *gu_slot = gu_tau;
                 }
                 Some(ws) => {
-                    let w_div = local_curve_weight_divisor(ws, first, p1);
+                    let w_div = active_curve_weight_divisor(&nders[0..p1], ws, first)
+                        .ok_or(NurbsError::ZeroRationalDenominator { u })?;
                     ad.fill(0.0);
                     wd.fill(0.0);
                     for k in 0..=du_eval {
@@ -703,12 +818,16 @@ pub fn curve_eval_ders_vjp(
                         let mut wk = 0.0_f64;
                         let ad_row = &mut ad[k * dim..(k + 1) * dim];
                         for (j, &nb) in nk.iter().enumerate() {
+                            if nb == 0.0 {
+                                continue;
+                            }
                             let cidx = first + j;
                             let nw = nb * scale_w(ws[cidx], w_div);
                             wk += nw;
                             let cp = &ctrlpts[cidx * dim..(cidx + 1) * dim];
-                            for (dst, &coord) in ad_row.iter_mut().zip(cp.iter()) {
-                                *dst += nw * coord;
+                            for d in 0..dim {
+                                let base_d = if shift { cp0[d] } else { 0.0 };
+                                ad_row[d] += nw * (cp[d] - base_d);
                             }
                         }
                         wd[k] = wk;
@@ -720,15 +839,15 @@ pub fn curve_eval_ders_vjp(
 
                     let mut gu_tau = 0.0_f64;
                     for k in 0..=order {
-                        let gk = &bar_c[k * dim..(k + 1) * dim];
+                        let src_k = &g_sample[k * dim..(k + 1) * dim];
                         let ck1 = &cd[(k + 1) * dim..(k + 2) * dim];
-                        for (&gd, &c1d) in gk.iter().zip(ck1.iter()) {
-                            if gd != 0.0 {
-                                gu_tau += gd * c1d;
+                        for (&gd_raw, &c1d) in src_k.iter().zip(ck1.iter()) {
+                            if gd_raw != 0.0 {
+                                gu_tau += div_pow_k(gd_raw * c1d, h_scale, k + 1);
                             }
                         }
                     }
-                    *gu_slot = if h_scale == 1.0 { gu_tau } else { gu_tau / h_scale };
+                    *gu_slot = gu_tau;
 
                     bar_a.fill(0.0);
                     bar_w.fill(0.0);
@@ -780,11 +899,18 @@ pub fn curve_eval_ders_vjp(
                         let mut gw_acc = 0.0_f64;
                         for k in 0..=du_vjp {
                             let nb = nders[k * p1 + j];
+                            if nb == 0.0 {
+                                continue;
+                            }
                             let ba_row = &bar_a[k * dim..(k + 1) * dim];
                             let mut dot_ap = 0.0_f64;
                             for (d, &ba_d) in ba_row.iter().enumerate() {
+                                if ba_d == 0.0 {
+                                    continue;
+                                }
+                                let base_d = if shift { cp0[d] } else { 0.0 };
                                 grad_p[base + d] += (wj * nb) * ba_d;
-                                dot_ap += ba_d * ctrlpts[base + d];
+                                dot_ap += ba_d * (ctrlpts[base + d] - base_d);
                             }
                             gw_acc += nb * (dot_ap + bar_w[k]);
                         }
@@ -884,7 +1010,6 @@ pub fn curve_eval_ders_jvp(
         let mut out = vec![0.0_f64; count * stride];
         let mut scratch = DersBasisScratch::new(p);
         let mut nders = vec![0.0_f64; (du_eval + 1) * p1];
-        let mut local_knots = vec![0.0_f64; 2 * p + 2];
         let mut hint = p;
 
         let mut ad = vec![0.0_f64; (order + 2) * dim];
@@ -900,7 +1025,7 @@ pub fn curve_eval_ders_jvp(
             let du = tan_u.map_or(0.0, |t| t[idx]);
             let span = find_span_from_hint(n, p, u, knots, hint);
             hint = span;
-            let h_scale = eval_ders_basis_rescaled(
+            let h_scale = ders_basis_funs_rescaled_with_scratch(
                 span,
                 u,
                 p,
@@ -908,10 +1033,10 @@ pub fn curve_eval_ders_jvp(
                 knots,
                 &mut nders,
                 &mut scratch,
-                &mut local_knots,
             );
-            let du_tau = if h_scale == 1.0 { du } else { du / h_scale };
             let first = span - p;
+            let shift = h_scale != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
+            let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
             let slot = &mut out[local * stride..(local + 1) * stride];
 
             match weights {
@@ -921,31 +1046,38 @@ pub fn curve_eval_ders_jvp(
                         let out_k = &mut slot[k * dim..(k + 1) * dim];
                         if let Some(tp) = tan_ctrlpts {
                             for (j, &nb) in nk.iter().enumerate() {
+                                if nb == 0.0 {
+                                    continue;
+                                }
                                 let base = (first + j) * dim;
                                 for (d, dst) in out_k.iter_mut().enumerate() {
                                     *dst += nb * tp[base + d];
                                 }
                             }
-                        }
-                        if du_tau != 0.0 && k < du_eval {
-                            let nk1 = &nders[(k + 1) * p1..(k + 2) * p1];
-                            for (j, &nb1_raw) in nk1.iter().enumerate() {
-                                let base = (first + j) * dim;
-                                let nb1 = nb1_raw * du_tau;
-                                for (d, dst) in out_k.iter_mut().enumerate() {
-                                    *dst += nb1 * ctrlpts[base + d];
+                            if h_scale != 1.0 && k > 0 {
+                                for dst in out_k.iter_mut() {
+                                    *dst = div_pow_k(*dst, h_scale, k);
                                 }
                             }
                         }
-                        if h_scale != 1.0 && k > 0 {
-                            for dst in out_k.iter_mut() {
-                                *dst = div_pow_k(*dst, h_scale, k);
+                        if du != 0.0 && k < du_eval {
+                            let nk1 = &nders[(k + 1) * p1..(k + 2) * p1];
+                            for (d, dst) in out_k.iter_mut().enumerate() {
+                                let base_d = if shift { cp0[d] } else { 0.0 };
+                                let mut ck1_d = 0.0_f64;
+                                for (j, &nb1) in nk1.iter().enumerate() {
+                                    if nb1 != 0.0 {
+                                        ck1_d += nb1 * (ctrlpts[(first + j) * dim + d] - base_d);
+                                    }
+                                }
+                                *dst += div_pow_k(du * ck1_d, h_scale, k + 1);
                             }
                         }
                     }
                 }
                 Some(ws) => {
-                    let w_div = local_curve_weight_divisor(ws, first, p1);
+                    let w_div = active_curve_weight_divisor(&nders[0..p1], ws, first)
+                        .ok_or(NurbsError::ZeroRationalDenominator { u })?;
                     ad.fill(0.0);
                     wd.fill(0.0);
                     dad.fill(0.0);
@@ -955,13 +1087,17 @@ pub fn curve_eval_ders_jvp(
                         let mut wk = 0.0_f64;
                         let ad_row = &mut ad[k * dim..(k + 1) * dim];
                         for (j, &nb) in nk.iter().enumerate() {
+                            if nb == 0.0 {
+                                continue;
+                            }
                             let cidx = first + j;
                             let wj = scale_w(ws[cidx], w_div);
                             let nw = nb * wj;
                             wk += nw;
                             let base = cidx * dim;
-                            for (d, dst) in ad_row.iter_mut().enumerate() {
-                                *dst += nw * ctrlpts[base + d];
+                            for d in 0..dim {
+                                let base_d = if shift { cp0[d] } else { 0.0 };
+                                ad_row[d] += nw * (ctrlpts[base + d] - base_d);
                             }
                             if k <= du_vjp {
                                 if let Some(tp) = tan_ctrlpts {
@@ -974,8 +1110,9 @@ pub fn curve_eval_ders_jvp(
                                     let twj = scale_w(tw[cidx], w_div);
                                     dwd[k] += nb * twj;
                                     let dad_row = &mut dad[k * dim..(k + 1) * dim];
-                                    for (d, dst) in dad_row.iter_mut().enumerate() {
-                                        *dst += (nb * twj) * ctrlpts[base + d];
+                                    for d in 0..dim {
+                                        let base_d = if shift { cp0[d] } else { 0.0 };
+                                        dad_row[d] += (nb * twj) * (ctrlpts[base + d] - base_d);
                                     }
                                 }
                             }
@@ -1002,8 +1139,13 @@ pub fn curve_eval_ders_jvp(
                             }
                             let dc_pw = if use_inv { val * inv_w0 } else { val / wd[0] };
                             dcd[ck_off + d] = dc_pw;
-                            let total = dc_pw + du_tau * cd[(k + 1) * dim + d];
-                            slot[ck_off + d] = div_pow_k(total, h_scale, k);
+                            let term_pw = div_pow_k(dc_pw, h_scale, k);
+                            let term_u = if du != 0.0 {
+                                div_pow_k(du * cd[(k + 1) * dim + d], h_scale, k + 1)
+                            } else {
+                                0.0
+                            };
+                            slot[ck_off + d] = term_pw + term_u;
                         }
                     }
                 }

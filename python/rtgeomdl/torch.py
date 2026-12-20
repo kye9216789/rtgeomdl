@@ -149,9 +149,158 @@ def basis_matrix_torch_csr(
     )
 
 
+_DENSE_BASIS_MAX_CTRL = 128
+_DENSE_BASIS_MAX_ELEMS = 262_144
+
+
+def _dtype_eps_f64(dtype: torch.dtype) -> float | None:
+    if dtype == torch.float64:
+        return None
+    if dtype == torch.bfloat16:
+        return float(2.0**-7)
+    if dtype.is_floating_point:
+        return float(torch.finfo(dtype).eps)
+    return None
+
+
+def _snap_params_to_domain(
+    u_f64: np.ndarray, knots_np: np.ndarray, degree: int, src_dtype: torch.dtype
+) -> np.ndarray:
+    eps = _dtype_eps_f64(src_dtype)
+    if eps is None or u_f64.size == 0:
+        return u_f64
+    n_ctrl = knots_np.shape[0] - degree - 1
+    if n_ctrl <= degree or degree < 0:
+        return u_f64
+    u_min = float(knots_np[degree])
+    u_max = float(knots_np[n_ctrl])
+    if not (math.isfinite(u_min) and math.isfinite(u_max) and u_min < u_max):
+        return u_f64
+    tol_scale = 2.0 * eps
+    span = u_max - u_min
+    span_f = span if math.isfinite(span) else 0.0
+    tol_lo = tol_scale * max(abs(u_min), span_f)
+    tol_hi = tol_scale * max(abs(u_max), span_f)
+    lo_mask = (u_f64 < u_min) & (u_f64 >= u_min - tol_lo)
+    hi_mask = (u_f64 > u_max) & (u_f64 <= u_max + tol_hi)
+    if not (np.any(lo_mask) or np.any(hi_mask)):
+        return u_f64
+    out = u_f64.copy()
+    out[lo_mask] = u_min
+    out[hi_mask] = u_max
+    return out
+
+
+def _build_dense_basis_chunk(
+    col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
+) -> np.ndarray:
+    m, k1, _ = basis_np.shape
+    rows = np.arange(m, dtype=np.int64)[:, None]
+    if k1 == 1:
+        dense = np.zeros((m, n_ctrl), dtype=np.float64)
+        dense[rows, col_idx_np] = basis_np[:, 0, :]
+        return dense
+    dense = np.zeros((k1, m, n_ctrl), dtype=np.float64)
+    for k in range(k1):
+        dense[k, rows, col_idx_np] = basis_np[:, k, :]
+    return np.ascontiguousarray(dense.reshape(k1 * m, n_ctrl))
+
+
+def _build_dense_basis(
+    col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
+) -> np.ndarray | None:
+    m, k1, _ = basis_np.shape
+    if m == 0 or n_ctrl == 0 or n_ctrl > _DENSE_BASIS_MAX_CTRL:
+        return None
+    if m * k1 * n_ctrl > _DENSE_BASIS_MAX_ELEMS:
+        return None
+    return _build_dense_basis_chunk(col_idx_np, basis_np, n_ctrl)
+
+
+def _is_mps_deterministic(dev: torch.device) -> bool:
+    return dev.type == "mps" and torch.are_deterministic_algorithms_enabled()
+
+
+def _restore_buffer_from_f64(buf: Tensor, snap: np.ndarray) -> None:
+    if buf.device.type != "meta" and buf.dtype in (torch.float32, torch.float64):
+        buf.copy_(torch.from_numpy(snap).to(dtype=buf.dtype).to(device=buf.device))
+
+
+def _select_basis_tensor(
+    buf: Tensor, snap: np.ndarray, dev: torch.device, acc_dtype: torch.dtype
+) -> Tensor:
+    needs_snap = (
+        (acc_dtype == torch.float64 and buf.dtype != torch.float64)
+        or (acc_dtype == torch.float32 and buf.dtype in (torch.float16, torch.bfloat16))
+    )
+    if needs_snap:
+        return torch.from_numpy(snap).to(dtype=acc_dtype).to(device=dev)
+    if buf.device != dev or buf.dtype != acc_dtype:
+        return buf.to(device=dev, dtype=acc_dtype)
+    return buf
+
+
+def _normalize_weights_torch(w_w: Tensor, dims: int | tuple[int, ...]) -> Tensor:
+    w_abs = w_w.detach().abs()
+    w_max = w_abs.amax(dim=dims, keepdim=True)
+    w_min = w_abs.amin(dim=dims, keepdim=True)
+    w_geo = w_max.sqrt() * w_min.sqrt()
+    w_scale = torch.where(w_geo > 0, w_geo, torch.where(w_max > 0, w_max, 1.0))
+    return w_w / w_scale
+
+
+def _broadcast_ctrl_and_weight(ctrl_w: Tensor, w_exp: Tensor, ctrl_nd: int) -> tuple[Tensor, Tensor]:
+    c_batch = ctrl_w.shape[:-ctrl_nd]
+    w_batch = w_exp.shape[:-ctrl_nd]
+    if c_batch == w_batch:
+        return ctrl_w, w_exp
+    batch_shape = torch.broadcast_shapes(c_batch, w_batch)
+    ctrl_b = (
+        ctrl_w.expand(*batch_shape, *ctrl_w.shape[-ctrl_nd:]) if c_batch != batch_shape else ctrl_w
+    )
+    w_b = w_exp.expand(*batch_shape, *w_exp.shape[-ctrl_nd:]) if w_batch != batch_shape else w_exp
+    return ctrl_b, w_b
+
+
+def _leibniz_derivs_torch(ad: Tensor, wd: Tensor, deriv_order: int) -> Tensor:
+    w0 = wd[..., 0].unsqueeze(-1)
+    derivs: list[Tensor] = [ad[..., 0, :] / w0]
+    for k in range(1, deriv_order + 1):
+        acc = ad[..., k, :]
+        for i in range(1, k + 1):
+            coeff = float(math.comb(k, i))
+            acc = acc - coeff * wd[..., i].unsqueeze(-1) * derivs[k - i]
+        derivs.append(acc / w0)
+    return torch.stack(derivs, dim=-2)
+
+
+def _contract_axis_chunked(
+    idx_np: np.ndarray,
+    vals_f64: np.ndarray,
+    n_ctrl: int,
+    field: Tensor,
+) -> Tensor:
+    m = idx_np.shape[0]
+    if m == 0:
+        return field.new_empty((*field.shape[:-2], 0, field.shape[-1]))
+    dev = field.device
+    dtype = field.dtype
+    chunk_m = max(1, _DENSE_BASIS_MAX_ELEMS // max(1, n_ctrl))
+    chunks: list[Tensor] = []
+    for s in range(0, m, chunk_m):
+        e = min(m, s + chunk_m)
+        rows = np.arange(e - s, dtype=np.int64)[:, None]
+        dense_np = np.zeros((e - s, n_ctrl), dtype=np.float64)
+        dense_np[rows, idx_np[s:e]] = vals_f64[s:e]
+        dense = torch.from_numpy(dense_np).to(dtype=dtype).to(device=dev)
+        chunks.append(torch.matmul(dense, field))
+    return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
+
+
 class NurbsCurveLayer(nn.Module):
     col_indices: Tensor
     basis_vals: Tensor
+    dense_basis: Tensor | None
 
     def __init__(
         self,
@@ -169,7 +318,9 @@ class NurbsCurveLayer(nn.Module):
         self.deriv_order = int(deriv_order)
         self.num_ctrlpts = int(n_ctrl)
         self.num_samples = int(col_idx_np.shape[0])
+        self._col_indices_np = col_idx_np
         self._basis_vals_f64 = basis_np
+        self._dense_basis_f64 = _build_dense_basis(col_idx_np, basis_np, n_ctrl)
         self.register_buffer(
             "col_indices",
             torch.from_numpy(col_idx_np).to(device=device),
@@ -178,18 +329,80 @@ class NurbsCurveLayer(nn.Module):
             "basis_vals",
             torch.from_numpy(basis_np).to(device=device, dtype=dtype),
         )
+        if self._dense_basis_f64 is not None:
+            self.register_buffer(
+                "dense_basis",
+                torch.from_numpy(self._dense_basis_f64).to(device=device, dtype=dtype),
+            )
+        else:
+            self.register_buffer("dense_basis", None)
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsCurveLayer:
         super()._apply(fn, recurse=recurse)
-        if self.basis_vals.dtype == torch.float64:
-            self.basis_vals.copy_(
-                torch.from_numpy(self._basis_vals_f64).to(
-                    device=self.basis_vals.device, dtype=torch.float64
-                )
-            )
+        _restore_buffer_from_f64(self.basis_vals, self._basis_vals_f64)
+        if self.dense_basis is not None and self._dense_basis_f64 is not None:
+            _restore_buffer_from_f64(self.dense_basis, self._dense_basis_f64)
         return self
 
+    def _contract_field_chunked(self, field: Tensor) -> Tensor:
+        dev = field.device
+        acc_dtype = field.dtype
+        m = self.num_samples
+        n_ctrl = self.num_ctrlpts
+        k1 = self.deriv_order + 1
+        if m == 0:
+            shape = (
+                (*field.shape[:-2], 0, field.shape[-1])
+                if self.deriv_order == 0
+                else (*field.shape[:-2], 0, k1, field.shape[-1])
+            )
+            return field.new_empty(shape)
+        chunk_m = max(1, _DENSE_BASIS_MAX_ELEMS // max(1, n_ctrl * k1))
+        chunks: list[Tensor] = []
+        for s in range(0, m, chunk_m):
+            e = min(m, s + chunk_m)
+            dense_np = _build_dense_basis_chunk(
+                self._col_indices_np[s:e], self._basis_vals_f64[s:e], n_ctrl
+            )
+            dense = torch.from_numpy(dense_np).to(dtype=acc_dtype).to(device=dev)
+            out = torch.matmul(dense, field)
+            if self.deriv_order > 0:
+                out = out.unflatten(-2, (k1, e - s)).transpose(-3, -2)
+            chunks.append(out)
+        if len(chunks) == 1:
+            return chunks[0]
+        return torch.cat(chunks, dim=-2 if self.deriv_order == 0 else -3)
+
+    def _contract_field(self, field: Tensor) -> Tensor:
+        acc_dtype = field.dtype
+        dev = field.device
+        if self.dense_basis is not None and self._dense_basis_f64 is not None:
+            dense = _select_basis_tensor(self.dense_basis, self._dense_basis_f64, dev, acc_dtype)
+            out = torch.matmul(dense, field)
+            if self.deriv_order == 0:
+                return out
+            return out.unflatten(-2, (self.deriv_order + 1, self.num_samples)).transpose(-3, -2)
+
+        if _is_mps_deterministic(dev):
+            return self._contract_field_chunked(field)
+
+        basis = _select_basis_tensor(self.basis_vals, self._basis_vals_f64, dev, acc_dtype)
+        idx = self.col_indices if self.col_indices.device == dev else self.col_indices.to(device=dev)
+        gathered = field[..., idx, :]
+        if self.deriv_order == 0:
+            return torch.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
+        return torch.einsum("mkj,...mjd->...mkd", basis, gathered)
+
     def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        dev = ctrlpts.device
+        if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                return self._forward_acc(ctrlpts, weights)
+        return self._forward_acc(ctrlpts, weights)
+
+    def _forward_acc(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        if ctrlpts.ndim < 2:
+            raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
         if ctrlpts.shape[-2] != self.num_ctrlpts:
             raise ValueError(
                 f"expected ctrlpts.shape[-2] == {self.num_ctrlpts}, got {ctrlpts.shape[-2]}"
@@ -197,59 +410,30 @@ class NurbsCurveLayer(nn.Module):
         _require_same_device(ctrlpts, ("weights", weights))
         work_dtype = _promote_dtypes(ctrlpts, weights)
         acc_dtype = _accum_dtype(work_dtype)
-        need_f64_basis = acc_dtype == torch.float64 and self.basis_vals.dtype != torch.float64
-        need_hi_deriv_basis = self.deriv_order > 0 and self.basis_vals.dtype in (
-            torch.float16,
-            torch.bfloat16,
-        )
-        if need_f64_basis or need_hi_deriv_basis:
-            basis = (
-                torch.from_numpy(self._basis_vals_f64)
-                .to(dtype=acc_dtype)
-                .to(device=ctrlpts.device)
-            )
-        else:
-            basis = self.basis_vals.to(device=ctrlpts.device, dtype=acc_dtype)
-        idx = self.col_indices.to(device=ctrlpts.device)
+        ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
 
         if weights is None:
-            ctrl_w = ctrlpts.to(dtype=acc_dtype)
-            gathered = ctrl_w[..., idx, :]
-            if self.deriv_order == 0:
-                out = torch.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
-            else:
-                out = torch.einsum("mkj,...mjd->...mkd", basis, gathered)
-            return out.to(dtype=work_dtype)
+            out = self._contract_field(ctrl_w)
+            return out if out.dtype == work_dtype else out.to(dtype=work_dtype)
 
+        if weights.ndim < 1:
+            raise ValueError(f"expected weights with ndim >= 1, got shape {tuple(weights.shape)}")
         if weights.shape[-1] != self.num_ctrlpts:
             raise ValueError(
                 f"expected weights.shape[-1] == {self.num_ctrlpts}, got {weights.shape[-1]}"
             )
-        ctrl_w = ctrlpts.to(dtype=acc_dtype)
-        w_w = weights.to(dtype=acc_dtype)
-        w_scale = w_w.detach().abs().amax(dim=-1, keepdim=True)
-        w_scale = torch.where(w_scale > 0, w_scale, torch.ones_like(w_scale))
-        w_norm = w_w / w_scale
-        homog = ctrl_w * w_norm.unsqueeze(-1)
-        gathered_a = homog[..., idx, :]
-        gathered_w = w_norm[..., idx]
+        w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
+        w_exp = _normalize_weights_torch(w_w, -1).unsqueeze(-1)
+        ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
+        homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
+        out_h = self._contract_field(homog)
 
         if self.deriv_order == 0:
-            a0 = torch.einsum("mj,...mjd->...md", basis[:, 0, :], gathered_a)
-            w0 = torch.einsum("mj,...mj->...m", basis[:, 0, :], gathered_w)
-            return (a0 / w0.unsqueeze(-1)).to(dtype=work_dtype)
+            res = out_h[..., :-1] / out_h[..., -1:]
+            return res if res.dtype == work_dtype else res.to(dtype=work_dtype)
 
-        ad = torch.einsum("mkj,...mjd->...mkd", basis, gathered_a)
-        wd = torch.einsum("mkj,...mj->...mk", basis, gathered_w)
-        inv_w0 = 1.0 / wd[..., 0].unsqueeze(-1)
-        derivs: list[Tensor] = [ad[..., 0, :] * inv_w0]
-        for k in range(1, self.deriv_order + 1):
-            acc = ad[..., k, :]
-            for i in range(1, k + 1):
-                coeff = float(math.comb(k, i))
-                acc = acc - coeff * wd[..., i].unsqueeze(-1) * derivs[k - i]
-            derivs.append(acc * inv_w0)
-        return torch.stack(derivs, dim=-2).to(dtype=work_dtype)
+        res = _leibniz_derivs_torch(out_h[..., :-1], out_h[..., -1], self.deriv_order)
+        return res if res.dtype == work_dtype else res.to(dtype=work_dtype)
 
 
 class NurbsSurfaceLayer(nn.Module):
@@ -257,6 +441,8 @@ class NurbsSurfaceLayer(nn.Module):
     u_vals: Tensor
     v_indices: Tensor
     v_vals: Tensor
+    u_dense: Tensor | None
+    v_dense: Tensor | None
 
     def __init__(
         self,
@@ -282,9 +468,20 @@ class NurbsSurfaceLayer(nn.Module):
         self.degree_v = int(degree_v)
         self.num_ctrlpts_u = int(nu)
         self.num_ctrlpts_v = int(nv)
+        self.num_samples_u = int(u_idx_np.shape[0])
+        self.num_samples_v = int(v_idx_np.shape[0])
         self.grid = bool(grid)
+        self._u_indices_np = u_idx_np
+        self._v_indices_np = v_idx_np
         self._u_vals_f64 = np.ascontiguousarray(u_vals_np[:, 0, :], dtype=np.float64)
         self._v_vals_f64 = np.ascontiguousarray(v_vals_np[:, 0, :], dtype=np.float64)
+        u_dense_np = _build_dense_basis(u_idx_np, u_vals_np, nu) if self.grid else None
+        v_dense_np = _build_dense_basis(v_idx_np, v_vals_np, nv) if self.grid else None
+        if u_dense_np is None or v_dense_np is None:
+            u_dense_np = None
+            v_dense_np = None
+        self._u_dense_f64 = u_dense_np
+        self._v_dense_f64 = v_dense_np
         self.register_buffer("u_indices", torch.from_numpy(u_idx_np).to(device=device))
         self.register_buffer(
             "u_vals",
@@ -295,32 +492,105 @@ class NurbsSurfaceLayer(nn.Module):
             "v_vals",
             torch.from_numpy(self._v_vals_f64).to(device=device, dtype=dtype),
         )
+        if u_dense_np is not None and v_dense_np is not None:
+            self.register_buffer(
+                "u_dense",
+                torch.from_numpy(u_dense_np).to(device=device, dtype=dtype),
+            )
+            self.register_buffer(
+                "v_dense",
+                torch.from_numpy(v_dense_np).to(device=device, dtype=dtype),
+            )
+        else:
+            self.register_buffer("u_dense", None)
+            self.register_buffer("v_dense", None)
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsSurfaceLayer:
         super()._apply(fn, recurse=recurse)
-        if self.u_vals.dtype == torch.float64:
-            self.u_vals.copy_(
-                torch.from_numpy(self._u_vals_f64).to(
-                    device=self.u_vals.device, dtype=torch.float64
-                )
-            )
-        if self.v_vals.dtype == torch.float64:
-            self.v_vals.copy_(
-                torch.from_numpy(self._v_vals_f64).to(
-                    device=self.v_vals.device, dtype=torch.float64
-                )
-            )
+        _restore_buffer_from_f64(self.u_vals, self._u_vals_f64)
+        _restore_buffer_from_f64(self.v_vals, self._v_vals_f64)
+        if self.u_dense is not None and self._u_dense_f64 is not None:
+            _restore_buffer_from_f64(self.u_dense, self._u_dense_f64)
+        if self.v_dense is not None and self._v_dense_f64 is not None:
+            _restore_buffer_from_f64(self.v_dense, self._v_dense_f64)
         return self
 
+    def _contract_grid_chunked(self, field: Tensor) -> Tensor:
+        dim = field.shape[-1]
+        if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
+            tmp = _contract_axis_chunked(
+                self._v_indices_np, self._v_vals_f64, self.num_ctrlpts_v, field
+            )
+            return _contract_axis_chunked(
+                self._u_indices_np, self._u_vals_f64, self.num_ctrlpts_u, tmp.flatten(-2)
+            ).unflatten(-1, (self.num_samples_v, dim))
+        tmp = _contract_axis_chunked(
+            self._u_indices_np, self._u_vals_f64, self.num_ctrlpts_u, field.flatten(-2)
+        ).unflatten(-1, (self.num_ctrlpts_v, dim))
+        return _contract_axis_chunked(
+            self._v_indices_np, self._v_vals_f64, self.num_ctrlpts_v, tmp
+        )
+
+    def _contract_scattered_chunked(self, field: Tensor) -> Tensor:
+        m = self.num_samples_u
+        nu = self.num_ctrlpts_u
+        nv = self.num_ctrlpts_v
+        n_flat = nu * nv
+        dim = field.shape[-1]
+        batch_shape = field.shape[:-3]
+        if m == 0:
+            return field.new_empty((*batch_shape, 0, dim))
+        dev = field.device
+        dtype = field.dtype
+        flat_field = field.reshape(*batch_shape, n_flat, dim)
+        chunk_m = max(1, _DENSE_BASIS_MAX_ELEMS // max(1, n_flat))
+        chunks: list[Tensor] = []
+        for s in range(0, m, chunk_m):
+            e = min(m, s + chunk_m)
+            cm = e - s
+            u_i = self._u_indices_np[s:e]
+            v_i = self._v_indices_np[s:e]
+            u_v = self._u_vals_f64[s:e]
+            v_v = self._v_vals_f64[s:e]
+            flat_i = (u_i[:, :, None] * nv + v_i[:, None, :]).reshape(cm, -1)
+            outer_w = (u_v[:, :, None] * v_v[:, None, :]).reshape(cm, -1)
+            dense_np = np.zeros((cm, n_flat), dtype=np.float64)
+            rows = np.arange(cm, dtype=np.int64)[:, None]
+            np.add.at(dense_np, (rows, flat_i), outer_w)
+            dense = torch.from_numpy(dense_np).to(dtype=dtype).to(device=dev)
+            chunks.append(torch.matmul(dense, flat_field))
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
+
     def _contract_tensor(self, field: Tensor) -> Tensor:
-        u_idx = self.u_indices.to(device=field.device)
-        v_idx = self.v_indices.to(device=field.device)
-        if field.dtype == torch.float64 and self.u_vals.dtype != torch.float64:
-            u_val = torch.from_numpy(self._u_vals_f64).to(device=field.device, dtype=field.dtype)
-            v_val = torch.from_numpy(self._v_vals_f64).to(device=field.device, dtype=field.dtype)
-        else:
-            u_val = self.u_vals.to(device=field.device, dtype=field.dtype)
-            v_val = self.v_vals.to(device=field.device, dtype=field.dtype)
+        dev = field.device
+        dtype = field.dtype
+        if (
+            self.grid
+            and self.u_dense is not None
+            and self.v_dense is not None
+            and self._u_dense_f64 is not None
+            and self._v_dense_f64 is not None
+        ):
+            u_mat = _select_basis_tensor(self.u_dense, self._u_dense_f64, dev, dtype)
+            v_mat = _select_basis_tensor(self.v_dense, self._v_dense_f64, dev, dtype)
+            dim = field.shape[-1]
+            if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
+                tmp = torch.matmul(v_mat, field)
+                return torch.matmul(u_mat, tmp.flatten(-2)).unflatten(-1, (self.num_samples_v, dim))
+            tmp = torch.matmul(u_mat, field.flatten(-2)).unflatten(-1, (self.num_ctrlpts_v, dim))
+            return torch.matmul(v_mat, tmp)
+
+        if _is_mps_deterministic(dev):
+            return (
+                self._contract_grid_chunked(field)
+                if self.grid
+                else self._contract_scattered_chunked(field)
+            )
+
+        u_idx = self.u_indices if self.u_indices.device == dev else self.u_indices.to(device=dev)
+        v_idx = self.v_indices if self.v_indices.device == dev else self.v_indices.to(device=dev)
+        u_val = _select_basis_tensor(self.u_vals, self._u_vals_f64, dev, dtype)
+        v_val = _select_basis_tensor(self.v_vals, self._v_vals_f64, dev, dtype)
 
         if self.grid:
             u_gath = field[..., u_idx, :, :]
@@ -336,6 +606,15 @@ class NurbsSurfaceLayer(nn.Module):
         return torch.einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
 
     def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        dev = ctrlpts.device
+        if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                return self._forward_acc(ctrlpts, weights)
+        return self._forward_acc(ctrlpts, weights)
+
+    def _forward_acc(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        if ctrlpts.ndim < 3:
+            raise ValueError(f"expected ctrlpts with ndim >= 3, got shape {tuple(ctrlpts.shape)}")
         if ctrlpts.shape[-3] != self.num_ctrlpts_u or ctrlpts.shape[-2] != self.num_ctrlpts_v:
             raise ValueError(
                 f"expected ctrlpts.shape[-3:-1] == ({self.num_ctrlpts_u}, {self.num_ctrlpts_v}), "
@@ -344,22 +623,25 @@ class NurbsSurfaceLayer(nn.Module):
         _require_same_device(ctrlpts, ("weights", weights))
         work_dtype = _promote_dtypes(ctrlpts, weights)
         acc_dtype = _accum_dtype(work_dtype)
+        ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
         if weights is None:
-            return self._contract_tensor(ctrlpts.to(dtype=acc_dtype)).to(dtype=work_dtype)
+            out = self._contract_tensor(ctrl_w)
+            return out if out.dtype == work_dtype else out.to(dtype=work_dtype)
 
+        if weights.ndim < 2:
+            raise ValueError(f"expected weights with ndim >= 2, got shape {tuple(weights.shape)}")
         if weights.shape[-2] != self.num_ctrlpts_u or weights.shape[-1] != self.num_ctrlpts_v:
             raise ValueError(
                 f"expected weights.shape[-2:] == ({self.num_ctrlpts_u}, {self.num_ctrlpts_v}), "
                 f"got ({weights.shape[-2]}, {weights.shape[-1]})"
             )
-        ctrl_w = ctrlpts.to(dtype=acc_dtype)
-        w_w = weights.to(dtype=acc_dtype)
-        w_scale = w_w.detach().abs().amax(dim=(-2, -1), keepdim=True)
-        w_scale = torch.where(w_scale > 0, w_scale, torch.ones_like(w_scale))
-        w_exp = (w_w / w_scale).unsqueeze(-1)
-        homog = torch.cat([ctrl_w * w_exp, w_exp], dim=-1)
+        w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
+        w_exp = _normalize_weights_torch(w_w, (-2, -1)).unsqueeze(-1)
+        ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 3)
+        homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
         out_h = self._contract_tensor(homog)
-        return (out_h[..., :-1] / out_h[..., -1:]).to(dtype=work_dtype)
+        res = out_h[..., :-1] / out_h[..., -1:]
+        return res if res.dtype == work_dtype else res.to(dtype=work_dtype)
 
 
 class _EvalCurveFn(torch.autograd.Function):
@@ -374,7 +656,7 @@ class _EvalCurveFn(torch.autograd.Function):
     ) -> Tensor:
         _require_same_device(ctrlpts, ("u", u), ("weights", weights))
         out_dtype = _promote_dtypes(u, ctrlpts, weights)
-        u_np = _to_f64_numpy(u)
+        u_np = _snap_params_to_domain(_to_f64_numpy(u), knots_np, degree, u.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
         curve = NurbsCurve(degree, p_np, knots_np, w_np)
@@ -413,7 +695,7 @@ class _EvalCurveDersFn(torch.autograd.Function):
     ) -> Tensor:
         _require_same_device(ctrlpts, ("u", u), ("weights", weights))
         out_dtype = _promote_dtypes(u, ctrlpts, weights)
-        u_np = _to_f64_numpy(u)
+        u_np = _snap_params_to_domain(_to_f64_numpy(u), knots_np, degree, u.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
         curve = NurbsCurve(degree, p_np, knots_np, w_np)
@@ -455,8 +737,8 @@ class _EvalSurfaceFn(torch.autograd.Function):
     ) -> Tensor:
         _require_same_device(ctrlpts, ("u", u), ("v", v), ("weights", weights))
         out_dtype = _promote_dtypes(u, v, ctrlpts, weights)
-        u_np = _to_f64_numpy(u)
-        v_np = _to_f64_numpy(v)
+        u_np = _snap_params_to_domain(_to_f64_numpy(u), knots_u_np, degree_u, u.dtype)
+        v_np = _snap_params_to_domain(_to_f64_numpy(v), knots_v_np, degree_v, v.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
         surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
@@ -500,8 +782,8 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
     ) -> Tensor:
         _require_same_device(ctrlpts, ("us", us), ("vs", vs), ("weights", weights))
         out_dtype = _promote_dtypes(us, vs, ctrlpts, weights)
-        u_np = _to_f64_numpy(us)
-        v_np = _to_f64_numpy(vs)
+        u_np = _snap_params_to_domain(_to_f64_numpy(us), knots_u_np, degree_u, us.dtype)
+        v_np = _snap_params_to_domain(_to_f64_numpy(vs), knots_v_np, degree_v, vs.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
         surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
