@@ -1,0 +1,727 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
+import numpy as np
+import numpy.typing as npt
+import torch
+from torch import Tensor, nn
+
+from rtgeomdl._diff_common import build_dense_basis_chunk as _build_dense_basis_chunk
+from rtgeomdl.torch._common import (
+    _DENSE_BASIS_MAX_ELEMS,
+    _accum_dtype,
+    _extract_banded_basis,
+    _is_functorch_tensor,
+    _is_mps_deterministic,
+    _promote_dtypes,
+    _require_same_device,
+    _resolve_device,
+    _validate_block_basis_mode,
+    _validate_out_dtype_torch,
+    _validate_positive_weights_torch,
+)
+from rtgeomdl.torch._kernels import (
+    _BandedCurveChunkedFwd,
+    _BlockBandedBmmFwd,
+    _BlockBandedCurveFwd,
+    _ScatteredSurfaceChunkedFwd,
+    _broadcast_ctrl_and_weight,
+    _build_1d_basis_plan,
+    _contract_axis_chunked,
+    _contract_block_plain,
+    _contract_bmm_plain,
+    _contract_dense_1d,
+    _leibniz_derivs_torch,
+    _matmul_left2d_no_autocast,
+    _mm_no_autocast,
+    _normalize_weights_torch,
+    _restore_buffer_from_f64,
+    _select_basis_tensor,
+)
+
+
+class NurbsCurveLayer(nn.Module):
+    col_indices: Tensor
+    basis_vals: Tensor
+    dense_basis: Tensor | None
+    block_basis: Tensor | None
+    block_win_idx: Tensor | None
+    block_perm: Tensor | None
+    block_inv_perm: Tensor | None
+
+    def __init__(
+        self,
+        knots: npt.ArrayLike,
+        degree: int,
+        params: npt.ArrayLike,
+        *,
+        deriv_order: int = 0,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+        validate_weights: bool = False,
+        out_dtype: torch.dtype | None = None,
+        block_basis: bool | Literal["auto"] = "auto",
+    ) -> None:
+        super().__init__()
+        eff_dev = _resolve_device(device)
+        validated_out = _validate_out_dtype_torch(out_dtype)
+        validated_block = _validate_block_basis_mode(block_basis)
+        buf_dtype = _accum_dtype(dtype)
+        if validated_out is not None:
+            buf_dtype = torch.promote_types(buf_dtype, _accum_dtype(validated_out))
+        col_idx_np, basis_np, n_ctrl = _extract_banded_basis(knots, degree, params, deriv_order)
+        self.degree = int(degree)
+        self.deriv_order = int(deriv_order)
+        self.num_ctrlpts = int(n_ctrl)
+        self.num_samples = int(col_idx_np.shape[0])
+        self.validate_weights = bool(validate_weights)
+        self.out_dtype = validated_out
+        self.block_basis_mode = validated_block
+        self._col_indices_np = col_idx_np
+        self._basis_vals_f64 = basis_np
+        self.register_buffer(
+            "col_indices",
+            torch.from_numpy(col_idx_np).to(device=eff_dev),
+            persistent=False,
+        )
+        self.register_buffer(
+            "basis_vals",
+            torch.from_numpy(basis_np).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self._install_basis_plan(eff_dev, buf_dtype)
+
+    def _install_basis_plan(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
+        (
+            self._dense_basis_f64,
+            self._block_basis_f64,
+            self._bmm_meta,
+            block_win_np,
+            self._block_meta,
+            block_perm_np,
+            block_inv_perm_np,
+        ) = _build_1d_basis_plan(
+            self._col_indices_np,
+            self._basis_vals_f64,
+            self.num_ctrlpts,
+            buf_dtype,
+            self.block_basis_mode,
+        )
+        self._plan_dtype = buf_dtype
+        self.register_buffer(
+            "dense_basis",
+            None
+            if self._dense_basis_f64 is None
+            else torch.from_numpy(self._dense_basis_f64).to(device=dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "block_basis",
+            None
+            if self._block_basis_f64 is None
+            else torch.from_numpy(self._block_basis_f64).to(device=dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "block_win_idx",
+            None if block_win_np is None else torch.from_numpy(block_win_np).to(device=dev),
+            persistent=False,
+        )
+        if block_perm_np is not None and block_inv_perm_np is not None:
+            self.register_buffer(
+                "block_perm", torch.from_numpy(block_perm_np).to(device=dev), persistent=False
+            )
+            self.register_buffer(
+                "block_inv_perm",
+                torch.from_numpy(block_inv_perm_np).to(device=dev),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("block_perm", None, persistent=False)
+            self.register_buffer("block_inv_perm", None, persistent=False)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> NurbsCurveLayer:
+        super()._apply(fn, recurse=recurse)
+        self.basis_vals = _restore_buffer_from_f64(self.basis_vals, self._basis_vals_f64)
+        dev = self.basis_vals.device
+        new_plan_dtype = _accum_dtype(self.basis_vals.dtype)
+        if (
+            dev.type != "meta"
+            and self.block_basis_mode == "auto"
+            and new_plan_dtype in (torch.float32, torch.float64)
+            and new_plan_dtype != self._plan_dtype
+        ):
+            self._install_basis_plan(dev, new_plan_dtype)
+            return self
+        if self.dense_basis is not None and self._dense_basis_f64 is not None:
+            self.dense_basis = _restore_buffer_from_f64(self.dense_basis, self._dense_basis_f64)
+        if self.block_basis is not None and self._block_basis_f64 is not None:
+            self.block_basis = _restore_buffer_from_f64(self.block_basis, self._block_basis_f64)
+        return self
+
+    def _contract_field_chunked(self, field: Tensor) -> Tensor:
+        dev = field.device
+        acc_dtype = field.dtype
+        m = self.num_samples
+        n_ctrl = self.num_ctrlpts
+        k1 = self.deriv_order + 1
+        if m == 0:
+            shape = (
+                (*field.shape[:-2], 0, field.shape[-1])
+                if self.deriv_order == 0
+                else (*field.shape[:-2], 0, k1, field.shape[-1])
+            )
+            return field.new_empty(shape)
+        chunk_m = max(1, _DENSE_BASIS_MAX_ELEMS // max(1, n_ctrl * k1))
+        chunks: list[Tensor] = []
+        for s in range(0, m, chunk_m):
+            e = min(m, s + chunk_m)
+            dense_np = _build_dense_basis_chunk(
+                self._col_indices_np[s:e], self._basis_vals_f64[s:e], n_ctrl
+            )
+            dense = torch.from_numpy(dense_np).to(dtype=acc_dtype).to(device=dev)
+            chunks.append(_contract_dense_1d(dense, field, n_ctrl, e - s, k1))
+        if len(chunks) == 1:
+            return chunks[0]
+        return torch.cat(chunks, dim=-2 if self.deriv_order == 0 else -3)
+
+    def _contract_field(self, field: Tensor) -> Tensor:
+        acc_dtype = field.dtype
+        dev = field.device
+        k1 = self.deriv_order + 1
+        if self.dense_basis is not None and self._dense_basis_f64 is not None:
+            dense = _select_basis_tensor(self.dense_basis, self._dense_basis_f64, dev, acc_dtype)
+            return _contract_dense_1d(dense, field, self.num_ctrlpts, self.num_samples, k1)
+
+        if self.block_basis is not None and self._block_basis_f64 is not None:
+            bb = _select_basis_tensor(self.block_basis, self._block_basis_f64, dev, acc_dtype)
+            perm = (
+                None
+                if self.block_perm is None
+                else (self.block_perm if self.block_perm.device == dev else self.block_perm.to(device=dev))
+            )
+            inv_perm = (
+                None
+                if self.block_inv_perm is None
+                else (
+                    self.block_inv_perm
+                    if self.block_inv_perm.device == dev
+                    else self.block_inv_perm.to(device=dev)
+                )
+            )
+            if self._bmm_meta is not None and self.block_win_idx is not None:
+                win_flat = (
+                    self.block_win_idx
+                    if self.block_win_idx.device == dev
+                    else self.block_win_idx.to(device=dev)
+                )
+                if _is_functorch_tensor(field):
+                    return _contract_bmm_plain(
+                        field, bb, win_flat, inv_perm, self.num_samples, k1, self._bmm_meta
+                    )
+                return _BlockBandedBmmFwd.apply(
+                    field, bb, win_flat, perm, inv_perm, self.num_samples, k1, self._bmm_meta
+                )
+            if self._block_meta is not None:
+                if _is_functorch_tensor(field):
+                    return _contract_block_plain(
+                        field, bb, self.num_samples, k1, self._block_meta, inv_perm
+                    )
+                return _BlockBandedCurveFwd.apply(
+                    field, bb, perm, inv_perm, self.num_samples, k1, self._block_meta
+                )
+
+        if _is_mps_deterministic(dev):
+            return self._contract_field_chunked(field)
+
+        basis = _select_basis_tensor(self.basis_vals, self._basis_vals_f64, dev, acc_dtype)
+        idx = self.col_indices if self.col_indices.device == dev else self.col_indices.to(device=dev)
+        if _is_functorch_tensor(field):
+            gathered = field[..., idx, :]
+            if self.deriv_order == 0:
+                return torch.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
+            return torch.einsum("mkj,...mjd->...mkd", basis, gathered)
+        return _BandedCurveChunkedFwd.apply(field, basis, idx, k1)
+
+    def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        dev = ctrlpts.device
+        if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                return self._forward_acc(ctrlpts, weights)
+        return self._forward_acc(ctrlpts, weights)
+
+    def _forward_acc(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        if ctrlpts.ndim < 2:
+            raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
+        if ctrlpts.shape[-2] != self.num_ctrlpts:
+            raise ValueError(
+                f"expected ctrlpts.shape[-2] == {self.num_ctrlpts}, got {ctrlpts.shape[-2]}"
+            )
+        if weights is None:
+            work_dtype = (
+                ctrlpts.dtype if ctrlpts.is_floating_point() else _promote_dtypes(ctrlpts, None)
+            )
+            ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
+            acc_dtype = (
+                work_dtype
+                if self.out_dtype is None and work_dtype in (torch.float32, torch.float64)
+                else torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
+            )
+            ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
+            out = self._contract_field(ctrl_w)
+            return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
+
+        _require_same_device(ctrlpts, ("weights", weights))
+        work_dtype = _promote_dtypes(ctrlpts, weights)
+        ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
+        acc_dtype = torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
+        ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
+        if weights.ndim < 1:
+            raise ValueError(f"expected weights with ndim >= 1, got shape {tuple(weights.shape)}")
+        if weights.shape[-1] != self.num_ctrlpts:
+            raise ValueError(
+                f"expected weights.shape[-1] == {self.num_ctrlpts}, got {weights.shape[-1]}"
+            )
+        if self.validate_weights:
+            _validate_positive_weights_torch(weights)
+        w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
+        w_exp = _normalize_weights_torch(w_w, -1).unsqueeze(-1)
+        ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
+        homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
+        out_h = self._contract_field(homog)
+
+        if self.deriv_order == 0:
+            res = out_h[..., :-1] / out_h[..., -1:]
+            return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)
+
+        res = _leibniz_derivs_torch(out_h[..., :-1], out_h[..., -1], self.deriv_order)
+        return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)
+
+
+class NurbsSurfaceLayer(nn.Module):
+    u_indices: Tensor
+    u_vals: Tensor
+    v_indices: Tensor
+    v_vals: Tensor
+    u_dense: Tensor | None
+    v_dense: Tensor | None
+    u_block_basis: Tensor | None
+    v_block_basis: Tensor | None
+    u_block_win_idx: Tensor | None
+    v_block_win_idx: Tensor | None
+    u_block_perm: Tensor | None
+    u_block_inv_perm: Tensor | None
+    v_block_perm: Tensor | None
+    v_block_inv_perm: Tensor | None
+
+    def __init__(
+        self,
+        knots_u: npt.ArrayLike,
+        knots_v: npt.ArrayLike,
+        degree_u: int,
+        degree_v: int,
+        us: npt.ArrayLike,
+        vs: npt.ArrayLike,
+        *,
+        grid: bool = True,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+        validate_weights: bool = False,
+        out_dtype: torch.dtype | None = None,
+        block_basis: bool | Literal["auto"] = "auto",
+    ) -> None:
+        super().__init__()
+        eff_dev = _resolve_device(device)
+        validated_out = _validate_out_dtype_torch(out_dtype)
+        validated_block = _validate_block_basis_mode(block_basis)
+        buf_dtype = _accum_dtype(dtype)
+        if validated_out is not None:
+            buf_dtype = torch.promote_types(buf_dtype, _accum_dtype(validated_out))
+        u_idx_np, u_vals_np, nu = _extract_banded_basis(knots_u, degree_u, us, 0)
+        v_idx_np, v_vals_np, nv = _extract_banded_basis(knots_v, degree_v, vs, 0)
+        if not grid and u_idx_np.shape[0] != v_idx_np.shape[0]:
+            raise ValueError(
+                f"scattered surface layer requires len(us) == len(vs), got {u_idx_np.shape[0]} vs {v_idx_np.shape[0]}"
+            )
+        self.degree_u = int(degree_u)
+        self.degree_v = int(degree_v)
+        self.num_ctrlpts_u = int(nu)
+        self.num_ctrlpts_v = int(nv)
+        self.num_samples_u = int(u_idx_np.shape[0])
+        self.num_samples_v = int(v_idx_np.shape[0])
+        self.grid = bool(grid)
+        self.validate_weights = bool(validate_weights)
+        self.out_dtype = validated_out
+        self.block_basis_mode = validated_block
+        self._u_indices_np = u_idx_np
+        self._v_indices_np = v_idx_np
+        self._u_vals_f64 = np.ascontiguousarray(u_vals_np[:, 0, :], dtype=np.float64)
+        self._v_vals_f64 = np.ascontiguousarray(v_vals_np[:, 0, :], dtype=np.float64)
+        self.register_buffer(
+            "u_indices", torch.from_numpy(u_idx_np).to(device=eff_dev), persistent=False
+        )
+        self.register_buffer(
+            "u_vals",
+            torch.from_numpy(self._u_vals_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "v_indices", torch.from_numpy(v_idx_np).to(device=eff_dev), persistent=False
+        )
+        self.register_buffer(
+            "v_vals",
+            torch.from_numpy(self._v_vals_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self._install_grid_plans(eff_dev, buf_dtype)
+
+    def _install_grid_plans(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
+        self._plan_dtype = buf_dtype
+        if self.grid:
+            (
+                self._u_dense_f64,
+                self._u_block_f64,
+                self._u_bmm_meta,
+                u_win_np,
+                self._u_block_meta,
+                u_perm_np,
+                u_inv_perm_np,
+            ) = _build_1d_basis_plan(
+                self._u_indices_np,
+                self._u_vals_f64[:, None, :],
+                self.num_ctrlpts_u,
+                buf_dtype,
+                self.block_basis_mode,
+            )
+            (
+                self._v_dense_f64,
+                self._v_block_f64,
+                self._v_bmm_meta,
+                v_win_np,
+                self._v_block_meta,
+                v_perm_np,
+                v_inv_perm_np,
+            ) = _build_1d_basis_plan(
+                self._v_indices_np,
+                self._v_vals_f64[:, None, :],
+                self.num_ctrlpts_v,
+                buf_dtype,
+                self.block_basis_mode,
+            )
+        else:
+            self._u_dense_f64 = None
+            self._u_block_f64 = None
+            self._u_bmm_meta = None
+            u_win_np = None
+            self._u_block_meta = None
+            u_perm_np = None
+            u_inv_perm_np = None
+            self._v_dense_f64 = None
+            self._v_block_f64 = None
+            self._v_bmm_meta = None
+            v_win_np = None
+            self._v_block_meta = None
+            v_perm_np = None
+            v_inv_perm_np = None
+        self.register_buffer(
+            "u_dense",
+            None
+            if self._u_dense_f64 is None
+            else torch.from_numpy(self._u_dense_f64).to(device=dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "v_dense",
+            None
+            if self._v_dense_f64 is None
+            else torch.from_numpy(self._v_dense_f64).to(device=dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "u_block_basis",
+            None
+            if self._u_block_f64 is None
+            else torch.from_numpy(self._u_block_f64).to(device=dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "u_block_win_idx",
+            None if u_win_np is None else torch.from_numpy(u_win_np).to(device=dev),
+            persistent=False,
+        )
+        if u_perm_np is not None and u_inv_perm_np is not None:
+            self.register_buffer(
+                "u_block_perm", torch.from_numpy(u_perm_np).to(device=dev), persistent=False
+            )
+            self.register_buffer(
+                "u_block_inv_perm",
+                torch.from_numpy(u_inv_perm_np).to(device=dev),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("u_block_perm", None, persistent=False)
+            self.register_buffer("u_block_inv_perm", None, persistent=False)
+        self.register_buffer(
+            "v_block_basis",
+            None
+            if self._v_block_f64 is None
+            else torch.from_numpy(self._v_block_f64).to(device=dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "v_block_win_idx",
+            None if v_win_np is None else torch.from_numpy(v_win_np).to(device=dev),
+            persistent=False,
+        )
+        if v_perm_np is not None and v_inv_perm_np is not None:
+            self.register_buffer(
+                "v_block_perm", torch.from_numpy(v_perm_np).to(device=dev), persistent=False
+            )
+            self.register_buffer(
+                "v_block_inv_perm",
+                torch.from_numpy(v_inv_perm_np).to(device=dev),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("v_block_perm", None, persistent=False)
+            self.register_buffer("v_block_inv_perm", None, persistent=False)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> NurbsSurfaceLayer:
+        super()._apply(fn, recurse=recurse)
+        self.u_vals = _restore_buffer_from_f64(self.u_vals, self._u_vals_f64)
+        self.v_vals = _restore_buffer_from_f64(self.v_vals, self._v_vals_f64)
+        dev = self.u_vals.device
+        new_plan_dtype = _accum_dtype(self.u_vals.dtype)
+        if (
+            self.grid
+            and dev.type != "meta"
+            and self.block_basis_mode == "auto"
+            and new_plan_dtype in (torch.float32, torch.float64)
+            and new_plan_dtype != self._plan_dtype
+        ):
+            self._install_grid_plans(dev, new_plan_dtype)
+            return self
+        if self.u_dense is not None and self._u_dense_f64 is not None:
+            self.u_dense = _restore_buffer_from_f64(self.u_dense, self._u_dense_f64)
+        if self.v_dense is not None and self._v_dense_f64 is not None:
+            self.v_dense = _restore_buffer_from_f64(self.v_dense, self._v_dense_f64)
+        if self.u_block_basis is not None and self._u_block_f64 is not None:
+            self.u_block_basis = _restore_buffer_from_f64(self.u_block_basis, self._u_block_f64)
+        if self.v_block_basis is not None and self._v_block_f64 is not None:
+            self.v_block_basis = _restore_buffer_from_f64(self.v_block_basis, self._v_block_f64)
+        return self
+
+    def _contract_axis_1d(self, axis: str, field: Tensor) -> Tensor:
+        dev = field.device
+        dtype = field.dtype
+        if axis == "u":
+            dense_buf, dense_f64 = self.u_dense, self._u_dense_f64
+            blk_buf, blk_f64 = self.u_block_basis, self._u_block_f64
+            bmm_meta, win_buf, blk_meta = (
+                self._u_bmm_meta,
+                self.u_block_win_idx,
+                self._u_block_meta,
+            )
+            blk_perm, blk_inv_perm = self.u_block_perm, self.u_block_inv_perm
+            val_buf, val_f64 = self.u_vals, self._u_vals_f64
+            idx_buf, idx_np = self.u_indices, self._u_indices_np
+            n_ctrl, n_samples = self.num_ctrlpts_u, self.num_samples_u
+        else:
+            dense_buf, dense_f64 = self.v_dense, self._v_dense_f64
+            blk_buf, blk_f64 = self.v_block_basis, self._v_block_f64
+            bmm_meta, win_buf, blk_meta = (
+                self._v_bmm_meta,
+                self.v_block_win_idx,
+                self._v_block_meta,
+            )
+            blk_perm, blk_inv_perm = self.v_block_perm, self.v_block_inv_perm
+            val_buf, val_f64 = self.v_vals, self._v_vals_f64
+            idx_buf, idx_np = self.v_indices, self._v_indices_np
+            n_ctrl, n_samples = self.num_ctrlpts_v, self.num_samples_v
+
+        if dense_buf is not None and dense_f64 is not None:
+            dense = _select_basis_tensor(dense_buf, dense_f64, dev, dtype)
+            return _contract_dense_1d(dense, field, n_ctrl, n_samples, 1)
+        if blk_buf is not None and blk_f64 is not None:
+            bb = _select_basis_tensor(blk_buf, blk_f64, dev, dtype)
+            perm = (
+                None
+                if blk_perm is None
+                else (blk_perm if blk_perm.device == dev else blk_perm.to(device=dev))
+            )
+            inv_perm = (
+                None
+                if blk_inv_perm is None
+                else (blk_inv_perm if blk_inv_perm.device == dev else blk_inv_perm.to(device=dev))
+            )
+            if bmm_meta is not None and win_buf is not None:
+                win_flat = win_buf if win_buf.device == dev else win_buf.to(device=dev)
+                if _is_functorch_tensor(field):
+                    return _contract_bmm_plain(field, bb, win_flat, inv_perm, n_samples, 1, bmm_meta)
+                return _BlockBandedBmmFwd.apply(
+                    field, bb, win_flat, perm, inv_perm, n_samples, 1, bmm_meta
+                )
+            if blk_meta is not None:
+                if _is_functorch_tensor(field):
+                    return _contract_block_plain(field, bb, n_samples, 1, blk_meta, inv_perm)
+                return _BlockBandedCurveFwd.apply(field, bb, perm, inv_perm, n_samples, 1, blk_meta)
+        if _is_mps_deterministic(dev):
+            return _contract_axis_chunked(idx_np, val_f64, n_ctrl, field)
+        vals = _select_basis_tensor(val_buf, val_f64, dev, dtype).unsqueeze(1)
+        idx = idx_buf if idx_buf.device == dev else idx_buf.to(device=dev)
+        if _is_functorch_tensor(field):
+            gathered = field[..., idx, :]
+            return torch.einsum("mj,...mjd->...md", vals[:, 0, :], gathered)
+        return _BandedCurveChunkedFwd.apply(field, vals, idx, 1)
+
+    def _contract_scattered_chunked(self, field: Tensor) -> Tensor:
+        m = self.num_samples_u
+        nu = self.num_ctrlpts_u
+        nv = self.num_ctrlpts_v
+        n_flat = nu * nv
+        dim = field.shape[-1]
+        batch_shape = field.shape[:-3]
+        if m == 0:
+            return field.new_empty((*batch_shape, 0, dim))
+        dev = field.device
+        dtype = field.dtype
+        flat_field = field.reshape(*batch_shape, n_flat, dim)
+        chunk_m = max(1, _DENSE_BASIS_MAX_ELEMS // max(1, n_flat))
+        chunks: list[Tensor] = []
+        for s in range(0, m, chunk_m):
+            e = min(m, s + chunk_m)
+            cm = e - s
+            u_i = self._u_indices_np[s:e]
+            v_i = self._v_indices_np[s:e]
+            u_v = self._u_vals_f64[s:e]
+            v_v = self._v_vals_f64[s:e]
+            flat_i = (u_i[:, :, None] * nv + v_i[:, None, :]).reshape(cm, -1)
+            outer_w = (u_v[:, :, None] * v_v[:, None, :]).reshape(cm, -1)
+            dense_np = np.zeros((cm, n_flat), dtype=np.float64)
+            rows = np.arange(cm, dtype=np.int64)[:, None]
+            np.add.at(dense_np, (rows, flat_i), outer_w)
+            dense = torch.from_numpy(dense_np).to(dtype=dtype).to(device=dev)
+            chunks.append(_matmul_left2d_no_autocast(dense, flat_field))
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
+
+    def _contract_tensor(self, field: Tensor) -> Tensor:
+        dev = field.device
+        dtype = field.dtype
+        if (
+            self.grid
+            and self.u_dense is not None
+            and self.v_dense is not None
+            and self._u_dense_f64 is not None
+            and self._v_dense_f64 is not None
+        ):
+            u_mat = _select_basis_tensor(self.u_dense, self._u_dense_f64, dev, dtype)
+            v_mat = _select_basis_tensor(self.v_dense, self._v_dense_f64, dev, dtype)
+            dim = field.shape[-1]
+            if field.ndim == 3:
+                if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
+                    tmp = _matmul_left2d_no_autocast(v_mat, field)
+                    return _matmul_left2d_no_autocast(u_mat, tmp.flatten(-2)).unflatten(
+                        -1, (self.num_samples_v, dim)
+                    )
+                tmp = _matmul_left2d_no_autocast(u_mat, field.flatten(-2)).unflatten(
+                    -1, (self.num_ctrlpts_v, dim)
+                )
+                return _matmul_left2d_no_autocast(v_mat, tmp)
+            batch = field.shape[:-3]
+            n_batch = len(batch)
+            if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
+                t1 = _mm_no_autocast(
+                    field.transpose(-2, -1).reshape(-1, self.num_ctrlpts_v), v_mat.T
+                ).reshape(*batch, self.num_ctrlpts_u, dim, self.num_samples_v)
+                t2 = _mm_no_autocast(
+                    t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T
+                ).reshape(*batch, dim, self.num_samples_v, self.num_samples_u)
+                return t2.permute(*range(n_batch), n_batch + 2, n_batch + 1, n_batch)
+            t1 = _mm_no_autocast(
+                field.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T
+            ).reshape(*batch, self.num_ctrlpts_v, dim, self.num_samples_u)
+            t2 = _mm_no_autocast(
+                t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_v), v_mat.T
+            ).reshape(*batch, dim, self.num_samples_u, self.num_samples_v)
+            return t2.movedim(-3, -1)
+
+        if self.grid:
+            dim = field.shape[-1]
+            if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
+                tmp = self._contract_axis_1d("v", field)
+                return self._contract_axis_1d("u", tmp.flatten(-2)).unflatten(
+                    -1, (self.num_samples_v, dim)
+                )
+            tmp = self._contract_axis_1d("u", field.flatten(-2)).unflatten(
+                -1, (self.num_ctrlpts_v, dim)
+            )
+            return self._contract_axis_1d("v", tmp)
+
+        if _is_mps_deterministic(dev):
+            return self._contract_scattered_chunked(field)
+
+        u_idx = self.u_indices if self.u_indices.device == dev else self.u_indices.to(device=dev)
+        v_idx = self.v_indices if self.v_indices.device == dev else self.v_indices.to(device=dev)
+        u_val = _select_basis_tensor(self.u_vals, self._u_vals_f64, dev, dtype)
+        v_val = _select_basis_tensor(self.v_vals, self._v_vals_f64, dev, dtype)
+        flat_idx = u_idx.unsqueeze(-1) * self.num_ctrlpts_v + v_idx.unsqueeze(-2)
+        if _is_functorch_tensor(field):
+            batch_shape = field.shape[:-3]
+            dim = field.shape[-1]
+            flat_field = field.reshape(*batch_shape, self.num_ctrlpts_u * self.num_ctrlpts_v, dim)
+            gath = flat_field[..., flat_idx, :]
+            return torch.einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
+        return _ScatteredSurfaceChunkedFwd.apply(field, u_val, v_val, flat_idx)
+
+    def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        dev = ctrlpts.device
+        if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                return self._forward_acc(ctrlpts, weights)
+        return self._forward_acc(ctrlpts, weights)
+
+    def _forward_acc(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        if ctrlpts.ndim < 3:
+            raise ValueError(f"expected ctrlpts with ndim >= 3, got shape {tuple(ctrlpts.shape)}")
+        if ctrlpts.shape[-3] != self.num_ctrlpts_u or ctrlpts.shape[-2] != self.num_ctrlpts_v:
+            raise ValueError(
+                f"expected ctrlpts.shape[-3:-1] == ({self.num_ctrlpts_u}, {self.num_ctrlpts_v}), "
+                f"got ({ctrlpts.shape[-3]}, {ctrlpts.shape[-2]})"
+            )
+        if weights is None:
+            work_dtype = (
+                ctrlpts.dtype if ctrlpts.is_floating_point() else _promote_dtypes(ctrlpts, None)
+            )
+            ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
+            acc_dtype = (
+                work_dtype
+                if self.out_dtype is None and work_dtype in (torch.float32, torch.float64)
+                else torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
+            )
+            ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
+            out = self._contract_tensor(ctrl_w)
+            return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
+
+        _require_same_device(ctrlpts, ("weights", weights))
+        work_dtype = _promote_dtypes(ctrlpts, weights)
+        ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
+        acc_dtype = torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
+        ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
+
+        if weights.ndim < 2:
+            raise ValueError(f"expected weights with ndim >= 2, got shape {tuple(weights.shape)}")
+        if weights.shape[-2] != self.num_ctrlpts_u or weights.shape[-1] != self.num_ctrlpts_v:
+            raise ValueError(
+                f"expected weights.shape[-2:] == ({self.num_ctrlpts_u}, {self.num_ctrlpts_v}), "
+                f"got ({weights.shape[-2]}, {weights.shape[-1]})"
+            )
+        if self.validate_weights:
+            _validate_positive_weights_torch(weights)
+        w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
+        w_exp = _normalize_weights_torch(w_w, (-2, -1)).unsqueeze(-1)
+        ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 3)
+        homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
+        out_h = self._contract_tensor(homog)
+        res = out_h[..., :-1] / out_h[..., -1:]
+        return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)

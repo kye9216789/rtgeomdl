@@ -1,0 +1,593 @@
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import torch
+from torch import Tensor
+
+from rtgeomdl._core import (
+    CurveLsqDiffPlan,
+    NurbsCurve,
+    NurbsSurface,
+    SurfaceLsqDiffPlan,
+    project_curve_distance_vjp,
+    project_curve_vjp,
+    project_surface_distance_vjp,
+    project_surface_vjp,
+)
+from rtgeomdl.torch._common import (
+    _as_f64_1d,
+    _from_numpy_device_dtype,
+    _from_numpy_like,
+    _promote_dtypes,
+    _reject_higher_order_autograd,
+    _require_same_device,
+    _to_f64_numpy,
+)
+
+
+class _ProjectCurveDistanceFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        targets: Tensor,
+        ctrlpts: Tensor,
+        weights: Tensor | None,
+        knots_np: np.ndarray,
+        degree: int,
+        squared: bool,
+        init_u_np: np.ndarray | None,
+        point_tol: float | None,
+        cosine_tol: float,
+        max_iter: int,
+    ) -> Tensor:
+        _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
+        out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        t_np = _to_f64_numpy(targets)
+        p_np = _to_f64_numpy(ctrlpts)
+        w_np = _to_f64_numpy(weights) if weights is not None else None
+        curve = NurbsCurve(degree, p_np, knots_np, w_np)
+        proj = curve.project_points_batch(
+            t_np,
+            init_u=init_u_np,
+            point_tol=point_tol,
+            cosine_tol=cosine_tol,
+            max_iter=max_iter,
+        )
+        params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        out_np = dists_np * dists_np if squared else dists_np
+        ctx.curve = curve
+        ctx.t_np = t_np
+        ctx.params_np = params_np
+        ctx.squared = squared
+        ctx.t_ref = targets
+        ctx.p_ref = ctrlpts
+        ctx.w_ref = weights
+        return _from_numpy_device_dtype(out_np, targets.device, out_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_curve_distance")
+        gd_np = _to_f64_numpy(grad_dist)
+        vjp = project_curve_distance_vjp(
+            ctx.curve, ctx.t_np, ctx.params_np, gd_np, squared=ctx.squared
+        )
+        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = (
+            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        )
+        grad_w = None
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        return grad_t, grad_p, grad_w, None, None, None, None, None, None, None
+
+
+class _ProjectSurfaceDistanceFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        targets: Tensor,
+        ctrlpts: Tensor,
+        weights: Tensor | None,
+        knots_u_np: np.ndarray,
+        knots_v_np: np.ndarray,
+        degree_u: int,
+        degree_v: int,
+        squared: bool,
+        point_tol: float | None,
+        cosine_tol: float,
+        max_iter: int,
+    ) -> Tensor:
+        _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
+        out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        t_np = _to_f64_numpy(targets)
+        p_np = _to_f64_numpy(ctrlpts)
+        w_np = _to_f64_numpy(weights) if weights is not None else None
+        surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
+        proj = surf.project_points_batch(
+            t_np,
+            point_tol=point_tol,
+            cosine_tol=cosine_tol,
+            max_iter=max_iter,
+        )
+        pu_np = np.ascontiguousarray(proj.params_u, dtype=np.float64)
+        pv_np = np.ascontiguousarray(proj.params_v, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        out_np = dists_np * dists_np if squared else dists_np
+        ctx.surf = surf
+        ctx.t_np = t_np
+        ctx.pu_np = pu_np
+        ctx.pv_np = pv_np
+        ctx.squared = squared
+        ctx.t_ref = targets
+        ctx.p_ref = ctrlpts
+        ctx.w_ref = weights
+        return _from_numpy_device_dtype(out_np, targets.device, out_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_surface_distance")
+        gd_np = _to_f64_numpy(grad_dist)
+        vjp = project_surface_distance_vjp(
+            ctx.surf, ctx.t_np, ctx.pu_np, ctx.pv_np, gd_np, squared=ctx.squared
+        )
+        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = (
+            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        )
+        grad_w = None
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        return grad_t, grad_p, grad_w, None, None, None, None, None, None, None, None
+
+
+class _ProjectCurveFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        targets: Tensor,
+        ctrlpts: Tensor,
+        weights: Tensor | None,
+        knots_np: np.ndarray,
+        degree: int,
+        squared_dist: bool,
+        init_u_np: np.ndarray | None,
+        point_tol: float | None,
+        cosine_tol: float,
+        max_iter: int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
+        out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        t_np = _to_f64_numpy(targets)
+        p_np = _to_f64_numpy(ctrlpts)
+        w_np = _to_f64_numpy(weights) if weights is not None else None
+        curve = NurbsCurve(degree, p_np, knots_np, w_np)
+        proj = curve.project_points_batch(
+            t_np,
+            init_u=init_u_np,
+            point_tol=point_tol,
+            cosine_tol=cosine_tol,
+            max_iter=max_iter,
+        )
+        params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
+        points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        d_out_np = dists_np * dists_np if squared_dist else dists_np
+        ctx.curve = curve
+        ctx.t_np = t_np
+        ctx.params_np = params_np
+        ctx.squared_dist = squared_dist
+        ctx.t_ref = targets
+        ctx.p_ref = ctrlpts
+        ctx.w_ref = weights
+        return (
+            _from_numpy_device_dtype(params_np, targets.device, out_dtype),
+            _from_numpy_device_dtype(points_np, targets.device, out_dtype),
+            _from_numpy_device_dtype(d_out_np, targets.device, out_dtype),
+        )
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_u: Tensor | None,
+        grad_points: Tensor | None,
+        grad_dist: Tensor | None,
+    ) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_curve")
+        if grad_u is None and grad_points is None and grad_dist is None:
+            return (None,) * 10
+        gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
+        gp_np = _to_f64_numpy(grad_points) if grad_points is not None else None
+        gd_np = _to_f64_numpy(grad_dist) if grad_dist is not None else None
+        vjp = project_curve_vjp(
+            ctx.curve,
+            ctx.t_np,
+            ctx.params_np,
+            grad_u=gu_np,
+            grad_points=gp_np,
+            grad_dist=gd_np,
+            squared_dist=ctx.squared_dist,
+        )
+        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = (
+            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        )
+        grad_w = None
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        return grad_t, grad_p, grad_w, None, None, None, None, None, None, None
+
+
+class _ProjectSurfaceFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        targets: Tensor,
+        ctrlpts: Tensor,
+        weights: Tensor | None,
+        knots_u_np: np.ndarray,
+        knots_v_np: np.ndarray,
+        degree_u: int,
+        degree_v: int,
+        squared_dist: bool,
+        point_tol: float | None,
+        cosine_tol: float,
+        max_iter: int,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
+        out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        t_np = _to_f64_numpy(targets)
+        p_np = _to_f64_numpy(ctrlpts)
+        w_np = _to_f64_numpy(weights) if weights is not None else None
+        surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
+        proj = surf.project_points_batch(
+            t_np,
+            point_tol=point_tol,
+            cosine_tol=cosine_tol,
+            max_iter=max_iter,
+        )
+        pu_np = np.ascontiguousarray(proj.params_u, dtype=np.float64)
+        pv_np = np.ascontiguousarray(proj.params_v, dtype=np.float64)
+        points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        d_out_np = dists_np * dists_np if squared_dist else dists_np
+        ctx.surf = surf
+        ctx.t_np = t_np
+        ctx.pu_np = pu_np
+        ctx.pv_np = pv_np
+        ctx.squared_dist = squared_dist
+        ctx.t_ref = targets
+        ctx.p_ref = ctrlpts
+        ctx.w_ref = weights
+        return (
+            _from_numpy_device_dtype(pu_np, targets.device, out_dtype),
+            _from_numpy_device_dtype(pv_np, targets.device, out_dtype),
+            _from_numpy_device_dtype(points_np, targets.device, out_dtype),
+            _from_numpy_device_dtype(d_out_np, targets.device, out_dtype),
+        )
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_u: Tensor | None,
+        grad_v: Tensor | None,
+        grad_points: Tensor | None,
+        grad_dist: Tensor | None,
+    ) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_surface")
+        if grad_u is None and grad_v is None and grad_points is None and grad_dist is None:
+            return (None,) * 11
+        gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
+        gv_np = _to_f64_numpy(grad_v) if grad_v is not None else None
+        gp_np = _to_f64_numpy(grad_points) if grad_points is not None else None
+        gd_np = _to_f64_numpy(grad_dist) if grad_dist is not None else None
+        vjp = project_surface_vjp(
+            ctx.surf,
+            ctx.t_np,
+            ctx.pu_np,
+            ctx.pv_np,
+            grad_u=gu_np,
+            grad_v=gv_np,
+            grad_points=gp_np,
+            grad_dist=gd_np,
+            squared_dist=ctx.squared_dist,
+        )
+        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = (
+            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        )
+        grad_w = None
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        return grad_t, grad_p, grad_w, None, None, None, None, None, None, None, None
+
+
+class _FitCurveLsqPlanFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        points: Tensor,
+        plan: CurveLsqDiffPlan,
+        precomputed: np.ndarray | None,
+        auto_cfg: tuple[np.ndarray, str, bool, bool] | None,
+    ) -> Tensor:
+        out_dtype = _promote_dtypes(points)
+        ctrl_np = precomputed if precomputed is not None else plan.solve(_to_f64_numpy(points))
+        ctx.plan = plan
+        ctx.ref = points
+        ctx.auto_cfg = auto_cfg
+        return _from_numpy_device_dtype(ctrl_np, points.device, out_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None, None]:
+        _reject_higher_order_autograd("fit_curve_lsq")
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        gp_np = _to_f64_numpy(grad_ctrlpts)
+        if ctx.auto_cfg is None:
+            gq_np = ctx.plan.vjp(gp_np)
+        else:
+            pts_np, method, custom_params, custom_knots = ctx.auto_cfg
+            gq_np = ctx.plan._vjp_full(
+                pts_np,
+                gp_np,
+                method=method,
+                custom_params=custom_params,
+                custom_knots=custom_knots,
+            )
+        return _from_numpy_like(gq_np, ctx.ref), None, None, None
+
+
+class _FitSurfaceLsqPlanFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        grid: Tensor,
+        plan: SurfaceLsqDiffPlan,
+        precomputed: np.ndarray | None,
+        auto_cfg: tuple[np.ndarray, str, bool, bool, bool, bool] | None,
+    ) -> Tensor:
+        out_dtype = _promote_dtypes(grid)
+        ctrl_np = precomputed if precomputed is not None else plan.solve(_to_f64_numpy(grid))
+        ctx.plan = plan
+        ctx.ref = grid
+        ctx.auto_cfg = auto_cfg
+        return _from_numpy_device_dtype(ctrl_np, grid.device, out_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None, None]:
+        _reject_higher_order_autograd("fit_surface_lsq")
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        gp_np = _to_f64_numpy(grad_ctrlpts)
+        if ctx.auto_cfg is None:
+            gq_np = ctx.plan.vjp(gp_np)
+        else:
+            grid_np, method, cpu, cpv, cku, ckv = ctx.auto_cfg
+            gq_np = ctx.plan._vjp_full(
+                grid_np,
+                gp_np,
+                method=method,
+                custom_params_u=cpu,
+                custom_params_v=cpv,
+                custom_knots_u=cku,
+                custom_knots_v=ckv,
+            )
+        return _from_numpy_like(gq_np, ctx.ref), None, None, None
+
+
+def project_curve_distance(
+    targets: Tensor,
+    ctrlpts: Tensor,
+    knots: npt.ArrayLike,
+    degree: int,
+    weights: Tensor | None = None,
+    *,
+    squared: bool = False,
+    init_u: npt.ArrayLike | None = None,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> Tensor:
+    init_np = _as_f64_1d(init_u) if init_u is not None else None
+    p_tol = None if point_tol is None else float(point_tol)
+    return _ProjectCurveDistanceFn.apply(
+        targets,
+        ctrlpts,
+        weights,
+        _as_f64_1d(knots),
+        int(degree),
+        bool(squared),
+        init_np,
+        p_tol,
+        float(cosine_tol),
+        int(max_iter),
+    )
+
+
+def project_surface_distance(
+    targets: Tensor,
+    ctrlpts: Tensor,
+    knots_u: npt.ArrayLike,
+    knots_v: npt.ArrayLike,
+    degree_u: int,
+    degree_v: int,
+    weights: Tensor | None = None,
+    *,
+    squared: bool = False,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> Tensor:
+    p_tol = None if point_tol is None else float(point_tol)
+    return _ProjectSurfaceDistanceFn.apply(
+        targets,
+        ctrlpts,
+        weights,
+        _as_f64_1d(knots_u),
+        _as_f64_1d(knots_v),
+        int(degree_u),
+        int(degree_v),
+        bool(squared),
+        p_tol,
+        float(cosine_tol),
+        int(max_iter),
+    )
+
+
+def project_curve(
+    targets: Tensor,
+    ctrlpts: Tensor,
+    knots: npt.ArrayLike,
+    degree: int,
+    weights: Tensor | None = None,
+    *,
+    squared_dist: bool = False,
+    init_u: npt.ArrayLike | None = None,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> tuple[Tensor, Tensor, Tensor]:
+    init_np = _as_f64_1d(init_u) if init_u is not None else None
+    p_tol = None if point_tol is None else float(point_tol)
+    return _ProjectCurveFn.apply(
+        targets,
+        ctrlpts,
+        weights,
+        _as_f64_1d(knots),
+        int(degree),
+        bool(squared_dist),
+        init_np,
+        p_tol,
+        float(cosine_tol),
+        int(max_iter),
+    )
+
+
+def project_surface(
+    targets: Tensor,
+    ctrlpts: Tensor,
+    knots_u: npt.ArrayLike,
+    knots_v: npt.ArrayLike,
+    degree_u: int,
+    degree_v: int,
+    weights: Tensor | None = None,
+    *,
+    squared_dist: bool = False,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    p_tol = None if point_tol is None else float(point_tol)
+    return _ProjectSurfaceFn.apply(
+        targets,
+        ctrlpts,
+        weights,
+        _as_f64_1d(knots_u),
+        _as_f64_1d(knots_v),
+        int(degree_u),
+        int(degree_v),
+        bool(squared_dist),
+        p_tol,
+        float(cosine_tol),
+        int(max_iter),
+    )
+
+
+def fit_curve_lsq_with_plan(points: Tensor, plan: CurveLsqDiffPlan) -> Tensor:
+    return _FitCurveLsqPlanFn.apply(points, plan, None, None)
+
+
+def fit_surface_lsq_with_plan(grid: Tensor, plan: SurfaceLsqDiffPlan) -> Tensor:
+    return _FitSurfaceLsqPlanFn.apply(grid, plan, None, None)
+
+
+def fit_curve_lsq(
+    points: Tensor,
+    degree: int,
+    num_ctrlpts: int,
+    *,
+    method: str = "chord",
+    params: npt.ArrayLike | None = None,
+    knots: npt.ArrayLike | None = None,
+    point_weights: npt.ArrayLike | None = None,
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+) -> tuple[Tensor, np.ndarray, np.ndarray]:
+    pts_np = _to_f64_numpy(points)
+    pw_np = _as_f64_1d(point_weights) if point_weights is not None else None
+    p_np = _as_f64_1d(params) if params is not None else None
+    k_np = _as_f64_1d(knots) if knots is not None else None
+    plan, curve = CurveLsqDiffPlan.from_points(
+        pts_np,
+        int(degree),
+        int(num_ctrlpts),
+        method=method,
+        point_weights=pw_np,
+        pin_endpoints=bool(pin_endpoints),
+        smoothing_lambda=float(smoothing_lambda),
+        custom_params=p_np,
+        custom_knots=k_np,
+    )
+    auto_cfg = (pts_np, str(method), p_np is not None, k_np is not None)
+    ctrlpts = _FitCurveLsqPlanFn.apply(
+        points, plan, np.ascontiguousarray(curve.ctrlpts, dtype=np.float64), auto_cfg
+    )
+    return ctrlpts, np.asarray(plan.knots, dtype=np.float64), np.asarray(plan.params, dtype=np.float64)
+
+
+def fit_surface_lsq(
+    grid: Tensor,
+    degree_u: int,
+    degree_v: int,
+    num_ctrlpts_u: int,
+    num_ctrlpts_v: int,
+    *,
+    method: str = "chord",
+    params_u: npt.ArrayLike | None = None,
+    params_v: npt.ArrayLike | None = None,
+    knots_u: npt.ArrayLike | None = None,
+    knots_v: npt.ArrayLike | None = None,
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+) -> tuple[Tensor, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    grid_np = _to_f64_numpy(grid)
+    pu_np = _as_f64_1d(params_u) if params_u is not None else None
+    pv_np = _as_f64_1d(params_v) if params_v is not None else None
+    ku_np = _as_f64_1d(knots_u) if knots_u is not None else None
+    kv_np = _as_f64_1d(knots_v) if knots_v is not None else None
+    plan, surf = SurfaceLsqDiffPlan.from_grid(
+        grid_np,
+        int(degree_u),
+        int(degree_v),
+        int(num_ctrlpts_u),
+        int(num_ctrlpts_v),
+        method=method,
+        pin_endpoints=bool(pin_endpoints),
+        smoothing_lambda=float(smoothing_lambda),
+        custom_params_u=pu_np,
+        custom_params_v=pv_np,
+        custom_knots_u=ku_np,
+        custom_knots_v=kv_np,
+    )
+    auto_cfg = (
+        grid_np,
+        str(method),
+        pu_np is not None,
+        pv_np is not None,
+        ku_np is not None,
+        kv_np is not None,
+    )
+    ctrlpts = _FitSurfaceLsqPlanFn.apply(
+        grid, plan, np.ascontiguousarray(surf.ctrlpts, dtype=np.float64), auto_cfg
+    )
+    return (
+        ctrlpts,
+        np.asarray(plan.knots_u, dtype=np.float64),
+        np.asarray(plan.knots_v, dtype=np.float64),
+        np.asarray(plan.params_u, dtype=np.float64),
+        np.asarray(plan.params_v, dtype=np.float64),
+    )
