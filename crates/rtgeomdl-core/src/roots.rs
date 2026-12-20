@@ -81,8 +81,17 @@ where
 
     let (mut xl, mut xh) = if fa < 0.0 { (a, b) } else { (b, a) };
 
-    let mut x = if x0 > a && x0 < b { x0 } else { 0.5 * (a + b) };
-    let mut dx_old = (b - a).abs();
+    let mid0 = if (a + b).is_finite() {
+        0.5 * (a + b)
+    } else {
+        0.5 * a + 0.5 * b
+    };
+    let mut x = if x0 > a && x0 < b { x0 } else { mid0 };
+    let mut dx_old = if (b - a).is_finite() {
+        (b - a).abs()
+    } else {
+        f64::MAX
+    };
     let mut dx = dx_old;
     let (mut f, mut df) = f_and_df(x)?;
 
@@ -102,15 +111,29 @@ where
             xh = x;
         }
 
-        let out_of_range = ((x - xh) * df - f) * ((x - xl) * df - f) >= 0.0;
-        let too_slow = (2.0 * f).abs() > (dx_old * df).abs();
-        let bad_deriv = !df.is_finite() || df == 0.0;
+        let (lo_br, hi_br) = if xl <= xh { (xl, xh) } else { (xh, xl) };
+        let bad_deriv = !df.is_finite() || df == 0.0 || !f.is_finite();
+        let (use_bisect, step, x_cand) = if bad_deriv {
+            (true, 0.0, 0.0)
+        } else {
+            let s = f / df;
+            let cand = x - s;
+            let out_of_range = !cand.is_finite() || cand <= lo_br || cand >= hi_br;
+            let too_slow = !s.is_finite() || s.abs() > 0.5 * dx_old;
+            (out_of_range || too_slow, s, cand)
+        };
 
-        if out_of_range || too_slow || bad_deriv {
+        if use_bisect {
             dx_old = dx;
-            dx = 0.5 * (xh - xl);
+            let diff = xh - xl;
+            dx = if diff.is_finite() {
+                0.5 * diff
+            } else {
+                0.5 * xh - 0.5 * xl
+            };
             x = xl + dx;
-            if (xl - x).abs() <= f64::EPSILON * x.abs().max(1.0) {
+            let x_ulp = 2.0 * f64::EPSILON * x.abs();
+            if x == xl || x == xh || (xl - x).abs() <= x_ulp {
                 return Ok(RootResult1D {
                     x,
                     f_val: f,
@@ -120,10 +143,11 @@ where
             }
         } else {
             dx_old = dx;
-            dx = f / df;
+            dx = step;
             let prev = x;
-            x -= dx;
-            if (prev - x).abs() <= f64::EPSILON * x.abs().max(1.0) {
+            x = x_cand;
+            let x_ulp = 2.0 * f64::EPSILON * x.abs();
+            if x == prev || (prev - x).abs() <= x_ulp {
                 return Ok(RootResult1D {
                     x,
                     f_val: f,
@@ -137,7 +161,9 @@ where
         f = f_next;
         df = df_next;
 
-        if dx.abs() <= tol_x || f.abs() <= tol_f || (xh - xl).abs() <= tol_x {
+        let span_width = (xh - xl).abs();
+        if dx.abs() <= tol_x || f.abs() <= tol_f || (span_width.is_finite() && span_width <= tol_x)
+        {
             return Ok(RootResult1D {
                 x,
                 f_val: f,
@@ -165,16 +191,55 @@ pub fn solve_2x2_closed_form(
     b1: f64,
     rel_eps: f64,
 ) -> Option<(f64, f64)> {
-    let scale = (a00 * a00 + a01 * a01).max(a10 * a10 + a11 * a11);
-    if !scale.is_finite() || scale == 0.0 {
+    let r0 = a00.abs().max(a01.abs());
+    let r1 = a10.abs().max(a11.abs());
+    if !r0.is_finite() || r0 == 0.0 || !r1.is_finite() || r1 == 0.0 {
         return None;
     }
-    let det = a00 * a11 - a01 * a10;
-    if !det.is_finite() || det.abs() <= rel_eps * scale {
+    let u00 = a00 / r0;
+    let u01 = a01 / r0;
+    let u10 = a10 / r1;
+    let u11 = a11 / r1;
+
+    let c0 = u00.abs().max(u10.abs());
+    let c1 = u01.abs().max(u11.abs());
+    if c0 == 0.0 || c1 == 0.0 {
         return None;
     }
-    let x0 = (a11 * b0 - a01 * b1) / det;
-    let x1 = (-a10 * b0 + a00 * b1) / det;
+    let m00 = u00 / c0;
+    let m01 = u01 / c1;
+    let m10 = u10 / c0;
+    let m11 = u11 / c1;
+
+    let det = m00 * m11 - m01 * m10;
+    if !det.is_finite() || det.abs() <= rel_eps {
+        return None;
+    }
+
+    let y0 = b0 / r0;
+    let y1 = b1 / r1;
+    if !y0.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let b_scale = y0.abs().max(y1.abs());
+    if b_scale == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let z0 = y0 / b_scale;
+    let z1 = y1 / b_scale;
+
+    let t0 = (m11 * z0 - m01 * z1) / det;
+    let t1 = (-m10 * z0 + m00 * z1) / det;
+    let x0 = if (t0 * b_scale).is_finite() {
+        (t0 * b_scale) / c0
+    } else {
+        (t0 / c0) * b_scale
+    };
+    let x1 = if (t1 * b_scale).is_finite() {
+        (t1 * b_scale) / c1
+    } else {
+        (t1 / c1) * b_scale
+    };
     if x0.is_finite() && x1.is_finite() {
         Some((x0, x1))
     } else {

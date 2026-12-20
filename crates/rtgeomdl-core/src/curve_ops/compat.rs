@@ -1,30 +1,44 @@
 use super::degree_kernels::elevate_degree_kernel;
 use super::kernels::{clamp_kernel, refine_knots_kernel};
-use super::ChunkMetric;
+use super::{center_points, unshift_points, ChunkMetric};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::homog::HomogCurve;
+use crate::homog::{geometric_weight_scale, lift_strided_scaled, HomogCurve};
 use crate::knot::{is_clamped, unique_knots_and_mults, validate_knot_vector};
 
-fn lift_for_compat(crv: &NurbsCurve, rational: bool) -> Result<HomogCurve, NurbsError> {
+fn lift_for_compat(
+    crv: &NurbsCurve,
+    rational: bool,
+) -> Result<(HomogCurve, Option<Vec<f64>>, f64), NurbsError> {
     let dim = crv.dim();
     if !rational {
-        return HomogCurve::from_euclidean(
+        let hc = HomogCurve::from_euclidean(
             crv.degree(),
             dim,
             crv.ctrlpts(),
             crv.knots().to_vec(),
             None,
-        );
+        )?;
+        return Ok((hc, None, 1.0));
     }
     match crv.weights() {
-        Some(w) => HomogCurve::from_euclidean(
-            crv.degree(),
-            dim,
-            crv.ctrlpts(),
-            crv.knots().to_vec(),
-            Some(w),
-        ),
+        Some(w) => {
+            let (shifted, origin, _max_r) = center_points(crv.ctrlpts(), dim);
+            let w_scale = geometric_weight_scale(w)?;
+            let mut pw = vec![0.0_f64; crv.num_ctrlpts() * (dim + 1)];
+            lift_strided_scaled(&shifted, w, dim, None, w_scale, &mut pw)?;
+            Ok((
+                HomogCurve {
+                    degree: crv.degree(),
+                    dim,
+                    rational: true,
+                    pw,
+                    knots: crv.knots().to_vec(),
+                },
+                Some(origin),
+                w_scale,
+            ))
+        }
         None => {
             let n_pts = crv.num_ctrlpts();
             let mut pw = Vec::with_capacity(n_pts * (dim + 1));
@@ -32,13 +46,17 @@ fn lift_for_compat(crv: &NurbsCurve, rational: bool) -> Result<HomogCurve, Nurbs
                 pw.extend_from_slice(pt);
                 pw.push(1.0);
             }
-            Ok(HomogCurve {
-                degree: crv.degree(),
-                dim,
-                rational: true,
-                pw,
-                knots: crv.knots().to_vec(),
-            })
+            Ok((
+                HomogCurve {
+                    degree: crv.degree(),
+                    dim,
+                    rational: true,
+                    pw,
+                    knots: crv.knots().to_vec(),
+                },
+                None,
+                1.0,
+            ))
         }
     }
 }
@@ -46,9 +64,16 @@ fn lift_for_compat(crv: &NurbsCurve, rational: bool) -> Result<HomogCurve, Nurbs
 fn rescale_clamped_knots_unit(knots: &mut [f64], degree: usize, num_ctrlpts: usize) {
     let u_min = knots[degree];
     let u_max = knots[num_ctrlpts];
-    let inv_span = 1.0 / (u_max - u_min);
-    for u in knots.iter_mut() {
-        *u = (*u - u_min) * inv_span;
+    let span = u_max - u_min;
+    if span.is_finite() {
+        for u in knots.iter_mut() {
+            *u = (*u - u_min) / span;
+        }
+    } else {
+        let half_span = 0.5 * u_max - 0.5 * u_min;
+        for u in knots.iter_mut() {
+            *u = (0.5 * *u - 0.5 * u_min) / half_span;
+        }
     }
     for k in &mut knots[..=degree] {
         *k = 0.0;
@@ -90,7 +115,7 @@ pub fn make_compatible(
 
     let mut normalized = Vec::with_capacity(curves.len());
     for crv in curves {
-        let mut hc = lift_for_compat(crv, any_rational)?;
+        let (mut hc, origin, w_scale) = lift_for_compat(crv, any_rational)?;
         let ncomp = hc.ncomp();
         if !is_clamped(&hc.knots, hc.degree) {
             let (pw, knots) = clamp_kernel(&hc.pw, ncomp, &hc.knots, hc.degree)?;
@@ -109,11 +134,11 @@ pub fn make_compatible(
             hc.knots = knots;
             hc.degree = max_degree;
         }
-        normalized.push(hc);
+        normalized.push((hc, origin, w_scale));
     }
 
     let mut all_interior: Vec<f64> = Vec::new();
-    for hc in &normalized {
+    for (hc, _, _) in &normalized {
         let uniq = unique_knots_and_mults(&hc.knots)?;
         if uniq.len() > 2 {
             for &(u, _) in &uniq[1..uniq.len() - 1] {
@@ -139,7 +164,7 @@ pub fn make_compatible(
     }
 
     let mut union_mults = vec![0usize; canonical_knots.len()];
-    for hc in &mut normalized {
+    for (hc, _, _) in &mut normalized {
         let p = hc.degree;
         let n_ctrl = hc.num_ctrlpts();
         for u in &mut hc.knots[(p + 1)..n_ctrl] {
@@ -162,7 +187,7 @@ pub fn make_compatible(
     }
 
     let mut result = Vec::with_capacity(normalized.len());
-    for mut hc in normalized {
+    for (mut hc, origin, w_scale) in normalized {
         let mut to_insert = Vec::new();
         for (&u_target, &target_mult) in canonical_knots.iter().zip(union_mults.iter()) {
             let cur_mult = hc.knots.iter().filter(|&&k| k == u_target).count();
@@ -176,7 +201,24 @@ pub fn make_compatible(
             hc.pw = pw;
             hc.knots = knots;
         }
-        let (ctrlpts, weights) = hc.to_euclidean()?;
+        let (mut ctrlpts, mut weights) = hc.to_euclidean()?;
+        if let Some(orig) = origin.as_deref() {
+            unshift_points(&mut ctrlpts, hc.dim, orig);
+        }
+        if let Some(ref mut ws) = weights {
+            if w_scale != 1.0
+                && w_scale.is_finite()
+                && w_scale > 0.0
+                && ws.iter().all(|&w| {
+                    let r = w * w_scale;
+                    r.is_finite() && r > 0.0
+                })
+            {
+                for w in ws.iter_mut() {
+                    *w *= w_scale;
+                }
+            }
+        }
         result.push(NurbsCurve::new(
             hc.degree,
             hc.dim,

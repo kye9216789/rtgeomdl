@@ -2,10 +2,21 @@ use super::NurbsCurve;
 use crate::basis::Side;
 use crate::bezier::{binomial, decompose_segments_into};
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, rat_deriv_quotient_1d_unchecked};
+use crate::homog::{geometric_weight_scale, lift_strided_scaled, rat_deriv_quotient_1d_unchecked};
+use crate::param::norm as safe_norm;
 use crate::simd::{eval_cubic_run_bs_d3, eval_cubic_run_rat_d3};
 
 pub(crate) const PREPARED_MAX_DEGREE: usize = 32;
+
+#[inline(always)]
+fn safe_norm3(dx: f64, dy: f64, dz: f64) -> f64 {
+    let sq = fmadd(dz, dz, fmadd(dy, dy, dx * dx));
+    if sq >= 1e-280 && sq.is_finite() {
+        sq.sqrt()
+    } else {
+        safe_norm(&[dx, dy, dz])
+    }
+}
 
 #[inline(always)]
 fn fmadd(a: f64, b: f64, c: f64) -> f64 {
@@ -29,6 +40,8 @@ pub struct PreparedCurve {
     max_order: usize,
     dom_a: f64,
     dom_b: f64,
+    start_pt: Vec<f64>,
+    end_pt: Vec<f64>,
     u_starts: Vec<f64>,
     u_ends: Vec<f64>,
     inv_hs: Vec<f64>,
@@ -58,6 +71,11 @@ impl PreparedCurve {
         order_offsets.push(off);
         let seg_stride = off;
 
+        let w_scale = match curve.weights() {
+            Some(weights) => geometric_weight_scale(weights).ok()?,
+            None => 1.0,
+        };
+
         let pk_owned: Vec<Vec<f64>>;
         let mut pw0_owned = Vec::new();
         let pw0: &[f64] = if k_max == 0 {
@@ -66,12 +84,15 @@ impl PreparedCurve {
                 None => curve.ctrlpts(),
                 Some(weights) => {
                     pw0_owned.resize(curve.num_ctrlpts() * ncomp, 0.0);
-                    lift_strided(curve.ctrlpts(), weights, dim, &mut pw0_owned).ok()?;
+                    lift_strided_scaled(curve.ctrlpts(), weights, dim, None, w_scale, &mut pw0_owned)
+                        .ok()?;
                     &pw0_owned
                 }
             }
         } else {
-            pk_owned = curve.deriv_ctrlpts(k_max, 0, curve.num_ctrlpts() - 1).ok()?;
+            pk_owned = curve
+                .deriv_ctrlpts_scaled(k_max, 0, curve.num_ctrlpts() - 1, w_scale)
+                .ok()?;
             &pk_owned[0]
         };
 
@@ -88,13 +109,21 @@ impl PreparedCurve {
         let mut inv_hs = Vec::with_capacity(raw_count);
         let mut valid_indices = Vec::with_capacity(raw_count);
         for (s_idx, &(u0, u1)) in raw_bounds.iter().enumerate() {
-            let h = u1 - u0;
-            if h > 0.0 && h.is_finite() {
-                u_starts.push(u0);
-                u_ends.push(u1);
-                inv_hs.push(1.0 / h);
-                valid_indices.push(s_idx);
+            if u1 == u0 {
+                continue;
             }
+            let h = u1 - u0;
+            if !(h > 0.0 && h.is_finite()) {
+                return None;
+            }
+            let inv_h = 1.0 / h;
+            if !inv_h.is_finite() {
+                return None;
+            }
+            u_starts.push(u0);
+            u_ends.push(u1);
+            inv_hs.push(inv_h);
+            valid_indices.push(s_idx);
         }
         let n_seg = u_starts.len();
         if n_seg == 0 {
@@ -111,7 +140,11 @@ impl PreparedCurve {
                 let src_i = src_base + i * ncomp;
                 let dst_i = dst_base + i * ncomp;
                 for c in 0..ncomp {
-                    coeffs[dst_i + c] = b_coeff * raw_segs[src_i + c];
+                    let val = b_coeff * raw_segs[src_i + c];
+                    if !val.is_finite() {
+                        return None;
+                    }
+                    coeffs[dst_i + c] = val;
                 }
             }
         }
@@ -123,16 +156,25 @@ impl PreparedCurve {
             if deg_k == 0 {
                 let mut out_s = 0usize;
                 for i in 0..(knots_k.len() - 1) {
-                    let h = knots_k[i + 1] - knots_k[i];
-                    if h <= 0.0 || !h.is_finite() {
+                    if knots_k[i + 1] == knots_k[i] {
                         continue;
+                    }
+                    let h = knots_k[i + 1] - knots_k[i];
+                    if !(h > 0.0 && h.is_finite()) {
+                        return None;
                     }
                     if out_s >= n_seg {
                         return None;
                     }
                     let src = i * ncomp;
                     let dst = out_s * seg_stride + ord_off;
-                    coeffs[dst..dst + ncomp].copy_from_slice(&pk_owned[k][src..src + ncomp]);
+                    for c in 0..ncomp {
+                        let val = pk_owned[k][src + c];
+                        if !val.is_finite() {
+                            return None;
+                        }
+                        coeffs[dst + c] = val;
+                    }
                     out_s += 1;
                 }
                 if out_s != n_seg {
@@ -153,9 +195,12 @@ impl PreparedCurve {
             let raw_seg_len_k = (deg_k + 1) * ncomp;
             let mut out_s = 0usize;
             for (raw_s, &(u0, u1)) in raw_bounds.iter().enumerate() {
-                let h = u1 - u0;
-                if h <= 0.0 || !h.is_finite() {
+                if u1 == u0 {
                     continue;
+                }
+                let h = u1 - u0;
+                if !(h > 0.0 && h.is_finite()) {
+                    return None;
                 }
                 if out_s >= n_seg {
                     return None;
@@ -167,7 +212,11 @@ impl PreparedCurve {
                     let src_i = src_base + i * ncomp;
                     let dst_i = dst_base + i * ncomp;
                     for c in 0..ncomp {
-                        coeffs[dst_i + c] = b_coeff * raw_segs[src_i + c];
+                        let val = b_coeff * raw_segs[src_i + c];
+                        if !val.is_finite() {
+                            return None;
+                        }
+                        coeffs[dst_i + c] = val;
                     }
                 }
                 out_s += 1;
@@ -178,6 +227,8 @@ impl PreparedCurve {
         }
 
         let (dom_a, dom_b) = curve.domain();
+        let ctrlpts = curve.ctrlpts();
+        let last_off = (curve.num_ctrlpts() - 1) * dim;
         Some(Self {
             curve_fingerprint: curve.fingerprint(),
             num_ctrlpts: curve.num_ctrlpts(),
@@ -188,6 +239,8 @@ impl PreparedCurve {
             max_order: k_max,
             dom_a,
             dom_b,
+            start_pt: ctrlpts[..dim].to_vec(),
+            end_pt: ctrlpts[last_off..last_off + dim].to_vec(),
             u_starts,
             u_ends,
             inv_hs,
@@ -298,6 +351,14 @@ impl PreparedCurve {
         t: f64,
         out: &mut [f64],
     ) -> Result<(), NurbsError> {
+        if u == self.dom_a {
+            out.copy_from_slice(&self.start_pt);
+            return Ok(());
+        }
+        if u == self.dom_b {
+            out.copy_from_slice(&self.end_pt);
+            return Ok(());
+        }
         let c0 = &self.coeffs[seg * self.seg_stride..];
         let s = 1.0 - t;
 
@@ -323,9 +384,15 @@ impl PreparedCurve {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
                 let inv_w = 1.0 / w;
-                out[0] = x * inv_w;
-                out[1] = y * inv_w;
-                out[2] = z * inv_w;
+                if inv_w.is_finite() {
+                    out[0] = x * inv_w;
+                    out[1] = y * inv_w;
+                    out[2] = z * inv_w;
+                } else {
+                    out[0] = x / w;
+                    out[1] = y / w;
+                    out[2] = z / w;
+                }
                 Ok(())
             }
             (3, false, 2) => {
@@ -347,8 +414,13 @@ impl PreparedCurve {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
                 let inv_w = 1.0 / w;
-                out[0] = x * inv_w;
-                out[1] = y * inv_w;
+                if inv_w.is_finite() {
+                    out[0] = x * inv_w;
+                    out[1] = y * inv_w;
+                } else {
+                    out[0] = x / w;
+                    out[1] = y / w;
+                }
                 Ok(())
             }
             (2, false, 3) => {
@@ -368,9 +440,21 @@ impl PreparedCurve {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
                 let inv_w = 1.0 / w;
-                out[0] = x * inv_w;
-                out[1] = y * inv_w;
-                out[2] = z * inv_w;
+                if inv_w.is_finite() {
+                    out[0] = x * inv_w;
+                    out[1] = y * inv_w;
+                    out[2] = z * inv_w;
+                } else {
+                    out[0] = x / w;
+                    out[1] = y / w;
+                    out[2] = z / w;
+                }
+                Ok(())
+            }
+            (2, false, 2) => {
+                let (b0, b1, b2) = (s * s, s * t, t * t);
+                out[0] = fmadd(b2, c0[4], fmadd(b1, c0[2], b0 * c0[0]));
+                out[1] = fmadd(b2, c0[5], fmadd(b1, c0[3], b0 * c0[1]));
                 Ok(())
             }
             (2, true, 2) => {
@@ -382,8 +466,13 @@ impl PreparedCurve {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
                 let inv_w = 1.0 / w;
-                out[0] = x * inv_w;
-                out[1] = y * inv_w;
+                if inv_w.is_finite() {
+                    out[0] = x * inv_w;
+                    out[1] = y * inv_w;
+                } else {
+                    out[0] = x / w;
+                    out[1] = y / w;
+                }
                 Ok(())
             }
             _ => {
@@ -410,8 +499,14 @@ impl PreparedCurve {
                         return Err(NurbsError::ZeroRationalDenominator { u });
                     }
                     let inv_w = 1.0 / w_sum;
-                    for v in out.iter_mut() {
-                        *v *= inv_w;
+                    if inv_w.is_finite() {
+                        for v in out.iter_mut() {
+                            *v *= inv_w;
+                        }
+                    } else {
+                        for v in out.iter_mut() {
+                            *v /= w_sum;
+                        }
                     }
                     Ok(())
                 }
@@ -503,14 +598,15 @@ impl PreparedCurve {
                             }
                         }
                     }
-                    let mut inv_w = [0.0_f64; 4];
                     for l in 0..4 {
-                        inv_w[l] = 1.0 / w[l];
-                    }
-                    for l in 0..4 {
-                        let iw = inv_w[l];
-                        oc[2 * l] = x[l] * iw;
-                        oc[2 * l + 1] = y[l] * iw;
+                        let iw = 1.0 / w[l];
+                        if iw.is_finite() {
+                            oc[2 * l] = x[l] * iw;
+                            oc[2 * l + 1] = y[l] * iw;
+                        } else {
+                            oc[2 * l] = x[l] / w[l];
+                            oc[2 * l + 1] = y[l] / w[l];
+                        }
                     }
                 }
                 for (&u, slot) in u_chunks
@@ -588,21 +684,52 @@ impl PreparedCurve {
                             }
                         }
                     }
-                    let mut inv_w = [0.0_f64; 4];
                     for l in 0..4 {
-                        inv_w[l] = 1.0 / w[l];
-                    }
-                    for l in 0..4 {
-                        let iw = inv_w[l];
-                        oc[3 * l] = x[l] * iw;
-                        oc[3 * l + 1] = y[l] * iw;
-                        oc[3 * l + 2] = z[l] * iw;
+                        let iw = 1.0 / w[l];
+                        if iw.is_finite() {
+                            oc[3 * l] = x[l] * iw;
+                            oc[3 * l + 1] = y[l] * iw;
+                            oc[3 * l + 2] = z[l] * iw;
+                        } else {
+                            oc[3 * l] = x[l] / w[l];
+                            oc[3 * l + 1] = y[l] / w[l];
+                            oc[3 * l + 2] = z[l] / w[l];
+                        }
                     }
                 }
                 for (&u, slot) in u_chunks
                     .remainder()
                     .iter()
                     .zip(o_chunks.into_remainder().chunks_exact_mut(3))
+                {
+                    let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
+                    self.eval_in_segment_into(seg, u, t, slot)?;
+                }
+                Ok(())
+            }
+            (2, false, 2) => {
+                let c: [f64; 6] = c_slice[..6].try_into().unwrap();
+                let mut u_chunks = us.chunks_exact(4);
+                let mut o_chunks = out.chunks_exact_mut(8);
+                for (uc, oc) in (&mut u_chunks).zip(&mut o_chunks) {
+                    let mut x = [0.0_f64; 4];
+                    let mut y = [0.0_f64; 4];
+                    for l in 0..4 {
+                        let t = ((uc[l] - u_start) * inv_h).clamp(0.0, 1.0);
+                        let s = 1.0 - t;
+                        let (b0, b1, b2) = (s * s, s * t, t * t);
+                        x[l] = fmadd(b2, c[4], fmadd(b1, c[2], b0 * c[0]));
+                        y[l] = fmadd(b2, c[5], fmadd(b1, c[3], b0 * c[1]));
+                    }
+                    for l in 0..4 {
+                        oc[2 * l] = x[l];
+                        oc[2 * l + 1] = y[l];
+                    }
+                }
+                for (&u, slot) in u_chunks
+                    .remainder()
+                    .iter()
+                    .zip(o_chunks.into_remainder().chunks_exact_mut(2))
                 {
                     let t = ((u - u_start) * inv_h).clamp(0.0, 1.0);
                     self.eval_in_segment_into(seg, u, t, slot)?;
@@ -640,14 +767,15 @@ impl PreparedCurve {
                             }
                         }
                     }
-                    let mut inv_w = [0.0_f64; 4];
                     for l in 0..4 {
-                        inv_w[l] = 1.0 / w[l];
-                    }
-                    for l in 0..4 {
-                        let iw = inv_w[l];
-                        oc[2 * l] = x[l] * iw;
-                        oc[2 * l + 1] = y[l] * iw;
+                        let iw = 1.0 / w[l];
+                        if iw.is_finite() {
+                            oc[2 * l] = x[l] * iw;
+                            oc[2 * l + 1] = y[l] * iw;
+                        } else {
+                            oc[2 * l] = x[l] / w[l];
+                            oc[2 * l + 1] = y[l] / w[l];
+                        }
                     }
                 }
                 for (&u, slot) in u_chunks
@@ -677,9 +805,14 @@ impl PreparedCurve {
         let mut idx = 0usize;
         while idx < n {
             let u0 = params[idx];
-            let (seg, t0) = self.locate_segment(u0, Side::Right, &mut hint)?;
+            let (seg, _t0) = self.locate_segment(u0, Side::Right, &mut hint)?;
             if u0 == self.dom_b {
-                self.eval_in_segment_into(seg, u0, t0, &mut out[idx * dim..(idx + 1) * dim])?;
+                out[idx * dim..(idx + 1) * dim].copy_from_slice(&self.end_pt);
+                idx += 1;
+                continue;
+            }
+            if u0 == self.dom_a {
+                out[idx * dim..(idx + 1) * dim].copy_from_slice(&self.start_pt);
                 idx += 1;
                 continue;
             }
@@ -688,7 +821,7 @@ impl PreparedCurve {
             let mut end = idx + 1;
             while end < n {
                 let uk = params[end];
-                if uk >= seg_a && uk < seg_b {
+                if uk >= seg_a && uk < seg_b && (seg > 0 || uk != self.dom_a) {
                     end += 1;
                 } else {
                     break;
@@ -709,8 +842,18 @@ impl PreparedCurve {
         out: &mut [f64],
         hint: &mut usize,
     ) -> Result<(), NurbsError> {
-        let (seg, t) = self.locate_segment(u, side, hint)?;
-        self.eval_ders_in_segment_into(seg, u, t, order, out)
+        let (seg, _t) = self.locate_segment(u, side, hint)?;
+        let seg_a = self.u_starts[seg];
+        let seg_b = self.u_ends[seg];
+        let h = seg_b - seg_a;
+        let (s, t) = if u == seg_a {
+            (1.0, 0.0)
+        } else if u == seg_b {
+            (0.0, 1.0)
+        } else {
+            (((seg_b - u) / h).clamp(0.0, 1.0), ((u - seg_a) / h).clamp(0.0, 1.0))
+        };
+        self.eval_ders_in_segment_st_into(seg, u, s, t, order, out)
     }
 
     #[inline]
@@ -722,26 +865,44 @@ impl PreparedCurve {
         order: usize,
         out: &mut [f64],
     ) -> Result<(), NurbsError> {
+        self.eval_ders_in_segment_st_into(seg, u, 1.0 - t, t, order, out)
+    }
+
+    #[inline]
+    fn eval_ders_in_segment_st_into(
+        &self,
+        seg: usize,
+        u: f64,
+        s: f64,
+        t: f64,
+        order: usize,
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
         let p = self.degree;
-        let s = 1.0 - t;
         let seg_base = seg * self.seg_stride;
         if p <= 3 {
             let s2 = s * s;
             let t2 = t * t;
             let s_pow = [1.0, s, s2, s2 * s];
             let t_pow = [1.0, t, t2, t2 * t];
-            self.eval_ders_with_powers(seg_base, u, order, &s_pow, &t_pow, out)
+            self.eval_ders_with_powers(seg_base, u, order, &s_pow, &t_pow, out)?;
         } else if p <= 7 {
             let mut s_pow = [0.0_f64; 8];
             let mut t_pow = [0.0_f64; 8];
             fill_st_powers(p, s, t, &mut s_pow, &mut t_pow);
-            self.eval_ders_with_powers(seg_base, u, order, &s_pow, &t_pow, out)
+            self.eval_ders_with_powers(seg_base, u, order, &s_pow, &t_pow, out)?;
         } else {
             let mut s_pow = [0.0_f64; PREPARED_MAX_DEGREE + 1];
             let mut t_pow = [0.0_f64; PREPARED_MAX_DEGREE + 1];
             fill_st_powers(p, s, t, &mut s_pow, &mut t_pow);
-            self.eval_ders_with_powers(seg_base, u, order, &s_pow, &t_pow, out)
+            self.eval_ders_with_powers(seg_base, u, order, &s_pow, &t_pow, out)?;
         }
+        if u == self.dom_a {
+            out[..self.dim].copy_from_slice(&self.start_pt);
+        } else if u == self.dom_b {
+            out[..self.dim].copy_from_slice(&self.end_pt);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -911,7 +1072,7 @@ impl PreparedCurve {
             }
             let seg_a = self.u_starts[seg];
             let seg_b = self.u_ends[seg];
-            let inv_h = self.inv_hs[seg];
+            let h = seg_b - seg_a;
             let mut end = idx + 1;
             while end < n {
                 let uk = params[end];
@@ -925,8 +1086,12 @@ impl PreparedCurve {
                 .iter()
                 .zip(out[idx * stride..end * stride].chunks_exact_mut(stride))
             {
-                let t = ((u - seg_a) * inv_h).clamp(0.0, 1.0);
-                self.eval_ders_in_segment_into(seg, u, t, order, sample_out)?;
+                let (s, t) = if u == seg_a {
+                    (1.0, 0.0)
+                } else {
+                    (((seg_b - u) / h).clamp(0.0, 1.0), ((u - seg_a) / h).clamp(0.0, 1.0))
+                };
+                self.eval_ders_in_segment_st_into(seg, u, s, t, order, sample_out)?;
             }
             idx = end;
         }
@@ -935,7 +1100,19 @@ impl PreparedCurve {
 
     #[inline]
     pub(crate) fn speed_in_segment(&self, seg: usize, u: f64) -> Result<f64, NurbsError> {
-        let t = ((u - self.u_starts[seg]) * self.inv_hs[seg]).clamp(0.0, 1.0);
+        let seg_a = self.u_starts[seg];
+        let seg_b = self.u_ends[seg];
+        let t = ((u - seg_a) / (seg_b - seg_a)).clamp(0.0, 1.0);
+        self.speed_in_segment_t(seg, t, u)
+    }
+
+    #[inline]
+    pub(crate) fn speed_in_segment_t(
+        &self,
+        seg: usize,
+        t: f64,
+        u_for_err: f64,
+    ) -> Result<f64, NurbsError> {
         let s = 1.0 - t;
         let seg_base = seg * self.seg_stride;
         let dim = self.dim;
@@ -965,42 +1142,32 @@ impl PreparedCurve {
             if dim <= 4 {
                 let mut v = [0.0_f64; 4];
                 eval_v(&mut v[..dim]);
-                let mut sq = 0.0;
-                for &x in &v[..dim] {
-                    sq = fmadd(x, x, sq);
-                }
-                Ok(sq.sqrt())
+                Ok(safe_norm(&v[..dim]))
             } else {
                 let mut v = vec![0.0_f64; dim];
                 eval_v(&mut v);
-                let sq: f64 = v.iter().map(|&x| x * x).sum();
-                Ok(sq.sqrt())
+                Ok(safe_norm(&v))
             }
         } else if dim <= 4 {
             let mut out = [0.0_f64; 8];
-            self.eval_ders_in_segment_into(seg, u, t, 1, &mut out[..2 * dim])?;
-            let mut sq = 0.0;
-            for &x in &out[dim..2 * dim] {
-                sq = fmadd(x, x, sq);
-            }
-            Ok(sq.sqrt())
+            self.eval_ders_in_segment_into(seg, u_for_err, t, 1, &mut out[..2 * dim])?;
+            Ok(safe_norm(&out[dim..2 * dim]))
         } else {
             let mut out = vec![0.0_f64; 2 * dim];
-            self.eval_ders_in_segment_into(seg, u, t, 1, &mut out)?;
-            let sq: f64 = out[dim..2 * dim].iter().map(|&x| x * x).sum();
-            Ok(sq.sqrt())
+            self.eval_ders_in_segment_into(seg, u_for_err, t, 1, &mut out)?;
+            Ok(safe_norm(&out[dim..2 * dim]))
         }
     }
 
     #[inline]
-    pub(crate) fn speeds_in_segment_15(
+    pub(crate) fn speeds_in_segment_t_15(
         &self,
         seg: usize,
-        nodes: &[f64; 15],
+        t_nodes: &[f64; 15],
         speeds: &mut [f64; 15],
     ) -> Result<(), NurbsError> {
         let u_start = self.u_starts[seg];
-        let inv_h = self.inv_hs[seg];
+        let h = self.u_ends[seg] - u_start;
         let seg_base = seg * self.seg_stride;
         match (self.degree, self.rational, self.dim) {
             (3, true, 3) => {
@@ -1016,7 +1183,7 @@ impl PreparedCurve {
                 let mut ay1 = [0.0_f64; 15];
                 let mut az1 = [0.0_f64; 15];
                 for i in 0..15 {
-                    let t = ((nodes[i] - u_start) * inv_h).clamp(0.0, 1.0);
+                    let t = t_nodes[i];
                     let s = 1.0 - t;
                     let s2 = s * s;
                     let t2 = t * t;
@@ -1038,16 +1205,28 @@ impl PreparedCurve {
                 if !all_ok {
                     for i in 0..15 {
                         if !w0[i].is_finite() || w0[i] == 0.0 {
-                            return Err(NurbsError::ZeroRationalDenominator { u: nodes[i] });
+                            return Err(NurbsError::ZeroRationalDenominator {
+                                u: u_start + t_nodes[i] * h,
+                            });
                         }
                     }
                 }
                 for i in 0..15 {
                     let iw = 1.0 / w0[i];
-                    let dx = fmadd(-w1[i], ax0[i] * iw, ax1[i]) * iw;
-                    let dy = fmadd(-w1[i], ay0[i] * iw, ay1[i]) * iw;
-                    let dz = fmadd(-w1[i], az0[i] * iw, az1[i]) * iw;
-                    speeds[i] = fmadd(dz, dz, fmadd(dy, dy, dx * dx)).sqrt();
+                    let (dx, dy, dz) = if iw.is_finite() {
+                        (
+                            fmadd(-w1[i], ax0[i] * iw, ax1[i]) * iw,
+                            fmadd(-w1[i], ay0[i] * iw, ay1[i]) * iw,
+                            fmadd(-w1[i], az0[i] * iw, az1[i]) * iw,
+                        )
+                    } else {
+                        (
+                            (ax1[i] - w1[i] * (ax0[i] / w0[i])) / w0[i],
+                            (ay1[i] - w1[i] * (ay0[i] / w0[i])) / w0[i],
+                            (az1[i] - w1[i] * (az0[i] / w0[i])) / w0[i],
+                        )
+                    };
+                    speeds[i] = safe_norm3(dx, dy, dz);
                 }
                 Ok(())
             }
@@ -1055,13 +1234,13 @@ impl PreparedCurve {
                 let off1 = seg_base + self.order_offsets[1];
                 let c1: [f64; 9] = self.coeffs[off1..off1 + 9].try_into().unwrap();
                 for i in 0..15 {
-                    let t = ((nodes[i] - u_start) * inv_h).clamp(0.0, 1.0);
+                    let t = t_nodes[i];
                     let s = 1.0 - t;
                     let (b0, b1, b2) = (s * s, s * t, t * t);
                     let dx = fmadd(b2, c1[6], fmadd(b1, c1[3], b0 * c1[0]));
                     let dy = fmadd(b2, c1[7], fmadd(b1, c1[4], b0 * c1[1]));
                     let dz = fmadd(b2, c1[8], fmadd(b1, c1[5], b0 * c1[2]));
-                    speeds[i] = fmadd(dz, dz, fmadd(dy, dy, dx * dx)).sqrt();
+                    speeds[i] = safe_norm3(dx, dy, dz);
                 }
                 Ok(())
             }
@@ -1078,7 +1257,7 @@ impl PreparedCurve {
                 let mut ay1 = [0.0_f64; 15];
                 let mut az1 = [0.0_f64; 15];
                 for i in 0..15 {
-                    let t = ((nodes[i] - u_start) * inv_h).clamp(0.0, 1.0);
+                    let t = t_nodes[i];
                     let s = 1.0 - t;
                     let (b0, b1, b2) = (s * s, s * t, t * t);
                     ax0[i] = fmadd(b2, c0[8], fmadd(b1, c0[4], b0 * c0[0]));
@@ -1097,22 +1276,35 @@ impl PreparedCurve {
                 if !all_ok {
                     for i in 0..15 {
                         if !w0[i].is_finite() || w0[i] == 0.0 {
-                            return Err(NurbsError::ZeroRationalDenominator { u: nodes[i] });
+                            return Err(NurbsError::ZeroRationalDenominator {
+                                u: u_start + t_nodes[i] * h,
+                            });
                         }
                     }
                 }
                 for i in 0..15 {
                     let iw = 1.0 / w0[i];
-                    let dx = fmadd(-w1[i], ax0[i] * iw, ax1[i]) * iw;
-                    let dy = fmadd(-w1[i], ay0[i] * iw, ay1[i]) * iw;
-                    let dz = fmadd(-w1[i], az0[i] * iw, az1[i]) * iw;
-                    speeds[i] = fmadd(dz, dz, fmadd(dy, dy, dx * dx)).sqrt();
+                    let (dx, dy, dz) = if iw.is_finite() {
+                        (
+                            fmadd(-w1[i], ax0[i] * iw, ax1[i]) * iw,
+                            fmadd(-w1[i], ay0[i] * iw, ay1[i]) * iw,
+                            fmadd(-w1[i], az0[i] * iw, az1[i]) * iw,
+                        )
+                    } else {
+                        (
+                            (ax1[i] - w1[i] * (ax0[i] / w0[i])) / w0[i],
+                            (ay1[i] - w1[i] * (ay0[i] / w0[i])) / w0[i],
+                            (az1[i] - w1[i] * (az0[i] / w0[i])) / w0[i],
+                        )
+                    };
+                    speeds[i] = safe_norm3(dx, dy, dz);
                 }
                 Ok(())
             }
             _ => {
                 for i in 0..15 {
-                    speeds[i] = self.speed_in_segment(seg, nodes[i])?;
+                    speeds[i] =
+                        self.speed_in_segment_t(seg, t_nodes[i], u_start + t_nodes[i] * h)?;
                 }
                 Ok(())
             }

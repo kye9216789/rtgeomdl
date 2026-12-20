@@ -25,14 +25,22 @@ def normalize(knot_vector: Sequence[float]) -> list[float]:
         raise ValueError("knot_vector must be a non-empty 1D sequence")
     if not np.all(np.isfinite(kv)):
         raise ValueError("knot_vector must contain only finite values")
-    if kv.size > 1 and np.any(np.diff(kv) < 0.0):
+    if kv.size > 1 and np.any(kv[1:] < kv[:-1]):
         raise ValueError("knot_vector must be non-decreasing")
     first = float(kv[0])
     last = float(kv[-1])
-    span = last - first
-    if span <= 0.0:
+    if not (first < last):
         raise ValueError("knot_vector span must be positive")
-    out = ((kv - first) / span).tolist()
+    half_first = 0.5 * first
+    half_last = 0.5 * last
+    half_span = half_last - half_first
+    if not math.isfinite(half_span) or half_span <= 0.0:
+        raise ValueError("knot_vector span must be positive")
+    full_span = 2.0 * half_span
+    if math.isfinite(full_span) and abs(first) <= 0.5 * np.finfo(np.float64).max and abs(last) <= 0.5 * np.finfo(np.float64).max:
+        out = ((kv - first) / full_span).tolist()
+    else:
+        out = ((0.5 * kv - half_first) / half_span).tolist()
     out[0] = 0.0
     out[-1] = 1.0
     return out

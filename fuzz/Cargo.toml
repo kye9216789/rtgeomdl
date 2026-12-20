@@ -31,3 +31,10 @@ path = "fuzz_targets/fuzz_surface_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_diff"
+path = "fuzz_targets/fuzz_diff.rs"
+test = false
+doc = false
+bench = false

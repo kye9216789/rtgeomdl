@@ -215,10 +215,9 @@ fn test_rational_invariants_and_extreme_weights() {
         Some(vec![tiny, tiny, tiny]),
     )
     .unwrap();
-    assert!(matches!(
-        subnormal.eval(0.5),
-        Err(NurbsError::ZeroRationalDenominator { u }) if u == 0.5
-    ));
+    let sub_mid = subnormal.eval(0.5).unwrap();
+    assert!((sub_mid[0] - 1.0).abs() < 1e-14);
+    assert!((sub_mid[1] - 0.5).abs() < 1e-14);
 }
 
 #[test]
@@ -982,4 +981,126 @@ fn test_prepared_curve_rejects_mismatched_curve_across_all_entry_points() {
         let rs4 = pool_4.install(|| b3.resample_arc_length(500, 1e-10).unwrap());
         assert_eq!(rs1, rs4);
     }
+}
+
+#[test]
+fn test_prepared_planar_quadratic_nonrational_and_exact_clamped_endpoints() {
+    let kv = vec![0.0, 0.0, 0.0, 13.0, 31.0, 49.0, 49.0, 49.0];
+    let ctrlpts = vec![
+        1.3, -2.7, 4.1, 3.9, 7.2, -1.5, 11.4, 5.8, 16.9, -4.2,
+    ];
+    let curve = NurbsCurve::new(2, 2, ctrlpts.clone(), kv, None).unwrap();
+    let prep = curve.prepare(0).unwrap();
+
+    let mut params: Vec<f64> = (0..37).map(|i| 49.0 * (i as f64) / 36.0).collect();
+    params.push(0.0);
+    params.push(49.0);
+
+    let batch = curve.eval_batch(&params).unwrap();
+    let mut direct = vec![0.0; params.len() * 2];
+    curve.eval_chunk(&params, &mut direct).unwrap();
+    let mut prepared = vec![0.0; params.len() * 2];
+    curve
+        .eval_batch_with_prepared_into(&prep, &params, &mut prepared)
+        .unwrap();
+
+    for (i, &u) in params.iter().enumerate() {
+        let single = curve.eval(u).unwrap();
+        for d in 0..2 {
+            assert!((batch[i * 2 + d] - single[d]).abs() <= 1e-13);
+            assert!((prepared[i * 2 + d] - direct[i * 2 + d]).abs() <= 1e-13);
+        }
+    }
+
+    let p0 = &ctrlpts[..2];
+    let pn = &ctrlpts[8..10];
+    assert_eq!(curve.eval(0.0).unwrap(), p0);
+    assert_eq!(curve.eval(49.0).unwrap(), pn);
+    assert_eq!(&direct[..2], p0);
+    assert_eq!(&prepared[..2], p0);
+    assert_eq!(&batch[..2], p0);
+    let last_off = (params.len() - 1) * 2;
+    assert_eq!(&direct[last_off..last_off + 2], pn);
+    assert_eq!(&prepared[last_off..last_off + 2], pn);
+    assert_eq!(&batch[last_off..last_off + 2], pn);
+
+    let kv_off = vec![0.001, 0.001, 0.001, 0.37, 0.73, 1.001, 1.001, 1.001];
+    let weights = vec![0.3, 1.7, 4.9, 0.8, 2.3];
+    let rat = NurbsCurve::new(2, 2, ctrlpts.clone(), kv_off, Some(weights)).unwrap();
+    let rat_prep = rat.prepare(0).unwrap();
+    let mut rat_out = vec![0.0; 6];
+    rat.eval_batch_with_prepared_into(&rat_prep, &[0.001, 0.5, 1.001], &mut rat_out)
+        .unwrap();
+    assert_eq!(rat.eval(0.001).unwrap(), p0);
+    assert_eq!(rat.eval(1.001).unwrap(), pn);
+    assert_eq!(&rat_out[..2], p0);
+    assert_eq!(&rat_out[4..6], pn);
+}
+
+#[test]
+fn test_arc_length_offset_domain_terminates_fast_and_accurately() {
+    let p = 9usize;
+    let dim = 5usize;
+    let n = 14usize;
+    let mut ctrlpts = Vec::with_capacity(n * dim);
+    let mut weights = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f64 / (n - 1) as f64;
+        for d in 0..dim {
+            ctrlpts.push(1000.0 * ((i * 5 + d * 7) as f64 * 0.37).sin() + 500.0 * t);
+        }
+        weights.push(0.5 + 2.0 * ((i as f64) * 0.7).sin().abs());
+    }
+
+    let mut knots_unit = vec![0.0; p + 1];
+    for i in 1..(n - p) {
+        knots_unit.push(i as f64 / (n - p) as f64);
+    }
+    knots_unit.extend(std::iter::repeat_n(1.0, p + 1));
+
+    let shift = -3000.0_f64;
+    let span_w = 1e-4_f64;
+    let knots_offset: Vec<f64> = knots_unit.iter().map(|&k| shift + k * span_w).collect();
+
+    let ref_curve =
+        NurbsCurve::new(p, dim, ctrlpts.clone(), knots_unit, Some(weights.clone())).unwrap();
+    let off_curve =
+        NurbsCurve::new(p, dim, ctrlpts.clone(), knots_offset, Some(weights.clone())).unwrap();
+
+    let ref_len = ref_curve.total_arc_length(1e-10).unwrap();
+    let start = std::time::Instant::now();
+    let off_len = off_curve.total_arc_length(1e-10).unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed.as_millis() < 200,
+        "offset-domain arc_length took {elapsed:?}"
+    );
+    let rel = (off_len - ref_len).abs() / ref_len.abs().max(1.0);
+    assert!(
+        rel < 1e-9,
+        "offset arc_length mismatch: off={off_len}, ref={ref_len}, rel={rel}"
+    );
+
+    let unclamped_unit: Vec<f64> = (0..(n + p + 1)).map(|i| i as f64 / (n + p) as f64).collect();
+    let unclamped_off: Vec<f64> = unclamped_unit
+        .iter()
+        .map(|&k| shift + k * span_w)
+        .collect();
+    let u_ref = NurbsCurve::new(p, dim, ctrlpts.clone(), unclamped_unit, Some(weights.clone()))
+        .unwrap();
+    let u_off = NurbsCurve::new(p, dim, ctrlpts, unclamped_off, Some(weights)).unwrap();
+    let u_ref_len = u_ref.total_arc_length(1e-10).unwrap();
+    let u_start = std::time::Instant::now();
+    let u_off_len = u_off.total_arc_length(1e-10).unwrap();
+    let u_elapsed = u_start.elapsed();
+    assert!(
+        u_elapsed.as_millis() < 200,
+        "unclamped offset-domain arc_length took {u_elapsed:?}"
+    );
+    let u_rel = (u_off_len - u_ref_len).abs() / u_ref_len.abs().max(1.0);
+    assert!(
+        u_rel < 1e-6,
+        "unclamped offset arc_length mismatch: off={u_off_len}, ref={u_ref_len}, rel={u_rel}"
+    );
 }

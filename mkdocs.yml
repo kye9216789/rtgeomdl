@@ -11,6 +11,7 @@ theme:
 
 nav:
   - Home: index.md
+  - Differentiable NURBS (PyTorch & JAX): differentiable.md
   - Migrating from geomdl: migration-geomdl.md
   - Upgrading from SciPy: migration-scipy.md
   - Showcases & Mesh Adapters: showcases.md

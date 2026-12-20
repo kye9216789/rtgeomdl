@@ -1,6 +1,6 @@
 use crate::error::NurbsError;
 use crate::fitting::local::{estimate_tangents, TangentMethod};
-use crate::param::{dist_sq, parameterize_grid, ParamMethod};
+use crate::param::{dist, parameterize_grid, safe_midpoint, ParamMethod};
 use crate::surface::NurbsSurface;
 
 #[inline]
@@ -35,6 +35,38 @@ fn knot_offset(params: &[f64], idx: usize, side: usize) -> f64 {
     }
 }
 
+fn estimate_tangents_with_duplicates(pts: &[f64], dim: usize, method: TangentMethod) -> Vec<f64> {
+    let n = pts.len() / dim;
+    if let Ok(tans) = estimate_tangents(pts, dim, method) {
+        return tans;
+    }
+    let mut unique_pts = Vec::with_capacity(pts.len());
+    let mut orig_to_unique = Vec::with_capacity(n);
+    for k in 0..n {
+        let cur = &pts[k * dim..(k + 1) * dim];
+        let is_dup = if unique_pts.is_empty() {
+            false
+        } else {
+            let prev = &unique_pts[unique_pts.len() - dim..];
+            dist(cur, prev) == 0.0
+        };
+        if !is_dup {
+            unique_pts.extend_from_slice(cur);
+        }
+        orig_to_unique.push(unique_pts.len() / dim - 1);
+    }
+    let mut out = vec![0.0_f64; pts.len()];
+    if unique_pts.len() / dim < 2 {
+        return out;
+    }
+    if let Ok(tans) = estimate_tangents(&unique_pts, dim, method) {
+        for (k, &u_idx) in orig_to_unique.iter().enumerate() {
+            out[k * dim..(k + 1) * dim].copy_from_slice(&tans[u_idx * dim..(u_idx + 1) * dim]);
+        }
+    }
+    out
+}
+
 fn compute_unit_tangents_u(
     grid: &[f64],
     nu: usize,
@@ -48,11 +80,10 @@ fn compute_unit_tangents_u(
         for k in 0..nu {
             col[k * dim..(k + 1) * dim].copy_from_slice(grid_pt(grid, nv, dim, k, l));
         }
-        if let Ok(tans) = estimate_tangents(&col, dim, method) {
-            for k in 0..nu {
-                let dst = (k * nv + l) * dim;
-                t_u[dst..dst + dim].copy_from_slice(&tans[k * dim..(k + 1) * dim]);
-            }
+        let tans = estimate_tangents_with_duplicates(&col, dim, method);
+        for k in 0..nu {
+            let dst = (k * nv + l) * dim;
+            t_u[dst..dst + dim].copy_from_slice(&tans[k * dim..(k + 1) * dim]);
         }
     }
     t_u
@@ -69,9 +100,8 @@ fn compute_unit_tangents_v(
     let row_stride = nv * dim;
     for k in 0..nu {
         let row = &grid[k * row_stride..(k + 1) * row_stride];
-        if let Ok(tans) = estimate_tangents(row, dim, method) {
-            t_v[k * row_stride..(k + 1) * row_stride].copy_from_slice(&tans);
-        }
+        let tans = estimate_tangents_with_duplicates(row, dim, method);
+        t_v[k * row_stride..(k + 1) * row_stride].copy_from_slice(&tans);
     }
     t_v
 }
@@ -88,32 +118,27 @@ fn compute_derivs_u(
     for k in 0..nu {
         for l in 0..nv {
             let mag = if k == 0 {
-                let chord =
-                    dist_sq(grid_pt(grid, nv, dim, 1, l), grid_pt(grid, nv, dim, 0, l)).sqrt();
+                let chord = dist(grid_pt(grid, nv, dim, 1, l), grid_pt(grid, nv, dim, 0, l));
                 chord / (u_bar[1] - u_bar[0])
             } else if k + 1 == nu {
-                let chord = dist_sq(
+                let chord = dist(
                     grid_pt(grid, nv, dim, k, l),
                     grid_pt(grid, nv, dim, k - 1, l),
-                )
-                .sqrt();
+                );
                 chord / (u_bar[k] - u_bar[k - 1])
             } else {
                 let du_l = u_bar[k] - u_bar[k - 1];
                 let du_r = u_bar[k + 1] - u_bar[k];
-                let s_left = dist_sq(
+                let s_left = dist(
                     grid_pt(grid, nv, dim, k, l),
                     grid_pt(grid, nv, dim, k - 1, l),
-                )
-                .sqrt()
-                    / du_l;
-                let s_right = dist_sq(
+                ) / du_l;
+                let s_right = dist(
                     grid_pt(grid, nv, dim, k + 1, l),
                     grid_pt(grid, nv, dim, k, l),
-                )
-                .sqrt()
-                    / du_r;
-                (du_r * s_left + du_l * s_right) / (du_l + du_r)
+                ) / du_r;
+                let sum_du = du_l + du_r;
+                (du_r / sum_du) * s_left + (du_l / sum_du) * s_right
             };
             let off = (k * nv + l) * dim;
             for d in 0..dim {
@@ -136,32 +161,27 @@ fn compute_derivs_v(
     for k in 0..nu {
         for l in 0..nv {
             let mag = if l == 0 {
-                let chord =
-                    dist_sq(grid_pt(grid, nv, dim, k, 1), grid_pt(grid, nv, dim, k, 0)).sqrt();
+                let chord = dist(grid_pt(grid, nv, dim, k, 1), grid_pt(grid, nv, dim, k, 0));
                 chord / (v_bar[1] - v_bar[0])
             } else if l + 1 == nv {
-                let chord = dist_sq(
+                let chord = dist(
                     grid_pt(grid, nv, dim, k, l),
                     grid_pt(grid, nv, dim, k, l - 1),
-                )
-                .sqrt();
+                );
                 chord / (v_bar[l] - v_bar[l - 1])
             } else {
                 let dv_l = v_bar[l] - v_bar[l - 1];
                 let dv_r = v_bar[l + 1] - v_bar[l];
-                let s_left = dist_sq(
+                let s_left = dist(
                     grid_pt(grid, nv, dim, k, l),
                     grid_pt(grid, nv, dim, k, l - 1),
-                )
-                .sqrt()
-                    / dv_l;
-                let s_right = dist_sq(
+                ) / dv_l;
+                let s_right = dist(
                     grid_pt(grid, nv, dim, k, l + 1),
                     grid_pt(grid, nv, dim, k, l),
-                )
-                .sqrt()
-                    / dv_r;
-                (dv_r * s_left + dv_l * s_right) / (dv_l + dv_r)
+                ) / dv_r;
+                let sum_dv = dv_l + dv_r;
+                (dv_r / sum_dv) * s_left + (dv_l / sum_dv) * s_right
             };
             let off = (k * nv + l) * dim;
             for d in 0..dim {
@@ -195,7 +215,8 @@ fn compute_twists(
                     let dv_r = v_bar[l + 1] - v_bar[l];
                     let diff_l = (d_u[off + d] - d_u[(k * nv + (l - 1)) * dim + d]) / dv_l;
                     let diff_r = (d_u[(k * nv + (l + 1)) * dim + d] - d_u[off + d]) / dv_r;
-                    (dv_r * diff_l + dv_l * diff_r) / (dv_l + dv_r)
+                    let sum_dv = dv_l + dv_r;
+                    (dv_r / sum_dv) * diff_l + (dv_l / sum_dv) * diff_r
                 };
 
                 let dv_du = if k == 0 {
@@ -207,10 +228,11 @@ fn compute_twists(
                     let du_r = u_bar[k + 1] - u_bar[k];
                     let diff_l = (d_v[off + d] - d_v[((k - 1) * nv + l) * dim + d]) / du_l;
                     let diff_r = (d_v[((k + 1) * nv + l) * dim + d] - d_v[off + d]) / du_r;
-                    (du_r * diff_l + du_l * diff_r) / (du_l + du_r)
+                    let sum_du = du_l + du_r;
+                    (du_r / sum_du) * diff_l + (du_l / sum_du) * diff_r
                 };
 
-                d_uv[off + d] = 0.5 * (du_dv + dv_du);
+                d_uv[off + d] = safe_midpoint(du_dv, dv_du);
             }
         }
     }

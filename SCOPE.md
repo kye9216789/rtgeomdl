@@ -7,7 +7,7 @@
 1. **Evaluate** — Exact, zero-copy, Rayon-parallel evaluation of B-spline and rational NURBS curves and tensor-product surfaces, including exact higher-order derivatives, normals, curvature, arc length, and sparse basis matrices.
 2. **Project** — Fast convex-hull AABB pruning and safeguarded Newton point projection / inversion on curves and surfaces, plus transversal curve-curve and ray-surface queries.
 3. **Fit** — Global and local interpolation, least-squares and constrained approximation, fairness-penalized fitting, conic arc fitting, and **real-time joint rational NURBS fitting** (simultaneous control-point and weight optimization via VarPro / banded Levenberg-Marquardt / Schur ODR).
-4. **Differentiate** *(planned for v0.3)* — Exact analytic sensitivities (VJP/JVP, sparse basis matrices, envelope-theorem distance gradients, and differentiable linear LSQ layers) with thin optional bridges to PyTorch and JAX.
+4. **Differentiate** — Exact analytic sensitivities (VJP/JVP for curve/surface evaluation and derivatives, Envelope-theorem distance gradients, KKT/IFT projection gradients, and differentiable linear LSQ layers) with optional GPU/JIT-native PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) bridges.
 
 Supporting primitives directly tied to these verbs — knot insertion/refinement/removal, degree elevation/reduction, Bezier decomposition, surface construction (revolved, ruled, swept, lofted, Gordon, Coons), Chapter 11 shape modification, per-patch tessellation, `geomdl` migration (`rtgeomdl.compat`), and thin interoperability converters (`scipy`, `trimesh`, `PyVista`, `rhino3dm`, `OCP`, `splinepy`) — are in scope.
 

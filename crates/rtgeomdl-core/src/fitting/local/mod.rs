@@ -11,7 +11,7 @@ pub use tangents::{estimate_tangents, TangentMethod};
 
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::param::dot;
+use crate::param::{dot, norm, safe_midpoint};
 use crate::roots::solve_2x2_closed_form;
 
 pub(super) struct RatQuadSeg {
@@ -46,15 +46,14 @@ pub(super) fn intersect_tangent_rays(
     }
     let dim = q0.len();
     let mut midpoint = vec![0.0_f64; dim];
-    let mut gap_sq = 0.0_f64;
+    let mut diff_vec = vec![0.0_f64; dim];
     for d in 0..dim {
         let a = q0[d] + g0 * t0[d];
         let b = q1[d] - g1 * t1[d];
-        let diff = a - b;
-        gap_sq += diff * diff;
-        midpoint[d] = 0.5 * (a + b);
+        diff_vec[d] = a - b;
+        midpoint[d] = safe_midpoint(a, b);
     }
-    let gap = gap_sq.sqrt();
+    let gap = norm(&diff_vec);
     if gap <= max_gap {
         Some(TangentRayIntersection { midpoint, gap, t01 })
     } else {
@@ -70,8 +69,12 @@ pub(super) fn assemble_rat_quad_segs(
     if segs.is_empty() {
         return Err(NurbsError::EmptyControlPoints);
     }
-    let total_u: f64 = segs.iter().map(|s| s.du).sum();
-    let inv_total = if total_u > 0.0 { 1.0 / total_u } else { 1.0 };
+    let max_du = segs.iter().map(|s| s.du).fold(0.0_f64, f64::max);
+    let scaled_total: f64 = if max_du > 0.0 {
+        segs.iter().map(|s| s.du / max_du).sum()
+    } else {
+        0.0
+    };
 
     let mut ctrlpts = Vec::new();
     let mut weights = Vec::new();
@@ -85,7 +88,9 @@ pub(super) fn assemble_rat_quad_segs(
     for (idx, seg) in segs.iter().enumerate() {
         ctrlpts.extend_from_slice(&seg.r);
         weights.push(seg.w1);
-        acc_u += seg.du * inv_total;
+        if max_du > 0.0 && scaled_total > 0.0 {
+            acc_u += (seg.du / max_du) / scaled_total;
+        }
         let u_val = if idx == last_idx { 1.0 } else { acc_u };
         if idx == last_idx {
             ctrlpts.extend_from_slice(&seg.end);

@@ -93,3 +93,27 @@ jobs:
         run: |
           uv run --no-sync python -c "import sys, rtgeomdl; assert not sys._is_gil_enabled(), 'GIL was re-enabled on import'"
           uv run --no-sync pytest -v tests/test_ergonomics_and_packaging.py
+
+  python-ml:
+    name: Differentiable Bridges (PyTorch + JAX, Python 3.12, ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Create venv and install CPU PyTorch + JAX
+        run: |
+          uv venv --clear --python 3.12
+          uv pip install numpy pytest "maturin>=1.7,<2.0" "scipy>=1.13"
+          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
+          uv pip install "jax[cpu]>=0.4.25"
+      - name: Build release extension
+        run: uv run --no-sync maturin develop --release
+      - name: Run differentiable core, PyTorch, and JAX tests
+        run: |
+          uv run --no-sync pytest -v tests/test_diff_jax_x32.py
+          uv run --no-sync pytest -v tests/test_diff_core.py tests/test_diff_torch.py tests/test_diff_jax.py

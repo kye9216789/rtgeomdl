@@ -6,6 +6,28 @@ import numpy as np
 import rtgeomdl
 
 
+_MAX_COMPAT_SAMPLE_SIZE = 10_000_000
+
+
+def _validate_delta(value: float, name: str) -> float:
+    d = float(value)
+    if not math.isfinite(d) or d <= 0.0 or d > 1.0:
+        raise ValueError(f"{name} must be finite and in (0, 1]")
+    min_delta = 1.0 / float(_MAX_COMPAT_SAMPLE_SIZE - 1)
+    if d < min_delta:
+        raise ValueError(
+            f"{name} is too small ({d}); sample_size would exceed {_MAX_COMPAT_SAMPLE_SIZE}"
+        )
+    return d
+
+
+def _validate_sample_size(value: int, name: str) -> int:
+    n = int(value)
+    if n < 2 or n > _MAX_COMPAT_SAMPLE_SIZE:
+        raise ValueError(f"{name} must be in [2, {_MAX_COMPAT_SAMPLE_SIZE}], got {n}")
+    return n
+
+
 class Curve:
     def __init__(self) -> None:
         self._degree: int = 0
@@ -86,10 +108,7 @@ class Curve:
 
     @delta.setter
     def delta(self, value: float) -> None:
-        d = float(value)
-        if not math.isfinite(d) or d <= 0.0 or d > 1.0:
-            raise ValueError("delta must be finite and in (0, 1]")
-        self._delta = d
+        self._delta = _validate_delta(value, "delta")
         self._evalpts = None
 
     @property
@@ -98,9 +117,7 @@ class Curve:
 
     @sample_size.setter
     def sample_size(self, value: int) -> None:
-        n = int(value)
-        if n < 2:
-            raise ValueError("sample_size must be >= 2")
+        n = _validate_sample_size(value, "sample_size")
         self._delta = 1.0 / float(n - 1)
         self._evalpts = None
 
@@ -165,9 +182,12 @@ class Curve:
         pt = ders[0].tolist()
         vec = ders[1]
         if normalize:
-            norm = float(np.linalg.norm(vec))
-            if norm > 0.0:
-                vec = vec / norm
+            max_abs = float(np.max(np.abs(vec))) if vec.size > 0 else 0.0
+            if max_abs > 0.0 and math.isfinite(max_abs):
+                scaled = vec / max_abs
+                scaled_norm = float(np.linalg.norm(scaled))
+                if scaled_norm > 0.0 and math.isfinite(scaled_norm):
+                    vec = scaled / scaled_norm
         return (pt, vec.tolist())
 
     def to_rtgeomdl(self) -> rtgeomdl.NurbsCurve:
@@ -366,10 +386,7 @@ class Surface:
 
     @delta_u.setter
     def delta_u(self, value: float) -> None:
-        d = float(value)
-        if not math.isfinite(d) or d <= 0.0 or d > 1.0:
-            raise ValueError("delta_u must be finite and in (0, 1]")
-        self._delta_u = d
+        self._delta_u = _validate_delta(value, "delta_u")
         self._evalpts = None
 
     @property
@@ -378,10 +395,7 @@ class Surface:
 
     @delta_v.setter
     def delta_v(self, value: float) -> None:
-        d = float(value)
-        if not math.isfinite(d) or d <= 0.0 or d > 1.0:
-            raise ValueError("delta_v must be finite and in (0, 1]")
-        self._delta_v = d
+        self._delta_v = _validate_delta(value, "delta_v")
         self._evalpts = None
 
     @property
@@ -406,9 +420,7 @@ class Surface:
 
     @sample_size_u.setter
     def sample_size_u(self, value: int) -> None:
-        n = int(value)
-        if n < 2:
-            raise ValueError("sample_size_u must be >= 2")
+        n = _validate_sample_size(value, "sample_size_u")
         self._delta_u = 1.0 / float(n - 1)
         self._evalpts = None
 
@@ -418,9 +430,7 @@ class Surface:
 
     @sample_size_v.setter
     def sample_size_v(self, value: int) -> None:
-        n = int(value)
-        if n < 2:
-            raise ValueError("sample_size_v must be >= 2")
+        n = _validate_sample_size(value, "sample_size_v")
         self._delta_v = 1.0 / float(n - 1)
         self._evalpts = None
 

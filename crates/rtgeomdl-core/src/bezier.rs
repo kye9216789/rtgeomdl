@@ -393,7 +393,12 @@ pub(crate) fn decompose_segments_into(
         if mult < degree {
             let numer = u_b - u_a;
             for j in ((mult + 1)..=degree).rev() {
-                alphas[j - mult - 1] = numer / (knots[a + j] - u_a);
+                let denom = knots[a + j] - u_a;
+                alphas[j - mult - 1] = if numer.is_finite() && denom.is_finite() {
+                    numer / denom
+                } else {
+                    (0.5 * u_b - 0.5 * u_a) / (0.5 * knots[a + j] - 0.5 * u_a)
+                };
             }
             let r = degree - mult;
             for j in 1..=r {

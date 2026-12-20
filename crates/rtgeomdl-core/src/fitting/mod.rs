@@ -7,7 +7,65 @@ pub mod surface;
 
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::param::ParamMethod;
+use crate::param::{dist, safe_midpoint, ParamMethod};
+
+#[inline]
+fn divide_by_scale(diff: f64, scale: f64, inv: f64) -> f64 {
+    if inv.is_finite() {
+        diff * inv
+    } else {
+        diff / scale
+    }
+}
+
+#[inline]
+fn shifted_scaled(v: f64, center: f64, scale: f64, inv: f64) -> f64 {
+    let diff = v - center;
+    if diff.is_finite() {
+        divide_by_scale(diff, scale, inv)
+    } else if inv.is_finite() {
+        v * inv - center * inv
+    } else {
+        v / scale - center / scale
+    }
+}
+
+pub(crate) fn scaled_max_rms(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut max_val = 0.0_f64;
+    for &v in values {
+        if !v.is_finite() {
+            return (v, v);
+        }
+        if v > max_val {
+            max_val = v;
+        }
+    }
+    if max_val == 0.0 {
+        return (0.0, 0.0);
+    }
+    let inv = 1.0 / max_val;
+    let sum_sq: f64 = if inv.is_finite() {
+        values
+            .iter()
+            .map(|&v| {
+                let r = v * inv;
+                r * r
+            })
+            .sum()
+    } else {
+        values
+            .iter()
+            .map(|&v| {
+                let r = v / max_val;
+                r * r
+            })
+            .sum()
+    };
+    (max_val, max_val * (sum_sq / values.len() as f64).sqrt())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitOptions {
@@ -69,7 +127,7 @@ impl NormalizedData {
                     value: v,
                 });
             }
-            out.push((v - c) * inv);
+            out.push(shifted_scaled(v, c, self.scale, inv));
         }
         Ok(out)
     }
@@ -91,7 +149,7 @@ impl NormalizedData {
                     value: v,
                 });
             }
-            out.push(v * inv);
+            out.push(divide_by_scale(v, self.scale, inv));
         }
         Ok(out)
     }
@@ -139,15 +197,27 @@ pub fn normalize_data(points: &[f64], dim: usize) -> Result<NormalizedData, Nurb
     let mut center = vec![0.0_f64; dim];
     let mut half_span = 0.0_f64;
     for d in 0..dim {
-        center[d] = 0.5 * (min[d] + max[d]);
-        half_span = half_span.max(0.5 * (max[d] - min[d]));
+        center[d] = safe_midpoint(min[d], max[d]);
+        let diff = max[d] - min[d];
+        let span_half = if diff.is_finite() {
+            0.5 * diff
+        } else {
+            0.5 * max[d] - 0.5 * min[d]
+        };
+        if span_half > half_span {
+            half_span = span_half;
+        }
     }
-    let scale = if half_span > 1e-15 { half_span } else { 1.0 };
+    let scale = if half_span > 0.0 && half_span.is_finite() {
+        half_span
+    } else {
+        1.0
+    };
     let inv = 1.0 / scale;
     let mut norm_pts = Vec::with_capacity(points.len());
     for pt in points.chunks_exact(dim) {
         for d in 0..dim {
-            norm_pts.push((pt[d] - center[d]) * inv);
+            norm_pts.push(shifted_scaled(pt[d], center[d], scale, inv));
         }
     }
     Ok(NormalizedData {
@@ -175,19 +245,12 @@ pub fn compute_eval_errors(
         return Ok((0.0, 0.0));
     }
     let evals = curve.eval_batch(params)?;
-    let mut max_err = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
+    let mut dists = Vec::with_capacity(n);
     for i in 0..n {
-        let mut d_sq = 0.0_f64;
-        for d in 0..dim {
-            let diff = evals[i * dim + d] - points[i * dim + d];
-            d_sq += diff * diff;
-        }
-        let dist = d_sq.sqrt();
-        if dist > max_err {
-            max_err = dist;
-        }
-        sum_sq += d_sq;
+        dists.push(dist(
+            &evals[i * dim..(i + 1) * dim],
+            &points[i * dim..(i + 1) * dim],
+        ));
     }
-    Ok((max_err, (sum_sq / n as f64).sqrt()))
+    Ok(scaled_max_rms(&dists))
 }

@@ -1,0 +1,1857 @@
+from __future__ import annotations
+
+import inspect
+import math
+from typing import Any, Callable
+
+import numpy as np
+import numpy.typing as npt
+
+try:
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import sparse as jsparse
+except ImportError as exc:
+    raise ImportError(
+        "JAX is required to use rtgeomdl.jax; install with `pip install rtgeomdl[jax]`"
+    ) from exc
+
+from rtgeomdl._core import (
+    CurveLsqDiffPlan,
+    NurbsCurve,
+    NurbsSurface,
+    SurfaceLsqDiffPlan,
+    basis_matrix_csr,
+    curve_eval_ders_vjp,
+    curve_eval_vjp,
+    project_curve_distance_vjp,
+    project_curve_vjp,
+    project_surface_distance_vjp,
+    project_surface_vjp,
+    surface_eval_grid_vjp,
+    surface_eval_vjp,
+)
+
+
+_HAS_VMAP_METHOD = "vmap_method" in inspect.signature(jax.pure_callback).parameters
+
+
+def _pure_callback(callback: Callable[..., Any], result_shape_dtypes: Any, *args: Any) -> Any:
+    if _HAS_VMAP_METHOD:
+        return jax.pure_callback(callback, result_shape_dtypes, *args, vmap_method="sequential")
+    return jax.pure_callback(callback, result_shape_dtypes, *args)
+
+
+def _as_f64_1d(values: npt.ArrayLike) -> np.ndarray:
+    return np.ascontiguousarray(np.asarray(values, dtype=np.float64)).reshape(-1)
+
+
+def _host_f64(arr: Any) -> np.ndarray:
+    return np.ascontiguousarray(np.asarray(arr, dtype=np.float64))
+
+
+def _cast_out(arr: np.ndarray, dtype: Any) -> np.ndarray:
+    return np.ascontiguousarray(arr, dtype=dtype)
+
+
+def _pack_f64(arr: np.ndarray) -> np.ndarray:
+    arr64 = np.ascontiguousarray(arr, dtype=np.float64)
+    return np.ascontiguousarray(arr64.view(np.uint32).reshape(*arr64.shape, 2))
+
+
+def _unpack_f64(packed: Any) -> np.ndarray:
+    u32 = np.ascontiguousarray(np.asarray(packed, dtype=np.uint32))
+    return np.ascontiguousarray(u32.view(np.float64).reshape(u32.shape[:-1]))
+
+
+def _promote_jax_dtype(*arrays: jax.Array | None) -> Any:
+    dtypes = []
+    for arr in arrays:
+        if arr is None:
+            continue
+        if jnp.issubdtype(arr.dtype, jnp.complexfloating) or arr.dtype == jnp.bool_:
+            raise TypeError(f"expected real numeric array dtype, got {arr.dtype}")
+        dtypes.append(arr.dtype)
+    dtype = jnp.result_type(*dtypes)
+    if not jnp.issubdtype(dtype, jnp.floating):
+        return jnp.dtype(jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
+    return dtype
+
+
+def _accum_jax_dtype(dtype: Any) -> Any:
+    if dtype in (jnp.float16, jnp.bfloat16):
+        return jnp.float32
+    return dtype
+
+
+def _ensure_float_array(arr: jax.Array, dtype: Any) -> jax.Array:
+    if jnp.issubdtype(arr.dtype, jnp.floating):
+        return arr
+    return arr.astype(dtype)
+
+
+def _require_ndim(arr: jax.Array, expected: int, name: str) -> None:
+    if arr.ndim != expected:
+        raise ValueError(f"expected `{name}` with ndim={expected}, got shape {arr.shape}")
+
+
+def _extract_banded_basis(
+    knots: npt.ArrayLike,
+    degree: int,
+    params: npt.ArrayLike,
+    deriv_order: int = 0,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    kv = _as_f64_1d(knots)
+    u = _as_f64_1d(params)
+    p1 = int(degree) + 1
+    m = u.shape[0]
+    n_ctrl = kv.shape[0] - p1
+    if deriv_order < 0:
+        raise ValueError(f"deriv_order must be non-negative, got {deriv_order}")
+    if m == 0:
+        _, _, _, shape = basis_matrix_csr(kv, int(degree), u, 0)
+        return (
+            np.empty((0, p1), dtype=np.int64),
+            np.empty((0, deriv_order + 1, p1), dtype=np.float64),
+            shape[1],
+        )
+
+    vals_list: list[np.ndarray] = []
+    col_indices: np.ndarray | None = None
+    for k in range(deriv_order + 1):
+        if k <= degree:
+            data, indices, _indptr, shape = basis_matrix_csr(kv, int(degree), u, k)
+            n_ctrl = shape[1]
+            if col_indices is None:
+                col_indices = np.ascontiguousarray(indices.reshape(m, p1), dtype=np.int64)
+            vals_list.append(np.ascontiguousarray(data.reshape(m, p1), dtype=np.float64))
+        else:
+            vals_list.append(np.zeros((m, p1), dtype=np.float64))
+    basis_vals = np.stack(vals_list, axis=1)
+    assert col_indices is not None
+    return col_indices, basis_vals, n_ctrl
+
+
+def basis_matrix_jax_bcoo(
+    knots: npt.ArrayLike,
+    degree: int,
+    params: npt.ArrayLike,
+    *,
+    order: int = 0,
+    dtype: Any = None,
+) -> jsparse.BCOO:
+    kv = _as_f64_1d(knots)
+    u = _as_f64_1d(params)
+    data, indices, indptr, shape = basis_matrix_csr(kv, int(degree), u, int(order))
+    counts = np.diff(indptr)
+    rows = np.repeat(np.arange(shape[0], dtype=np.int32), counts)
+    cols = np.asarray(indices, dtype=np.int32)
+    coords = jnp.asarray(np.stack([rows, cols], axis=-1), dtype=jnp.int32)
+    vals = jnp.asarray(data, dtype=dtype if dtype is not None else jnp.result_type(1.0))
+    return jsparse.BCOO((vals, coords), shape=shape)
+
+
+def make_curve_eval_fn(
+    knots: npt.ArrayLike,
+    degree: int,
+    params: npt.ArrayLike,
+    *,
+    deriv_order: int = 0,
+) -> Callable[..., jax.Array]:
+    col_idx_np, basis_np, n_ctrl = _extract_banded_basis(knots, int(degree), params, int(deriv_order))
+    col_idx = jnp.asarray(col_idx_np, dtype=jnp.int32)
+    basis_f64 = basis_np
+    k_order = int(deriv_order)
+
+    def eval_fn(ctrlpts: jax.Array, weights: jax.Array | None = None) -> jax.Array:
+        if ctrlpts.ndim < 2 or ctrlpts.shape[-2] != n_ctrl:
+            raise ValueError(
+                f"expected ctrlpts.shape[-2] == {n_ctrl}, got shape {ctrlpts.shape}"
+            )
+        work_dtype = _promote_jax_dtype(ctrlpts, weights)
+        acc_dtype = _accum_jax_dtype(work_dtype)
+        basis = jnp.asarray(basis_f64, dtype=acc_dtype)
+        if weights is None:
+            ctrl_w = ctrlpts.astype(acc_dtype)
+            gathered = ctrl_w[..., col_idx, :]
+            if k_order == 0:
+                out = jnp.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
+            else:
+                out = jnp.einsum("mkj,...mjd->...mkd", basis, gathered)
+            return out.astype(work_dtype)
+
+        if weights.ndim < 1 or weights.shape[-1] != n_ctrl:
+            raise ValueError(
+                f"expected weights.shape[-1] == {n_ctrl}, got shape {weights.shape}"
+            )
+        ctrl_w = ctrlpts.astype(acc_dtype)
+        w_w = weights.astype(acc_dtype)
+        w_scale = jax.lax.stop_gradient(jnp.max(jnp.abs(w_w), axis=-1, keepdims=True))
+        w_scale = jnp.where(w_scale > 0, w_scale, jnp.ones_like(w_scale))
+        w_norm = w_w / w_scale
+        homog = ctrl_w * w_norm[..., None]
+        gathered_a = homog[..., col_idx, :]
+        gathered_w = w_norm[..., col_idx]
+
+        if k_order == 0:
+            a0 = jnp.einsum("mj,...mjd->...md", basis[:, 0, :], gathered_a)
+            w0 = jnp.einsum("mj,...mj->...m", basis[:, 0, :], gathered_w)
+            return (a0 / w0[..., None]).astype(work_dtype)
+
+        ad = jnp.einsum("mkj,...mjd->...mkd", basis, gathered_a)
+        wd = jnp.einsum("mkj,...mj->...mk", basis, gathered_w)
+        inv_w0 = 1.0 / wd[..., 0][..., None]
+        derivs: list[jax.Array] = [ad[..., 0, :] * inv_w0]
+        for k in range(1, k_order + 1):
+            acc = ad[..., k, :]
+            for i in range(1, k + 1):
+                coeff = float(math.comb(k, i))
+                acc = acc - coeff * wd[..., i][..., None] * derivs[k - i]
+            derivs.append(acc * inv_w0)
+        return jnp.stack(derivs, axis=-2).astype(work_dtype)
+
+    return eval_fn
+
+
+def make_surface_eval_fn(
+    knots_u: npt.ArrayLike,
+    knots_v: npt.ArrayLike,
+    degree_u: int,
+    degree_v: int,
+    us: npt.ArrayLike,
+    vs: npt.ArrayLike,
+    *,
+    grid: bool = True,
+) -> Callable[..., jax.Array]:
+    u_idx_np, u_vals_np, nu = _extract_banded_basis(knots_u, int(degree_u), us, 0)
+    v_idx_np, v_vals_np, nv = _extract_banded_basis(knots_v, int(degree_v), vs, 0)
+    if not grid and u_idx_np.shape[0] != v_idx_np.shape[0]:
+        raise ValueError(
+            f"scattered surface evaluator requires len(us) == len(vs), got {u_idx_np.shape[0]} vs {v_idx_np.shape[0]}"
+        )
+    u_idx = jnp.asarray(u_idx_np, dtype=jnp.int32)
+    v_idx = jnp.asarray(v_idx_np, dtype=jnp.int32)
+    u_vals_f64 = u_vals_np[:, 0, :]
+    v_vals_f64 = v_vals_np[:, 0, :]
+    is_grid = bool(grid)
+    flat_idx = None if is_grid else (u_idx[:, :, None] * nv + v_idx[:, None, :])
+
+    def _contract(field: jax.Array) -> jax.Array:
+        u_val = jnp.asarray(u_vals_f64, dtype=field.dtype)
+        v_val = jnp.asarray(v_vals_f64, dtype=field.dtype)
+        if is_grid:
+            u_gath = field[..., u_idx, :, :]
+            u_red = jnp.einsum("ra,...ravd->...rvd", u_val, u_gath)
+            v_gath = u_red[..., v_idx, :]
+            return jnp.einsum("cb,...rcbd->...rcd", v_val, v_gath)
+        assert flat_idx is not None
+        batch_shape = field.shape[:-3]
+        dim = field.shape[-1]
+        flat_field = field.reshape(*batch_shape, nu * nv, dim)
+        gath = flat_field[..., flat_idx, :]
+        return jnp.einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
+
+    def eval_fn(ctrlpts: jax.Array, weights: jax.Array | None = None) -> jax.Array:
+        if ctrlpts.ndim < 3 or ctrlpts.shape[-3] != nu or ctrlpts.shape[-2] != nv:
+            raise ValueError(
+                f"expected ctrlpts.shape[-3:-1] == ({nu}, {nv}), got shape {ctrlpts.shape}"
+            )
+        work_dtype = _promote_jax_dtype(ctrlpts, weights)
+        acc_dtype = _accum_jax_dtype(work_dtype)
+        if weights is None:
+            return _contract(ctrlpts.astype(acc_dtype)).astype(work_dtype)
+        if weights.ndim < 2 or weights.shape[-2] != nu or weights.shape[-1] != nv:
+            raise ValueError(
+                f"expected weights.shape[-2:] == ({nu}, {nv}), got shape {weights.shape}"
+            )
+        ctrl_w = ctrlpts.astype(acc_dtype)
+        w_w = weights.astype(acc_dtype)
+        w_scale = jax.lax.stop_gradient(jnp.max(jnp.abs(w_w), axis=(-2, -1), keepdims=True))
+        w_scale = jnp.where(w_scale > 0, w_scale, jnp.ones_like(w_scale))
+        w_exp = (w_w / w_scale)[..., None]
+        homog = jnp.concatenate([ctrl_w * w_exp, w_exp], axis=-1)
+        out_h = _contract(homog)
+        return (out_h[..., :-1] / out_h[..., -1:]).astype(work_dtype)
+
+    return eval_fn
+
+
+def eval_curve(
+    u: jax.Array,
+    ctrlpts: jax.Array,
+    knots: npt.ArrayLike,
+    degree: int,
+    weights: jax.Array | None = None,
+) -> jax.Array:
+    _require_ndim(u, 1, "u")
+    _require_ndim(ctrlpts, 2, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 1, "weights")
+    knots_np = _as_f64_1d(knots)
+    deg = int(degree)
+    out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
+    u = _ensure_float_array(u, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    m = u.shape[0]
+    n_ctrl, dim = ctrlpts.shape
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(u_in: jax.Array, p_in: jax.Array) -> jax.Array:
+            def _host_fwd(u_h: Any, p_h: Any) -> np.ndarray:
+                crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
+                return _cast_out(crv.eval_batch(_host_f64(u_h)), out_dtype)
+
+            return _pure_callback(
+                _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, p_in
+            )
+
+        def _fwd(u_in: jax.Array, p_in: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+            return _fn(u_in, p_in), (u_in, p_in)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array], g_out: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            u_in, p_in = res
+
+            def _host_bwd(u_h: Any, p_h: Any, g_h: Any) -> tuple[np.ndarray, np.ndarray]:
+                crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
+                vjp = curve_eval_vjp(crv, _host_f64(u_h), _host_f64(g_h))
+                return _cast_out(vjp.grad_u, u_in.dtype), _cast_out(vjp.grad_ctrlpts, p_in.dtype)
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((m,), u_in.dtype),
+                    jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                ),
+                u_in,
+                p_in,
+                g_out,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(u, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(u_in: jax.Array, p_in: jax.Array, w_in: jax.Array) -> jax.Array:
+        def _host_fwd(u_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
+            crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
+            return _cast_out(crv.eval_batch(_host_f64(u_h)), out_dtype)
+
+        return _pure_callback(
+            _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, p_in, w_in
+        )
+
+    def _fwd_rat(
+        u_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+        return _fn_rat(u_in, p_in, w_in), (u_in, p_in, w_in)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array], g_out: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        u_in, p_in, w_in = res
+
+        def _host_bwd(
+            u_h: Any, p_h: Any, w_h: Any, g_h: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
+            vjp = curve_eval_vjp(crv, _host_f64(u_h), _host_f64(g_h))
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_u, u_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((m,), u_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl,), w_in.dtype),
+            ),
+            u_in,
+            p_in,
+            w_in,
+            g_out,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(u, ctrlpts, weights)
+
+
+def eval_curve_ders(
+    u: jax.Array,
+    ctrlpts: jax.Array,
+    knots: npt.ArrayLike,
+    degree: int,
+    order: int = 1,
+    weights: jax.Array | None = None,
+) -> jax.Array:
+    _require_ndim(u, 1, "u")
+    _require_ndim(ctrlpts, 2, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 1, "weights")
+    knots_np = _as_f64_1d(knots)
+    deg = int(degree)
+    k_order = int(order)
+    out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
+    u = _ensure_float_array(u, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    m = u.shape[0]
+    n_ctrl, dim = ctrlpts.shape
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(u_in: jax.Array, p_in: jax.Array) -> jax.Array:
+            def _host_fwd(u_h: Any, p_h: Any) -> np.ndarray:
+                crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
+                return _cast_out(crv.eval_ders_batch(_host_f64(u_h), k_order), out_dtype)
+
+            return _pure_callback(
+                _host_fwd, jax.ShapeDtypeStruct((m, k_order + 1, dim), out_dtype), u_in, p_in
+            )
+
+        def _fwd(u_in: jax.Array, p_in: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+            return _fn(u_in, p_in), (u_in, p_in)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array], g_out: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            u_in, p_in = res
+
+            def _host_bwd(u_h: Any, p_h: Any, g_h: Any) -> tuple[np.ndarray, np.ndarray]:
+                crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
+                vjp = curve_eval_ders_vjp(crv, _host_f64(u_h), k_order, _host_f64(g_h))
+                return _cast_out(vjp.grad_u, u_in.dtype), _cast_out(vjp.grad_ctrlpts, p_in.dtype)
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((m,), u_in.dtype),
+                    jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                ),
+                u_in,
+                p_in,
+                g_out,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(u, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(u_in: jax.Array, p_in: jax.Array, w_in: jax.Array) -> jax.Array:
+        def _host_fwd(u_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
+            crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
+            return _cast_out(crv.eval_ders_batch(_host_f64(u_h), k_order), out_dtype)
+
+        return _pure_callback(
+            _host_fwd,
+            jax.ShapeDtypeStruct((m, k_order + 1, dim), out_dtype),
+            u_in,
+            p_in,
+            w_in,
+        )
+
+    def _fwd_rat(
+        u_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+        return _fn_rat(u_in, p_in, w_in), (u_in, p_in, w_in)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array], g_out: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        u_in, p_in, w_in = res
+
+        def _host_bwd(
+            u_h: Any, p_h: Any, w_h: Any, g_h: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
+            vjp = curve_eval_ders_vjp(crv, _host_f64(u_h), k_order, _host_f64(g_h))
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_u, u_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((m,), u_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl,), w_in.dtype),
+            ),
+            u_in,
+            p_in,
+            w_in,
+            g_out,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(u, ctrlpts, weights)
+
+
+def eval_surface(
+    u: jax.Array,
+    v: jax.Array,
+    ctrlpts: jax.Array,
+    knots_u: npt.ArrayLike,
+    knots_v: npt.ArrayLike,
+    degree_u: int,
+    degree_v: int,
+    weights: jax.Array | None = None,
+) -> jax.Array:
+    _require_ndim(u, 1, "u")
+    _require_ndim(v, 1, "v")
+    _require_ndim(ctrlpts, 3, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 2, "weights")
+    ku_np = _as_f64_1d(knots_u)
+    kv_np = _as_f64_1d(knots_v)
+    pu, pv = int(degree_u), int(degree_v)
+    out_dtype = _promote_jax_dtype(u, v, ctrlpts, weights)
+    u = _ensure_float_array(u, out_dtype)
+    v = _ensure_float_array(v, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    m = u.shape[0]
+    nu, nv, dim = ctrlpts.shape
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(u_in: jax.Array, v_in: jax.Array, p_in: jax.Array) -> jax.Array:
+            def _host_fwd(u_h: Any, v_h: Any, p_h: Any) -> np.ndarray:
+                surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
+                return _cast_out(surf.eval_batch(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+
+            return _pure_callback(
+                _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, v_in, p_in
+            )
+
+        def _fwd(
+            u_in: jax.Array, v_in: jax.Array, p_in: jax.Array
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+            return _fn(u_in, v_in, p_in), (u_in, v_in, p_in)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array, jax.Array], g_out: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            u_in, v_in, p_in = res
+
+            def _host_bwd(
+                u_h: Any, v_h: Any, p_h: Any, g_h: Any
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
+                vjp = surface_eval_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+                return (
+                    _cast_out(vjp.grad_u, u_in.dtype),
+                    _cast_out(vjp.grad_v, v_in.dtype),
+                    _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                )
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((m,), u_in.dtype),
+                    jax.ShapeDtypeStruct((m,), v_in.dtype),
+                    jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                ),
+                u_in,
+                v_in,
+                p_in,
+                g_out,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(u, v, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(
+        u_in: jax.Array, v_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> jax.Array:
+        def _host_fwd(u_h: Any, v_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
+            surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
+            return _cast_out(surf.eval_batch(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+
+        return _pure_callback(
+            _host_fwd, jax.ShapeDtypeStruct((m, dim), out_dtype), u_in, v_in, p_in, w_in
+        )
+
+    def _fwd_rat(
+        u_in: jax.Array, v_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+        return _fn_rat(u_in, v_in, p_in, w_in), (u_in, v_in, p_in, w_in)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        u_in, v_in, p_in, w_in = res
+
+        def _host_bwd(
+            u_h: Any, v_h: Any, p_h: Any, w_h: Any, g_h: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
+            vjp = surface_eval_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_u, u_in.dtype),
+                _cast_out(vjp.grad_v, v_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((m,), u_in.dtype),
+                jax.ShapeDtypeStruct((m,), v_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv), w_in.dtype),
+            ),
+            u_in,
+            v_in,
+            p_in,
+            w_in,
+            g_out,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(u, v, ctrlpts, weights)
+
+
+def eval_surface_grid(
+    us: jax.Array,
+    vs: jax.Array,
+    ctrlpts: jax.Array,
+    knots_u: npt.ArrayLike,
+    knots_v: npt.ArrayLike,
+    degree_u: int,
+    degree_v: int,
+    weights: jax.Array | None = None,
+) -> jax.Array:
+    _require_ndim(us, 1, "us")
+    _require_ndim(vs, 1, "vs")
+    _require_ndim(ctrlpts, 3, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 2, "weights")
+    ku_np = _as_f64_1d(knots_u)
+    kv_np = _as_f64_1d(knots_v)
+    pu, pv = int(degree_u), int(degree_v)
+    out_dtype = _promote_jax_dtype(us, vs, ctrlpts, weights)
+    us = _ensure_float_array(us, out_dtype)
+    vs = _ensure_float_array(vs, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    mu, mv = us.shape[0], vs.shape[0]
+    nu, nv, dim = ctrlpts.shape
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(u_in: jax.Array, v_in: jax.Array, p_in: jax.Array) -> jax.Array:
+            def _host_fwd(u_h: Any, v_h: Any, p_h: Any) -> np.ndarray:
+                surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
+                return _cast_out(surf.eval_grid(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+
+            return _pure_callback(
+                _host_fwd, jax.ShapeDtypeStruct((mu, mv, dim), out_dtype), u_in, v_in, p_in
+            )
+
+        def _fwd(
+            u_in: jax.Array, v_in: jax.Array, p_in: jax.Array
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+            return _fn(u_in, v_in, p_in), (u_in, v_in, p_in)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array, jax.Array], g_out: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            u_in, v_in, p_in = res
+
+            def _host_bwd(
+                u_h: Any, v_h: Any, p_h: Any, g_h: Any
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
+                vjp = surface_eval_grid_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+                return (
+                    _cast_out(vjp.grad_u, u_in.dtype),
+                    _cast_out(vjp.grad_v, v_in.dtype),
+                    _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                )
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((mu,), u_in.dtype),
+                    jax.ShapeDtypeStruct((mv,), v_in.dtype),
+                    jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                ),
+                u_in,
+                v_in,
+                p_in,
+                g_out,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(us, vs, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(
+        u_in: jax.Array, v_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> jax.Array:
+        def _host_fwd(u_h: Any, v_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
+            surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
+            return _cast_out(surf.eval_grid(_host_f64(u_h), _host_f64(v_h)), out_dtype)
+
+        return _pure_callback(
+            _host_fwd, jax.ShapeDtypeStruct((mu, mv, dim), out_dtype), u_in, v_in, p_in, w_in
+        )
+
+    def _fwd_rat(
+        u_in: jax.Array, v_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+        return _fn_rat(u_in, v_in, p_in, w_in), (u_in, v_in, p_in, w_in)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        u_in, v_in, p_in, w_in = res
+
+        def _host_bwd(
+            u_h: Any, v_h: Any, p_h: Any, w_h: Any, g_h: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
+            vjp = surface_eval_grid_vjp(surf, _host_f64(u_h), _host_f64(v_h), _host_f64(g_h))
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_u, u_in.dtype),
+                _cast_out(vjp.grad_v, v_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((mu,), u_in.dtype),
+                jax.ShapeDtypeStruct((mv,), v_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv), w_in.dtype),
+            ),
+            u_in,
+            v_in,
+            p_in,
+            w_in,
+            g_out,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(us, vs, ctrlpts, weights)
+
+
+def project_curve_distance(
+    targets: jax.Array,
+    ctrlpts: jax.Array,
+    knots: npt.ArrayLike,
+    degree: int,
+    weights: jax.Array | None = None,
+    *,
+    squared: bool = False,
+    init_u: npt.ArrayLike | None = None,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> jax.Array:
+    _require_ndim(targets, 2, "targets")
+    _require_ndim(ctrlpts, 2, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 1, "weights")
+    knots_np = _as_f64_1d(knots)
+    init_np = _as_f64_1d(init_u) if init_u is not None else None
+    deg = int(degree)
+    sq = bool(squared)
+    p_tol = None if point_tol is None else float(point_tol)
+    c_tol, m_iter = float(cosine_tol), int(max_iter)
+    out_dtype = _promote_jax_dtype(targets, ctrlpts, weights)
+    targets = _ensure_float_array(targets, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    m, dim = targets.shape
+    n_ctrl = ctrlpts.shape[0]
+
+    def _run_proj(t_h: Any, p_h: Any, w_h: Any | None) -> tuple[np.ndarray, np.ndarray]:
+        crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h) if w_h is not None else None)
+        proj = crv.project_points_batch(
+            _host_f64(t_h), init_u=init_np, point_tol=p_tol, cosine_tol=c_tol, max_iter=m_iter
+        )
+        params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        d_out = dists_np * dists_np if sq else dists_np
+        return _cast_out(d_out, out_dtype), _pack_f64(params_np)
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(t_in: jax.Array, p_in: jax.Array) -> jax.Array:
+            def _host_fwd(t_h: Any, p_h: Any) -> np.ndarray:
+                return _run_proj(t_h, p_h, None)[0]
+
+            return _pure_callback(
+                _host_fwd, jax.ShapeDtypeStruct((m,), out_dtype), t_in, p_in
+            )
+
+        def _fwd(
+            t_in: jax.Array, p_in: jax.Array
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+            d_out, u_packed = _pure_callback(
+                lambda t_h, p_h: _run_proj(t_h, p_h, None),
+                (
+                    jax.ShapeDtypeStruct((m,), out_dtype),
+                    jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+                ),
+                t_in,
+                p_in,
+            )
+            return d_out, (t_in, p_in, u_packed)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array, jax.Array], g_d: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            t_in, p_in, u_packed = res
+
+            def _host_bwd(
+                t_h: Any, p_h: Any, u_h: Any, gd_h: Any
+            ) -> tuple[np.ndarray, np.ndarray]:
+                crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
+                vjp = project_curve_distance_vjp(
+                    crv, _host_f64(t_h), _unpack_f64(u_h), _host_f64(gd_h), squared=sq
+                )
+                return (
+                    _cast_out(vjp.grad_targets, t_in.dtype),
+                    _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                )
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                    jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                ),
+                t_in,
+                p_in,
+                u_packed,
+                g_d,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(targets, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(t_in: jax.Array, p_in: jax.Array, w_in: jax.Array) -> jax.Array:
+        def _host_fwd(t_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
+            return _run_proj(t_h, p_h, w_h)[0]
+
+        return _pure_callback(
+            _host_fwd, jax.ShapeDtypeStruct((m,), out_dtype), t_in, p_in, w_in
+        )
+
+    def _fwd_rat(
+        t_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+        d_out, u_packed = _pure_callback(
+            _run_proj,
+            (
+                jax.ShapeDtypeStruct((m,), out_dtype),
+                jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+            ),
+            t_in,
+            p_in,
+            w_in,
+        )
+        return d_out, (t_in, p_in, w_in, u_packed)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_d: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        t_in, p_in, w_in, u_packed = res
+
+        def _host_bwd(
+            t_h: Any, p_h: Any, w_h: Any, u_h: Any, gd_h: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
+            vjp = project_curve_distance_vjp(
+                crv, _host_f64(t_h), _unpack_f64(u_h), _host_f64(gd_h), squared=sq
+            )
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_targets, t_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl,), w_in.dtype),
+            ),
+            t_in,
+            p_in,
+            w_in,
+            u_packed,
+            g_d,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(targets, ctrlpts, weights)
+
+
+def project_surface_distance(
+    targets: jax.Array,
+    ctrlpts: jax.Array,
+    knots_u: npt.ArrayLike,
+    knots_v: npt.ArrayLike,
+    degree_u: int,
+    degree_v: int,
+    weights: jax.Array | None = None,
+    *,
+    squared: bool = False,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> jax.Array:
+    _require_ndim(targets, 2, "targets")
+    _require_ndim(ctrlpts, 3, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 2, "weights")
+    ku_np = _as_f64_1d(knots_u)
+    kv_np = _as_f64_1d(knots_v)
+    pu, pv = int(degree_u), int(degree_v)
+    sq = bool(squared)
+    p_tol = None if point_tol is None else float(point_tol)
+    c_tol, m_iter = float(cosine_tol), int(max_iter)
+    out_dtype = _promote_jax_dtype(targets, ctrlpts, weights)
+    targets = _ensure_float_array(targets, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    m, dim = targets.shape
+    nu, nv = ctrlpts.shape[0], ctrlpts.shape[1]
+
+    def _run_proj(
+        t_h: Any, p_h: Any, w_h: Any | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        surf = NurbsSurface(
+            pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h) if w_h is not None else None
+        )
+        proj = surf.project_points_batch(
+            _host_f64(t_h), point_tol=p_tol, cosine_tol=c_tol, max_iter=m_iter
+        )
+        pu_np = np.ascontiguousarray(proj.params_u, dtype=np.float64)
+        pv_np = np.ascontiguousarray(proj.params_v, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        d_out = dists_np * dists_np if sq else dists_np
+        return _cast_out(d_out, out_dtype), _pack_f64(pu_np), _pack_f64(pv_np)
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(t_in: jax.Array, p_in: jax.Array) -> jax.Array:
+            def _host_fwd(t_h: Any, p_h: Any) -> np.ndarray:
+                return _run_proj(t_h, p_h, None)[0]
+
+            return _pure_callback(
+                _host_fwd, jax.ShapeDtypeStruct((m,), out_dtype), t_in, p_in
+            )
+
+        def _fwd(
+            t_in: jax.Array, p_in: jax.Array
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+            d_out, u_packed, v_packed = _pure_callback(
+                lambda t_h, p_h: _run_proj(t_h, p_h, None),
+                (
+                    jax.ShapeDtypeStruct((m,), out_dtype),
+                    jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+                    jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+                ),
+                t_in,
+                p_in,
+            )
+            return d_out, (t_in, p_in, u_packed, v_packed)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_d: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            t_in, p_in, u_packed, v_packed = res
+
+            def _host_bwd(
+                t_h: Any, p_h: Any, u_h: Any, v_h: Any, gd_h: Any
+            ) -> tuple[np.ndarray, np.ndarray]:
+                surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
+                vjp = project_surface_distance_vjp(
+                    surf,
+                    _host_f64(t_h),
+                    _unpack_f64(u_h),
+                    _unpack_f64(v_h),
+                    _host_f64(gd_h),
+                    squared=sq,
+                )
+                return (
+                    _cast_out(vjp.grad_targets, t_in.dtype),
+                    _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                )
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                    jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                ),
+                t_in,
+                p_in,
+                u_packed,
+                v_packed,
+                g_d,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(targets, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(t_in: jax.Array, p_in: jax.Array, w_in: jax.Array) -> jax.Array:
+        def _host_fwd(t_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
+            return _run_proj(t_h, p_h, w_h)[0]
+
+        return _pure_callback(
+            _host_fwd, jax.ShapeDtypeStruct((m,), out_dtype), t_in, p_in, w_in
+        )
+
+    def _fwd_rat(
+        t_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]]:
+        d_out, u_packed, v_packed = _pure_callback(
+            _run_proj,
+            (
+                jax.ShapeDtypeStruct((m,), out_dtype),
+                jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+                jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+            ),
+            t_in,
+            p_in,
+            w_in,
+        )
+        return d_out, (t_in, p_in, w_in, u_packed, v_packed)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array], g_d: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        t_in, p_in, w_in, u_packed, v_packed = res
+
+        def _host_bwd(
+            t_h: Any, p_h: Any, w_h: Any, u_h: Any, v_h: Any, gd_h: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
+            vjp = project_surface_distance_vjp(
+                surf,
+                _host_f64(t_h),
+                _unpack_f64(u_h),
+                _unpack_f64(v_h),
+                _host_f64(gd_h),
+                squared=sq,
+            )
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_targets, t_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv), w_in.dtype),
+            ),
+            t_in,
+            p_in,
+            w_in,
+            u_packed,
+            v_packed,
+            g_d,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(targets, ctrlpts, weights)
+
+
+def project_curve(
+    targets: jax.Array,
+    ctrlpts: jax.Array,
+    knots: npt.ArrayLike,
+    degree: int,
+    weights: jax.Array | None = None,
+    *,
+    squared_dist: bool = False,
+    init_u: npt.ArrayLike | None = None,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    _require_ndim(targets, 2, "targets")
+    _require_ndim(ctrlpts, 2, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 1, "weights")
+    knots_np = _as_f64_1d(knots)
+    init_np = _as_f64_1d(init_u) if init_u is not None else None
+    deg = int(degree)
+    sq = bool(squared_dist)
+    p_tol = None if point_tol is None else float(point_tol)
+    c_tol, m_iter = float(cosine_tol), int(max_iter)
+    out_dtype = _promote_jax_dtype(targets, ctrlpts, weights)
+    targets = _ensure_float_array(targets, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    m, dim = targets.shape
+    n_ctrl = ctrlpts.shape[0]
+
+    def _run_proj_with_res(
+        t_h: Any, p_h: Any, w_h: Any | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h) if w_h is not None else None)
+        proj = crv.project_points_batch(
+            _host_f64(t_h), init_u=init_np, point_tol=p_tol, cosine_tol=c_tol, max_iter=m_iter
+        )
+        params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
+        points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        d_out = dists_np * dists_np if sq else dists_np
+        return (
+            _cast_out(params_np, out_dtype),
+            _cast_out(points_np, out_dtype),
+            _cast_out(d_out, out_dtype),
+            _pack_f64(params_np),
+        )
+
+    out_shapes = (
+        jax.ShapeDtypeStruct((m,), out_dtype),
+        jax.ShapeDtypeStruct((m, dim), out_dtype),
+        jax.ShapeDtypeStruct((m,), out_dtype),
+    )
+    fwd_shapes = (*out_shapes, jax.ShapeDtypeStruct((m, 2), jnp.uint32))
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(t_in: jax.Array, p_in: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return _pure_callback(
+                lambda t_h, p_h: _run_proj_with_res(t_h, p_h, None)[:3], out_shapes, t_in, p_in
+            )
+
+        def _fwd(
+            t_in: jax.Array, p_in: jax.Array
+        ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
+            u_s, pts, d_out, u_packed = _pure_callback(
+                lambda t_h, p_h: _run_proj_with_res(t_h, p_h, None), fwd_shapes, t_in, p_in
+            )
+            return (u_s, pts, d_out), (t_in, p_in, u_packed)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array, jax.Array],
+            grads: tuple[jax.Array, jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array]:
+            t_in, p_in, u_packed = res
+            g_u, g_pts, g_d = grads
+
+            def _host_bwd(
+                t_h: Any, p_h: Any, u_h: Any, gu_h: Any, gp_h: Any, gd_h: Any
+            ) -> tuple[np.ndarray, np.ndarray]:
+                crv = NurbsCurve(deg, _host_f64(p_h), knots_np, None)
+                vjp = project_curve_vjp(
+                    crv,
+                    _host_f64(t_h),
+                    _unpack_f64(u_h),
+                    grad_u=_host_f64(gu_h),
+                    grad_points=_host_f64(gp_h),
+                    grad_dist=_host_f64(gd_h),
+                    squared_dist=sq,
+                )
+                return (
+                    _cast_out(vjp.grad_targets, t_in.dtype),
+                    _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                )
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                    jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                ),
+                t_in,
+                p_in,
+                u_packed,
+                g_u,
+                g_pts,
+                g_d,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(targets, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(
+        t_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return _pure_callback(
+            lambda t_h, p_h, w_h: _run_proj_with_res(t_h, p_h, w_h)[:3],
+            out_shapes,
+            t_in,
+            p_in,
+            w_in,
+        )
+
+    def _fwd_rat(
+        t_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[
+        tuple[jax.Array, jax.Array, jax.Array],
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    ]:
+        u_s, pts, d_out, u_packed = _pure_callback(
+            _run_proj_with_res, fwd_shapes, t_in, p_in, w_in
+        )
+        return (u_s, pts, d_out), (t_in, p_in, w_in, u_packed)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        grads: tuple[jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        t_in, p_in, w_in, u_packed = res
+        g_u, g_pts, g_d = grads
+
+        def _host_bwd(
+            t_h: Any, p_h: Any, w_h: Any, u_h: Any, gu_h: Any, gp_h: Any, gd_h: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            crv = NurbsCurve(deg, _host_f64(p_h), knots_np, _host_f64(w_h))
+            vjp = project_curve_vjp(
+                crv,
+                _host_f64(t_h),
+                _unpack_f64(u_h),
+                grad_u=_host_f64(gu_h),
+                grad_points=_host_f64(gp_h),
+                grad_dist=_host_f64(gd_h),
+                squared_dist=sq,
+            )
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_targets, t_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((n_ctrl,), w_in.dtype),
+            ),
+            t_in,
+            p_in,
+            w_in,
+            u_packed,
+            g_u,
+            g_pts,
+            g_d,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(targets, ctrlpts, weights)
+
+
+def project_surface(
+    targets: jax.Array,
+    ctrlpts: jax.Array,
+    knots_u: npt.ArrayLike,
+    knots_v: npt.ArrayLike,
+    degree_u: int,
+    degree_v: int,
+    weights: jax.Array | None = None,
+    *,
+    squared_dist: bool = False,
+    point_tol: float | None = None,
+    cosine_tol: float = 1e-12,
+    max_iter: int = 64,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    _require_ndim(targets, 2, "targets")
+    _require_ndim(ctrlpts, 3, "ctrlpts")
+    if weights is not None:
+        _require_ndim(weights, 2, "weights")
+    ku_np = _as_f64_1d(knots_u)
+    kv_np = _as_f64_1d(knots_v)
+    pu, pv = int(degree_u), int(degree_v)
+    sq = bool(squared_dist)
+    p_tol = None if point_tol is None else float(point_tol)
+    c_tol, m_iter = float(cosine_tol), int(max_iter)
+    out_dtype = _promote_jax_dtype(targets, ctrlpts, weights)
+    targets = _ensure_float_array(targets, out_dtype)
+    ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
+    if weights is not None:
+        weights = _ensure_float_array(weights, out_dtype)
+    m, dim = targets.shape
+    nu, nv = ctrlpts.shape[0], ctrlpts.shape[1]
+
+    def _run_proj_with_res(
+        t_h: Any, p_h: Any, w_h: Any | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        surf = NurbsSurface(
+            pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h) if w_h is not None else None
+        )
+        proj = surf.project_points_batch(
+            _host_f64(t_h), point_tol=p_tol, cosine_tol=c_tol, max_iter=m_iter
+        )
+        pu_np = np.ascontiguousarray(proj.params_u, dtype=np.float64)
+        pv_np = np.ascontiguousarray(proj.params_v, dtype=np.float64)
+        pts_np = np.ascontiguousarray(proj.points, dtype=np.float64)
+        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
+        d_out = dists_np * dists_np if sq else dists_np
+        return (
+            _cast_out(pu_np, out_dtype),
+            _cast_out(pv_np, out_dtype),
+            _cast_out(pts_np, out_dtype),
+            _cast_out(d_out, out_dtype),
+            _pack_f64(pu_np),
+            _pack_f64(pv_np),
+        )
+
+    out_shapes = (
+        jax.ShapeDtypeStruct((m,), out_dtype),
+        jax.ShapeDtypeStruct((m,), out_dtype),
+        jax.ShapeDtypeStruct((m, dim), out_dtype),
+        jax.ShapeDtypeStruct((m,), out_dtype),
+    )
+    fwd_shapes = (
+        *out_shapes,
+        jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+        jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+    )
+
+    if weights is None:
+
+        @jax.custom_vjp
+        def _fn(
+            t_in: jax.Array, p_in: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _pure_callback(
+                lambda t_h, p_h: _run_proj_with_res(t_h, p_h, None)[:4], out_shapes, t_in, p_in
+            )
+
+        def _fwd(
+            t_in: jax.Array, p_in: jax.Array
+        ) -> tuple[
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        ]:
+            u_s, v_s, pts, d_out, u_packed, v_packed = _pure_callback(
+                lambda t_h, p_h: _run_proj_with_res(t_h, p_h, None), fwd_shapes, t_in, p_in
+            )
+            return (u_s, v_s, pts, d_out), (t_in, p_in, u_packed, v_packed)
+
+        def _bwd(
+            res: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+            grads: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array]:
+            t_in, p_in, u_packed, v_packed = res
+            g_u, g_v, g_pts, g_d = grads
+
+            def _host_bwd(
+                t_h: Any, p_h: Any, u_h: Any, v_h: Any, gu_h: Any, gv_h: Any, gp_h: Any, gd_h: Any
+            ) -> tuple[np.ndarray, np.ndarray]:
+                surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, None)
+                vjp = project_surface_vjp(
+                    surf,
+                    _host_f64(t_h),
+                    _unpack_f64(u_h),
+                    _unpack_f64(v_h),
+                    grad_u=_host_f64(gu_h),
+                    grad_v=_host_f64(gv_h),
+                    grad_points=_host_f64(gp_h),
+                    grad_dist=_host_f64(gd_h),
+                    squared_dist=sq,
+                )
+                return (
+                    _cast_out(vjp.grad_targets, t_in.dtype),
+                    _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                )
+
+            return _pure_callback(
+                _host_bwd,
+                (
+                    jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                    jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                ),
+                t_in,
+                p_in,
+                u_packed,
+                v_packed,
+                g_u,
+                g_v,
+                g_pts,
+                g_d,
+            )
+
+        _fn.defvjp(_fwd, _bwd)
+        return _fn(targets, ctrlpts)
+
+    @jax.custom_vjp
+    def _fn_rat(
+        t_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _pure_callback(
+            lambda t_h, p_h, w_h: _run_proj_with_res(t_h, p_h, w_h)[:4],
+            out_shapes,
+            t_in,
+            p_in,
+            w_in,
+        )
+
+    def _fwd_rat(
+        t_in: jax.Array, p_in: jax.Array, w_in: jax.Array
+    ) -> tuple[
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    ]:
+        u_s, v_s, pts, d_out, u_packed, v_packed = _pure_callback(
+            _run_proj_with_res, fwd_shapes, t_in, p_in, w_in
+        )
+        return (u_s, v_s, pts, d_out), (t_in, p_in, w_in, u_packed, v_packed)
+
+    def _bwd_rat(
+        res: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+        grads: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        t_in, p_in, w_in, u_packed, v_packed = res
+        g_u, g_v, g_pts, g_d = grads
+
+        def _host_bwd(
+            t_h: Any,
+            p_h: Any,
+            w_h: Any,
+            u_h: Any,
+            v_h: Any,
+            gu_h: Any,
+            gv_h: Any,
+            gp_h: Any,
+            gd_h: Any,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            surf = NurbsSurface(pu, pv, _host_f64(p_h), ku_np, kv_np, _host_f64(w_h))
+            vjp = project_surface_vjp(
+                surf,
+                _host_f64(t_h),
+                _unpack_f64(u_h),
+                _unpack_f64(v_h),
+                grad_u=_host_f64(gu_h),
+                grad_v=_host_f64(gv_h),
+                grad_points=_host_f64(gp_h),
+                grad_dist=_host_f64(gd_h),
+                squared_dist=sq,
+            )
+            assert vjp.grad_weights is not None
+            return (
+                _cast_out(vjp.grad_targets, t_in.dtype),
+                _cast_out(vjp.grad_ctrlpts, p_in.dtype),
+                _cast_out(vjp.grad_weights, w_in.dtype),
+            )
+
+        return _pure_callback(
+            _host_bwd,
+            (
+                jax.ShapeDtypeStruct((m, dim), t_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv, dim), p_in.dtype),
+                jax.ShapeDtypeStruct((nu, nv), w_in.dtype),
+            ),
+            t_in,
+            p_in,
+            w_in,
+            u_packed,
+            v_packed,
+            g_u,
+            g_v,
+            g_pts,
+            g_d,
+        )
+
+    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
+    return _fn_rat(targets, ctrlpts, weights)
+
+
+def fit_curve_lsq_with_plan(points: jax.Array, plan: CurveLsqDiffPlan) -> jax.Array:
+    _require_ndim(points, 2, "points")
+    m, dim = points.shape
+    n_ctrl = plan.num_ctrlpts
+    out_dtype = _promote_jax_dtype(points)
+    points = _ensure_float_array(points, out_dtype)
+
+    @jax.custom_vjp
+    def _fn(pts_in: jax.Array) -> jax.Array:
+        return _pure_callback(
+            lambda p_h: _cast_out(plan.solve(_host_f64(p_h)), out_dtype),
+            jax.ShapeDtypeStruct((n_ctrl, dim), out_dtype),
+            pts_in,
+        )
+
+    def _fwd(pts_in: jax.Array) -> tuple[jax.Array, None]:
+        return _fn(pts_in), None
+
+    def _bwd(_res: None, g_p: jax.Array) -> tuple[jax.Array]:
+        g_q = _pure_callback(
+            lambda gp_h: _cast_out(plan.vjp(_host_f64(gp_h)), out_dtype),
+            jax.ShapeDtypeStruct((m, dim), out_dtype),
+            g_p,
+        )
+        return (g_q,)
+
+    _fn.defvjp(_fwd, _bwd)
+    return _fn(points)
+
+
+def fit_surface_lsq_with_plan(grid: jax.Array, plan: SurfaceLsqDiffPlan) -> jax.Array:
+    _require_ndim(grid, 3, "grid")
+    nu_pts, nv_pts, dim = grid.shape
+    nu_c, nv_c = plan.num_ctrlpts_u, plan.num_ctrlpts_v
+    out_dtype = _promote_jax_dtype(grid)
+    grid = _ensure_float_array(grid, out_dtype)
+
+    @jax.custom_vjp
+    def _fn(grid_in: jax.Array) -> jax.Array:
+        return _pure_callback(
+            lambda g_h: _cast_out(plan.solve(_host_f64(g_h)), out_dtype),
+            jax.ShapeDtypeStruct((nu_c, nv_c, dim), out_dtype),
+            grid_in,
+        )
+
+    def _fwd(grid_in: jax.Array) -> tuple[jax.Array, None]:
+        return _fn(grid_in), None
+
+    def _bwd(_res: None, g_p: jax.Array) -> tuple[jax.Array]:
+        g_q = _pure_callback(
+            lambda gp_h: _cast_out(plan.vjp(_host_f64(gp_h)), out_dtype),
+            jax.ShapeDtypeStruct((nu_pts, nv_pts, dim), out_dtype),
+            g_p,
+        )
+        return (g_q,)
+
+    _fn.defvjp(_fwd, _bwd)
+    return _fn(grid)
+
+
+def fit_curve_lsq(
+    points: jax.Array,
+    degree: int,
+    num_ctrlpts: int,
+    *,
+    method: str = "chord",
+    params: npt.ArrayLike | None = None,
+    knots: npt.ArrayLike | None = None,
+    point_weights: npt.ArrayLike | None = None,
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    _require_ndim(points, 2, "points")
+    deg = int(degree)
+    n_ctrl = int(num_ctrlpts)
+    pin = bool(pin_endpoints)
+    lam = float(smoothing_lambda)
+    pw_np = _as_f64_1d(point_weights) if point_weights is not None else None
+    p_np = _as_f64_1d(params) if params is not None else None
+    k_np = _as_f64_1d(knots) if knots is not None else None
+    out_dtype = _promote_jax_dtype(points)
+    points = _ensure_float_array(points, out_dtype)
+
+    if p_np is not None and k_np is not None:
+        plan = CurveLsqDiffPlan(
+            p_np,
+            k_np,
+            deg,
+            n_ctrl,
+            point_weights=pw_np,
+            pin_endpoints=pin,
+            smoothing_lambda=lam,
+        )
+        ctrlpts = fit_curve_lsq_with_plan(points, plan)
+        return (
+            ctrlpts,
+            jnp.asarray(plan.knots, dtype=out_dtype),
+            jnp.asarray(plan.params, dtype=out_dtype),
+        )
+
+    m, dim = points.shape
+    n_knots = n_ctrl + deg + 1
+    out_shapes = (
+        jax.ShapeDtypeStruct((n_ctrl, dim), out_dtype),
+        jax.ShapeDtypeStruct((n_knots,), out_dtype),
+        jax.ShapeDtypeStruct((m,), out_dtype),
+    )
+    fwd_shapes = (
+        *out_shapes,
+        jax.ShapeDtypeStruct((n_knots, 2), jnp.uint32),
+        jax.ShapeDtypeStruct((m, 2), jnp.uint32),
+    )
+
+    def _run_fit(
+        pts_h: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        plan, crv = CurveLsqDiffPlan.from_points(
+            _host_f64(pts_h),
+            deg,
+            n_ctrl,
+            method=method,
+            point_weights=pw_np,
+            pin_endpoints=pin,
+            smoothing_lambda=lam,
+            custom_params=p_np,
+            custom_knots=k_np,
+        )
+        k_f64 = np.asarray(plan.knots, dtype=np.float64)
+        p_f64 = np.asarray(plan.params, dtype=np.float64)
+        return (
+            _cast_out(np.asarray(crv.ctrlpts, dtype=np.float64), out_dtype),
+            _cast_out(k_f64, out_dtype),
+            _cast_out(p_f64, out_dtype),
+            _pack_f64(k_f64),
+            _pack_f64(p_f64),
+        )
+
+    @jax.custom_vjp
+    def _fn(pts_in: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return _pure_callback(lambda pts_h: _run_fit(pts_h)[:3], out_shapes, pts_in)
+
+    def _fwd(
+        pts_in: jax.Array,
+    ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
+        ctrl, kv, pv, k_packed, p_packed = _pure_callback(_run_fit, fwd_shapes, pts_in)
+        return (ctrl, kv, pv), (k_packed, p_packed)
+
+    def _bwd(
+        res: tuple[jax.Array, jax.Array], grads: tuple[jax.Array, jax.Array, jax.Array]
+    ) -> tuple[jax.Array]:
+        k_packed, p_packed = res
+        g_ctrl, _g_knots, _g_params = grads
+
+        def _host_bwd(k_h: Any, p_h: Any, gp_h: Any) -> np.ndarray:
+            plan = CurveLsqDiffPlan(
+                _unpack_f64(p_h),
+                _unpack_f64(k_h),
+                deg,
+                n_ctrl,
+                point_weights=pw_np,
+                pin_endpoints=pin,
+                smoothing_lambda=lam,
+            )
+            return _cast_out(plan.vjp(_host_f64(gp_h)), out_dtype)
+
+        g_q = _pure_callback(
+            _host_bwd, jax.ShapeDtypeStruct((m, dim), out_dtype), k_packed, p_packed, g_ctrl
+        )
+        return (g_q,)
+
+    _fn.defvjp(_fwd, _bwd)
+    return _fn(points)
+
+
+def fit_surface_lsq(
+    grid: jax.Array,
+    degree_u: int,
+    degree_v: int,
+    num_ctrlpts_u: int,
+    num_ctrlpts_v: int,
+    *,
+    method: str = "chord",
+    params_u: npt.ArrayLike | None = None,
+    params_v: npt.ArrayLike | None = None,
+    knots_u: npt.ArrayLike | None = None,
+    knots_v: npt.ArrayLike | None = None,
+    pin_endpoints: bool = True,
+    smoothing_lambda: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    _require_ndim(grid, 3, "grid")
+    pu = int(degree_u)
+    pv = int(degree_v)
+    nu_c = int(num_ctrlpts_u)
+    nv_c = int(num_ctrlpts_v)
+    pin = bool(pin_endpoints)
+    lam = float(smoothing_lambda)
+    pu_np = _as_f64_1d(params_u) if params_u is not None else None
+    pv_np = _as_f64_1d(params_v) if params_v is not None else None
+    ku_np = _as_f64_1d(knots_u) if knots_u is not None else None
+    kv_np = _as_f64_1d(knots_v) if knots_v is not None else None
+    out_dtype = _promote_jax_dtype(grid)
+    grid = _ensure_float_array(grid, out_dtype)
+
+    if pu_np is not None and pv_np is not None and ku_np is not None and kv_np is not None:
+        plan = SurfaceLsqDiffPlan(
+            pu_np,
+            pv_np,
+            ku_np,
+            kv_np,
+            pu,
+            pv,
+            nu_c,
+            nv_c,
+            pin_endpoints=pin,
+            smoothing_lambda=lam,
+        )
+        ctrlpts = fit_surface_lsq_with_plan(grid, plan)
+        return (
+            ctrlpts,
+            jnp.asarray(plan.knots_u, dtype=out_dtype),
+            jnp.asarray(plan.knots_v, dtype=out_dtype),
+            jnp.asarray(plan.params_u, dtype=out_dtype),
+            jnp.asarray(plan.params_v, dtype=out_dtype),
+        )
+
+    nu_pts, nv_pts, dim = grid.shape
+    out_shapes = (
+        jax.ShapeDtypeStruct((nu_c, nv_c, dim), out_dtype),
+        jax.ShapeDtypeStruct((nu_c + pu + 1,), out_dtype),
+        jax.ShapeDtypeStruct((nv_c + pv + 1,), out_dtype),
+        jax.ShapeDtypeStruct((nu_pts,), out_dtype),
+        jax.ShapeDtypeStruct((nv_pts,), out_dtype),
+    )
+    fwd_shapes = (
+        *out_shapes,
+        jax.ShapeDtypeStruct((nu_c + pu + 1, 2), jnp.uint32),
+        jax.ShapeDtypeStruct((nv_c + pv + 1, 2), jnp.uint32),
+        jax.ShapeDtypeStruct((nu_pts, 2), jnp.uint32),
+        jax.ShapeDtypeStruct((nv_pts, 2), jnp.uint32),
+    )
+
+    def _run_fit(
+        g_h: Any,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        plan, surf = SurfaceLsqDiffPlan.from_grid(
+            _host_f64(g_h),
+            pu,
+            pv,
+            nu_c,
+            nv_c,
+            method=method,
+            pin_endpoints=pin,
+            smoothing_lambda=lam,
+            custom_params_u=pu_np,
+            custom_params_v=pv_np,
+            custom_knots_u=ku_np,
+            custom_knots_v=kv_np,
+        )
+        ku_f64 = np.asarray(plan.knots_u, dtype=np.float64)
+        kv_f64 = np.asarray(plan.knots_v, dtype=np.float64)
+        pu_f64 = np.asarray(plan.params_u, dtype=np.float64)
+        pv_f64 = np.asarray(plan.params_v, dtype=np.float64)
+        return (
+            _cast_out(np.asarray(surf.ctrlpts, dtype=np.float64), out_dtype),
+            _cast_out(ku_f64, out_dtype),
+            _cast_out(kv_f64, out_dtype),
+            _cast_out(pu_f64, out_dtype),
+            _cast_out(pv_f64, out_dtype),
+            _pack_f64(ku_f64),
+            _pack_f64(kv_f64),
+            _pack_f64(pu_f64),
+            _pack_f64(pv_f64),
+        )
+
+    @jax.custom_vjp
+    def _fn(
+        grid_in: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _pure_callback(lambda g_h: _run_fit(g_h)[:5], out_shapes, grid_in)
+
+    def _fwd(
+        grid_in: jax.Array,
+    ) -> tuple[
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    ]:
+        ctrl, ku_o, kv_o, pu_o, pv_o, ku_pk, kv_pk, pu_pk, pv_pk = _pure_callback(
+            _run_fit, fwd_shapes, grid_in
+        )
+        return (ctrl, ku_o, kv_o, pu_o, pv_o), (ku_pk, kv_pk, pu_pk, pv_pk)
+
+    def _bwd(
+        res: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        grads: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array]:
+        ku_pk, kv_pk, pu_pk, pv_pk = res
+        g_ctrl = grads[0]
+
+        def _host_bwd(
+            ku_h: Any, kv_h: Any, pu_h: Any, pv_h: Any, gp_h: Any
+        ) -> np.ndarray:
+            plan = SurfaceLsqDiffPlan(
+                _unpack_f64(pu_h),
+                _unpack_f64(pv_h),
+                _unpack_f64(ku_h),
+                _unpack_f64(kv_h),
+                pu,
+                pv,
+                nu_c,
+                nv_c,
+                pin_endpoints=pin,
+                smoothing_lambda=lam,
+            )
+            return _cast_out(plan.vjp(_host_f64(gp_h)), out_dtype)
+
+        g_q = _pure_callback(
+            _host_bwd,
+            jax.ShapeDtypeStruct((nu_pts, nv_pts, dim), out_dtype),
+            ku_pk,
+            kv_pk,
+            pu_pk,
+            pv_pk,
+            g_ctrl,
+        )
+        return (g_q,)
+
+    _fn.defvjp(_fwd, _bwd)
+    return _fn(grid)
+
+
+__all__ = [
+    "basis_matrix_jax_bcoo",
+    "eval_curve",
+    "eval_curve_ders",
+    "eval_surface",
+    "eval_surface_grid",
+    "fit_curve_lsq",
+    "fit_curve_lsq_with_plan",
+    "fit_surface_lsq",
+    "fit_surface_lsq_with_plan",
+    "make_curve_eval_fn",
+    "make_surface_eval_fn",
+    "project_curve",
+    "project_curve_distance",
+    "project_surface",
+    "project_surface_distance",
+]

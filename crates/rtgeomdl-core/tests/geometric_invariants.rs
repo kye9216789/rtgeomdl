@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
 use rtgeomdl_core::{
-    fit_rational_curve, generate_uniform, NurbsCurve, NurbsSurface, ProjectionOptions,
-    RationalFitOptions, SurfaceProjectionOptions,
+    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_jvp, curve_eval_vjp, fit_rational_curve,
+    generate_uniform, project_curve_distance_vjp, project_curve_vjp, project_surface_distance_vjp,
+    project_surface_vjp, surface_eval_ders1_vjp, surface_eval_grid_vjp, surface_eval_jvp,
+    surface_eval_vjp, CurveLsqDiffPlan, NurbsCurve, NurbsSurface, ParamMethod, ProjectionOptions,
+    RationalFitOptions, SurfaceLsqDiffPlan, SurfaceProjectionOptions,
 };
 
 struct Rng(u64);
@@ -471,4 +474,342 @@ fn test_zero_panic_adversarial_fuzz_torture() {
         });
         assert!(res.is_ok(), "panic on adversarial tessellate_adaptive tol={tol}");
     }
+}
+
+#[test]
+fn test_adversarial_diff_zero_panic() {
+    let mut rng = Rng::new(0xD1FF_F022_1234_5678);
+    let weird_f64 = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        -0.0,
+        1e-308,
+        -1e-308,
+        1e-15,
+        1.0,
+        -1.0,
+        0.5,
+        1e150,
+        -1e150,
+        1e308,
+        -1e308,
+    ];
+
+    for _ in 0..160 {
+        let deg = rng.usize_range(1, 4);
+        let dim = rng.usize_range(1, 4);
+        let n_cp = rng.usize_range(deg + 1, deg + 5);
+        let rational = (rng.next_u64() & 1) != 0;
+        let kv = generate_uniform(deg, n_cp).unwrap();
+        let ctrlpts: Vec<f64> = (0..n_cp * dim)
+            .map(|_| {
+                if (rng.next_u64() & 7) == 0 {
+                    weird_f64[rng.usize_range(0, weird_f64.len() - 1)]
+                } else {
+                    rng.f64_range(-5.0, 5.0)
+                }
+            })
+            .collect();
+        let weights = if rational {
+            Some(
+                (0..n_cp)
+                    .map(|_| {
+                        if (rng.next_u64() & 7) == 0 {
+                            weird_f64[rng.usize_range(0, weird_f64.len() - 1)]
+                        } else {
+                            rng.f64_range(0.05, 5.0)
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let u_rand = weird_f64[rng.usize_range(0, weird_f64.len() - 1)];
+        let g_rand = weird_f64[rng.usize_range(0, weird_f64.len() - 1)];
+        let order = rng.usize_range(0, 5);
+        let res = std::panic::catch_unwind(|| {
+            if let Ok(curve) = NurbsCurve::new(deg, dim, ctrlpts, kv, weights) {
+                let (u0, u1) = curve.domain();
+                let u_mid = 0.5 * (u0 + u1);
+                let params = [u0, u_mid, u1, u_rand];
+                let g_out = vec![g_rand; params.len() * dim];
+                let _ = curve_eval_vjp(&curve, &params, &g_out);
+                let d_u = [0.1, g_rand, -0.1, u_rand];
+                let d_p = vec![0.1; curve.num_ctrlpts() * dim];
+                let d_w = curve.is_rational().then(|| vec![0.1; curve.num_ctrlpts()]);
+                let _ = curve_eval_jvp(&curve, &params, Some(&d_u), Some(&d_p), d_w.as_deref());
+                let g_ders = vec![1.0; params.len() * (order + 1) * dim];
+                let _ = curve_eval_ders_vjp(&curve, &params, order, &g_ders);
+                let _ = curve_eval_ders_jvp(
+                    &curve,
+                    &params,
+                    order,
+                    Some(&d_u),
+                    Some(&d_p),
+                    d_w.as_deref(),
+                );
+                let targets = vec![u_rand; 2 * dim];
+                for sq in [false, true] {
+                    if let Ok(v) =
+                        project_curve_distance_vjp(&curve, &targets, &[u_mid, u_rand], &[1.0, g_rand], sq)
+                    {
+                        assert!(v.grad_targets.iter().all(|x| x.is_finite()));
+                        assert!(v.grad_ctrlpts.iter().all(|x| x.is_finite()));
+                    }
+                }
+                if let Ok(v) = project_curve_vjp(
+                    &curve,
+                    &targets,
+                    &[u_mid, u_rand],
+                    Some(&[1.0, g_rand]),
+                    Some(&targets),
+                    Some(&[0.5, -0.5]),
+                    false,
+                ) {
+                    assert!(v.grad_targets.iter().all(|x| x.is_finite()));
+                    assert!(v.grad_ctrlpts.iter().all(|x| x.is_finite()));
+                }
+            }
+        });
+        assert!(res.is_ok(), "panic in adversarial diff curve test");
+    }
+
+    for _ in 0..80 {
+        let pu = rng.usize_range(1, 3);
+        let pv = rng.usize_range(1, 3);
+        let nu = rng.usize_range(pu + 1, pu + 3);
+        let nv = rng.usize_range(pv + 1, pv + 3);
+        let dim = rng.usize_range(1, 3);
+        let rational = (rng.next_u64() & 1) != 0;
+        let ku = generate_uniform(pu, nu).unwrap();
+        let kv = generate_uniform(pv, nv).unwrap();
+        let ctrlpts: Vec<f64> = (0..nu * nv * dim).map(|_| rng.f64_range(-2.0, 2.0)).collect();
+        let weights = rational.then(|| (0..nu * nv).map(|_| rng.f64_range(0.1, 3.0)).collect());
+        let u_bad = weird_f64[rng.usize_range(0, weird_f64.len() - 1)];
+        let v_bad = weird_f64[rng.usize_range(0, weird_f64.len() - 1)];
+        let res = std::panic::catch_unwind(|| {
+            if let Ok(surf) = NurbsSurface::new(pu, pv, nu, nv, dim, ctrlpts, ku, kv, weights) {
+                let (u0, u1) = surf.domain_u();
+                let (v0, v1) = surf.domain_v();
+                let um = 0.5 * (u0 + u1);
+                let vm = 0.5 * (v0 + v1);
+                let us = [u0, um, u_bad];
+                let vs = [v0, vm, v_bad];
+                let _ = surface_eval_vjp(&surf, &us, &vs, &vec![1.0; 3 * dim]);
+                let _ = surface_eval_jvp(
+                    &surf,
+                    &us,
+                    &vs,
+                    Some(&[0.1, u_bad, -0.1]),
+                    Some(&[-0.1, v_bad, 0.1]),
+                    Some(&vec![0.1; nu * nv * dim]),
+                    surf.is_rational().then(|| vec![0.05; nu * nv]).as_deref(),
+                );
+                let _ = surface_eval_grid_vjp(&surf, &[u0, um], &[v0, vm], &vec![1.0; 4 * dim]);
+                let g_s = vec![1.0; 3 * dim];
+                let g_su = vec![0.5; 3 * dim];
+                let g_sv = vec![-0.5; 3 * dim];
+                let _ = surface_eval_ders1_vjp(&surf, &us, &vs, &g_s, &g_su, &g_sv);
+                let targets = vec![u_bad; 2 * dim];
+                let _ = project_surface_distance_vjp(&surf, &targets, &[um, u0], &[vm, v1], &[1.0, -1.0], false);
+                let _ = project_surface_vjp(
+                    &surf,
+                    &targets,
+                    &[um, u0],
+                    &[vm, v1],
+                    Some(&[1.0, v_bad]),
+                    Some(&[u_bad, 1.0]),
+                    Some(&targets),
+                    Some(&[1.0, -1.0]),
+                    true,
+                );
+            }
+        });
+        assert!(res.is_ok(), "panic in adversarial diff surface test");
+    }
+
+    for _ in 0..80 {
+        let deg = rng.usize_range(1, 3);
+        let dim = rng.usize_range(1, 3);
+        let n_cp = rng.usize_range(deg + 1, deg + 4);
+        let m = rng.usize_range(n_cp, n_cp + 5);
+        let pts: Vec<f64> = (0..m * dim)
+            .map(|_| weird_f64[rng.usize_range(0, weird_f64.len() - 1)])
+            .collect();
+        let g_ctrl: Vec<f64> = (0..n_cp * dim)
+            .map(|_| weird_f64[rng.usize_range(0, weird_f64.len() - 1)])
+            .collect();
+        let lam = weird_f64[rng.usize_range(0, weird_f64.len() - 1)];
+        let pin = (rng.next_u64() & 1) != 0;
+        let use_pw = (rng.next_u64() & 1) != 0;
+        let pw_vec: Vec<f64> = (0..m)
+            .map(|_| weird_f64[rng.usize_range(0, weird_f64.len() - 1)])
+            .collect();
+        let res = std::panic::catch_unwind(|| {
+            if let Ok((plan, _)) = CurveLsqDiffPlan::from_points(
+                &pts,
+                dim,
+                deg,
+                n_cp,
+                ParamMethod::ChordLength,
+                use_pw.then_some(pw_vec.as_slice()),
+                pin,
+                lam,
+                None,
+                None,
+            ) {
+                if let Ok(s) = plan.solve(&pts, dim) {
+                    assert!(s.iter().all(|x| x.is_finite()));
+                }
+                if let Ok(v) = plan.vjp(&g_ctrl, dim) {
+                    assert!(v.iter().all(|x| x.is_finite()));
+                }
+            }
+            let nu_p = n_cp + 1;
+            let nv_p = n_cp + 1;
+            let grid: Vec<f64> = (0..nu_p * nv_p * dim)
+                .map(|i| pts[i % pts.len()])
+                .collect();
+            if let Ok((plan, _)) = SurfaceLsqDiffPlan::from_grid(
+                &grid,
+                nu_p,
+                nv_p,
+                dim,
+                deg,
+                deg,
+                n_cp,
+                n_cp,
+                ParamMethod::ChordLength,
+                pin,
+                lam,
+                None,
+                None,
+                None,
+                None,
+            ) {
+                if let Ok(s) = plan.solve(&grid, dim) {
+                    assert!(s.iter().all(|x| x.is_finite()));
+                }
+                if let Ok(v) = plan.vjp(&vec![1.0; n_cp * n_cp * dim], dim) {
+                    assert!(v.iter().all(|x| x.is_finite()));
+                }
+            }
+        });
+        assert!(res.is_ok(), "panic in adversarial diff LSQ test");
+    }
+}
+
+#[test]
+fn test_extreme_numerical_stability_core_regressions() {
+    let p = 32;
+    let n = p + 6;
+    let mut cp32 = Vec::with_capacity(n * 3);
+    let mut w32 = Vec::with_capacity(n);
+    for i in 0..n {
+        let f = i as f64;
+        cp32.push(f);
+        cp32.push((0.3 * f).sin());
+        cp32.push((0.5 * f).cos());
+        w32.push(1.0 + 0.25 * (i % 5) as f64);
+    }
+    let kv32 = generate_uniform(p, n).expect("uniform p32 knots");
+    let c32 = NurbsCurve::new(p, 3, cp32, kv32, Some(w32)).expect("p32 curve");
+    let c32_el = c32.elevate_degree(1).expect("p32 elevate_degree");
+    assert!(c32_el.ctrlpts().iter().all(|v| v.is_finite()));
+    let us32 = sample_domain(0.0, 1.0, 33);
+    let p_orig = c32.eval_batch(&us32).expect("eval p32");
+    let p_elev = c32_el.eval_batch(&us32).expect("eval p32 elevated");
+    for (&a, &b) in p_orig.iter().zip(p_elev.iter()) {
+        assert!((a - b).abs() < 1e-10, "p32 elevate mismatch: {a} vs {b}");
+    }
+
+    let c_jump = NurbsCurve::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0, 0.0, 1.0, 5.0, 1.5, 6.0, 2.0, 5.0],
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0],
+        None,
+    )
+    .expect("c^-1 curve");
+    let pr = c_jump
+        .project_point(&[1.0, 0.0], None, None)
+        .expect("project c^-1");
+    assert!(pr.converged && pr.distance < 1e-12 && (pr.u - 0.5).abs() < 1e-12);
+    let el_jump = c_jump.elevate_degree(1).expect("elevate c^-1");
+    assert!((el_jump.eval(0.5).expect("eval right")[1] - 5.0).abs() < 1e-12);
+
+    for &sc in &[1e-300_f64, 1e-160, 1e160, 1e300] {
+        let crv = NurbsCurve::new(
+            2,
+            2,
+            vec![0.0, 0.0, 0.5 * sc, 0.5 * sc, sc, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            None,
+        )
+        .expect("scaled curve");
+        let mid = crv.eval(0.5).expect("eval");
+        let tgt = [mid[0], mid[1] + 0.2 * sc];
+        let pv = project_curve_vjp(
+            &crv,
+            &tgt,
+            &[0.5],
+            Some(&[1.0]),
+            Some(&[0.0, 1.0]),
+            Some(&[1.0]),
+            false,
+        )
+        .expect("project_curve_vjp");
+        assert!(!pv.singular[0] && pv.grad_targets.iter().all(|v| v.is_finite()));
+
+        let srf = NurbsSurface::new(
+            1,
+            1,
+            2,
+            2,
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, sc, 0.0, sc, 0.0, 0.0, sc, sc, 0.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            None,
+        )
+        .expect("scaled surface");
+        let sp = srf
+            .project_point(&[0.37 * sc, 0.63 * sc, 0.25 * sc], None)
+            .expect("project surface");
+        assert!(sp.converged && sp.distance.is_finite() && (sp.u - 0.37).abs() < 1e-10);
+        let sv = project_surface_vjp(
+            &srf,
+            &[0.5 * sc, 0.5 * sc, 0.3 * sc],
+            &[0.5],
+            &[0.5],
+            Some(&[1.0]),
+            Some(&[1.0]),
+            None,
+            Some(&[1.0]),
+            false,
+        )
+        .expect("project_surface_vjp");
+        assert!(!sv.singular[0] && sv.grad_targets.iter().all(|v| v.is_finite()));
+    }
+
+    let pu = sample_domain(0.0, 1.0, 10);
+    let pv = sample_domain(0.0, 1.0, 9);
+    let ku = generate_uniform(3, 5).expect("ku");
+    let kv = generate_uniform(2, 4).expect("kv");
+    let splan = SurfaceLsqDiffPlan::new(&pu, &pv, &ku, &kv, 3, 2, 5, 4, false, 1e12)
+        .expect("surface lsq plan lam=1e12");
+    let mut rng = Rng::new(42);
+    let dg: Vec<f64> = (0..10 * 9 * 3).map(|_| rng.f64_range(-1.0, 1.0)).collect();
+    let gg: Vec<f64> = (0..5 * 4 * 3).map(|_| rng.f64_range(-1.0, 1.0)).collect();
+    let sol = splan.solve(&dg, 3).expect("solve");
+    let adj = splan.vjp(&gg, 3).expect("vjp");
+    let lhs: f64 = sol.iter().zip(gg.iter()).map(|(&a, &b)| a * b).sum();
+    let rhs: f64 = dg.iter().zip(adj.iter()).map(|(&a, &b)| a * b).sum();
+    assert!(
+        (lhs - rhs).abs() / lhs.abs().max(rhs.abs()).max(1.0) < 1e-9,
+        "SurfaceLsqDiffPlan lam=1e12 adjoint mismatch: lhs={lhs} rhs={rhs}"
+    );
 }

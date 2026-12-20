@@ -1,12 +1,12 @@
-use super::{transpose_flat_grid, HomogSurface};
+use super::{restore_scaled_weights, transpose_flat_grid, HomogSurface};
 use crate::basis::find_span_mult;
 use crate::curve::NurbsCurve;
 use crate::curve_ops::{
     degree_reduce_kernel, elevate_degree_kernel, eval_corner_cut_kernel, remove_knot_kernel,
-    reverse_kernel,
+    reverse_kernel, unshift_points,
 };
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, project_strided};
+use crate::homog::{geometric_weight_scale, lift_strided_scaled, project_strided};
 use crate::knot::is_clamped;
 use crate::surface::NurbsSurface;
 
@@ -25,10 +25,28 @@ fn remap_knots_linear(
     }
     let u_min = knots[degree];
     let u_max = knots[num_ctrlpts];
-    let scale = (s_max - s_min) / (u_max - u_min);
+    let du = u_max - u_min;
+    let ds = s_max - s_min;
     let mut new_knots: Vec<f64> = knots
         .iter()
-        .map(|&u| s_min + (u - u_min) * scale)
+        .map(|&u| {
+            let t = if du.is_finite() {
+                let num = u - u_min;
+                if num.is_finite() {
+                    num / du
+                } else {
+                    (0.5 * u - 0.5 * u_min) / (0.5 * du)
+                }
+            } else {
+                (0.5 * u - 0.5 * u_min) / (0.5 * u_max - 0.5 * u_min)
+            };
+            if ds.is_finite() {
+                s_min + t * ds
+            } else {
+                let h = t * (0.5 * s_max - 0.5 * s_min);
+                (s_min + h) + h
+            }
+        })
         .collect();
     if is_clamped(knots, degree) {
         for k in &mut new_knots[..=degree] {
@@ -75,7 +93,7 @@ impl NurbsSurface {
             return Ok((self.clone(), 0));
         }
 
-        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
+        let (hs, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, removed) = hs.apply_u(|pw, ncomp, knots, deg| {
             let (npw, nkn, rem) = remove_knot_kernel(pw, ncomp, knots, deg, r, s, num, tol, metric)?;
             Ok((npw, nkn, deg, rem))
@@ -83,7 +101,7 @@ impl NurbsSurface {
         if removed == 0 {
             return Ok((self.clone(), 0));
         }
-        Ok((out.to_surface_centered(origin.as_deref())?, removed))
+        Ok((out.to_surface()?, removed))
     }
 
     pub fn remove_knot_v(
@@ -116,7 +134,7 @@ impl NurbsSurface {
             return Ok((self.clone(), 0));
         }
 
-        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
+        let (hs, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, removed) = hs.apply_v(|pw, ncomp, knots, deg| {
             let (npw, nkn, rem) = remove_knot_kernel(pw, ncomp, knots, deg, r, s, num, tol, metric)?;
             Ok((npw, nkn, deg, rem))
@@ -124,7 +142,7 @@ impl NurbsSurface {
         if removed == 0 {
             return Ok((self.clone(), 0));
         }
-        Ok((out.to_surface_centered(origin.as_deref())?, removed))
+        Ok((out.to_surface()?, removed))
     }
 
     pub fn elevate_degree_u(&self, times: usize) -> Result<NurbsSurface, NurbsError> {
@@ -134,12 +152,12 @@ impl NurbsSurface {
             }
             return Ok(self.clone());
         }
-        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
+        let (hs, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, ()) = hs.apply_u(|pw, ncomp, knots, deg| {
             let (npw, nkn) = elevate_degree_kernel(pw, ncomp, knots, deg, times, metric)?;
             Ok((npw, nkn, deg + times, ()))
         })?;
-        out.to_surface_centered(origin.as_deref())
+        out.to_surface()
     }
 
     pub fn elevate_degree_v(&self, times: usize) -> Result<NurbsSurface, NurbsError> {
@@ -149,12 +167,12 @@ impl NurbsSurface {
             }
             return Ok(self.clone());
         }
-        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
+        let (hs, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, ()) = hs.apply_v(|pw, ncomp, knots, deg| {
             let (npw, nkn) = elevate_degree_kernel(pw, ncomp, knots, deg, times, metric)?;
             Ok((npw, nkn, deg + times, ()))
         })?;
-        out.to_surface_centered(origin.as_deref())
+        out.to_surface()
     }
 
     pub fn degree_reduce_u(&self, tol: f64) -> Result<(NurbsSurface, f64), NurbsError> {
@@ -163,12 +181,12 @@ impl NurbsSurface {
                 reason: "degree reduction tolerance must be finite and non-negative",
             });
         }
-        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
+        let (hs, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, max_err) = hs.apply_u(|pw, ncomp, knots, deg| {
             let (npw, nkn, err) = degree_reduce_kernel(pw, ncomp, knots, deg, tol, metric)?;
             Ok((npw, nkn, deg - 1, err))
         })?;
-        Ok((out.to_surface_centered(origin.as_deref())?, max_err))
+        Ok((out.to_surface()?, max_err))
     }
 
     pub fn degree_reduce_v(&self, tol: f64) -> Result<(NurbsSurface, f64), NurbsError> {
@@ -177,12 +195,12 @@ impl NurbsSurface {
                 reason: "degree reduction tolerance must be finite and non-negative",
             });
         }
-        let (hs, origin, metric) = HomogSurface::from_surface_centered(self)?;
+        let (hs, metric) = HomogSurface::from_surface_centered(self)?;
         let (out, max_err) = hs.apply_v(|pw, ncomp, knots, deg| {
             let (npw, nkn, err) = degree_reduce_kernel(pw, ncomp, knots, deg, tol, metric)?;
             Ok((npw, nkn, deg - 1, err))
         })?;
-        Ok((out.to_surface_centered(origin.as_deref())?, max_err))
+        Ok((out.to_surface()?, max_err))
     }
 
     pub fn reverse_u(&self) -> Result<NurbsSurface, NurbsError> {
@@ -208,9 +226,7 @@ impl NurbsSurface {
         let nv = self.num_ctrlpts_v();
         let dim = self.dim();
         let ctrlpts = transpose_flat_grid(self.ctrlpts(), nu, nv, dim);
-        let weights = self
-            .weights()
-            .map(|w| transpose_flat_grid(w, nu, nv, 1));
+        let weights = self.weights().map(|w| transpose_flat_grid(w, nu, nv, 1));
         NurbsSurface::new(
             self.degree_v(),
             self.degree_u(),
@@ -361,13 +377,18 @@ impl NurbsSurface {
 
         let n_total = self.num_ctrlpts_u() * self.num_ctrlpts_v();
         let mut pw_in = vec![0.0_f64; n_total * hdim];
-        match self.weights() {
-            Some(w) => lift_strided(self.ctrlpts(), w, dim, &mut pw_in)?,
+        let w_scale = match self.weights() {
+            Some(w) => {
+                let ws = geometric_weight_scale(w)?;
+                lift_strided_scaled(self.ctrlpts(), w, dim, None, ws, &mut pw_in)?;
+                ws
+            }
             None => {
                 let ones = vec![1.0_f64; n_total];
-                lift_strided(self.ctrlpts(), &ones, dim, &mut pw_in)?;
+                lift_strided_scaled(self.ctrlpts(), &ones, dim, None, 1.0, &mut pw_in)?;
+                1.0
             }
-        }
+        };
 
         let mut pw_out = vec![0.0_f64; n_total * hdim];
         for i in 0..n_total {
@@ -386,11 +407,12 @@ impl NurbsSurface {
         let mut out_ctrlpts = vec![0.0_f64; n_total * dim];
         let mut out_weights = vec![0.0_f64; n_total];
         project_strided(&pw_out, dim, &mut out_ctrlpts, &mut out_weights)?;
+        restore_scaled_weights(&mut out_weights, w_scale);
 
         let w0 = out_weights[0];
         let all_equal = out_weights
             .iter()
-            .all(|&w| (w - w0).abs() <= 1e-14 * w0.abs().max(1.0));
+            .all(|&w| (w - w0).abs() <= 1e-14 * w0.abs());
         let weights_opt = if all_equal && !self.is_rational() {
             None
         } else {
@@ -420,6 +442,10 @@ impl NurbsSurface {
         let mut ctrlpts = vec![0.0_f64; hs.nv * hs.dim];
         let mut weights = vec![0.0_f64; hs.nv];
         project_strided(&row_pw, hs.dim, &mut ctrlpts, &mut weights)?;
+        if let Some(ref orig) = hs.origin {
+            unshift_points(&mut ctrlpts, hs.dim, orig);
+        }
+        restore_scaled_weights(&mut weights, hs.w_scale);
         NurbsCurve::new(hs.degree_v, hs.dim, ctrlpts, hs.knots_v, Some(weights))
     }
 
@@ -435,6 +461,10 @@ impl NurbsSurface {
         let mut ctrlpts = vec![0.0_f64; hs.nu * hs.dim];
         let mut weights = vec![0.0_f64; hs.nu];
         project_strided(&col_pw, hs.dim, &mut ctrlpts, &mut weights)?;
+        if let Some(ref orig) = hs.origin {
+            unshift_points(&mut ctrlpts, hs.dim, orig);
+        }
+        restore_scaled_weights(&mut weights, hs.w_scale);
         NurbsCurve::new(hs.degree_u, hs.dim, ctrlpts, hs.knots_u, Some(weights))
     }
 }

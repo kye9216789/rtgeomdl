@@ -1,0 +1,775 @@
+from __future__ import annotations
+
+import tracemalloc
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+
+import rtgeomdl as rt
+from rtgeomdl import torch as rtt
+
+
+def _curve_fixture(rational: bool = True) -> tuple[np.ndarray, int, torch.Tensor, torch.Tensor | None]:
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 0.45, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    ctrlpts = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.5, 1.1, 0.2],
+            [1.2, 0.7, -0.3],
+            [1.9, -0.4, 0.5],
+            [2.5, 0.3, 0.1],
+        ],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    weights = (
+        torch.tensor([1.0, 1.6, 0.75, 1.3, 0.9], dtype=torch.float64, requires_grad=True)
+        if rational
+        else None
+    )
+    return knots, 3, ctrlpts, weights
+
+
+def _surface_fixture(
+    rational: bool = True,
+) -> tuple[np.ndarray, np.ndarray, int, int, torch.Tensor, torch.Tensor | None]:
+    ku = np.array([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0], dtype=np.float64)
+    kv = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    nu, nv = 4, 3
+    p_np = np.zeros((nu, nv, 3), dtype=np.float64)
+    w_np = np.ones((nu, nv), dtype=np.float64)
+    for i in range(nu):
+        u = i / (nu - 1)
+        for j in range(nv):
+            v = j / (nv - 1)
+            p_np[i, j] = [2.0 * u - 0.2 * v, 1.6 * v + 0.15 * u, 0.3 * np.sin(3.0 * u) * np.cos(2.0 * v)]
+            w_np[i, j] = 0.7 + 0.5 * abs(np.cos(i + 2 * j))
+    ctrlpts = torch.tensor(p_np, dtype=torch.float64, requires_grad=True)
+    weights = torch.tensor(w_np, dtype=torch.float64, requires_grad=True) if rational else None
+    return ku, kv, 2, 2, ctrlpts, weights
+
+
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("deriv_order", [0, 1, 2, 3])
+def test_torch_curve_layer_gradcheck_gradgradcheck_and_tier2_parity(
+    rational: bool, deriv_order: int
+) -> None:
+    knots, deg, ctrlpts, weights = _curve_fixture(rational)
+    params_np = np.array([0.05, 0.28, 0.62, 0.91], dtype=np.float64)
+    layer = rtt.NurbsCurveLayer(knots, deg, params_np, deriv_order=deriv_order)
+
+    if rational:
+        assert weights is not None
+        assert torch.autograd.gradcheck(layer, (ctrlpts, weights), eps=1e-6, atol=1e-6, rtol=1e-5)
+        if deriv_order <= 1:
+            assert torch.autograd.gradgradcheck(
+                layer, (ctrlpts, weights), eps=1e-6, atol=1e-5, rtol=1e-4
+            )
+    else:
+        assert torch.autograd.gradcheck(layer, (ctrlpts,), eps=1e-6, atol=1e-6, rtol=1e-5)
+        if deriv_order <= 1:
+            assert torch.autograd.gradgradcheck(layer, (ctrlpts,), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+    u_t = torch.tensor(params_np, dtype=torch.float64, requires_grad=True)
+    p1 = ctrlpts.detach().clone().requires_grad_(True)
+    p2 = ctrlpts.detach().clone().requires_grad_(True)
+    w1 = weights.detach().clone().requires_grad_(True) if weights is not None else None
+    w2 = weights.detach().clone().requires_grad_(True) if weights is not None else None
+
+    out_tier1 = layer(p1, w1)
+    if deriv_order == 0:
+        out_tier2 = rtt.eval_curve(u_t, p2, knots, deg, w2)
+    else:
+        out_tier2 = rtt.eval_curve_ders(u_t, p2, knots, deg, deriv_order, w2)
+    torch.testing.assert_close(out_tier1, out_tier2, atol=1e-13, rtol=1e-13)
+
+    g_out = torch.sin(torch.arange(out_tier1.numel(), dtype=torch.float64)).reshape_as(out_tier1)
+    out_tier1.backward(g_out)
+    out_tier2.backward(g_out)
+    assert p1.grad is not None and p2.grad is not None
+    torch.testing.assert_close(p1.grad, p2.grad, atol=1e-12, rtol=1e-12)
+    if rational:
+        assert w1 is not None and w2 is not None and w1.grad is not None and w2.grad is not None
+        torch.testing.assert_close(w1.grad, w2.grad, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("rational", [False, True])
+def test_torch_curve_layer_batched_and_csr_helper(rational: bool) -> None:
+    knots, deg, ctrlpts, weights = _curve_fixture(rational)
+    params_np = np.linspace(0.0, 1.0, 9, dtype=np.float64)
+    layer = rtt.NurbsCurveLayer(knots, deg, params_np, deriv_order=0)
+    p_batch = torch.stack([ctrlpts.detach(), ctrlpts.detach() * 1.5 + 0.2], dim=0).requires_grad_(
+        True
+    )
+    w_batch = (
+        torch.stack([weights.detach(), weights.detach() * 0.8 + 0.1], dim=0).requires_grad_(True)
+        if weights is not None
+        else None
+    )
+    out = layer(p_batch, w_batch)
+    assert out.shape == (2, 9, 3)
+    for b in range(2):
+        ref = layer(p_batch[b], w_batch[b] if w_batch is not None else None)
+        torch.testing.assert_close(out[b], ref, atol=1e-13, rtol=1e-13)
+
+    if not rational:
+        b_csr = rtt.basis_matrix_torch_csr(knots, deg, params_np)
+        p_single = ctrlpts.detach().clone().requires_grad_(True)
+        out_csr = torch.sparse.mm(b_csr, p_single)
+        torch.testing.assert_close(out_csr, layer(p_single), atol=1e-13, rtol=1e-13)
+
+
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("grid", [True, False])
+def test_torch_surface_layer_gradcheck_and_tier2_parity(rational: bool, grid: bool) -> None:
+    ku, kv, pu, pv, ctrlpts, weights = _surface_fixture(rational)
+    if grid:
+        us_np = np.array([0.08, 0.42, 0.88], dtype=np.float64)
+        vs_np = np.array([0.15, 0.72], dtype=np.float64)
+    else:
+        us_np = np.array([0.08, 0.37, 0.66, 0.92], dtype=np.float64)
+        vs_np = np.array([0.15, 0.51, 0.29, 0.84], dtype=np.float64)
+
+    layer = rtt.NurbsSurfaceLayer(ku, kv, pu, pv, us_np, vs_np, grid=grid)
+    if rational:
+        assert weights is not None
+        assert torch.autograd.gradcheck(layer, (ctrlpts, weights), eps=1e-6, atol=1e-6, rtol=1e-5)
+        assert torch.autograd.gradgradcheck(
+            layer, (ctrlpts, weights), eps=1e-6, atol=1e-5, rtol=1e-4
+        )
+    else:
+        assert torch.autograd.gradcheck(layer, (ctrlpts,), eps=1e-6, atol=1e-6, rtol=1e-5)
+        assert torch.autograd.gradgradcheck(layer, (ctrlpts,), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+    u_t = torch.tensor(us_np, dtype=torch.float64, requires_grad=True)
+    v_t = torch.tensor(vs_np, dtype=torch.float64, requires_grad=True)
+    p1 = ctrlpts.detach().clone().requires_grad_(True)
+    p2 = ctrlpts.detach().clone().requires_grad_(True)
+    w1 = weights.detach().clone().requires_grad_(True) if weights is not None else None
+    w2 = weights.detach().clone().requires_grad_(True) if weights is not None else None
+
+    out1 = layer(p1, w1)
+    if grid:
+        out2 = rtt.eval_surface_grid(u_t, v_t, p2, ku, kv, pu, pv, w2)
+    else:
+        out2 = rtt.eval_surface(u_t, v_t, p2, ku, kv, pu, pv, w2)
+    torch.testing.assert_close(out1, out2, atol=1e-13, rtol=1e-13)
+
+    g_out = torch.cos(torch.arange(out1.numel(), dtype=torch.float64)).reshape_as(out1)
+    out1.backward(g_out)
+    out2.backward(g_out)
+    assert p1.grad is not None and p2.grad is not None
+    torch.testing.assert_close(p1.grad, p2.grad, atol=1e-12, rtol=1e-12)
+    if rational:
+        assert w1 is not None and w2 is not None and w1.grad is not None and w2.grad is not None
+        torch.testing.assert_close(w1.grad, w2.grad, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("rational", [False, True])
+def test_torch_tier2_eval_gradcheck(rational: bool) -> None:
+    knots, deg, ctrlpts, weights = _curve_fixture(rational)
+    u = torch.tensor([0.11, 0.34, 0.67, 0.89], dtype=torch.float64, requires_grad=True)
+
+    if rational:
+        assert weights is not None
+        assert torch.autograd.gradcheck(
+            lambda u_, p_, w_: rtt.eval_curve(u_, p_, knots, deg, w_),
+            (u, ctrlpts, weights),
+            eps=1e-6,
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        assert torch.autograd.gradcheck(
+            lambda u_, p_, w_: rtt.eval_curve_ders(u_, p_, knots, deg, 2, w_),
+            (u, ctrlpts, weights),
+            eps=1e-6,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+    else:
+        assert torch.autograd.gradcheck(
+            lambda u_, p_: rtt.eval_curve(u_, p_, knots, deg),
+            (u, ctrlpts),
+            eps=1e-6,
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        assert torch.autograd.gradcheck(
+            lambda u_, p_: rtt.eval_curve_ders(u_, p_, knots, deg, 2),
+            (u, ctrlpts),
+            eps=1e-6,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+
+    ku, kv, pu, pv, s_ctrl, s_w = _surface_fixture(rational)
+    us = torch.tensor([0.13, 0.61, 0.87], dtype=torch.float64, requires_grad=True)
+    vs = torch.tensor([0.22, 0.74, 0.41], dtype=torch.float64, requires_grad=True)
+    us_g = torch.tensor([0.13, 0.61, 0.87], dtype=torch.float64, requires_grad=True)
+    vs_g = torch.tensor([0.22, 0.74], dtype=torch.float64, requires_grad=True)
+
+    if rational:
+        assert s_w is not None
+        assert torch.autograd.gradcheck(
+            lambda u_, v_, p_, w_: rtt.eval_surface(u_, v_, p_, ku, kv, pu, pv, w_),
+            (us, vs, s_ctrl, s_w),
+            eps=1e-6,
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        assert torch.autograd.gradcheck(
+            lambda u_, v_, p_, w_: rtt.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv, w_),
+            (us_g, vs_g, s_ctrl, s_w),
+            eps=1e-6,
+            atol=1e-6,
+            rtol=1e-5,
+        )
+    else:
+        assert torch.autograd.gradcheck(
+            lambda u_, v_, p_: rtt.eval_surface(u_, v_, p_, ku, kv, pu, pv),
+            (us, vs, s_ctrl),
+            eps=1e-6,
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        assert torch.autograd.gradcheck(
+            lambda u_, v_, p_: rtt.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv),
+            (us_g, vs_g, s_ctrl),
+            eps=1e-6,
+            atol=1e-6,
+            rtol=1e-5,
+        )
+
+
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("squared", [False, True])
+def test_torch_project_curve_and_surface_gradcheck(rational: bool, squared: bool) -> None:
+    knots, deg, ctrlpts, weights = _curve_fixture(rational)
+    targets = torch.tensor(
+        [[0.75, 0.95, 0.4], [1.7, -0.8, 0.6], [-0.5, -0.6, 0.2]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+
+    if rational:
+        assert weights is not None
+        assert torch.autograd.gradcheck(
+            lambda x_, p_, w_: rtt.project_curve_distance(
+                x_, p_, knots, deg, w_, squared=squared
+            ),
+            (targets, ctrlpts, weights),
+            eps=1e-6,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+        assert torch.autograd.gradcheck(
+            lambda x_, p_, w_: rtt.project_curve(
+                x_, p_, knots, deg, w_, squared_dist=squared
+            ),
+            (targets, ctrlpts, weights),
+            eps=1e-6,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+    else:
+        assert torch.autograd.gradcheck(
+            lambda x_, p_: rtt.project_curve_distance(x_, p_, knots, deg, squared=squared),
+            (targets, ctrlpts),
+            eps=1e-6,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+        assert torch.autograd.gradcheck(
+            lambda x_, p_: rtt.project_curve(x_, p_, knots, deg, squared_dist=squared),
+            (targets, ctrlpts),
+            eps=1e-6,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+
+    ku, kv, pu, pv, s_ctrl, s_w = _surface_fixture(rational)
+    s_targets = torch.tensor(
+        [[0.45, 0.65, 0.55], [1.55, 1.15, -0.45], [-0.8, -0.7, 0.4]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    if rational:
+        assert s_w is not None
+        assert torch.autograd.gradcheck(
+            lambda x_, p_, w_: rtt.project_surface_distance(
+                x_, p_, ku, kv, pu, pv, w_, squared=squared
+            ),
+            (s_targets, s_ctrl, s_w),
+            eps=1e-6,
+            atol=1e-4,
+            rtol=1e-3,
+        )
+        assert torch.autograd.gradcheck(
+            lambda x_, p_, w_: rtt.project_surface(
+                x_, p_, ku, kv, pu, pv, w_, squared_dist=squared
+            ),
+            (s_targets, s_ctrl, s_w),
+            eps=1e-6,
+            atol=1e-4,
+            rtol=1e-3,
+        )
+    else:
+        assert torch.autograd.gradcheck(
+            lambda x_, p_: rtt.project_surface_distance(
+                x_, p_, ku, kv, pu, pv, squared=squared
+            ),
+            (s_targets, s_ctrl),
+            eps=1e-6,
+            atol=1e-4,
+            rtol=1e-3,
+        )
+        assert torch.autograd.gradcheck(
+            lambda x_, p_: rtt.project_surface(
+                x_, p_, ku, kv, pu, pv, squared_dist=squared
+            ),
+            (s_targets, s_ctrl),
+            eps=1e-6,
+            atol=1e-4,
+            rtol=1e-3,
+        )
+
+
+def test_torch_project_partial_none_grads() -> None:
+    knots, deg, ctrlpts, weights = _curve_fixture(True)
+    targets = torch.tensor([[0.75, 0.95, 0.4]], dtype=torch.float64, requires_grad=True)
+    u_star, pts, dists = rtt.project_curve(targets, ctrlpts, knots, deg, weights)
+    dists.sum().backward()
+    assert targets.grad is not None and ctrlpts.grad is not None and weights is not None
+    assert weights.grad is not None
+    assert torch.isfinite(targets.grad).all()
+    assert torch.isfinite(ctrlpts.grad).all()
+    assert torch.isfinite(weights.grad).all()
+
+
+@pytest.mark.parametrize("pin_endpoints", [False, True])
+@pytest.mark.parametrize("smoothing_lambda", [0.0, 0.03])
+def test_torch_lsq_fit_curve_and_surface_gradcheck(
+    pin_endpoints: bool, smoothing_lambda: float
+) -> None:
+    t = np.linspace(0.0, 1.0, 14, dtype=np.float64)
+    pts_np = np.ascontiguousarray(np.column_stack([t, np.sin(3.0 * t), np.cos(2.0 * t)]))
+    knots_c = rt.approx_knots(3, 7, t)
+    pw = np.linspace(0.7, 1.4, 14, dtype=np.float64)
+    pts = torch.tensor(pts_np, dtype=torch.float64, requires_grad=True)
+
+    assert torch.autograd.gradcheck(
+        lambda q_: rtt.fit_curve_lsq(
+            q_,
+            3,
+            7,
+            params=t,
+            knots=knots_c,
+            point_weights=pw,
+            pin_endpoints=pin_endpoints,
+            smoothing_lambda=smoothing_lambda,
+        )[0],
+        (pts,),
+        eps=1e-6,
+        atol=1e-6,
+        rtol=1e-5,
+    )
+
+    plan = rt.CurveLsqDiffPlan(
+        t, knots_c, 3, 7, point_weights=pw, pin_endpoints=pin_endpoints, smoothing_lambda=smoothing_lambda
+    )
+    assert torch.autograd.gradcheck(
+        lambda q_: rtt.fit_curve_lsq_with_plan(q_, plan),
+        (pts,),
+        eps=1e-6,
+        atol=1e-6,
+        rtol=1e-5,
+    )
+
+    u = np.linspace(0.0, 1.0, 7, dtype=np.float64)
+    v = np.linspace(0.0, 1.0, 6, dtype=np.float64)
+    uu, vv = np.meshgrid(u, v, indexing="ij")
+    grid_np = np.ascontiguousarray(np.stack([uu, vv, np.sin(2.0 * uu) * np.cos(2.0 * vv)], axis=-1))
+    ku = rt.approx_knots(2, 5, u)
+    kv = rt.approx_knots(2, 4, v)
+    grid = torch.tensor(grid_np, dtype=torch.float64, requires_grad=True)
+
+    assert torch.autograd.gradcheck(
+        lambda g_: rtt.fit_surface_lsq(
+            g_,
+            2,
+            2,
+            5,
+            4,
+            params_u=u,
+            params_v=v,
+            knots_u=ku,
+            knots_v=kv,
+            pin_endpoints=pin_endpoints,
+            smoothing_lambda=smoothing_lambda,
+        )[0],
+        (grid,),
+        eps=1e-6,
+        atol=1e-6,
+        rtol=1e-5,
+    )
+
+
+def test_torch_float32_mps_device_end_to_end_optimization_and_leak_check() -> None:
+    knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    theta = np.linspace(0.0, np.pi / 2.0, 25, dtype=np.float64)
+    arc_targets = torch.tensor(
+        np.column_stack([np.cos(theta), np.sin(theta)]), dtype=torch.float64
+    )
+
+    ctrlpts = torch.tensor(
+        [[1.0, 0.0], [0.7, 0.7], [0.0, 1.0]], dtype=torch.float64, requires_grad=True
+    )
+    log_w = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float64, requires_grad=True)
+    opt = torch.optim.LBFGS(
+        [ctrlpts, log_w],
+        lr=1.0,
+        max_iter=60,
+        tolerance_grad=1e-12,
+        tolerance_change=1e-15,
+        line_search_fn="strong_wolfe",
+    )
+
+    init_loss = float(
+        rtt.project_curve_distance(
+            arc_targets, ctrlpts, knots, 2, torch.exp(log_w), squared=True
+        )
+        .mean()
+        .item()
+    )
+
+    def closure() -> torch.Tensor:
+        opt.zero_grad()
+        loss_val = rtt.project_curve_distance(
+            arc_targets, ctrlpts, knots, 2, torch.exp(log_w), squared=True
+        ).mean()
+        loss_val.backward()
+        return loss_val
+
+    opt.step(closure)
+    final_loss = float(
+        rtt.project_curve_distance(
+            arc_targets, ctrlpts, knots, 2, torch.exp(log_w), squared=True
+        )
+        .mean()
+        .item()
+    )
+    assert final_loss < init_loss * 1e-6
+
+    p32 = torch.tensor(
+        [[0.0, 0.0], [1.0, 1.0], [2.0, 0.0]], dtype=torch.float32, requires_grad=True
+    )
+    w32 = torch.tensor([1.0, 0.8, 1.0], dtype=torch.float32, requires_grad=True)
+    u32 = torch.tensor([0.2, 0.5, 0.8], dtype=torch.float32, requires_grad=True)
+    y32 = rtt.eval_curve(u32, p32, knots, 2, w32)
+    assert y32.dtype == torch.float32
+    y32.sum().backward()
+    assert p32.grad is not None and p32.grad.dtype == torch.float32
+    assert w32.grad is not None and w32.grad.dtype == torch.float32
+    assert u32.grad is not None and u32.grad.dtype == torch.float32
+
+    if torch.backends.mps.is_available():
+        mps = torch.device("mps")
+        layer_mps = rtt.NurbsCurveLayer(
+            knots, 2, np.linspace(0.0, 1.0, 17), deriv_order=1
+        ).to(device=mps, dtype=torch.float32)
+        pm = p32.detach().to(mps).requires_grad_(True)
+        wm = w32.detach().to(mps).requires_grad_(True)
+        ym = layer_mps(pm, wm)
+        assert ym.device.type == "mps"
+        ym.sum().backward()
+        assert pm.grad is not None and pm.grad.device.type == "mps"
+        assert wm.grad is not None and wm.grad.device.type == "mps"
+
+        ku, kv, pu, pv, sc, sw = _surface_fixture(True)
+        slayer_mps = rtt.NurbsSurfaceLayer(
+            ku, kv, pu, pv, np.linspace(0.0, 1.0, 5), np.linspace(0.0, 1.0, 4), grid=True
+        ).to(device=mps, dtype=torch.float32)
+        spm = sc.detach().to(device=mps, dtype=torch.float32).requires_grad_(True)
+        swm = sw.detach().to(device=mps, dtype=torch.float32).requires_grad_(True)
+        sym = slayer_mps(spm, swm)
+        assert sym.device.type == "mps"
+        sym.sum().backward()
+        assert spm.grad is not None and spm.grad.device.type == "mps"
+        assert swm.grad is not None and swm.grad.device.type == "mps"
+
+    tracemalloc.start()
+    snap_before = tracemalloc.take_snapshot()
+    for _ in range(200):
+        p_tmp = ctrlpts.detach().clone().requires_grad_(True)
+        w_tmp = torch.exp(log_w.detach()).requires_grad_(True)
+        loss_tmp = rtt.project_curve_distance(arc_targets, p_tmp, knots, 2, w_tmp, squared=True).sum()
+        loss_tmp.backward()
+    snap_after = tracemalloc.take_snapshot()
+    tracemalloc.stop()
+    diff_bytes = sum(stat.size_diff for stat in snap_after.compare_to(snap_before, "lineno") if stat.size_diff > 0)
+    assert diff_bytes < 4 * 1024 * 1024
+
+
+def test_torch_edge_cases_high_order_noncontiguous_empty_partial_grad_and_singular() -> None:
+    knots_q = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    p_circ = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float64, requires_grad=True)
+    w_circ = torch.tensor([1.0, np.sqrt(0.5), 1.0], dtype=torch.float64, requires_grad=True)
+    params_q = np.array([0.15, 0.5, 0.85], dtype=np.float64)
+
+    layer_hi = rtt.NurbsCurveLayer(knots_q, 2, params_q, deriv_order=4)
+    out_hi = layer_hi(p_circ, w_circ)
+    u_q = torch.tensor(params_q, dtype=torch.float64, requires_grad=True)
+    out_hi_t2 = rtt.eval_curve_ders(u_q, p_circ, knots_q, 2, 4, w_circ)
+    torch.testing.assert_close(out_hi, out_hi_t2, atol=1e-11, rtol=1e-11)
+    assert torch.autograd.gradcheck(layer_hi, (p_circ, w_circ), eps=1e-6, atol=1e-5, rtol=1e-4)
+
+    p_big = torch.tensor(
+        [[1.0, 0.0, 9.0], [1.0, 1.0, 9.0], [0.0, 1.0, 9.0]], dtype=torch.float64, requires_grad=True
+    )
+    p_noncontig = p_big[:, :2]
+    assert not p_noncontig.is_contiguous()
+    u_noncontig = torch.tensor([0.1, 0.25, 0.5, 0.75, 0.9], dtype=torch.float64, requires_grad=True)[::2]
+    assert not u_noncontig.is_contiguous()
+    y_nc = rtt.eval_curve(u_noncontig, p_noncontig, knots_q, 2, w_circ)
+    y_nc.sum().backward()
+    assert p_big.grad is not None and torch.isfinite(p_big.grad).all()
+
+    p_fixed = p_circ.detach()
+    w_only = w_circ.detach().clone().requires_grad_(True)
+    u_fixed = torch.tensor([0.2, 0.7], dtype=torch.float64)
+    rtt.eval_curve(u_fixed, p_fixed, knots_q, 2, w_only).sum().backward()
+    assert w_only.grad is not None and torch.isfinite(w_only.grad).all()
+
+    empty_u = torch.empty((0,), dtype=torch.float64, requires_grad=True)
+    empty_layer = rtt.NurbsCurveLayer(knots_q, 2, np.empty((0,), dtype=np.float64))
+    assert empty_layer(p_fixed, w_circ.detach()).shape == (0, 2)
+    empty_out = rtt.eval_curve(empty_u, p_fixed, knots_q, 2, w_circ.detach())
+    assert empty_out.shape == (0, 2)
+    empty_out.sum().backward()
+    assert empty_u.grad is not None and empty_u.grad.shape == (0,)
+
+    focal_and_on = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float64, requires_grad=True)
+    p_s = p_circ.detach().clone().requires_grad_(True)
+    w_s = w_circ.detach().clone().requires_grad_(True)
+    u_s, pts_s, d_s = rtt.project_curve(focal_and_on, p_s, knots_q, 2, w_s)
+    (u_s.sum() + pts_s.sum() + d_s.sum()).backward()
+    assert focal_and_on.grad is not None and torch.isfinite(focal_and_on.grad).all()
+    assert p_s.grad is not None and torch.isfinite(p_s.grad).all()
+    assert w_s.grad is not None and torch.isfinite(w_s.grad).all()
+
+
+def test_torch_mixed_dtype_device_precision_and_tier2_promotion() -> None:
+    knots, deg, p64, w64 = _curve_fixture(True)
+    assert w64 is not None
+    u_np = np.array([0.13, 0.57, 0.89], dtype=np.float64)
+    layer = rtt.NurbsCurveLayer(knots, deg, u_np, deriv_order=2)
+    ref_out = layer(p64.detach(), w64.detach())
+
+    p32 = p64.detach().to(torch.float32).requires_grad_(True)
+    w64_req = w64.detach().clone().requires_grad_(True)
+    mixed_out = layer(p32, w64_req)
+    assert mixed_out.dtype == torch.float64
+    mixed_out.sum().backward()
+    assert p32.grad is not None and p32.grad.dtype == torch.float32
+    assert w64_req.grad is not None and w64_req.grad.dtype == torch.float64
+
+    layer.to(torch.float32)
+    layer.to(torch.float64)
+    restored_out = layer(p64.detach(), w64.detach())
+    torch.testing.assert_close(restored_out, ref_out, atol=1e-15, rtol=1e-15)
+
+    ku, kv, pu, pv, sp64, sw64 = _surface_fixture(True)
+    assert sw64 is not None
+    slayer = rtt.NurbsSurfaceLayer(ku, kv, pu, pv, np.array([0.2, 0.8]), np.array([0.3, 0.7]))
+    sref = slayer(sp64.detach(), sw64.detach())
+    sp32 = sp64.detach().to(torch.float32).requires_grad_(True)
+    smixed = slayer(sp32, sw64.detach())
+    assert smixed.dtype == torch.float64
+    smixed.sum().backward()
+    assert sp32.grad is not None and sp32.grad.dtype == torch.float32
+    slayer.to(torch.float32)
+    slayer.to(torch.float64)
+    torch.testing.assert_close(slayer(sp64.detach(), sw64.detach()), sref, atol=1e-15, rtol=1e-15)
+
+    t32 = torch.tensor([[0.75, 0.95, 0.4]], dtype=torch.float32, requires_grad=True)
+    p64_req = p64.detach().clone().requires_grad_(True)
+    w64_req2 = w64.detach().clone().requires_grad_(True)
+    d_prom = rtt.project_curve_distance(t32, p64_req, knots, deg, w64_req2, squared=True)
+    assert d_prom.dtype == torch.float64
+    d_prom.sum().backward()
+    assert t32.grad is not None and t32.grad.dtype == torch.float32
+    assert p64_req.grad is not None and p64_req.grad.dtype == torch.float64
+    assert w64_req2.grad is not None and w64_req2.grad.dtype == torch.float64
+
+    if torch.backends.mps.is_available():
+        with pytest.raises(ValueError, match="device"):
+            layer(p32.detach().to("mps"), w64.detach().to("cpu"))
+        with pytest.raises(ValueError, match="device"):
+            rtt.eval_curve(
+                torch.tensor([0.2], dtype=torch.float32, device="mps"),
+                p32.detach().to("cpu"),
+                knots,
+                deg,
+            )
+
+        u_mps = torch.tensor([0.2, 0.7], dtype=torch.float32, device="mps", requires_grad=True)
+        p_mps = p64.detach().to(dtype=torch.float32, device="mps").requires_grad_(True)
+        w_mps = w64.detach().to(dtype=torch.float32, device="mps").requires_grad_(True)
+        y_mps = rtt.eval_curve(u_mps, p_mps, knots, deg, w_mps)
+        assert y_mps.device.type == "mps" and y_mps.dtype == torch.float32
+        y_mps.sum().backward()
+        assert u_mps.grad is not None and u_mps.grad.device.type == "mps" and torch.isfinite(u_mps.grad).all()
+        assert p_mps.grad is not None and p_mps.grad.device.type == "mps" and torch.isfinite(p_mps.grad).all()
+        assert w_mps.grad is not None and w_mps.grad.device.type == "mps" and torch.isfinite(w_mps.grad).all()
+
+        yd_mps = rtt.eval_curve_ders(u_mps.detach().requires_grad_(True), p_mps.detach().requires_grad_(True), knots, deg, 2, w_mps.detach().requires_grad_(True))
+        assert yd_mps.device.type == "mps"
+        yd_mps.sum().backward()
+
+        t_mps = torch.tensor([[0.75, 0.95, 0.4]], dtype=torch.float32, device="mps", requires_grad=True)
+        p_mps2 = p64.detach().to(dtype=torch.float32, device="mps").requires_grad_(True)
+        w_mps2 = w64.detach().to(dtype=torch.float32, device="mps").requires_grad_(True)
+        d_mps = rtt.project_curve_distance(t_mps, p_mps2, knots, deg, w_mps2, squared=True)
+        assert d_mps.device.type == "mps"
+        d_mps.sum().backward()
+        assert t_mps.grad is not None and t_mps.grad.device.type == "mps" and torch.isfinite(t_mps.grad).all()
+
+        t_mps3 = torch.tensor([[0.75, 0.95, 0.4]], dtype=torch.float32, device="mps", requires_grad=True)
+        u_pm, pt_pm, ds_pm = rtt.project_curve(t_mps3, p_mps2.detach().requires_grad_(True), knots, deg, w_mps2.detach().requires_grad_(True))
+        assert u_pm.device.type == "mps" and pt_pm.device.type == "mps" and ds_pm.device.type == "mps"
+        (u_pm.sum() + pt_pm.sum() + ds_pm.sum()).backward()
+        assert t_mps3.grad is not None and torch.isfinite(t_mps3.grad).all()
+
+        us_m = torch.tensor([0.2, 0.7], dtype=torch.float32, device="mps", requires_grad=True)
+        vs_m = torch.tensor([0.3, 0.8], dtype=torch.float32, device="mps", requires_grad=True)
+        sp_m = sp64.detach().to(dtype=torch.float32, device="mps").requires_grad_(True)
+        sw_m = sw64.detach().to(dtype=torch.float32, device="mps").requires_grad_(True)
+        sy_m = rtt.eval_surface(us_m, vs_m, sp_m, ku, kv, pu, pv, sw_m)
+        assert sy_m.device.type == "mps"
+        sy_m.sum().backward()
+        sg_m = rtt.eval_surface_grid(us_m.detach().requires_grad_(True), vs_m.detach().requires_grad_(True), sp_m.detach().requires_grad_(True), ku, kv, pu, pv, sw_m.detach().requires_grad_(True))
+        assert sg_m.device.type == "mps"
+        sg_m.sum().backward()
+
+        st_m = torch.tensor([[0.45, 0.65, 0.55]], dtype=torch.float32, device="mps", requires_grad=True)
+        sd_m = rtt.project_surface_distance(st_m, sp_m.detach().requires_grad_(True), ku, kv, pu, pv, sw_m.detach().requires_grad_(True), squared=True)
+        assert sd_m.device.type == "mps"
+        sd_m.sum().backward()
+        su_p, sv_p, spt_p, sds_p = rtt.project_surface(st_m.detach().requires_grad_(True), sp_m.detach().requires_grad_(True), ku, kv, pu, pv, sw_m.detach().requires_grad_(True))
+        assert su_p.device.type == "mps" and sv_p.device.type == "mps"
+        (su_p.sum() + sv_p.sum() + spt_p.sum() + sds_p.sum()).backward()
+
+        q_mps = torch.tensor(
+            np.column_stack([np.linspace(0.0, 1.0, 10), np.sin(np.linspace(0.0, 2.0, 10))]),
+            dtype=torch.float32,
+            device="mps",
+            requires_grad=True,
+        )
+        c_fit_m, _, _ = rtt.fit_curve_lsq(q_mps, 3, 5)
+        assert c_fit_m.device.type == "mps"
+        c_fit_m.sum().backward()
+        assert q_mps.grad is not None and q_mps.grad.device.type == "mps" and torch.isfinite(q_mps.grad).all()
+
+        uu_m, vv_m = np.meshgrid(np.linspace(0.0, 1.0, 6), np.linspace(0.0, 1.0, 5), indexing="ij")
+        g_mps = torch.tensor(
+            np.stack([uu_m, vv_m, np.sin(uu_m) * np.cos(vv_m)], axis=-1),
+            dtype=torch.float32,
+            device="mps",
+            requires_grad=True,
+        )
+        s_fit_m, *_ = rtt.fit_surface_lsq(g_mps, 2, 2, 4, 4)
+        assert s_fit_m.device.type == "mps"
+        s_fit_m.sum().backward()
+        assert g_mps.grad is not None and g_mps.grad.device.type == "mps" and torch.isfinite(g_mps.grad).all()
+
+
+def test_torch_extreme_stability_int_promotion_f16_and_mps_csr_guard() -> None:
+    kv = np.array([0.0, 0.0, 0.0, 2.0, 2.0, 2.0], dtype=np.float64)
+    y_int = rtt.eval_curve(
+        torch.tensor([1], dtype=torch.int64),
+        torch.tensor([[0, 0], [1, 3], [2, 1]], dtype=torch.int64),
+        kv,
+        2,
+    )
+    assert y_int.dtype.is_floating_point
+    torch.testing.assert_close(y_int, torch.tensor([[1.0, 1.75]], dtype=y_int.dtype), atol=1e-6, rtol=1e-6)
+
+    fit_int, _, _ = rtt.fit_curve_lsq(
+        torch.tensor([[0, 0], [1, 2], [2, 1], [3, 3], [4, 0]], dtype=torch.int64), 2, 4
+    )
+    assert fit_int.dtype.is_floating_point
+    assert torch.isfinite(fit_int).all()
+
+    layer_int = rtt.NurbsCurveLayer(kv, 2, np.array([1.0]))
+    y_t1_int = layer_int(torch.tensor([[0, 0], [1, 3], [2, 1]], dtype=torch.int64))
+    assert y_t1_int.dtype.is_floating_point
+    torch.testing.assert_close(y_t1_int, torch.tensor([[1.0, 1.75]], dtype=y_t1_int.dtype), atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(TypeError):
+        rtt.eval_curve(
+            torch.tensor([1.0], dtype=torch.float32),
+            torch.tensor([[True, False], [False, True], [True, True]], dtype=torch.bool),
+            kv,
+            2,
+        )
+
+    devices = ["cpu"]
+    if torch.backends.mps.is_available():
+        devices.append("mps")
+        with pytest.raises(NotImplementedError, match="MPS"):
+            rtt.basis_matrix_torch_csr(kv, 2, np.array([0.5, 1.5]), dtype=torch.float32, device="mps")
+    if torch.cuda.is_available():
+        devices.append("cuda")
+
+    kv3 = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_np = np.array(
+        [[0.0, 0.0, 0.0], [0.5, 1.4, -0.2], [1.5, -0.6, 0.9], [2.5, 1.1, 0.3], [3.5, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    w_np = np.array([1.0, 2.0, 0.5, 1.8, 1.0], dtype=np.float64)
+    u_np = np.linspace(0.0, 1.0, 16, dtype=np.float64)
+
+    for dev_str in devices:
+        dev = torch.device(dev_str)
+        for dt in (torch.float16, torch.bfloat16):
+            layer = rtt.NurbsCurveLayer(kv3, 3, u_np, dtype=dt, device=dev)
+            cp_hi = torch.tensor(cp_np * 1e4, dtype=dt, device=dev, requires_grad=True)
+            w_hi = torch.tensor(w_np * 10.0, dtype=dt, device=dev, requires_grad=True)
+            y_hi = layer(cp_hi, w_hi)
+            assert y_hi.dtype == dt and torch.isfinite(y_hi).all()
+            y_hi.sum().backward()
+            assert cp_hi.grad is not None and torch.isfinite(cp_hi.grad).all()
+            assert w_hi.grad is not None and torch.isfinite(w_hi.grad).all()
+
+            cp_lo = torch.tensor(cp_np, dtype=dt, device=dev, requires_grad=True)
+            w_lo = torch.tensor(w_np * 1e-4, dtype=dt, device=dev, requires_grad=True)
+            y_lo = layer(cp_lo, w_lo)
+            assert y_lo.dtype == dt and torch.isfinite(y_lo).all()
+            y_lo.sum().backward()
+            assert cp_lo.grad is not None and torch.isfinite(cp_lo.grad).all()
+            assert w_lo.grad is not None and torch.isfinite(w_lo.grad).all()
+
+        ku_s, kv_s, pu_s, pv_s, sp_f64, sw_f64 = _surface_fixture(True)
+        assert sw_f64 is not None
+        slayer = rtt.NurbsSurfaceLayer(
+            ku_s, kv_s, pu_s, pv_s, np.array([0.2, 0.7]), np.array([0.3, 0.8]), dtype=torch.float16, device=dev
+        )
+        scp_hi = (sp_f64.detach() * 1e4).to(dtype=torch.float16, device=dev).requires_grad_(True)
+        sw_hi = (sw_f64.detach() * 20.0).to(dtype=torch.float16, device=dev).requires_grad_(True)
+        sy_hi = slayer(scp_hi, sw_hi)
+        assert sy_hi.dtype == torch.float16 and torch.isfinite(sy_hi).all()
+        sy_hi.sum().backward()
+        assert scp_hi.grad is not None and torch.isfinite(scp_hi.grad).all()
+        assert sw_hi.grad is not None and torch.isfinite(sw_hi.grad).all()
+
+    for sc in (1e-200, 1e200):
+        cp_sc = torch.tensor([[0.0, 0.0], [0.5, 0.5], [1.0, 0.0]], dtype=torch.float64) * sc
+        cp_sc.requires_grad_(True)
+        tgt_sc = torch.tensor([[0.5, 0.45]], dtype=torch.float64) * sc
+        tgt_sc.requires_grad_(True)
+        _, _, d_sc = rtt.project_curve(tgt_sc, cp_sc, np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), 2)
+        d_sc.sum().backward()
+        assert tgt_sc.grad is not None and torch.isfinite(tgt_sc.grad).all()
+        assert cp_sc.grad is not None and torch.isfinite(cp_sc.grad).all()

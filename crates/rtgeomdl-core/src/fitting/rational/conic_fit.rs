@@ -6,9 +6,30 @@ use crate::conics::{
 };
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::fitting::normalize_data;
+use crate::fitting::{normalize_data, scaled_max_rms};
 use crate::linalg::{symmetric_eigen_dense, LinalgPar};
 use crate::query::{project_points_batch, ProjectionOptions};
+
+#[inline]
+fn safe_div_scale(v: f64, scale: f64, inv: f64) -> f64 {
+    if inv.is_finite() {
+        v * inv
+    } else {
+        v / scale
+    }
+}
+
+#[inline]
+fn safe_shifted_div(v: f64, center: f64, scale: f64, inv: f64) -> f64 {
+    let diff = v - center;
+    if diff.is_finite() {
+        safe_div_scale(diff, scale, inv)
+    } else if inv.is_finite() {
+        v * inv - center * inv
+    } else {
+        v / scale - center / scale
+    }
+}
 
 struct TaubinConicSolution {
     coeffs_orig: [f64; 6],
@@ -26,22 +47,43 @@ fn taubin_implicit_conic_2d(pts_2d: &[[f64; 2]]) -> Result<TaubinConicSolution, 
         });
     }
 
+    let inv_m = 1.0 / m as f64;
     let mut cx = 0.0_f64;
     let mut cy = 0.0_f64;
     for p in pts_2d {
-        cx += p[0];
-        cy += p[1];
+        cx += p[0] * inv_m;
+        cy += p[1] * inv_m;
     }
-    cx /= m as f64;
-    cy /= m as f64;
 
-    let mut rms_sq = 0.0_f64;
+    let mut max_abs = 0.0_f64;
     for p in pts_2d {
         let dx = p[0] - cx;
         let dy = p[1] - cy;
-        rms_sq += dx * dx + dy * dy;
+        let ax = if dx.is_finite() {
+            dx.abs()
+        } else {
+            (0.5 * p[0] - 0.5 * cx).abs()
+        };
+        let ay = if dy.is_finite() {
+            dy.abs()
+        } else {
+            (0.5 * p[1] - 0.5 * cy).abs()
+        };
+        max_abs = max_abs.max(ax.max(ay));
     }
-    let scale = (rms_sq / m as f64).sqrt();
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return Err(NurbsError::DegenerateData {
+            reason: "points are collapsed to a single location",
+        });
+    }
+    let inv_max = 1.0 / max_abs;
+    let mut rms_sq = 0.0_f64;
+    for p in pts_2d {
+        let sx = safe_shifted_div(p[0], cx, max_abs, inv_max);
+        let sy = safe_shifted_div(p[1], cy, max_abs, inv_max);
+        rms_sq += sx * sx + sy * sy;
+    }
+    let scale = max_abs * (rms_sq * inv_m).sqrt();
     if !scale.is_finite() || scale == 0.0 {
         return Err(NurbsError::DegenerateData {
             reason: "points are collapsed to a single location",
@@ -54,8 +96,8 @@ fn taubin_implicit_conic_2d(pts_2d: &[[f64; 2]]) -> Result<TaubinConicSolution, 
     let mut n5 = [0.0_f64; 25];
 
     for p in pts_2d {
-        let x = (p[0] - cx) * inv_s;
-        let y = (p[1] - cy) * inv_s;
+        let x = safe_shifted_div(p[0], cx, scale, inv_s);
+        let y = safe_shifted_div(p[1], cy, scale, inv_s);
         let z = [x * x, x * y, y * y, x, y];
         for i in 0..5 {
             z5_mean[i] += z[i];
@@ -212,21 +254,39 @@ pub fn fit_conic_arc(
         }
         (vec![0.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0], p2)
     } else {
+        let inv_n = 1.0 / num_pts as f64;
         let mut mean = [0.0_f64; 3];
         for k in 0..num_pts {
             for d in 0..3 {
-                mean[d] += points[3 * k + d];
+                mean[d] += points[3 * k + d] * inv_n;
             }
         }
-        for v in &mut mean {
-            *v /= num_pts as f64;
+        let mut max_abs = 0.0_f64;
+        for k in 0..num_pts {
+            for d in 0..3 {
+                let diff = points[3 * k + d] - mean[d];
+                let a = if diff.is_finite() {
+                    diff.abs()
+                } else {
+                    (0.5 * points[3 * k + d] - 0.5 * mean[d]).abs()
+                };
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
         }
+        if !max_abs.is_finite() || max_abs == 0.0 {
+            return Err(NurbsError::DegenerateData {
+                reason: "points are collapsed to a single location",
+            });
+        }
+        let inv_max = 1.0 / max_abs;
         let mut cov = [0.0_f64; 9];
         for k in 0..num_pts {
             let dx = [
-                points[3 * k] - mean[0],
-                points[3 * k + 1] - mean[1],
-                points[3 * k + 2] - mean[2],
+                safe_shifted_div(points[3 * k], mean[0], max_abs, inv_max),
+                safe_shifted_div(points[3 * k + 1], mean[1], max_abs, inv_max),
+                safe_shifted_div(points[3 * k + 2], mean[2], max_abs, inv_max),
             ];
             for i in 0..3 {
                 for j in 0..3 {
@@ -256,8 +316,12 @@ pub fn fit_conic_arc(
     let conic_type = classify_implicit_conic(coeffs_n)?;
 
     let inv_s = 1.0 / taubin.scale;
-    let to_norm =
-        |p: [f64; 2]| -> [f64; 2] { [(p[0] - taubin.cx) * inv_s, (p[1] - taubin.cy) * inv_s] };
+    let to_norm = |p: [f64; 2]| -> [f64; 2] {
+        [
+            safe_shifted_div(p[0], taubin.cx, taubin.scale, inv_s),
+            safe_shifted_div(p[1], taubin.cy, taubin.scale, inv_s),
+        ]
+    };
     let p0_proj = project_point_to_implicit_conic(coeffs_n, to_norm(pts_2d[0]));
     let p2_proj = project_point_to_implicit_conic(coeffs_n, to_norm(pts_2d[num_pts - 1]));
     let pmid_proj = project_point_to_implicit_conic(coeffs_n, to_norm(pts_2d[num_pts / 2]));
@@ -344,9 +408,7 @@ pub fn fit_conic_arc(
         ..ProjectionOptions::default()
     };
     let proj = project_points_batch(&curve, points, None, Some(proj_opts))?;
-    let mut max_error = proj.distances.iter().copied().fold(0.0_f64, f64::max);
-    let mut rms_error =
-        (proj.distances.iter().map(|&d| d * d).sum::<f64>() / num_pts as f64).sqrt();
+    let (mut max_error, mut rms_error) = scaled_max_rms(&proj.distances);
     let mut converged = true;
 
     if refine && max_error > 1e-12 * taubin.scale && num_pts >= curve.num_ctrlpts() {
@@ -356,8 +418,12 @@ pub fn fit_conic_arc(
         let orig_cp = curve.ctrlpts();
         for i in 0..n_cp {
             for d in 0..dim {
-                init_cp_norm[i * dim + d] =
-                    (orig_cp[i * dim + d] - norm_data.center[d]) * inv_scale;
+                init_cp_norm[i * dim + d] = safe_shifted_div(
+                    orig_cp[i * dim + d],
+                    norm_data.center[d],
+                    norm_data.scale,
+                    inv_scale,
+                );
             }
         }
         let init_w: Vec<f64> = match curve.weights() {
@@ -367,10 +433,14 @@ pub fn fit_conic_arc(
             }
             None => vec![1.0_f64; n_cp],
         };
+        let min_w = init_w.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_w = init_w.iter().copied().fold(0.0_f64, f64::max);
+        let init_ratio = if min_w > 0.0 { max_w / min_w } else { 1.0 };
         let ref_opts = RationalFitOptions {
             strategy: RationalFitStrategy::FullLm,
             reparam: ReparamMode::SchurOdr,
             pin_endpoints: false,
+            max_weight_ratio: 100.0_f64.max(2.0 * init_ratio),
             max_iter: 25,
             tol: 1e-10,
             use_sk_init: false,
@@ -396,14 +466,12 @@ pub fn fit_conic_arc(
         let cand_curve = NurbsCurve::new(2, dim, ref_cp, curve.knots().to_vec(), Some(ref_w))?;
         let cand_proj =
             project_points_batch(&cand_curve, points, Some(&ref_params), Some(proj_opts))?;
-        let cand_max = cand_proj.distances.iter().copied().fold(0.0_f64, f64::max);
-        let cand_rms =
-            (cand_proj.distances.iter().map(|&d| d * d).sum::<f64>() / num_pts as f64).sqrt();
-        converged = ref_conv;
-        if cand_rms <= rms_error {
+        let (cand_max, cand_rms) = scaled_max_rms(&cand_proj.distances);
+        if cand_rms < rms_error || (cand_rms <= rms_error && ref_conv) {
             curve = cand_curve;
             max_error = cand_max;
             rms_error = cand_rms;
+            converged = ref_conv;
         }
     }
 

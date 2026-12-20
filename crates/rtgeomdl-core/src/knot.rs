@@ -177,14 +177,47 @@ pub fn normalize(knots: &mut [f64]) -> Result<(), NurbsError> {
     if start >= end {
         return Err(NurbsError::DegenerateDomain { start, end });
     }
-    let inv_span = 1.0 / (end - start);
-    for k in knots.iter_mut() {
-        *k = (*k - start) * inv_span;
+    let span = end - start;
+    if span.is_finite() {
+        for k in knots.iter_mut() {
+            *k = ((*k - start) / span).clamp(0.0, 1.0);
+        }
+    } else {
+        let half_start = 0.5 * start;
+        let half_span = 0.5 * end - half_start;
+        for k in knots.iter_mut() {
+            *k = ((0.5 * *k - half_start) / half_span).clamp(0.0, 1.0);
+        }
     }
 
     knots[0] = 0.0;
     knots[knots.len() - 1] = 1.0;
     Ok(())
+}
+
+#[inline]
+fn safe_mean(slice: &[f64]) -> f64 {
+    let base = slice[0];
+    let mut diff_sum = 0.0_f64;
+    let mut overflow = false;
+    for &v in &slice[1..] {
+        let d = v - base;
+        if !d.is_finite() {
+            overflow = true;
+            break;
+        }
+        diff_sum += d;
+        if !diff_sum.is_finite() {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        base + diff_sum / slice.len() as f64
+    } else {
+        let inv_n = 1.0 / slice.len() as f64;
+        slice.iter().map(|&v| v * inv_n).sum()
+    }
 }
 
 pub fn average_knots(degree: usize, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
@@ -203,10 +236,8 @@ pub fn average_knots(degree: usize, params: &[f64]) -> Result<Vec<f64>, NurbsErr
     let mut knots = Vec::with_capacity(num_ctrlpts + degree + 1);
     knots.extend(std::iter::repeat_n(u_start, degree + 1));
 
-    let inv_p = 1.0 / degree as f64;
     for j in 1..=(n - degree) {
-        let sum: f64 = params[j..(j + degree)].iter().sum();
-        knots.push(sum * inv_p);
+        knots.push(safe_mean(&params[j..(j + degree)]));
     }
 
     knots.extend(std::iter::repeat_n(u_end, degree + 1));
@@ -231,11 +262,9 @@ pub fn average_knots_with_end_ders(degree: usize, params: &[f64]) -> Result<Vec<
     knots.extend(std::iter::repeat_n(u_start, degree + 1));
 
     let num_interior = num_ctrlpts - degree - 1;
-    let inv_p = 1.0 / degree as f64;
     for j in 1..=num_interior {
         let start = j - 1;
-        let sum: f64 = params[start..(start + degree)].iter().sum();
-        knots.push(sum * inv_p);
+        knots.push(safe_mean(&params[start..(start + degree)]));
     }
 
     knots.extend(std::iter::repeat_n(u_end, degree + 1));
@@ -293,11 +322,9 @@ pub fn greville_abscissae(degree: usize, knots: &[f64]) -> Result<Vec<f64>, Nurb
         });
     }
     let num_ctrlpts = knots.len() - degree - 1;
-    let inv_p = 1.0 / degree as f64;
     let mut abscissae = Vec::with_capacity(num_ctrlpts);
     for i in 0..num_ctrlpts {
-        let sum: f64 = knots[(i + 1)..=(i + degree)].iter().sum();
-        abscissae.push(sum * inv_p);
+        abscissae.push(safe_mean(&knots[(i + 1)..=(i + degree)]));
     }
     Ok(abscissae)
 }

@@ -4,7 +4,7 @@ use crate::convert::{
     PyCsrTuple,
 };
 use crate::curve_py::PyNurbsCurve;
-use crate::query_py::PyAabb;
+use crate::query_py::{aabb_geom_scale, default_relative_tol, PyAabb};
 use crate::surface_types_py::{
     PyBatchSurfaceProjection, PySurfaceCurvature, PySurfaceProjectionResult,
     PySurfaceTangentInversion, PyTriangleMesh,
@@ -379,13 +379,13 @@ impl PyNurbsSurface {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, init_uv = None, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span_u = 0, samples_per_span_v = 0, top_k = 4))]
+    #[pyo3(signature = (target, init_uv = None, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span_u = 0, samples_per_span_v = 0, top_k = 4))]
     fn project_point(
         &self,
         py: Python<'_>,
         target: PyReadonlyArray1<'_, f64>,
         init_uv: Option<(f64, f64)>,
-        point_tol: f64,
+        point_tol: Option<f64>,
         cosine_tol: f64,
         max_iter: usize,
         samples_per_span_u: usize,
@@ -393,9 +393,16 @@ impl PyNurbsSurface {
         top_k: usize,
     ) -> PyResult<PySurfaceProjectionResult> {
         let target_slice = as_c_slice_1d(&target, "target")?;
+        let resolved_point_tol = match point_tol {
+            Some(tol) => tol,
+            None => {
+                let aabb = self.inner.hull_aabb().map_err(to_py_err)?;
+                default_relative_tol(aabb_geom_scale(&aabb), 1e-12)
+            }
+        };
         let opts = CoreSurfaceProjectionOptions {
             init_uv,
-            point_tol,
+            point_tol: resolved_point_tol,
             cosine_tol,
             max_iter,
             samples_per_span_u,
@@ -409,12 +416,12 @@ impl PyNurbsSurface {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (targets, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span_u = 0, samples_per_span_v = 0, top_k = 4))]
+    #[pyo3(signature = (targets, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span_u = 0, samples_per_span_v = 0, top_k = 4))]
     fn project_points_batch(
         &self,
         py: Python<'_>,
         targets: PyReadonlyArray2<'_, f64>,
-        point_tol: f64,
+        point_tol: Option<f64>,
         cosine_tol: f64,
         max_iter: usize,
         samples_per_span_u: usize,
@@ -431,9 +438,16 @@ impl PyNurbsSurface {
             )));
         }
         let targets_slice = as_c_slice_2d(&targets, "targets")?;
+        let resolved_point_tol = match point_tol {
+            Some(tol) => tol,
+            None => {
+                let aabb = self.inner.hull_aabb().map_err(to_py_err)?;
+                default_relative_tol(aabb_geom_scale(&aabb), 1e-12)
+            }
+        };
         let opts = CoreSurfaceProjectionOptions {
             init_uv: None,
-            point_tol,
+            point_tol: resolved_point_tol,
             cosine_tol,
             max_iter,
             samples_per_span_u,

@@ -1,5 +1,6 @@
 use crate::convert::{as_c_slice_1d, opt_c_slice_1d, opt_c_slice_2d, to_py_err};
 use crate::curve_py::PyNurbsCurve;
+use crate::query_py::{aabb_bounds_scale, default_relative_tol};
 use crate::surface_py::PyNurbsSurface;
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -284,35 +285,61 @@ pub(crate) fn make_sweep_surface_noninterp(
     Ok(PyNurbsSurface::from_core(inner))
 }
 
+fn curves_bbox_scale(curves: &[&CoreNurbsCurve]) -> f64 {
+    let Some(first) = curves.first() else {
+        return 0.0;
+    };
+    let dim = first.dim();
+    let mut lo = vec![f64::INFINITY; dim];
+    let mut hi = vec![f64::NEG_INFINITY; dim];
+    for &c in curves {
+        if c.dim() != dim {
+            continue;
+        }
+        let aabb = c.hull_aabb();
+        for d in 0..dim {
+            if aabb.min[d] < lo[d] {
+                lo[d] = aabb.min[d];
+            }
+            if aabb.max[d] > hi[d] {
+                hi[d] = aabb.max[d];
+            }
+        }
+    }
+    aabb_bounds_scale(&lo, &hi)
+}
+
 #[pyfunction]
-#[pyo3(signature = (c0, c1, d0, d1, corner_tol = 1e-9))]
+#[pyo3(signature = (c0, c1, d0, d1, corner_tol = None))]
 pub(crate) fn make_coons_surface(
     py: Python<'_>,
     c0: &PyNurbsCurve,
     c1: &PyNurbsCurve,
     d0: &PyNurbsCurve,
     d1: &PyNurbsCurve,
-    corner_tol: f64,
+    corner_tol: Option<f64>,
 ) -> PyResult<PyCoonsSurfaceResult> {
     let c0_c = c0.as_core();
     let c1_c = c1.as_core();
     let d0_c = d0.as_core();
     let d1_c = d1.as_core();
+    let resolved_tol = corner_tol
+        .unwrap_or_else(|| default_relative_tol(curves_bbox_scale(&[c0_c, c1_c, d0_c, d1_c]), 1e-9));
     let res = py
-        .detach(|| core_make_coons_surface(c0_c, c1_c, d0_c, d1_c, corner_tol))
+        .detach(|| core_make_coons_surface(c0_c, c1_c, d0_c, d1_c, resolved_tol))
         .map_err(to_py_err)?;
     PyCoonsSurfaceResult::from_core(py, res)
 }
 
 #[pyfunction]
-#[pyo3(signature = (u_curves, v_curves, u_params, v_params, tol = 1e-9))]
+#[pyo3(signature = (u_curves, v_curves, u_params, v_params, tol = None))]
 pub(crate) fn make_gordon_surface(
     py: Python<'_>,
     u_curves: Vec<PyRef<'_, PyNurbsCurve>>,
     v_curves: Vec<PyRef<'_, PyNurbsCurve>>,
     u_params: PyReadonlyArray1<'_, f64>,
     v_params: PyReadonlyArray1<'_, f64>,
-    tol: f64,
+    tol: Option<f64>,
 ) -> PyResult<PyNurbsSurface> {
     let core_u: Vec<CoreNurbsCurve> = u_curves.iter().map(|c| c.as_core().clone()).collect();
     let core_v: Vec<CoreNurbsCurve> = v_curves.iter().map(|c| c.as_core().clone()).collect();
@@ -320,8 +347,12 @@ pub(crate) fn make_gordon_surface(
     drop(v_curves);
     let u_s = as_c_slice_1d(&u_params, "u_params")?;
     let v_s = as_c_slice_1d(&v_params, "v_params")?;
+    let resolved_tol = tol.unwrap_or_else(|| {
+        let refs: Vec<&CoreNurbsCurve> = core_u.iter().chain(core_v.iter()).collect();
+        default_relative_tol(curves_bbox_scale(&refs), 1e-9)
+    });
     let inner = py
-        .detach(|| core_make_gordon_surface(&core_u, &core_v, u_s, v_s, tol))
+        .detach(|| core_make_gordon_surface(&core_u, &core_v, u_s, v_s, resolved_tol))
         .map_err(to_py_err)?;
     Ok(PyNurbsSurface::from_core(inner))
 }

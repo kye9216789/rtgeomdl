@@ -8,13 +8,76 @@ use crate::basis::{
     find_span_from_hint, span_recip_len, CsrMatrix, DersBasisScratch, MAX_SURFACE_DERIV_ORDER,
 };
 use crate::error::NurbsError;
-use crate::homog::rat_deriv_quotient_2d_unchecked;
+use crate::homog::{pow2_max_scale, rat_deriv_quotient_2d_unchecked};
 #[cfg(feature = "parallel")]
 use crate::parallel::plan_parallel_chunk;
 use crate::parallel::try_for_each_chunk_2;
 use crate::simd::{contract_grid_tile_cubic_bs_d3, contract_grid_tile_cubic_rat_d3};
 
 const GRID_V_TILE: usize = 64;
+
+#[inline]
+fn patch_weight_scale(
+    weights: &[f64],
+    first_u: usize,
+    first_v: usize,
+    p1: usize,
+    q1: usize,
+    nv: usize,
+) -> f64 {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for l in 0..p1 {
+        let row_base = (first_u + l) * nv + first_v;
+        for &w in &weights[row_base..row_base + q1] {
+            let a = w.abs();
+            if a < w_min {
+                w_min = a;
+            }
+            if a > w_max {
+                w_max = a;
+            }
+        }
+    }
+    if w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
+    } else {
+        pow2_max_scale(w_max)
+    }
+}
+
+#[inline]
+fn scale_w(w: f64, divisor: f64) -> f64 {
+    if divisor == 1.0 {
+        w
+    } else {
+        w / divisor
+    }
+}
+
+#[inline]
+fn global_weight_scale_if_safe(weights: &[f64]) -> Option<f64> {
+    let mut w_max = 0.0_f64;
+    let mut w_min = f64::INFINITY;
+    for &w in weights {
+        let a = w.abs();
+        if a > w_max {
+            w_max = a;
+        }
+        if a > 0.0 && a < w_min {
+            w_min = a;
+        }
+    }
+    if w_min >= 1e-30 && w_max <= 1e30 {
+        return Some(1.0);
+    }
+    let ws = pow2_max_scale(w_max);
+    if w_min / ws >= 1e-250 && w_max / ws <= 1e250 {
+        Some(ws)
+    } else {
+        None
+    }
+}
 
 impl NurbsSurface {
     #[inline]
@@ -234,11 +297,12 @@ impl NurbsSurface {
                 let first_u = su - p;
                 let first_v = sv - q;
                 if let Some(w) = weights {
+                    let ws = patch_weight_scale(w, first_u, first_v, p1, q1, nv);
                     let mut w_sum = 0.0_f64;
                     for (a, &na) in bu.iter().enumerate() {
                         let row_base = (first_u + a) * nv + first_v;
                         for (b, &nb) in bv.iter().enumerate() {
-                            w_sum += na * nb * w[row_base + b];
+                            w_sum += na * nb * scale_w(w[row_base + b], ws);
                         }
                     }
                     if w_sum <= 0.0 || !w_sum.is_finite() {
@@ -249,7 +313,12 @@ impl NurbsSurface {
                         let row_base = (first_u + a) * nv + first_v;
                         for (b, &nb) in bv.iter().enumerate() {
                             let col = row_base + b;
-                            data.push(na * nb * w[col] * inv_w);
+                            let num = na * nb * scale_w(w[col], ws);
+                            data.push(if inv_w.is_finite() {
+                                num * inv_w
+                            } else {
+                                num / w_sum
+                            });
                             indices.push(col);
                         }
                     }
@@ -311,6 +380,7 @@ impl NurbsSurface {
                 );
                 let first_u = su - p;
                 let first_v = sv - q;
+                let ws = patch_weight_scale(w, first_u, first_v, p1, q1, nv);
                 ad.fill(0.0);
                 wd.fill(0.0);
                 for k in 0..=du {
@@ -322,7 +392,7 @@ impl NurbsSurface {
                             let row_base = (first_u + a) * nv + first_v;
                             for b in 0..q1 {
                                 let col = row_base + b;
-                                let wn = na * nv_ders[l * q1 + b] * w[col];
+                                let wn = na * nv_ders[l * q1 + b] * scale_w(w[col], ws);
                                 ad[cell_base + a * q1 + b] = wn;
                                 w_kl += wn;
                             }
@@ -532,10 +602,31 @@ impl NurbsSurface {
             let q1 = q + 1;
 
             let mut patch = [[0.0_f64; 4]; 16];
+            let mut w_min = f64::INFINITY;
+            let mut w_max = 0.0_f64;
             for l in 0..p1 {
                 let row = (first_u + l) * nv + first_v;
                 for k in 0..q1 {
-                    patch[l * 4 + k] = packed_net[row + k];
+                    let pt = packed_net[row + k];
+                    patch[l * 4 + k] = pt;
+                    let a = pt[3].abs();
+                    if a < w_min {
+                        w_min = a;
+                    }
+                    if a > w_max {
+                        w_max = a;
+                    }
+                }
+            }
+            let rational = self.weights.is_some();
+            if rational && (w_min < 1e-30 || w_max > 1e30) {
+                let ws = pow2_max_scale(w_max);
+                if ws != 1.0 {
+                    for l in 0..p1 {
+                        for k in 0..q1 {
+                            patch[l * 4 + k][3] /= ws;
+                        }
+                    }
                 }
             }
 
@@ -545,7 +636,6 @@ impl NurbsSurface {
             fill_span_reciprocals(sv, q, &self.knots_v, &mut rec_v);
 
             let bucket_indices = &order[offsets[b]..offsets[b + 1]];
-            let rational = self.weights.is_some();
 
             if p == 3 && q == 3 {
                 if rational {
@@ -582,7 +672,12 @@ impl NurbsSurface {
                             return Err(NurbsError::ZeroRationalDenominator { u });
                         }
                         let inv_w = 1.0 / sw;
-                        write_pt(local_i, [sx * inv_w, sy * inv_w, sz * inv_w]);
+                        let out_pt = if inv_w.is_finite() {
+                            [sx * inv_w, sy * inv_w, sz * inv_w]
+                        } else {
+                            [sx / sw, sy / sw, sz / sw]
+                        };
+                        write_pt(local_i, out_pt);
                     }
                 } else {
                     for (local_i, &orig_u32) in bucket_indices.iter().enumerate() {
@@ -671,7 +766,12 @@ impl NurbsSurface {
                         return Err(NurbsError::ZeroRationalDenominator { u });
                     }
                     let inv_w = 1.0 / sw;
-                    write_pt(local_i, [sx * inv_w, sy * inv_w, sz * inv_w]);
+                    let out_pt = if inv_w.is_finite() {
+                        [sx * inv_w, sy * inv_w, sz * inv_w]
+                    } else {
+                        [sx / sw, sy / sw, sz / sw]
+                    };
+                    write_pt(local_i, out_pt);
                 } else {
                     let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
                     for l in 0..p1 {
@@ -916,6 +1016,32 @@ impl NurbsSurface {
 
         let row_stride = r_u * ncomp;
         let work_per_item = self.grid_contract_work_per_item(nu_eval, r_u);
+        let grid_w_scale = match self.weights.as_deref() {
+            Some(w) => global_weight_scale_if_safe(w),
+            None => Some(1.0),
+        };
+
+        if grid_w_scale.is_none() {
+            for iu in 0..nu_eval {
+                let bu = &nu_vals[iu * p1..(iu + 1) * p1];
+                let su = spans_u[iu];
+                let u_val = us[iu];
+                for jv in 0..nv_eval {
+                    let bv = &nv_vals[jv * q1..(jv + 1) * q1];
+                    let off = (iu * nv_eval + jv) * dim;
+                    self.contract_point(
+                        su,
+                        bu,
+                        spans_v[jv],
+                        bv,
+                        u_val,
+                        &mut out[off..off + dim],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        let w_scale = grid_w_scale.unwrap_or(1.0);
 
         #[cfg(feature = "parallel")]
         if let Some(chunk_size) = plan_parallel_chunk(total_pts, work_per_item) {
@@ -937,6 +1063,7 @@ impl NurbsSurface {
                                     &spans_v[j0..j0 + t_len],
                                     &nv_vals[j0 * q1..(j0 + t_len) * q1],
                                     t_len,
+                                    w_scale,
                                     &mut buf,
                                 );
                                 buf
@@ -953,6 +1080,7 @@ impl NurbsSurface {
                                     &spans_v[j0..j0 + t_len],
                                     &nv_vals[j0 * q1..(j0 + t_len) * q1],
                                     t_len,
+                                    w_scale,
                                     &mut buf,
                                 );
                                 buf
@@ -1051,6 +1179,7 @@ impl NurbsSurface {
                 &spans_v[jv_start..jv_start + tile_len],
                 &nv_vals[jv_start * q1..(jv_start + tile_len) * q1],
                 tile_len,
+                w_scale,
                 &mut r_tile[..row_stride * tile_len],
             );
             if p1 == 4 && dim == 3 {
@@ -1103,6 +1232,7 @@ impl NurbsSurface {
         spans_v: &[usize],
         nv_vals: &[f64],
         tile_len: usize,
+        w_scale: f64,
         r_out: &mut [f64],
     ) {
         let q = self.degree_v;
@@ -1149,7 +1279,7 @@ impl NurbsSurface {
                         let (mut rx, mut ry, mut rz, mut rw) = (0.0, 0.0, 0.0, 0.0);
                         for (k, &nv_k) in bv.iter().enumerate() {
                             let cp_idx = row_base + k;
-                            let bw = nv_k * weights[cp_idx];
+                            let bw = nv_k * scale_w(weights[cp_idx], w_scale);
                             rw += bw;
                             let off = cp_idx * 3;
                             rx += bw * self.ctrlpts[off];
@@ -1194,7 +1324,7 @@ impl NurbsSurface {
                         let mut rw = 0.0;
                         for (k, &nv_k) in bv.iter().enumerate() {
                             let cp_idx = row_base + k;
-                            let bw = nv_k * weights[cp_idx];
+                            let bw = nv_k * scale_w(weights[cp_idx], w_scale);
                             rw += bw;
                             let off = cp_idx * dim;
                             for d in 0..dim {
@@ -1329,15 +1459,17 @@ impl NurbsSurface {
                 if !all_ok {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
-                let mut inv_w = [0.0_f64; GRID_V_TILE];
-                for j in 0..tile_len {
-                    inv_w[j] = 1.0 / sw[j];
-                }
                 for (j, pt) in out_row.chunks_exact_mut(3).enumerate() {
-                    let iw = inv_w[j];
-                    pt[0] = sx[j] * iw;
-                    pt[1] = sy[j] * iw;
-                    pt[2] = sz[j] * iw;
+                    let iw = 1.0 / sw[j];
+                    if iw.is_finite() {
+                        pt[0] = sx[j] * iw;
+                        pt[1] = sy[j] * iw;
+                        pt[2] = sz[j] * iw;
+                    } else {
+                        pt[0] = sx[j] / sw[j];
+                        pt[1] = sy[j] / sw[j];
+                        pt[2] = sz[j] / sw[j];
+                    }
                 }
                 Ok(())
             }
@@ -1380,8 +1512,14 @@ impl NurbsSurface {
                 }
                 for (j, pt) in out_row.chunks_exact_mut(dim).enumerate() {
                     let iw = 1.0 / sw[j];
-                    for acc in pt.iter_mut() {
-                        *acc *= iw;
+                    if iw.is_finite() {
+                        for acc in pt.iter_mut() {
+                            *acc *= iw;
+                        }
+                    } else {
+                        for acc in pt.iter_mut() {
+                            *acc /= sw[j];
+                        }
                     }
                 }
                 Ok(())
@@ -1568,13 +1706,14 @@ impl NurbsSurface {
                 Ok(())
             }
             (Some(weights), 3) => {
+                let ws = patch_weight_scale(weights, first_u, first_v, bu.len(), bv.len(), nv);
                 let (mut sx, mut sy, mut sz, mut sw) = (0.0, 0.0, 0.0, 0.0);
                 for (l, &nu_l) in bu.iter().enumerate() {
                     let row_base = (first_u + l) * nv + first_v;
                     let (mut rx, mut ry, mut rz, mut rw) = (0.0, 0.0, 0.0, 0.0);
                     for (k, &nv_k) in bv.iter().enumerate() {
                         let cp_idx = row_base + k;
-                        let bw = nv_k * weights[cp_idx];
+                        let bw = nv_k * scale_w(weights[cp_idx], ws);
                         rw += bw;
                         let off = cp_idx * 3;
                         rx += bw * self.ctrlpts[off];
@@ -1590,12 +1729,19 @@ impl NurbsSurface {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
                 let inv_w = 1.0 / sw;
-                out[0] = sx * inv_w;
-                out[1] = sy * inv_w;
-                out[2] = sz * inv_w;
+                if inv_w.is_finite() {
+                    out[0] = sx * inv_w;
+                    out[1] = sy * inv_w;
+                    out[2] = sz * inv_w;
+                } else {
+                    out[0] = sx / sw;
+                    out[1] = sy / sw;
+                    out[2] = sz / sw;
+                }
                 Ok(())
             }
             (Some(weights), _) => {
+                let ws = patch_weight_scale(weights, first_u, first_v, bu.len(), bv.len(), nv);
                 out.fill(0.0);
                 let mut w_sum = 0.0;
                 let mut r_row = [0.0_f64; 8];
@@ -1612,7 +1758,7 @@ impl NurbsSurface {
                     let mut rw = 0.0;
                     for (k, &nv_k) in bv.iter().enumerate() {
                         let cp_idx = row_base + k;
-                        let bw = nv_k * weights[cp_idx];
+                        let bw = nv_k * scale_w(weights[cp_idx], ws);
                         rw += bw;
                         let off = cp_idx * dim;
                         let cp = &self.ctrlpts[off..off + dim];
@@ -1629,8 +1775,14 @@ impl NurbsSurface {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 }
                 let inv_w = 1.0 / w_sum;
-                for acc in out.iter_mut() {
-                    *acc *= inv_w;
+                if inv_w.is_finite() {
+                    for acc in out.iter_mut() {
+                        *acc *= inv_w;
+                    }
+                } else {
+                    for acc in out.iter_mut() {
+                        *acc /= w_sum;
+                    }
                 }
                 Ok(())
             }

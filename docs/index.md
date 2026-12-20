@@ -9,7 +9,7 @@
 1. **Evaluate:** SIMD-accelerated (`pulp` ARM64 NEON / x86_64 AVX2+FMA) curve & tensor-product surface evaluation, arbitrary-order derivatives, curvature, arc-length resampling, and uniform/adaptive untrimmed tessellation (`TriangleMesh`).
 2. **Project:** Top-K AABB + safeguarded Newton foot-point projection onto curves and surfaces (`project_point`, `project_points_batch`).
 3. **Fit:** Global/local B-spline interpolation & approximation (`A9.1`–`A9.12`) plus joint nonlinear **rational NURBS fitting** (VarPro / banded Levenberg–Marquardt + Schur ODR & conic fitting).
-4. **Interoperate:** Sparse CSR `basis_matrix` export (direct SciPy / future PyTorch & JAX bridge), `scipy.interpolate` `BSpline`/`NdBSpline` converters, `rtgeomdl.compat` (`geomdl` API + JSON exchange), and thin `trimesh`/`PyVista`/`meshio` adapters.
+4. **Differentiate:** Pure-Rust analytic VJP/JVP for curve & surface evaluation/derivatives, Envelope-theorem & KKT-IFT projection gradients, and differentiable linear LSQ plans, with optional GPU/JIT-native **`rtgeomdl.torch`** and **`rtgeomdl.jax`** bridges (see [Differentiable NURBS](differentiable.md)), plus sparse CSR `basis_matrix`, `scipy.interpolate` converters, `rtgeomdl.compat`, and `trimesh`/`PyVista`/`meshio` adapters.
 
 ## Quickstart
 

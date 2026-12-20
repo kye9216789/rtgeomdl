@@ -5,6 +5,7 @@ pub(crate) mod bezier;
 pub(crate) mod conics;
 pub(crate) mod curve;
 pub(crate) mod curve_ops;
+pub(crate) mod diff;
 pub(crate) mod error;
 pub(crate) mod exchange;
 pub(crate) mod fitting;
@@ -37,6 +38,13 @@ pub use conics::{
 };
 pub use curve::{NurbsCurve, PreparedCurve};
 pub use curve_ops::make_compatible;
+pub use diff::{
+    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_jvp, curve_eval_vjp,
+    project_curve_distance_vjp, project_curve_vjp, project_surface_distance_vjp,
+    project_surface_vjp, surface_eval_ders1_vjp, surface_eval_grid_vjp, surface_eval_jvp,
+    surface_eval_vjp, CurveEvalVjp, CurveLsqDiffPlan, CurveProjectVjp, ProjectDistanceVjp,
+    SurfaceEvalVjp, SurfaceLsqDiffPlan, SurfaceProjectVjp,
+};
 pub use error::NurbsError;
 pub use exchange::{
     bspline_to_piecewise_power, canonicalize_curve_for_exchange, canonicalize_surface_for_exchange,

@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [fuzz_curve_ops, fuzz_rational_fit, fuzz_surface_ops]
+        target: [fuzz_curve_ops, fuzz_rational_fit, fuzz_surface_ops, fuzz_diff]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

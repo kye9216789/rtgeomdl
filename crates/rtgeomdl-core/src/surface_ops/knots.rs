@@ -5,6 +5,7 @@ use crate::curve_ops::{
 };
 use crate::error::NurbsError;
 use crate::knot::is_periodic_knots;
+use crate::param::dist;
 use crate::surface::NurbsSurface;
 
 impl NurbsSurface {
@@ -24,15 +25,7 @@ impl NurbsSurface {
                 let idx_b = (wrap_start + i) * nv + j;
                 let a = &ctrlpts[idx_a * dim..(idx_a + 1) * dim];
                 let b = &ctrlpts[idx_b * dim..(idx_b + 1) * dim];
-                let dist_sq: f64 = a
-                    .iter()
-                    .zip(b.iter())
-                    .map(|(&va, &vb)| {
-                        let d = va - vb;
-                        d * d
-                    })
-                    .sum();
-                if dist_sq.sqrt() > tol {
+                if dist(a, b) > tol {
                     return false;
                 }
                 if let Some(w) = self.weights() {
@@ -61,15 +54,7 @@ impl NurbsSurface {
                 let idx_b = i * nv + wrap_start + j;
                 let a = &ctrlpts[idx_a * dim..(idx_a + 1) * dim];
                 let b = &ctrlpts[idx_b * dim..(idx_b + 1) * dim];
-                let dist_sq: f64 = a
-                    .iter()
-                    .zip(b.iter())
-                    .map(|(&va, &vb)| {
-                        let d = va - vb;
-                        d * d
-                    })
-                    .sum();
-                if dist_sq.sqrt() > tol {
+                if dist(a, b) > tol {
                     return false;
                 }
                 if let Some(w) = self.weights() {
@@ -213,6 +198,8 @@ impl NurbsSurface {
             pw: left_pw,
             knots_u: left_knots,
             knots_v: hs.knots_v.clone(),
+            origin: hs.origin.clone(),
+            w_scale: hs.w_scale,
         }
         .to_surface()?;
         let right = HomogSurface {
@@ -225,6 +212,8 @@ impl NurbsSurface {
             pw: right_pw,
             knots_u: right_knots,
             knots_v: hs.knots_v,
+            origin: hs.origin,
+            w_scale: hs.w_scale,
         }
         .to_surface()?;
         Ok((left, right))
@@ -274,6 +263,8 @@ impl NurbsSurface {
             pw: left_pw,
             knots_u: hs.knots_u.clone(),
             knots_v: left_knots,
+            origin: hs.origin.clone(),
+            w_scale: hs.w_scale,
         }
         .to_surface()?;
         let right = HomogSurface {
@@ -286,6 +277,8 @@ impl NurbsSurface {
             pw: right_pw,
             knots_u: hs.knots_u,
             knots_v: right_knots,
+            origin: hs.origin,
+            w_scale: hs.w_scale,
         }
         .to_surface()?;
         Ok((left, right))
@@ -327,6 +320,8 @@ impl NurbsSurface {
                     pw: patch_pw,
                     knots_u: knots_u.clone(),
                     knots_v,
+                    origin: hs.origin.clone(),
+                    w_scale: hs.w_scale,
                 }
                 .to_surface()?;
                 row.push(patch);

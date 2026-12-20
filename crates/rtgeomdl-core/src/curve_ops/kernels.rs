@@ -4,6 +4,26 @@ use crate::bezier::decompose_segments_into;
 use crate::error::NurbsError;
 use crate::knot::is_clamped;
 
+#[inline]
+fn safe_knot_ratio(num_hi: f64, num_lo: f64, den_hi: f64, den_lo: f64) -> f64 {
+    let num = num_hi - num_lo;
+    let den = den_hi - den_lo;
+    if num.is_finite() && den.is_finite() {
+        num / den
+    } else {
+        (0.5 * num_hi - 0.5 * num_lo) / (0.5 * den_hi - 0.5 * den_lo)
+    }
+}
+
+#[inline]
+fn safe_unclamp_dt(cand: f64, fallback: f64) -> f64 {
+    if cand > 0.0 && cand.is_finite() && (!fallback.is_finite() || cand <= 1e3 * fallback) {
+        cand
+    } else {
+        fallback
+    }
+}
+
 pub(super) fn validate_super_buffer(
     pw: &[f64],
     ncomp: usize,
@@ -140,8 +160,7 @@ pub fn insert_knot_kernel(
     for j in 1..=r {
         l_idx = k - degree + j;
         for i in 0..=(degree - j - s) {
-            let denom = knots[i + k + 1] - knots[l_idx + i];
-            let alpha = (u - knots[l_idx + i]) / denom;
+            let alpha = safe_knot_ratio(u, knots[l_idx + i], knots[i + k + 1], knots[l_idx + i]);
             let one_minus = 1.0 - alpha;
             let dst = i * ncomp;
             let nxt = (i + 1) * ncomp;
@@ -211,7 +230,7 @@ pub fn eval_corner_cut_kernel(
         for i in 0..=(r - j) {
             let u_lo = knots[start_cp + j + i];
             let u_hi = knots[i + k + 1];
-            let alpha = (u - u_lo) / (u_hi - u_lo);
+            let alpha = safe_knot_ratio(u, u_lo, u_hi, u_lo);
             let one_minus = 1.0 - alpha;
             let dst = i * ncomp;
             let nxt = (i + 1) * ncomp;
@@ -337,13 +356,13 @@ pub fn refine_knots_kernel(
 
         for l in 1..=degree {
             let ind = k - degree + l;
-            let mut alfa = ubar[k + l] - xj;
+            let u_hi = ubar[k + l];
             let dst = (ind - 1) * ncomp;
             let src = ind * ncomp;
-            if alfa.abs() == 0.0 {
+            if u_hi == xj {
                 qw.copy_within(src..src + ncomp, dst);
             } else {
-                alfa /= ubar[k + l] - knots[i - degree + l];
+                let alfa = safe_knot_ratio(u_hi, xj, u_hi, knots[i - degree + l]);
                 let one_minus = 1.0 - alfa;
                 for c in 0..ncomp {
                     qw[dst + c] = alfa * qw[dst + c] + one_minus * qw[src + c];
@@ -447,57 +466,52 @@ pub fn unclamp_kernel(
 
     if degree >= 2 {
         for i in 0..=(degree - 2) {
-            let mut dt = out_knots[n - i + 1] - out_knots[n - i];
-            if dt <= 0.0 {
-                dt = fallback_left;
-            }
+            let dt = safe_unclamp_dt(out_knots[n - i + 1] - out_knots[n - i], fallback_left);
             out_knots[degree - i - 1] = out_knots[degree - i] - dt;
             let mut k = degree - 1;
             for j in (0..=i).rev() {
-                let alpha =
-                    (out_knots[degree] - out_knots[k]) / (out_knots[degree + j + 1] - out_knots[k]);
-                let inv = 1.0 / (1.0 - alpha);
+                let u_lo = out_knots[k];
+                let u_c = out_knots[degree];
+                let u_hi = out_knots[degree + j + 1];
+                let beta = safe_knot_ratio(u_c, u_lo, u_hi, u_c);
                 let dst = j * ncomp;
                 let nxt = (j + 1) * ncomp;
                 for c in 0..ncomp {
-                    out_pw[dst + c] = (out_pw[dst + c] - alpha * out_pw[nxt + c]) * inv;
+                    out_pw[dst + c] = out_pw[dst + c] + beta * (out_pw[dst + c] - out_pw[nxt + c]);
                 }
                 k -= 1;
             }
         }
     }
 
-    let mut dt0 = out_knots[n - degree + 2] - out_knots[n - degree + 1];
-    if dt0 <= 0.0 {
-        dt0 = fallback_left;
-    }
+    let dt0 = safe_unclamp_dt(
+        out_knots[n - degree + 2] - out_knots[n - degree + 1],
+        fallback_left,
+    );
     out_knots[0] = out_knots[1] - dt0;
 
     if degree >= 2 {
         for i in 0..=(degree - 2) {
-            let mut dt = out_knots[degree + i + 1] - out_knots[degree + i];
-            if dt <= 0.0 {
-                dt = fallback_right;
-            }
+            let dt = safe_unclamp_dt(out_knots[degree + i + 1] - out_knots[degree + i], fallback_right);
             out_knots[n + i + 2] = out_knots[n + i + 1] + dt;
             for j in (0..=i).rev() {
-                let alpha = (out_knots[n + 1] - out_knots[n - j])
-                    / (out_knots[n - j + i + 2] - out_knots[n - j]);
-                let inv = 1.0 / alpha;
-                let one_minus = 1.0 - alpha;
+                let u_lo = out_knots[n - j];
+                let u_c = out_knots[n + 1];
+                let u_hi = out_knots[n - j + i + 2];
+                let beta = safe_knot_ratio(u_hi, u_c, u_c, u_lo);
                 let dst = (n - j) * ncomp;
                 let prev = (n - j - 1) * ncomp;
                 for c in 0..ncomp {
-                    out_pw[dst + c] = (out_pw[dst + c] - one_minus * out_pw[prev + c]) * inv;
+                    out_pw[dst + c] = out_pw[dst + c] + beta * (out_pw[dst + c] - out_pw[prev + c]);
                 }
             }
         }
     }
 
-    let mut dtm = out_knots[2 * degree] - out_knots[2 * degree - 1];
-    if dtm <= 0.0 {
-        dtm = fallback_right;
-    }
+    let dtm = safe_unclamp_dt(
+        out_knots[2 * degree] - out_knots[2 * degree - 1],
+        fallback_right,
+    );
     out_knots[n + degree + 1] = out_knots[n + degree] + dtm;
 
     Ok((out_pw, out_knots))
@@ -520,7 +534,7 @@ pub fn reverse_kernel(
     let m = knots.len() - 1;
     let u0 = knots[degree];
     let u1 = knots[n + 1];
-    let mirror = u0 + u1;
+    let u_sum = u0 + u1;
     let mut rev_knots = vec![0.0_f64; knots.len()];
     for j in 0..=m {
         let src_idx = m - j;
@@ -529,10 +543,37 @@ pub fn reverse_kernel(
             u1
         } else if k == u1 {
             u0
-        } else if src_idx > degree && src_idx < n + 1 {
-            (mirror - k).clamp(u0, u1)
         } else {
-            mirror - k
+            let mapped = if u_sum.is_finite() {
+                let s = u_sum - k;
+                if s.is_finite() {
+                    s
+                } else {
+                    let d = u1 - k;
+                    if d.is_finite() {
+                        u0 + d
+                    } else {
+                        u1 - (k - u0)
+                    }
+                }
+            } else {
+                let d = u1 - k;
+                if d.is_finite() {
+                    let s = u0 + d;
+                    if s.is_finite() {
+                        s
+                    } else {
+                        u1 - (k - u0)
+                    }
+                } else {
+                    u1 - (k - u0)
+                }
+            };
+            if src_idx > degree && src_idx < n + 1 {
+                mapped.clamp(u0, u1)
+            } else {
+                mapped
+            }
         };
         rev_knots[j] = if j > 0 && v < rev_knots[j - 1] {
             rev_knots[j - 1]

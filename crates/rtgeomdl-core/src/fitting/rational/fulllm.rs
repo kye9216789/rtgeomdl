@@ -42,6 +42,7 @@ pub(super) fn optimize_full_lm(
             dim,
             degree,
             num_ctrlpts,
+            knots,
             &weights,
             fairness,
             pin_direct,
@@ -59,6 +60,7 @@ pub(super) fn optimize_full_lm(
                 dim,
                 degree,
                 num_ctrlpts,
+                knots,
                 &weights,
                 fairness,
                 pin_direct,
@@ -710,17 +712,41 @@ pub(super) fn optimize_full_lm(
 
         let neg_grad: Vec<f64> = grad.iter().map(|&v| -v).collect();
         let diag_scales: Vec<f64> = (0..n_vars).map(|r| h.get(r, r).max(1e-6)).collect();
+        let inv_sqrt_d: Vec<f64> = diag_scales.iter().map(|&s| 1.0 / s.sqrt()).collect();
+        let mut h_eq = SymBandedMatrix::new(n_vars, bw);
+        for r in 0..n_vars {
+            let c_start = r.saturating_sub(bw);
+            let sr = inv_sqrt_d[r];
+            for (c, &sc) in inv_sqrt_d.iter().enumerate().take(r + 1).skip(c_start) {
+                let v = h.get(r, c);
+                if v != 0.0 {
+                    h_eq.add_lower_unchecked(r, c, v * sr * sc);
+                }
+            }
+        }
+        let neg_grad_eq: Vec<f64> = neg_grad
+            .iter()
+            .zip(inv_sqrt_d.iter())
+            .map(|(&g, &s)| g * s)
+            .collect();
         let param_norm = (ctrlpts.iter().map(|&v| v * v).sum::<f64>()
             + eta.iter().map(|&v| v * v).sum::<f64>())
         .sqrt();
         let mut accepted = false;
         for _lm_try in 0..18 {
-            let mut h_damp = h.clone();
-            for (r, &scale) in diag_scales.iter().enumerate() {
-                h_damp.add_lower(r, r, mu * scale)?;
+            let mu_used = mu;
+            let mut h_damp = h_eq.clone();
+            for r in 0..n_vars {
+                h_damp.add_lower(r, r, mu_used)?;
             }
             let delta = match BandedCholesky::factor(&h_damp) {
-                Ok(ch) => ch.solve_multi(&neg_grad, 1)?,
+                Ok(ch) => {
+                    let mut y = ch.solve_multi(&neg_grad_eq, 1)?;
+                    for r in 0..n_vars {
+                        y[r] *= inv_sqrt_d[r];
+                    }
+                    y
+                }
                 Err(_) => {
                     mu = (mu * 8.0).clamp(1e-7, 1e12);
                     continue;
@@ -764,7 +790,7 @@ pub(super) fn optimize_full_lm(
             if cand_cost < cur_cost {
                 let prev_cost = cur_cost;
                 let actual_red = prev_cost - cand_cost;
-                let pred_red = lm_predicted_reduction(&delta, &diag_scales, &grad, mu);
+                let pred_red = lm_predicted_reduction(&delta, &diag_scales, &grad, mu_used);
                 let step_norm = (cand_ctrl
                     .iter()
                     .zip(ctrlpts.iter())
@@ -787,10 +813,17 @@ pub(super) fn optimize_full_lm(
                 w_vals = cand_wvals;
                 cur_cost = cand_cost;
 
-                mu = lm_update_damping(mu, actual_red, pred_red);
+                mu = lm_update_damping(mu_used, actual_red, pred_red);
                 accepted = true;
                 if lm_step_converged(
-                    step_norm, param_norm, prev_cost, cand_cost, pred_red, opts.tol,
+                    step_norm,
+                    param_norm,
+                    prev_cost,
+                    cand_cost,
+                    pred_red,
+                    pgrad_norm,
+                    mu_used,
+                    opts.tol,
                 ) {
                     converged = true;
                 }

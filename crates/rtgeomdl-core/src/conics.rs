@@ -1,7 +1,7 @@
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::param::{dot, norm, norm_sq};
-use crate::roots::solve_2x2_closed_form;
+use crate::homog::local_weight_scale;
+use crate::param::{dist, dot, norm, safe_unit_vec};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,60 +59,98 @@ fn orthonormal_frame(
     validate_finite_slice(x_axis, "x_axis")?;
     validate_finite_slice(y_axis, "y_axis")?;
 
-    let nx = norm(x_axis);
-    if nx <= 1e-15 {
+    let mut ux = vec![0.0_f64; dim];
+    if safe_unit_vec(x_axis, &mut ux).is_none() {
         return Err(NurbsError::DegenerateData {
             reason: "x_axis must be non-zero",
         });
     }
-    let ux: Vec<f64> = x_axis.iter().map(|&v| v / nx).collect();
 
-    let ny_orig = norm(y_axis);
-    if ny_orig <= 1e-15 {
+    let mut uy_init = vec![0.0_f64; dim];
+    if safe_unit_vec(y_axis, &mut uy_init).is_none() {
         return Err(NurbsError::DegenerateData {
             reason: "y_axis must be non-zero",
         });
     }
-    let proj = dot(y_axis, &ux);
-    let y_orth: Vec<f64> = y_axis
+    let proj = dot(&uy_init, &ux);
+    let y_orth: Vec<f64> = uy_init
         .iter()
         .zip(ux.iter())
         .map(|(&yv, &xv)| yv - proj * xv)
         .collect();
-    let ny = norm(&y_orth);
-    if ny <= 1e-12 * ny_orig {
-        return Err(NurbsError::DegenerateData {
+    let mut uy = vec![0.0_f64; dim];
+    match safe_unit_vec(&y_orth, &mut uy) {
+        Some(ny) if ny > 1e-12 => Ok((ux, uy)),
+        _ => Err(NurbsError::DegenerateData {
             reason: "x_axis and y_axis must be linearly independent",
-        });
+        }),
     }
-    let uy: Vec<f64> = y_orth.iter().map(|&v| v / ny).collect();
-    Ok((ux, uy))
+}
+
+fn orthogonal_sin_unit(u0: &[f64], u1: &[f64]) -> (f64, Vec<f64>) {
+    let dim = u0.len();
+    let c = dot(u0, u1);
+    let mut v = vec![0.0_f64; dim];
+    if c >= 0.0 {
+        for k in 0..dim {
+            v[k] = u1[k] - u0[k];
+        }
+    } else {
+        for k in 0..dim {
+            v[k] = u1[k] + u0[k];
+        }
+    }
+    let p1 = dot(&v, u0);
+    for k in 0..dim {
+        v[k] -= p1 * u0[k];
+    }
+    let p2 = dot(&v, u0);
+    for k in 0..dim {
+        v[k] -= p2 * u0[k];
+    }
+    let mut e1 = vec![0.0_f64; dim];
+    match safe_unit_vec(&v, &mut e1) {
+        Some(s) => (s, e1),
+        None => (0.0, e1),
+    }
 }
 
 fn intersect_lines_nd(p0: &[f64], d0: &[f64], p1: &[f64], d1: &[f64]) -> Option<(f64, f64, f64)> {
     let dim = p0.len();
-    let a00 = norm_sq(d0);
-    let a11 = norm_sq(d1);
-    if a00 <= 0.0 || a11 <= 0.0 {
+    let mut u0 = vec![0.0_f64; dim];
+    let mut u1 = vec![0.0_f64; dim];
+    let n0 = safe_unit_vec(d0, &mut u0)?;
+    let n1 = safe_unit_vec(d1, &mut u1)?;
+
+    let (sin_theta, e1) = orthogonal_sin_unit(&u0, &u1);
+    if sin_theta <= 1e-13 {
         return None;
     }
-    let a01 = -dot(d0, d1);
+
+    let c = dot(&u0, &u1);
     let mut diff = vec![0.0_f64; dim];
     for k in 0..dim {
         diff[k] = p1[k] - p0[k];
     }
-    let b0 = dot(d0, &diff);
-    let b1 = -dot(d1, &diff);
-
-    let (s0, s1) = solve_2x2_closed_form(a00, a01, a01, a11, b0, b1, 1e-12)?;
-    let mut gap_sq = 0.0_f64;
-    for k in 0..dim {
-        let q0 = p0[k] + s0 * d0[k];
-        let q1 = p1[k] + s1 * d1[k];
-        let e = q0 - q1;
-        gap_sq += e * e;
+    let diff_u0 = dot(&diff, &u0);
+    let diff_e1 = dot(&diff, &e1);
+    let s1_unit = -diff_e1 / sin_theta;
+    let s0_unit = diff_u0 + s1_unit * c;
+    if !s0_unit.is_finite() || !s1_unit.is_finite() {
+        return None;
     }
-    Some((s0, s1, gap_sq.sqrt()))
+
+    let mut gap_vec = vec![0.0_f64; dim];
+    for k in 0..dim {
+        gap_vec[k] = diff[k] - diff_u0 * u0[k] - diff_e1 * e1[k];
+    }
+    let gap = norm(&gap_vec);
+    let t0 = s0_unit / n0;
+    let t1 = s1_unit / n1;
+    if !t0.is_finite() || !t1.is_finite() || !gap.is_finite() {
+        return None;
+    }
+    Some((t0, t1, gap))
 }
 
 impl ConicBezierArc {
@@ -267,6 +305,11 @@ pub fn make_nurbs_circle(
     let two_pi = 2.0 * PI;
     let mut end = theta_end;
     if end < theta_start {
+        if theta_start - end <= 1e-12 {
+            return Err(NurbsError::InvalidRange {
+                reason: "arc sweep angle must be strictly positive",
+            });
+        }
         end += two_pi;
     }
     let mut theta = end - theta_start;
@@ -354,24 +397,21 @@ pub fn make_one_conic_arc(
         validate_finite_slice(arr, name)?;
     }
 
-    let nt0 = norm(t0);
-    let nt2 = norm(t2);
-    if nt0 == 0.0 || nt2 == 0.0 {
+    let mut ut0 = vec![0.0_f64; dim];
+    let mut ut2 = vec![0.0_f64; dim];
+    if safe_unit_vec(t0, &mut ut0).is_none() || safe_unit_vec(t2, &mut ut2).is_none() {
         return Err(NurbsError::DegenerateData {
             reason: "end tangents must be non-zero",
         });
     }
-    let ut0: Vec<f64> = t0.iter().map(|&v| v / nt0).collect();
-    let ut2: Vec<f64> = t2.iter().map(|&v| v / nt2).collect();
 
     let v02: Vec<f64> = (0..dim).map(|d| p2[d] - p0[d]).collect();
-    let chord_len = norm(&v02);
-    if chord_len == 0.0 {
+    let mut u02 = vec![0.0_f64; dim];
+    let Some(chord_len) = safe_unit_vec(&v02, &mut u02) else {
         return Err(NurbsError::DegenerateData {
             reason: "conic arc endpoints p0 and p2 must be distinct",
         });
-    }
-    let u02: Vec<f64> = v02.iter().map(|&v| v / chord_len).collect();
+    };
     let dp0: Vec<f64> = (0..dim).map(|d| p[d] - p0[d]).collect();
     let dp2: Vec<f64> = (0..dim).map(|d| p[d] - p2[d]).collect();
     if norm(&dp0) <= 1e-14 * chord_len || norm(&dp2) <= 1e-14 * chord_len {
@@ -380,10 +420,10 @@ pub fn make_one_conic_arc(
         });
     }
 
-    let cos_t = dot(&ut0, &ut2).abs();
+    let (sin_t, _) = orthogonal_sin_unit(&ut0, &ut2);
     let coplanar_tol = 1e-7 * chord_len;
 
-    if cos_t >= 1.0 - 1e-12 {
+    if sin_t <= 1e-12 {
         let (alpha0, s_chord, gap) =
             intersect_lines_nd(p, &ut0, p0, &u02).ok_or(NurbsError::DegenerateData {
                 reason: "parallel tangents are collinear with chord",
@@ -424,13 +464,15 @@ pub fn make_one_conic_arc(
     }
     let p1: Vec<f64> = (0..dim).map(|d| p0[d] + s0 * ut0[d]).collect();
     let v1p: Vec<f64> = (0..dim).map(|d| p[d] - p1[d]).collect();
-    let p1p_len = norm(&v1p);
-    if p1p_len <= 1e-14 * chord_len {
-        return Err(NurbsError::DegenerateData {
-            reason: "interior point coincides with tangent intersection p1",
-        });
-    }
-    let u1p: Vec<f64> = v1p.iter().map(|&v| v / p1p_len).collect();
+    let mut u1p = vec![0.0_f64; dim];
+    let p1p_len = match safe_unit_vec(&v1p, &mut u1p) {
+        Some(len) if len > 1e-14 * chord_len => len,
+        _ => {
+            return Err(NurbsError::DegenerateData {
+                reason: "interior point coincides with tangent intersection p1",
+            });
+        }
+    };
 
     let (_gamma, s_chord, shoulder_gap) =
         intersect_lines_nd(&p1, &u1p, p0, &u02).ok_or(NurbsError::DegenerateData {
@@ -450,14 +492,14 @@ pub fn make_one_conic_arc(
 
     let a = (alpha2 / (1.0 - alpha2)).sqrt();
     let u = a / (1.0 + a);
-    let p1_minus_p: Vec<f64> = (0..dim).map(|d| p1[d] - p[d]).collect();
-    let denom = 2.0 * u * (1.0 - u) * norm_sq(&p1_minus_p);
-    if denom <= 1e-30 * chord_len * chord_len {
+    let u_p1_minus_p: Vec<f64> = u1p.iter().map(|&v| -v).collect();
+    let denom = 2.0 * u * (1.0 - u) * p1p_len;
+    if denom <= 1e-15 * chord_len {
         return Err(NurbsError::DegenerateData {
             reason: "degenerate denominator in conic weight calculation",
         });
     }
-    let num = (1.0 - u) * (1.0 - u) * dot(&dp0, &p1_minus_p) + u * u * dot(&dp2, &p1_minus_p);
+    let num = (1.0 - u) * (1.0 - u) * dot(&dp0, &u_p1_minus_p) + u * u * dot(&dp2, &u_p1_minus_p);
     let w1 = num / denom;
     if !w1.is_finite() || w1 <= -1.0 {
         return Err(NurbsError::InvalidParameters {
@@ -496,9 +538,12 @@ pub fn make_open_conic(
     } else {
         let v10: Vec<f64> = (0..arc.dim).map(|d| arc.p0[d] - arc.p1[d]).collect();
         let v12: Vec<f64> = (0..arc.dim).map(|d| arc.p2[d] - arc.p1[d]).collect();
-        let denom = norm(&v10) * norm(&v12);
-        let cos_ang = if denom > 0.0 {
-            (dot(&v10, &v12) / denom).clamp(-1.0, 1.0)
+        let mut u10 = vec![0.0_f64; arc.dim];
+        let mut u12 = vec![0.0_f64; arc.dim];
+        let cos_ang = if safe_unit_vec(&v10, &mut u10).is_some()
+            && safe_unit_vec(&v12, &mut u12).is_some()
+        {
+            dot(&u10, &u12).clamp(-1.0, 1.0)
         } else {
             1.0
         };
@@ -547,7 +592,7 @@ pub fn conic_shape_factor(w0: f64, w1: f64, w2: f64) -> Result<f64, NurbsError> 
             weight: w2,
         });
     }
-    Ok((w1 * w1) / (w0 * w2))
+    Ok((w1 / w0) * (w1 / w2))
 }
 
 pub fn classify_conic_bezier(
@@ -574,17 +619,20 @@ pub fn classify_conic_bezier(
     let k = conic_shape_factor(w0, w1, w2)?;
 
     let v02: Vec<f64> = (0..dim).map(|d| p2[d] - p0[d]).collect();
-    let len02 = norm(&v02);
-    if len02 == 0.0 {
+    let mut u02 = vec![0.0_f64; dim];
+    let Some(len02) = safe_unit_vec(&v02, &mut u02) else {
         return Ok(ConicType::Degenerate);
-    }
+    };
 
     if w1 == 0.0 {
-        let len1 = norm(p1);
+        let mut u1 = vec![0.0_f64; dim];
+        let Some(len1) = safe_unit_vec(p1, &mut u1) else {
+            return Ok(ConicType::Line);
+        };
         if len1 <= 1e-14 * len02 {
             return Ok(ConicType::Line);
         }
-        let cos_orth = dot(p1, &v02).abs() / (len1 * len02);
+        let cos_orth = dot(&u1, &u02).abs();
         if cos_orth <= 1e-9 && (len1 - 0.5 * len02).abs() <= 1e-9 * len02 {
             return Ok(ConicType::Circle);
         }
@@ -593,16 +641,25 @@ pub fn classify_conic_bezier(
 
     let v01: Vec<f64> = (0..dim).map(|d| p1[d] - p0[d]).collect();
     let v12: Vec<f64> = (0..dim).map(|d| p2[d] - p1[d]).collect();
-    let len01 = norm(&v01);
-    let len12 = norm(&v12);
+    let mut u01 = vec![0.0_f64; dim];
+    let mut u12 = vec![0.0_f64; dim];
+    let Some(len01) = safe_unit_vec(&v01, &mut u01) else {
+        return Ok(ConicType::Line);
+    };
+    let Some(len12) = safe_unit_vec(&v12, &mut u12) else {
+        return Ok(ConicType::Line);
+    };
     if len01 <= 1e-14 * len02 || len12 <= 1e-14 * len02 {
         return Ok(ConicType::Line);
     }
-    let cos_col = dot(&v01, &v12).abs() / (len01 * len12);
+    let cos_col = dot(&u01, &u12).abs();
     if (1.0 - cos_col).abs() <= 1e-12 {
         return Ok(ConicType::Line);
     }
 
+    if k.is_nan() {
+        return Ok(ConicType::Degenerate);
+    }
     if (k - 1.0).abs() <= 1e-10 {
         return Ok(ConicType::Parabola);
     }
@@ -610,8 +667,7 @@ pub fn classify_conic_bezier(
         return Ok(ConicType::Hyperbola);
     }
 
-    let v10: Vec<f64> = (0..dim).map(|d| p0[d] - p1[d]).collect();
-    let cos_apex = (dot(&v10, &v12) / (len01 * len12)).clamp(-1.0, 1.0);
+    let cos_apex = (-dot(&u01, &u12)).clamp(-1.0, 1.0);
     let apex = cos_apex.acos();
     let sweep = PI - apex;
     let w_circle = (0.5 * sweep).cos();
@@ -651,14 +707,30 @@ fn transform_implicit_to_normalized(
     cy: f64,
     scale: f64,
 ) -> Result<[f64; 6], NurbsError> {
-    let [a, b, c, d, e, f] = coeffs;
-    let s2 = scale * scale;
-    let an = a * s2;
-    let bn = b * s2;
-    let cn = c * s2;
-    let dn = (2.0 * a * cx + b * cy + d) * scale;
-    let en = (b * cx + 2.0 * c * cy + e) * scale;
-    let fn_val = a * cx * cx + b * cx * cy + c * cy * cy + d * cx + e * cy + f;
+    let max_abs = coeffs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return Err(NurbsError::DegenerateData {
+            reason: "implicit conic coefficients are zero or non-finite",
+        });
+    }
+    let a = coeffs[0] / max_abs;
+    let b = coeffs[1] / max_abs;
+    let c = coeffs[2] / max_abs;
+    let d = coeffs[3] / max_abs;
+    let e = coeffs[4] / max_abs;
+    let f = coeffs[5] / max_abs;
+
+    let m = scale.max(cx.abs()).max(cy.abs()).max(1.0);
+    let sc = scale / m;
+    let ux = cx / m;
+    let uy = cy / m;
+    let sc2 = sc * sc;
+    let an = a * sc2;
+    let bn = b * sc2;
+    let cn = c * sc2;
+    let dn = (2.0 * a * ux + b * uy + d / m) * sc;
+    let en = (b * ux + 2.0 * c * uy + e / m) * sc;
+    let fn_val = a * ux * ux + b * ux * uy + c * uy * uy + (d * ux + e * uy) / m + (f / m) / m;
     normalize_implicit_coeffs([an, bn, cn, dn, en, fn_val])
 }
 
@@ -669,27 +741,39 @@ pub(crate) fn transform_implicit_from_normalized(
     scale: f64,
 ) -> Result<[f64; 6], NurbsError> {
     let [an, bn, cn, dn, en, fn_val] = coeffs_n;
-    let inv_s = 1.0 / scale;
-    let inv_s2 = inv_s * inv_s;
-    let a = an * inv_s2;
-    let b = bn * inv_s2;
-    let c = cn * inv_s2;
-    let d = -2.0 * a * cx - b * cy + dn * inv_s;
-    let e = -b * cx - 2.0 * c * cy + en * inv_s;
-    let f = a * cx * cx + b * cx * cy + c * cy * cy - dn * inv_s * cx - en * inv_s * cy + fn_val;
+    let m = scale.max(cx.abs()).max(cy.abs()).max(1.0);
+    let sc = scale / m;
+    let ux = cx / m;
+    let uy = cy / m;
+    let a = (an / m) / m;
+    let b = (bn / m) / m;
+    let c = (cn / m) / m;
+    let d = (-2.0 * an * ux - bn * uy + dn * sc) / m;
+    let e = (-bn * ux - 2.0 * cn * uy + en * sc) / m;
+    let f = an * ux * ux
+        + bn * ux * uy
+        + cn * uy * uy
+        - dn * sc * ux
+        - en * sc * uy
+        + fn_val * sc * sc;
     normalize_implicit_coeffs([a, b, c, d, e, f])
 }
 
 pub fn classify_implicit_conic(coeffs: [f64; 6]) -> Result<ConicType, NurbsError> {
     validate_finite_slice(&coeffs, "implicit_conic")?;
-    let total_norm = norm(&coeffs);
-    if total_norm == 0.0 {
+    let max_abs = coeffs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
         return Ok(ConicType::Degenerate);
     }
-    let [a, b, c, d, e, f] = coeffs;
-    let quad_sq = a * a + b * b + c * c;
-    let quad_norm = quad_sq.sqrt();
-    let lin_norm = (d * d + e * e).sqrt();
+    let a = coeffs[0] / max_abs;
+    let b = coeffs[1] / max_abs;
+    let c = coeffs[2] / max_abs;
+    let d = coeffs[3] / max_abs;
+    let e = coeffs[4] / max_abs;
+    let f = coeffs[5] / max_abs;
+
+    let quad_norm = norm(&[a, b, c]);
+    let lin_norm = norm(&[d, e]);
     if quad_norm == 0.0 {
         return Ok(if lin_norm > 0.0 {
             ConicType::Line
@@ -698,45 +782,77 @@ pub fn classify_implicit_conic(coeffs: [f64; 6]) -> Result<ConicType, NurbsError
         });
     }
 
-    let disc = b * b - 4.0 * a * c;
-    let disc_ratio = disc / quad_sq;
+    let qa = a / quad_norm;
+    let qb = b / quad_norm;
+    let qc = c / quad_norm;
+    let disc_q = qb * qb - 4.0 * qa * qc;
+    let disc_scale = qb * qb + 4.0 * (qa * qc).abs();
 
-    if disc_ratio.abs() <= 1e-10 {
+    if disc_q.abs() <= 1e-14 || disc_q.abs() <= 1e-12 * disc_scale {
         if lin_norm == 0.0 {
             return Ok(ConicType::Degenerate);
         }
-        let hb = 0.5 * b;
-        let (vx, vy) = if a.abs() >= c.abs() {
-            let n = (a * a + hb * hb).sqrt();
-            (a / n, hb / n)
+        let hb = 0.5 * qb;
+        let (vx, vy) = if qa.abs() >= qc.abs() {
+            let n = norm(&[qa, hb]);
+            (qa / n, hb / n)
         } else {
-            let n = (hb * hb + c * c).sqrt();
-            (hb / n, c / n)
+            let n = norm(&[hb, qc]);
+            (hb / n, qc / n)
         };
-        let dq = -d * vy + e * vx;
-        if dq.abs() <= 1e-12 * lin_norm {
+        let dq = -(d / lin_norm) * vy + (e / lin_norm) * vx;
+        if dq.abs() <= 1e-12 {
             return Ok(ConicType::Degenerate);
         }
         return Ok(ConicType::Parabola);
     }
 
-    let delta = a * c - 0.25 * b * b;
-    let xc = (0.25 * b * e - 0.5 * c * d) / delta;
-    let yc = (0.25 * b * d - 0.5 * a * e) / delta;
-    if !xc.is_finite() || !yc.is_finite() {
-        return Ok(ConicType::Degenerate);
-    }
-    let f_c = f + 0.5 * (d * xc + e * yc);
-    let f_scale = f.abs() + 0.5 * ((d * xc).abs() + (e * yc).abs());
-    if !f_c.is_finite() || f_scale == 0.0 || f_c.abs() <= 1e-14 * f_scale {
-        return Ok(ConicType::Degenerate);
-    }
+    let delta = qa * qc - 0.25 * qb * qb;
+    let f_c = if lin_norm == 0.0 {
+        if f == 0.0 {
+            return Ok(ConicType::Degenerate);
+        }
+        f
+    } else {
+        let ud = d / lin_norm;
+        let ue = e / lin_norm;
+        let ux = (0.25 * qb * ue - 0.5 * qc * ud) / delta;
+        let uy = (0.25 * qb * ud - 0.5 * qa * ue) / delta;
+        let lin_quad = 0.5 * (ud * ux + ue * uy);
+        let ratio = lin_norm / quad_norm;
+        let lin_scale = if ratio.is_finite() {
+            lin_norm * ratio
+        } else {
+            f64::INFINITY
+        };
+        if lin_scale.is_finite() {
+            let shift = lin_scale * lin_quad;
+            if shift.is_finite() {
+                let val = f + shift;
+                let f_scale = f.abs() + shift.abs();
+                if !val.is_finite() || f_scale == 0.0 || val.abs() <= 4.0 * f64::EPSILON * f_scale {
+                    return Ok(ConicType::Degenerate);
+                }
+                val
+            } else if lin_quad.abs() <= 4.0 * f64::EPSILON {
+                return Ok(ConicType::Degenerate);
+            } else {
+                lin_quad
+            }
+        } else if lin_quad.abs() <= 4.0 * f64::EPSILON {
+            return Ok(ConicType::Degenerate);
+        } else {
+            lin_quad
+        }
+    };
 
-    if disc > 0.0 {
+    if disc_q > 0.0 {
         Ok(ConicType::Hyperbola)
-    } else if f_c * (a + c) >= 0.0 {
+    } else if f_c * (qa + qc) >= 0.0 {
         Ok(ConicType::Degenerate)
-    } else if (a - c).abs() <= 1e-9 * (a.abs() + c.abs()) && b.abs() <= 1e-9 * (a.abs() + c.abs()) {
+    } else if (qa - qc).abs() <= 1e-9 * (qa.abs() + qc.abs())
+        && qb.abs() <= 1e-9 * (qa.abs() + qc.abs())
+    {
         Ok(ConicType::Circle)
     } else {
         Ok(ConicType::Ellipse)
@@ -760,21 +876,20 @@ pub fn implicit_to_rational_conic(
     validate_finite_slice(&p2, "p2")?;
     validate_finite_slice(&p_mid, "p_mid")?;
 
-    let cx = (p0[0] + p2[0] + p_mid[0]) / 3.0;
-    let cy = (p0[1] + p2[1] + p_mid[1]) / 3.0;
-    let r0 = ((p0[0] - cx).powi(2) + (p0[1] - cy).powi(2)).sqrt();
-    let r2 = ((p2[0] - cx).powi(2) + (p2[1] - cy).powi(2)).sqrt();
-    let rm = ((p_mid[0] - cx).powi(2) + (p_mid[1] - cy).powi(2)).sqrt();
+    let cx = p0[0] / 3.0 + p2[0] / 3.0 + p_mid[0] / 3.0;
+    let cy = p0[1] / 3.0 + p2[1] / 3.0 + p_mid[1] / 3.0;
+    let r0 = dist(&p0, &[cx, cy]);
+    let r2 = dist(&p2, &[cx, cy]);
+    let rm = dist(&p_mid, &[cx, cy]);
     let scale = r0.max(r2).max(rm);
     if !scale.is_finite() || scale == 0.0 {
         return Err(NurbsError::DegenerateData {
             reason: "conic arc endpoints and midpoint are collapsed",
         });
     }
-    let inv_s = 1.0 / scale;
-    let p0_n = [(p0[0] - cx) * inv_s, (p0[1] - cy) * inv_s];
-    let p2_n = [(p2[0] - cx) * inv_s, (p2[1] - cy) * inv_s];
-    let pmid_n = [(p_mid[0] - cx) * inv_s, (p_mid[1] - cy) * inv_s];
+    let p0_n = [(p0[0] - cx) / scale, (p0[1] - cy) / scale];
+    let p2_n = [(p2[0] - cx) / scale, (p2[1] - cy) / scale];
+    let pmid_n = [(p_mid[0] - cx) / scale, (p_mid[1] - cy) / scale];
     let coeffs_n = transform_implicit_to_normalized(coeffs, cx, cy, scale)?;
 
     let kind = classify_implicit_conic(coeffs_n)?;
@@ -833,8 +948,12 @@ fn quadratic_bezier_to_implicit(
     let l1 = line_coeffs(p2, p0);
     let l2 = line_coeffs(p0, p1);
 
-    let c1 = 4.0 * w1 * w1;
-    let c2 = w0 * w2;
+    let w_scale = local_weight_scale(&[w0, w1.abs().max(w0.min(w2)), w2]);
+    let sw0 = w0 / w_scale;
+    let sw1 = w1 / w_scale;
+    let sw2 = w2 / w_scale;
+    let c1 = 4.0 * sw1 * sw1;
+    let c2 = sw0 * sw2;
     let coeffs = [
         c1 * l0[0] * l2[0] - c2 * l1[0] * l1[0],
         c1 * (l0[0] * l2[1] + l0[1] * l2[0]) - 2.0 * c2 * l1[0] * l1[1],
@@ -865,17 +984,16 @@ pub fn rational_conic_to_implicit(curve: &NurbsCurve) -> Result<[f64; 6], NurbsE
 
     let cp_all = curve.ctrlpts();
     let n_all = curve.num_ctrlpts();
+    let inv_n = 1.0 / n_all as f64;
     let mut cx = 0.0_f64;
     let mut cy = 0.0_f64;
     for i in 0..n_all {
-        cx += cp_all[2 * i];
-        cy += cp_all[2 * i + 1];
+        cx += cp_all[2 * i] * inv_n;
+        cy += cp_all[2 * i + 1] * inv_n;
     }
-    cx /= n_all as f64;
-    cy /= n_all as f64;
     let mut scale = 0.0_f64;
     for i in 0..n_all {
-        let r = ((cp_all[2 * i] - cx).powi(2) + (cp_all[2 * i + 1] - cy).powi(2)).sqrt();
+        let r = dist(&[cp_all[2 * i], cp_all[2 * i + 1]], &[cx, cy]);
         scale = scale.max(r);
     }
     if !scale.is_finite() || scale == 0.0 {
@@ -883,13 +1001,12 @@ pub fn rational_conic_to_implicit(curve: &NurbsCurve) -> Result<[f64; 6], NurbsE
             reason: "rational quadratic control polygon is collapsed",
         });
     }
-    let inv_s = 1.0 / scale;
 
     let extract_norm = |seg: &NurbsCurve| -> Result<[f64; 6], NurbsError> {
         let cp = seg.ctrlpts();
-        let p0 = [(cp[0] - cx) * inv_s, (cp[1] - cy) * inv_s];
-        let p1 = [(cp[2] - cx) * inv_s, (cp[3] - cy) * inv_s];
-        let p2 = [(cp[4] - cx) * inv_s, (cp[5] - cy) * inv_s];
+        let p0 = [(cp[0] - cx) / scale, (cp[1] - cy) / scale];
+        let p1 = [(cp[2] - cx) / scale, (cp[3] - cy) / scale];
+        let p2 = [(cp[4] - cx) / scale, (cp[5] - cy) / scale];
         let (w0, w1, w2) = match seg.weights() {
             Some(ws) => (ws[0], ws[1], ws[2]),
             None => (1.0, 1.0, 1.0),

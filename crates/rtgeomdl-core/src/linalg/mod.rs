@@ -11,8 +11,10 @@ pub use banded::{
 pub use bspline_systems::{
     check_schoenberg_whitney, collocation_banded, fairness_matrix_banded, normal_equations_banded,
 };
+pub(crate) use bspline_systems::fairness_sqrt_rows;
 #[cfg(test)]
 pub use dense_faer::svd_dense;
+pub(crate) use dense_faer::{solve_dense_constrained_qr, DenseQrNormal, ThinQrPlan};
 pub use dense_faer::{solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq, symmetric_eigen_dense};
 
 const PIVOT_TOL: f64 = 1e-14;

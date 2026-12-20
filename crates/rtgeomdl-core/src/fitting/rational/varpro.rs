@@ -189,6 +189,7 @@ pub(super) fn assemble_varpro_explicit(
 fn subtract_fairness_coupling(
     rhs_mat: &mut [f64],
     fairness: Option<(&SymBandedMatrix, f64)>,
+    ep: Option<&[f64]>,
     free_eta: &[usize],
     weights: &[f64],
     ctrlpts: &[f64],
@@ -207,6 +208,13 @@ fn subtract_fairness_coupling(
     for (ec, &l_idx) in free_eta.iter().enumerate() {
         if pin_direct && (l_idx == 0 || l_idx == num_ctrlpts - 1) {
             continue;
+        }
+        if let Some(ep_slice) = ep {
+            let q_row = if pin_direct { l_idx - 1 } else { l_idx };
+            let diag_coeff = lam / weights[l_idx];
+            for d in 0..dim {
+                rhs_mat[(q_row * dim + d) * n_eta + ec] -= diag_coeff * ep_slice[l_idx * dim + d];
+            }
         }
         let i_start = l_idx.saturating_sub(degree);
         let i_end = (l_idx + degree + 1).min(num_ctrlpts);
@@ -287,6 +295,7 @@ pub(super) fn optimize_varpro(
         dim,
         degree,
         num_ctrlpts,
+        knots,
         &weights,
         fairness,
         pin_direct,
@@ -305,6 +314,7 @@ pub(super) fn optimize_varpro(
             dim,
             degree,
             num_ctrlpts,
+            knots,
             &weights,
             fairness,
             pin_direct,
@@ -375,6 +385,7 @@ pub(super) fn optimize_varpro(
                 dim,
                 degree,
                 num_ctrlpts,
+                knots,
                 &weights,
                 fairness,
                 pin_direct,
@@ -420,6 +431,7 @@ pub(super) fn optimize_varpro(
         let mut h0 = vec![0.0_f64; n_eta * n_eta];
         let mut g0 = vec![0.0_f64; n_eta];
         let mut b0 = vec![0.0_f64; n_q_rows * n_eta];
+        let mut rhs_res = vec![0.0_f64; n_q_rows * n_eta];
         let mut u_grad = vec![0.0_f64; n_q_rows];
         let mut g_scalar = if !use_metric && n_free_q > 0 {
             SymBandedMatrix::new(n_free_q, degree.min(n_free_q.saturating_sub(1)))
@@ -439,6 +451,7 @@ pub(super) fn optimize_varpro(
             let mut h0_loc = [[0.0_f64; 4]; 4];
             let mut g_loc = [[0.0_f64; 4]; 4];
             let mut b0_loc = [[[0.0_f64; 4]; 3]; 4];
+            let mut rhs_res_loc = [[[0.0_f64; 4]; 3]; 4];
             let mut g0_loc = [0.0_f64; 4];
             let mut u_loc = [[0.0_f64; 3]; 4];
             let mut e_map = [None::<usize>; 4];
@@ -448,11 +461,13 @@ pub(super) fn optimize_varpro(
                             h0_l: &mut [[f64; 4]; 4],
                             g_l: &mut [[f64; 4]; 4],
                             b0_l: &mut [[[f64; 4]; 3]; 4],
+                            rr_l: &mut [[[f64; 4]; 3]; 4],
                             g0_l: &mut [f64; 4],
                             u_l: &mut [[f64; 3]; 4],
                             h0_dst: &mut [f64],
                             g_dst: &mut SymBandedMatrix,
                             b0_dst: &mut [f64],
+                            rr_dst: &mut [f64],
                             g0_dst: &mut [f64],
                             u_dst: &mut [f64]| {
                 for a in 0..4 {
@@ -475,19 +490,25 @@ pub(super) fn optimize_varpro(
                                 h0_dst[ea * n_eta + eb] += h0_l[a][b];
                             }
                         }
-                        for (j, b0_j) in b0_l.iter().enumerate() {
+                        for j in 0..4 {
                             let row_base = (cs + j) * 3;
-                            b0_dst[row_base * n_eta + ea] += b0_j[0][a];
-                            b0_dst[(row_base + 1) * n_eta + ea] += b0_j[1][a];
-                            b0_dst[(row_base + 2) * n_eta + ea] += b0_j[2][a];
+                            b0_dst[row_base * n_eta + ea] += b0_l[j][0][a];
+                            b0_dst[(row_base + 1) * n_eta + ea] += b0_l[j][1][a];
+                            b0_dst[(row_base + 2) * n_eta + ea] += b0_l[j][2][a];
+                            rr_dst[row_base * n_eta + ea] += rr_l[j][0][a];
+                            rr_dst[(row_base + 1) * n_eta + ea] += rr_l[j][1][a];
+                            rr_dst[(row_base + 2) * n_eta + ea] += rr_l[j][2][a];
                         }
                     }
                     g0_l[a] = 0.0;
                     h0_l[a][..=a].fill(0.0);
-                    for b0_j in b0_l.iter_mut() {
-                        b0_j[0][a] = 0.0;
-                        b0_j[1][a] = 0.0;
-                        b0_j[2][a] = 0.0;
+                    for j in 0..4 {
+                        b0_l[j][0][a] = 0.0;
+                        b0_l[j][1][a] = 0.0;
+                        b0_l[j][2][a] = 0.0;
+                        rr_l[j][0][a] = 0.0;
+                        rr_l[j][1][a] = 0.0;
+                        rr_l[j][2][a] = 0.0;
                     }
                 }
             };
@@ -502,11 +523,13 @@ pub(super) fn optimize_varpro(
                             &mut h0_loc,
                             &mut g_loc,
                             &mut b0_loc,
+                            &mut rhs_res_loc,
                             &mut g0_loc,
                             &mut u_loc,
                             &mut h0,
                             &mut g_scalar,
                             &mut b0,
+                            &mut rhs_res,
                             &mut g0,
                             &mut u_grad,
                         );
@@ -543,11 +566,17 @@ pub(super) fn optimize_varpro(
                     let mcx = -cx * r_a;
                     let mcy = -cy * r_a;
                     let mcz = -cz * r_a;
+                    let mrx = -rx * r_a;
+                    let mry = -ry * r_a;
+                    let mrz = -rz * r_a;
                     for j in 0..4 {
                         let pj = phi[j];
                         b0_loc[j][0][a] += pj * mcx;
                         b0_loc[j][1][a] += pj * mcy;
                         b0_loc[j][2][a] += pj * mcz;
+                        rhs_res_loc[j][0][a] += pj * mrx;
+                        rhs_res_loc[j][1][a] += pj * mry;
+                        rhs_res_loc[j][2][a] += pj * mrz;
                     }
                 }
             }
@@ -558,11 +587,13 @@ pub(super) fn optimize_varpro(
                     &mut h0_loc,
                     &mut g_loc,
                     &mut b0_loc,
+                    &mut rhs_res_loc,
                     &mut g0_loc,
                     &mut u_loc,
                     &mut h0,
                     &mut g_scalar,
                     &mut b0,
+                    &mut rhs_res,
                     &mut g0,
                     &mut u_grad,
                 );
@@ -667,7 +698,9 @@ pub(super) fn optimize_varpro(
                                 let q_row = if pin_direct { i - 1 } else { i };
                                 let pr = phi_j * r_a;
                                 for (d, &mgd) in mg_a.iter().enumerate() {
-                                    b0[(q_row * dim + d) * n_eta + ea] += pr * mgd;
+                                    let idx = (q_row * dim + d) * n_eta + ea;
+                                    b0[idx] += pr * mgd;
+                                    rhs_res[idx] -= pr * r_eff_buf[d];
                                 }
                             }
                         }
@@ -711,12 +744,34 @@ pub(super) fn optimize_varpro(
             }
         }
 
+        let ep_cached = if let Some((e_mat, lam)) = fairness {
+            if lam > 0.0 && n_free_q > 0 {
+                Some(e_mat.matvec(&ctrlpts, dim)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut z_saved: Option<Vec<f64>> = None;
         if n_free_q > 0 {
-            let mut rhs = b0.clone();
+            let mut rhs: Vec<f64> = if use_metric {
+                b0.clone()
+            } else {
+                b0.iter()
+                    .zip(rhs_res.iter())
+                    .map(|(&b, &r)| b + r)
+                    .collect()
+            };
             subtract_fairness_coupling(
                 &mut rhs,
                 fairness,
+                if use_metric {
+                    None
+                } else {
+                    ep_cached.as_deref()
+                },
                 &free_eta,
                 &weights,
                 &ctrlpts,
@@ -733,17 +788,18 @@ pub(super) fn optimize_varpro(
                     dim,
                     degree,
                     num_ctrlpts,
+                    knots,
                     &weights,
                     &metric,
                     fairness,
                     pin_direct,
                     Some((&cur_q, stab_damp)),
                 ) {
-                    if let Ok(z_mat) = m_chol.solve_multi(&rhs, n_eta) {
+                    if let Ok(z_mat) = m_chol.solve_q_multi(&rhs, n_eta) {
                         z_saved = Some(z_mat);
                     }
                 }
-            } else if let Ok(z_mat) = chol.solve_multi(&rhs, dim * n_eta) {
+            } else if let Ok(z_mat) = chol.solve_q_multi(&rhs, dim * n_eta) {
                 z_saved = Some(z_mat);
             }
         }
@@ -787,9 +843,8 @@ pub(super) fn optimize_varpro(
             (h0, g0)
         };
 
-        if let Some((e_mat, lam)) = fairness {
+        if let (Some((e_mat, lam)), Some(ref ep)) = (fairness, ep_cached) {
             if lam > 0.0 && n_free_q > 0 {
-                let ep = e_mat.matvec(&ctrlpts, dim)?;
                 let rhs_cols = dim * n_eta;
                 let mut v_full = vec![0.0_f64; num_ctrlpts * rhs_cols];
                 if let Some(ref z_mat) = z_saved {
@@ -859,6 +914,7 @@ pub(super) fn optimize_varpro(
                     dim,
                     degree,
                     num_ctrlpts,
+                    knots,
                     &weights,
                     fairness,
                     pin_direct,
@@ -887,15 +943,33 @@ pub(super) fn optimize_varpro(
         let mut accepted = false;
         let neg_grad: Vec<f64> = grad.iter().map(|&v| -v).collect();
         let diag_scales: Vec<f64> = (0..n_eta).map(|a| h_mat[a * n_eta + a].max(1e-6)).collect();
+        let inv_sqrt_d: Vec<f64> = diag_scales.iter().map(|&s| 1.0 / s.sqrt()).collect();
+        let mut h_eq = vec![0.0_f64; n_eta * n_eta];
+        for a in 0..n_eta {
+            for b in 0..n_eta {
+                h_eq[a * n_eta + b] = h_mat[a * n_eta + b] * inv_sqrt_d[a] * inv_sqrt_d[b];
+            }
+        }
+        let neg_grad_eq: Vec<f64> = neg_grad
+            .iter()
+            .zip(inv_sqrt_d.iter())
+            .map(|(&g, &s)| g * s)
+            .collect();
         let eta_norm = eta.iter().map(|&v| v * v).sum::<f64>().sqrt();
 
         for _lm_try in 0..18 {
-            let mut h_damp = h_mat.clone();
+            let mu_used = mu;
+            let mut h_damp = h_eq.clone();
             for a in 0..n_eta {
-                h_damp[a * n_eta + a] += mu * diag_scales[a];
+                h_damp[a * n_eta + a] += mu_used;
             }
-            let delta = match solve_dense_llt(&h_damp, n_eta, &neg_grad, 1, LinalgPar::Seq) {
-                Ok(d) => d,
+            let delta = match solve_dense_llt(&h_damp, n_eta, &neg_grad_eq, 1, LinalgPar::Seq) {
+                Ok(mut d) => {
+                    for a in 0..n_eta {
+                        d[a] *= inv_sqrt_d[a];
+                    }
+                    d
+                }
                 Err(_) => {
                     mu = (mu * 8.0).clamp(1e-7, 1e12);
                     continue;
@@ -909,13 +983,14 @@ pub(super) fn optimize_varpro(
             let cand_w: Vec<f64> = cand_eta.iter().map(|&v| v.exp()).collect();
 
             let (cand_q, cand_chol, cand_wvals) = if use_metric {
-                let damp_q = (mu * 1e-2).clamp(1e-6, 1e4);
+                let damp_q = (mu_used * 1e-2).clamp(1e-6, 1e4);
                 match solve_q_metric_given_weights(
                     &cache,
                     points,
                     dim,
                     degree,
                     num_ctrlpts,
+                    knots,
                     &cand_w,
                     &metric,
                     fairness,
@@ -935,6 +1010,7 @@ pub(super) fn optimize_varpro(
                     dim,
                     degree,
                     num_ctrlpts,
+                    knots,
                     &cand_w,
                     fairness,
                     pin_direct,
@@ -974,6 +1050,7 @@ pub(super) fn optimize_varpro(
                     dim,
                     degree,
                     num_ctrlpts,
+                    knots,
                     &cand_w,
                     fairness,
                     pin_direct,
@@ -1017,7 +1094,7 @@ pub(super) fn optimize_varpro(
             if cand_cost < cur_cost {
                 let prev_cost = cur_cost;
                 let actual_red = prev_cost - cand_cost;
-                let pred_red = lm_predicted_reduction(&delta, &diag_scales, &grad, mu);
+                let pred_red = lm_predicted_reduction(&delta, &diag_scales, &grad, mu_used);
                 let step_norm = (0..n_eta)
                     .map(|ec| {
                         let idx = free_eta[ec];
@@ -1048,10 +1125,17 @@ pub(super) fn optimize_varpro(
                 evals = cand_ev;
                 cur_cost = cand_cost;
 
-                mu = lm_update_damping(mu, actual_red, pred_red);
+                mu = lm_update_damping(mu_used, actual_red, pred_red);
                 accepted = true;
                 if lm_step_converged(
-                    total_step, param_norm, prev_cost, cand_cost, pred_red, opts.tol,
+                    total_step,
+                    param_norm,
+                    prev_cost,
+                    cand_cost,
+                    pred_red,
+                    pgrad_norm,
+                    mu_used,
+                    opts.tol,
                 ) {
                     converged = true;
                 }

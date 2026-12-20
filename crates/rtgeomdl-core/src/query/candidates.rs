@@ -1,16 +1,166 @@
-use super::aabb::{build_span_aabbs, Aabb};
+use super::aabb::{build_span_aabbs, hull_aabb, Aabb};
 use super::ProjectionOptions;
 use crate::basis::Side;
 use crate::curve::{CurveDersScratch, NurbsCurve, PreparedCurve};
 use crate::error::NurbsError;
-use crate::param::dist_sq;
+use crate::knot::is_periodic_knots;
+use crate::param::{dist as safe_dist, dot, safe_midpoint, safe_unit_vec};
+
+#[inline]
+pub(super) fn safe_span_width(a: f64, b: f64) -> f64 {
+    let w = b - a;
+    if w.is_finite() {
+        w.abs()
+    } else {
+        2.0 * (0.5 * b - 0.5 * a).abs()
+    }
+}
+
+#[inline]
+fn safe_lerp(a: f64, b: f64, frac: f64) -> f64 {
+    let w = b - a;
+    if w.is_finite() {
+        a + w * frac
+    } else {
+        (1.0 - frac) * a + frac * b
+    }
+}
+
+#[inline]
+fn safe_unit_diff(a: &[f64], b: &[f64], out: &mut [f64]) -> Option<f64> {
+    let mut max_abs = 0.0_f64;
+    let mut overflow = false;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = (x - y).abs();
+        if d.is_nan() {
+            return None;
+        }
+        if d.is_infinite() {
+            overflow = true;
+            break;
+        }
+        if d > max_abs {
+            max_abs = d;
+        }
+    }
+    if !overflow {
+        if max_abs == 0.0 {
+            return None;
+        }
+        let mut sum = 0.0_f64;
+        for ((&x, &y), dst) in a.iter().zip(b.iter()).zip(out.iter_mut()) {
+            let s = (x - y) / max_abs;
+            *dst = s;
+            sum += s * s;
+        }
+        let sn = sum.sqrt();
+        if sn == 0.0 || !sn.is_finite() {
+            return None;
+        }
+        for dst in out.iter_mut().take(a.len()) {
+            *dst /= sn;
+        }
+        return Some(max_abs * sn);
+    }
+    let mut half_max = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let dh = (0.5 * x - 0.5 * y).abs();
+        if !dh.is_finite() {
+            return None;
+        }
+        if dh > half_max {
+            half_max = dh;
+        }
+    }
+    if half_max == 0.0 {
+        return None;
+    }
+    let mut sum = 0.0_f64;
+    for ((&x, &y), dst) in a.iter().zip(b.iter()).zip(out.iter_mut()) {
+        let s = (0.5 * x - 0.5 * y) / half_max;
+        *dst = s;
+        sum += s * s;
+    }
+    let sn = sum.sqrt();
+    if sn == 0.0 || !sn.is_finite() {
+        return None;
+    }
+    for dst in out.iter_mut().take(a.len()) {
+        *dst /= sn;
+    }
+    Some(2.0 * (half_max * sn))
+}
+
+fn curve_is_periodic_relative(curve: &NurbsCurve, geom_scale: f64, dom_width: f64) -> bool {
+    let p = curve.degree();
+    let num_ctrlpts = curve.num_ctrlpts();
+    if num_ctrlpts < 2 * p || geom_scale == 0.0 {
+        return false;
+    }
+    let knot_tol = (1e-12 * dom_width).max(4.0 * f64::EPSILON * dom_width);
+    if !is_periodic_knots(curve.knots(), p, knot_tol) {
+        return false;
+    }
+    let dim = curve.dim();
+    let ctrlpts = curve.ctrlpts();
+    let wrap_start = num_ctrlpts - p;
+    let pt_tol = 1e-12 * geom_scale;
+    for j in 0..p {
+        let a = &ctrlpts[j * dim..(j + 1) * dim];
+        let b = &ctrlpts[(wrap_start + j) * dim..(wrap_start + j + 1) * dim];
+        if safe_dist(a, b) > pt_tol {
+            return false;
+        }
+    }
+    if let Some(w) = curve.weights() {
+        let w_max = w.iter().copied().fold(0.0_f64, f64::max);
+        let w_tol = 1e-12 * w_max;
+        for j in 0..p {
+            if (w[j] - w[wrap_start + j]).abs() > w_tol {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn control_polygon_min_turn_cos(curve: &NurbsCurve) -> f64 {
+    let dim = curve.dim();
+    let n = curve.num_ctrlpts();
+    if n < 3 {
+        return 1.0;
+    }
+    let ctrlpts = curve.ctrlpts();
+    let mut prev_u = vec![0.0_f64; dim];
+    let mut cur_u = vec![0.0_f64; dim];
+    let mut has_prev = false;
+    let mut min_cos = 1.0_f64;
+    for i in 0..(n - 1) {
+        let a = &ctrlpts[i * dim..(i + 1) * dim];
+        let b = &ctrlpts[(i + 1) * dim..(i + 2) * dim];
+        if safe_unit_diff(b, a, &mut cur_u).is_some() {
+            if has_prev {
+                let c = dot(&prev_u, &cur_u);
+                if c < min_cos {
+                    min_cos = c;
+                }
+            }
+            prev_u.copy_from_slice(&cur_u);
+            has_prev = true;
+        }
+    }
+    min_cos
+}
 
 pub(super) struct CurveProjectionCache<'a> {
     pub(super) curve: &'a NurbsCurve,
     pub(super) prepared: Option<PreparedCurve>,
     pub(super) options: ProjectionOptions,
+    pub(super) eff_point_tol: f64,
+    pub(super) geom_scale: f64,
     pub(super) dom_a: f64,
     pub(super) dom_b: f64,
+    pub(super) dom_width: f64,
     pub(super) is_closed: bool,
     pub(super) spans: Vec<(f64, f64)>,
     pub(super) span_aabbs: Vec<Aabb>,
@@ -22,17 +172,16 @@ pub(super) struct CurveProjectionCache<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct PointEval {
-    pub(super) dist_sq: f64,
     pub(super) dist: f64,
-    pub(super) c1_norm_sq: f64,
     pub(super) c1_norm: f64,
+    pub(super) cos_err: f64,
     pub(super) f: f64,
     pub(super) df: f64,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct SpanCandidate {
-    pub(super) dist_sq: f64,
+    pub(super) dist: f64,
     pub(super) param_key: f64,
     pub(super) span_idx: usize,
     pub(super) win_l_idx: usize,
@@ -49,6 +198,9 @@ pub(super) struct QueryScratch {
     pub(super) span_order: Vec<usize>,
     pub(super) sample_dists: Vec<f64>,
     pub(super) sample_f: Vec<f64>,
+    pub(super) unit_diff_buf: Vec<f64>,
+    pub(super) unit_t_buf: Vec<f64>,
+    pub(super) unit_a_buf: Vec<f64>,
     pub(super) candidates: Vec<SpanCandidate>,
 }
 
@@ -63,6 +215,9 @@ impl QueryScratch {
             span_order: (0..cache.spans.len()).collect(),
             sample_dists: vec![0.0_f64; cache.samples_per_span],
             sample_f: vec![0.0_f64; cache.samples_per_span],
+            unit_diff_buf: vec![0.0_f64; dim],
+            unit_t_buf: vec![0.0_f64; dim],
+            unit_a_buf: vec![0.0_f64; dim],
             candidates: Vec::new(),
         })
     }
@@ -114,15 +269,30 @@ pub(super) fn validate_point(point: &[f64], dim: usize) -> Result<(), NurbsError
 impl<'a> CurveProjectionCache<'a> {
     pub(super) fn new(
         curve: &'a NurbsCurve,
-        options: ProjectionOptions,
+        options_opt: Option<ProjectionOptions>,
         need_global_samples: bool,
         build_prepared: bool,
     ) -> Result<Self, NurbsError> {
+        let options = options_opt.unwrap_or_default();
         validate_options(&options)?;
         let (dom_a, dom_b) = curve.domain();
+        let dom_width = safe_span_width(dom_a, dom_b);
         let p = curve.degree();
         let num_ctrlpts = curve.num_ctrlpts();
         let knots = curve.knots();
+
+        let aabb = hull_aabb(curve);
+        let geom_scale = safe_dist(&aabb.min, &aabb.max);
+        let eff_point_tol = match options_opt {
+            Some(opts) => opts.point_tol,
+            None => {
+                if geom_scale > 0.0 && geom_scale.is_finite() {
+                    (1e-12 * geom_scale).max(f64::MIN_POSITIVE)
+                } else {
+                    1e-12
+                }
+            }
+        };
 
         let prepared = if need_global_samples || build_prepared {
             PreparedCurve::try_build(curve, 2)
@@ -133,13 +303,15 @@ impl<'a> CurveProjectionCache<'a> {
         let is_closed = match options.periodic {
             Some(flag) => flag,
             None => {
-                if curve.is_periodic(1e-12) {
+                if geom_scale == 0.0 {
+                    false
+                } else if curve_is_periodic_relative(curve, geom_scale, dom_width) {
                     true
                 } else {
                     let pa = curve.eval(dom_a)?;
                     let pb = curve.eval(dom_b)?;
-                    let close_tol = options.point_tol.max(1e-12);
-                    dist_sq(&pa, &pb) <= close_tol * close_tol
+                    let close_tol = 1e-12 * geom_scale;
+                    safe_dist(&pa, &pb) <= close_tol
                 }
             }
         };
@@ -158,8 +330,11 @@ impl<'a> CurveProjectionCache<'a> {
                 curve,
                 prepared,
                 options,
+                eff_point_tol,
+                geom_scale,
                 dom_a,
                 dom_b,
+                dom_width,
                 is_closed,
                 spans,
                 span_aabbs: Vec::new(),
@@ -176,7 +351,15 @@ impl<'a> CurveProjectionCache<'a> {
         } else if p == 1 {
             2
         } else {
-            let base_samples = (2 * p + 1).max(8);
+            let min_turn_cos = control_polygon_min_turn_cos(curve);
+            let turn_floor = if min_turn_cos < 0.0 {
+                24
+            } else if min_turn_cos < 0.5 {
+                16
+            } else {
+                8
+            };
+            let base_samples = (2 * p + 1).max(turn_floor);
             let extra = match curve.weights() {
                 Some(ws) => {
                     let mut w_min = f64::INFINITY;
@@ -218,7 +401,7 @@ impl<'a> CurveProjectionCache<'a> {
                         (b, 1.0)
                     } else {
                         let frac = j as f64 / denom;
-                        (a + (b - a) * frac, frac)
+                        (safe_lerp(a, b, frac), frac)
                     };
                     sample_params.push(u);
                     prep.eval_ders_in_segment_into(s_idx, u, t, 1, &mut ders1)?;
@@ -237,7 +420,7 @@ impl<'a> CurveProjectionCache<'a> {
                     } else if j + 1 == samples_per_span {
                         b
                     } else {
-                        a + (b - a) * (j as f64 / denom)
+                        safe_lerp(a, b, j as f64 / denom)
                     };
                     sample_params.push(u);
                     let side = if j + 1 == samples_per_span {
@@ -257,8 +440,11 @@ impl<'a> CurveProjectionCache<'a> {
             curve,
             prepared,
             options,
+            eff_point_tol,
+            geom_scale,
             dom_a,
             dom_b,
+            dom_width,
             is_closed,
             spans,
             span_aabbs,
@@ -273,12 +459,16 @@ impl<'a> CurveProjectionCache<'a> {
     pub(super) fn wrap_or_clamp(&self, u: f64) -> f64 {
         if self.is_closed {
             let period = self.dom_b - self.dom_a;
-            let shifted = (u - self.dom_a).rem_euclid(period);
-            let wrapped = self.dom_a + shifted;
-            if wrapped >= self.dom_b {
-                self.dom_a
+            if period.is_finite() && period > 0.0 {
+                let shifted = (u - self.dom_a).rem_euclid(period);
+                let wrapped = self.dom_a + shifted;
+                if wrapped >= self.dom_b {
+                    self.dom_a
+                } else {
+                    wrapped
+                }
             } else {
-                wrapped
+                u.clamp(self.dom_a, self.dom_b)
             }
         } else {
             u.clamp(self.dom_a, self.dom_b)
@@ -301,43 +491,65 @@ pub(super) fn eval_point_ders(
     u: f64,
     side: Side,
     target: &[f64],
-    scratch: &mut CurveDersScratch,
-    seg_hint: &mut usize,
-    ders_buf: &mut [f64],
+    ws: &mut QueryScratch,
 ) -> Result<PointEval, NurbsError> {
     match &cache.prepared {
-        Some(prep) => prep.eval_ders_side_into(u, 2, side, ders_buf, seg_hint)?,
-        None => cache
-            .curve
-            .eval_ders_side_with_scratch(u, 2, side, ders_buf, scratch)?,
+        Some(prep) => {
+            prep.eval_ders_side_into(u, 2, side, &mut ws.ders_buf, &mut ws.seg_hint)?
+        }
+        None => cache.curve.eval_ders_side_with_scratch(
+            u,
+            2,
+            side,
+            &mut ws.ders_buf,
+            &mut ws.ders_scratch,
+        )?,
     }
     let dim = cache.curve.dim();
-    let c0 = &ders_buf[0..dim];
-    let c1 = &ders_buf[dim..2 * dim];
-    let c2 = &ders_buf[2 * dim..3 * dim];
+    let c0 = &ws.ders_buf[0..dim];
+    let c1 = &ws.ders_buf[dim..2 * dim];
+    let c2 = &ws.ders_buf[2 * dim..3 * dim];
 
-    let mut d_sq = 0.0_f64;
-    let mut c1_norm_sq = 0.0_f64;
-    let mut f = 0.0_f64;
-    let mut c2_dot_d = 0.0_f64;
+    let dist_opt = safe_unit_diff(c0, target, &mut ws.unit_diff_buf);
+    let c1_opt = safe_unit_vec(c1, &mut ws.unit_t_buf);
+    let c2_opt = safe_unit_vec(c2, &mut ws.unit_a_buf);
 
-    for d in 0..dim {
-        let diff = c0[d] - target[d];
-        let v1 = c1[d];
-        let v2 = c2[d];
-        d_sq += diff * diff;
-        c1_norm_sq += v1 * v1;
-        f += v1 * diff;
-        c2_dot_d += v2 * diff;
+    let dist = dist_opt.unwrap_or_else(|| safe_dist(c0, target));
+    let Some(c1_norm) = c1_opt else {
+        return Ok(PointEval {
+            dist,
+            c1_norm: 0.0,
+            cos_err: if dist == 0.0 { 0.0 } else { 1.0 },
+            f: 0.0,
+            df: 0.0,
+        });
+    };
+    if dist == 0.0 || !dist.is_finite() {
+        return Ok(PointEval {
+            dist,
+            c1_norm,
+            cos_err: 0.0,
+            f: 0.0,
+            df: 1.0,
+        });
     }
 
+    let cos_signed = dot(&ws.unit_t_buf, &ws.unit_diff_buf);
+    let r_d = dist / c1_norm;
+    let f = cos_signed * r_d;
+    let df = if let Some(c2_norm) = c2_opt {
+        let curvature_term = dot(&ws.unit_a_buf, &ws.unit_diff_buf) * ((c2_norm / c1_norm) * r_d);
+        1.0 + curvature_term
+    } else {
+        1.0
+    };
+
     Ok(PointEval {
-        dist_sq: d_sq,
-        dist: d_sq.sqrt(),
-        c1_norm_sq,
-        c1_norm: c1_norm_sq.sqrt(),
+        dist,
+        c1_norm,
+        cos_err: cos_signed.abs(),
         f,
-        df: c2_dot_d + c1_norm_sq,
+        df,
     })
 }
 
@@ -351,15 +563,18 @@ pub(super) fn side_in_span(u: f64, span_a: f64, span_b: f64) -> Side {
 }
 
 #[inline]
-pub(super) fn is_stationary_minimum(ev: &PointEval, options: &ProjectionOptions) -> bool {
-    if ev.dist <= options.point_tol {
+pub(super) fn is_stationary_minimum(ev: &PointEval, cache: &CurveProjectionCache<'_>) -> bool {
+    if !ev.dist.is_finite() {
+        return false;
+    }
+    if ev.dist <= cache.eff_point_tol {
         return true;
     }
     if ev.c1_norm == 0.0 {
         return false;
     }
-    let cos_ok = ev.f.abs() <= options.cosine_tol * ev.c1_norm * ev.dist;
-    let curvature_ok = ev.df >= -1e-12 * ev.c1_norm_sq;
+    let cos_ok = ev.cos_err <= cache.options.cosine_tol;
+    let curvature_ok = ev.df >= -1e-12;
     cos_ok && curvature_ok
 }
 
@@ -367,24 +582,25 @@ pub(super) fn collect_and_sort_span_candidates(
     cache: &CurveProjectionCache<'_>,
     target: &[f64],
     ws: &mut QueryScratch,
-) -> (f64, f64) {
+) -> (f64, f64, Side) {
     let dim = cache.curve.dim();
     let num_spans = cache.spans.len();
     let m = cache.samples_per_span;
 
     for s in 0..num_spans {
-        ws.span_aabb_dists[s] = cache.span_aabbs[s].distance_sq_unchecked(target);
+        ws.span_aabb_dists[s] = cache.span_aabbs[s].distance_unchecked(target);
         ws.span_order[s] = s;
     }
     ws.span_order
         .sort_by(|&a, &b| ws.span_aabb_dists[a].total_cmp(&ws.span_aabb_dists[b]));
 
-    let mut best_sample_dist_sq = f64::INFINITY;
+    let mut best_sample_dist = f64::INFINITY;
     let mut best_sample_u = cache.dom_a;
+    let mut best_sample_side = Side::Right;
     ws.candidates.clear();
 
     for &s in ws.span_order.iter() {
-        let prune_limit = best_sample_dist_sq * (1.0 + 1e-12) + 1e-24;
+        let prune_limit = best_sample_dist * (1.0 + 1e-12);
         if ws.span_aabb_dists[s] > prune_limit {
             break;
         }
@@ -393,33 +609,56 @@ pub(super) fn collect_and_sort_span_candidates(
             let pt_off = (base + j) * dim;
             let pt = &cache.sample_points[pt_off..pt_off + dim];
             let tan = &cache.sample_tangents[pt_off..pt_off + dim];
-            let mut d_sq = 0.0_f64;
-            let mut f_val = 0.0_f64;
-            for d in 0..dim {
-                let diff = pt[d] - target[d];
-                d_sq += diff * diff;
-                f_val += tan[d] * diff;
-            }
-            ws.sample_dists[j] = d_sq;
+            let dist_opt = safe_unit_diff(pt, target, &mut ws.unit_diff_buf);
+            let d = dist_opt.unwrap_or_else(|| safe_dist(pt, target));
+            let f_val = if dist_opt.is_some() {
+                if safe_unit_vec(tan, &mut ws.unit_t_buf).is_some() {
+                    dot(&ws.unit_t_buf, &ws.unit_diff_buf)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            ws.sample_dists[j] = d;
             ws.sample_f[j] = f_val;
             let u_j = cache.sample_params[base + j];
-            if d_sq < best_sample_dist_sq || (d_sq == best_sample_dist_sq && u_j < best_sample_u) {
-                best_sample_dist_sq = d_sq;
+            if d < best_sample_dist || (d == best_sample_dist && u_j < best_sample_u) {
+                best_sample_dist = d;
                 best_sample_u = u_j;
+                best_sample_side = if j + 1 == m {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
             }
         }
 
         for j in 0..(m - 1) {
-            if ws.sample_f[j] < 0.0 && ws.sample_f[j + 1] > 0.0 {
+            let sign_change = ws.sample_f[j] < 0.0 && ws.sample_f[j + 1] > 0.0;
+            let mut sharp_turn = false;
+            if !sign_change && ws.sample_dists[j].min(ws.sample_dists[j + 1]) <= 2.0 * best_sample_dist {
+                let t0 = &cache.sample_tangents[(base + j) * dim..(base + j + 1) * dim];
+                let t1 = &cache.sample_tangents[(base + j + 1) * dim..(base + j + 2) * dim];
+                if safe_unit_vec(t0, &mut ws.unit_t_buf).is_some()
+                    && safe_unit_vec(t1, &mut ws.unit_a_buf).is_some()
+                    && dot(&ws.unit_t_buf, &ws.unit_a_buf) < 0.5
+                {
+                    sharp_turn = true;
+                }
+            }
+            if sign_change || sharp_turn {
                 let u0_idx = if ws.sample_dists[j] <= ws.sample_dists[j + 1] {
                     j
                 } else {
                     j + 1
                 };
                 ws.candidates.push(SpanCandidate {
-                    dist_sq: ws.sample_dists[j].min(ws.sample_dists[j + 1]),
-                    param_key: 0.5
-                        * (cache.sample_params[base + j] + cache.sample_params[base + j + 1]),
+                    dist: ws.sample_dists[j].min(ws.sample_dists[j + 1]),
+                    param_key: safe_midpoint(
+                        cache.sample_params[base + j],
+                        cache.sample_params[base + j + 1],
+                    ),
                     span_idx: s,
                     win_l_idx: j,
                     win_r_idx: j + 1,
@@ -434,7 +673,7 @@ pub(super) fn collect_and_sort_span_candidates(
             if j == 0 {
                 if ws.sample_f[0] >= 0.0 && ws.sample_dists[0] <= ws.sample_dists[1] + eps_j {
                     ws.candidates.push(SpanCandidate {
-                        dist_sq: ws.sample_dists[0],
+                        dist: ws.sample_dists[0],
                         param_key: cache.sample_params[base],
                         span_idx: s,
                         win_l_idx: 0,
@@ -446,7 +685,7 @@ pub(super) fn collect_and_sort_span_candidates(
             } else if j + 1 == m {
                 if ws.sample_f[j] <= 0.0 && ws.sample_dists[j] <= ws.sample_dists[j - 1] + eps_j {
                     ws.candidates.push(SpanCandidate {
-                        dist_sq: ws.sample_dists[j],
+                        dist: ws.sample_dists[j],
                         param_key: cache.sample_params[base + j],
                         span_idx: s,
                         win_l_idx: j - 1,
@@ -464,7 +703,7 @@ pub(super) fn collect_and_sort_span_candidates(
                     && ws.sample_dists[j] <= ws.sample_dists[j + 1]
                 {
                     ws.candidates.push(SpanCandidate {
-                        dist_sq: ws.sample_dists[j],
+                        dist: ws.sample_dists[j],
                         param_key: cache.sample_params[base + j],
                         span_idx: s,
                         win_l_idx: j - 1,
@@ -477,20 +716,20 @@ pub(super) fn collect_and_sort_span_candidates(
         }
     }
 
-    let min_tie_cutoff = best_sample_dist_sq + 16.0 * f64::EPSILON * best_sample_dist_sq;
+    let min_tie_cutoff = best_sample_dist + 16.0 * f64::EPSILON * best_sample_dist;
     ws.candidates.sort_by(|a, b| {
-        let a_min = a.dist_sq <= min_tie_cutoff;
-        let b_min = b.dist_sq <= min_tie_cutoff;
+        let a_min = a.dist <= min_tie_cutoff;
+        let b_min = b.dist <= min_tie_cutoff;
         b_min.cmp(&a_min).then_with(|| {
             if a_min {
                 a.param_key.total_cmp(&b.param_key)
             } else {
-                a.dist_sq
-                    .total_cmp(&b.dist_sq)
+                a.dist
+                    .total_cmp(&b.dist)
                     .then_with(|| a.param_key.total_cmp(&b.param_key))
             }
         })
     });
 
-    (best_sample_dist_sq, best_sample_u)
+    (best_sample_dist, best_sample_u, best_sample_side)
 }

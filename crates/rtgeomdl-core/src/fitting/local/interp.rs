@@ -3,7 +3,7 @@ use super::{
 };
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::param::{dot, norm, norm_sq};
+use crate::param::{dot, norm_sq, safe_midpoint, safe_unit_vec};
 
 pub fn interp_local_parabolic(
     points: &[f64],
@@ -22,7 +22,7 @@ pub fn interp_local_parabolic(
     }
 
     let mut segs: Vec<QuadSeg> = Vec::with_capacity(n * 2);
-    let mut total_u = 0.0_f64;
+    let mut max_du = 0.0_f64;
 
     for k in 0..n {
         let q0 = &points[k * dim..(k + 1) * dim];
@@ -34,8 +34,8 @@ pub fn interp_local_parabolic(
         for d in 0..dim {
             chord[d] = q1[d] - q0[d];
         }
-        let chord_len = norm(&chord);
-        let chord_dir: Vec<f64> = chord.iter().map(|&v| v / chord_len).collect();
+        let mut chord_dir = vec![0.0_f64; dim];
+        let chord_len = safe_unit_vec(&chord, &mut chord_dir).unwrap_or(0.0);
 
         let col0 = dot(t0, &chord_dir) > 1.0 - 1e-12;
         let col1 = dot(t1, &chord_dir) > 1.0 - 1e-12;
@@ -44,7 +44,7 @@ pub fn interp_local_parabolic(
             let mid: Vec<f64> = q0
                 .iter()
                 .zip(q1.iter())
-                .map(|(&a, &b)| 0.5 * (a + b))
+                .map(|(&a, &b)| safe_midpoint(a, b))
                 .collect();
             segs.push(QuadSeg {
                 r: mid,
@@ -52,7 +52,7 @@ pub fn interp_local_parabolic(
                 du: chord_len,
                 c1_join: false,
             });
-            total_u += chord_len;
+            max_du = max_du.max(chord_len);
             continue;
         }
 
@@ -70,7 +70,7 @@ pub fn interp_local_parabolic(
                 du: chord_len,
                 c1_join: false,
             });
-            total_u += chord_len;
+            max_du = max_du.max(chord_len);
         } else {
             let h = 0.25 * chord_len;
             let mut r_a = vec![0.0_f64; dim];
@@ -79,7 +79,7 @@ pub fn interp_local_parabolic(
             for d in 0..dim {
                 r_a[d] = q0[d] + h * t0[d];
                 r_b[d] = q1[d] - h * t1[d];
-                mid[d] = 0.5 * (r_a[d] + r_b[d]);
+                mid[d] = safe_midpoint(r_a[d], r_b[d]);
             }
             let half_u = 0.5 * chord_len;
             segs.push(QuadSeg {
@@ -94,9 +94,15 @@ pub fn interp_local_parabolic(
                 du: half_u,
                 c1_join: false,
             });
-            total_u += chord_len;
+            max_du = max_du.max(half_u);
         }
     }
+
+    let scaled_total: f64 = if max_du > 0.0 {
+        segs.iter().map(|s| s.du / max_du).sum()
+    } else {
+        1.0
+    };
 
     let mut ctrlpts = Vec::new();
     let mut knots = vec![0.0, 0.0, 0.0];
@@ -106,7 +112,9 @@ pub fn interp_local_parabolic(
     let num_segs = segs.len();
     for (idx, seg) in segs.iter().enumerate() {
         ctrlpts.extend_from_slice(&seg.r);
-        acc_u += seg.du / total_u;
+        if max_du > 0.0 {
+            acc_u += (seg.du / max_du) / scaled_total;
+        }
         let u_val = if idx + 1 == num_segs { 1.0 } else { acc_u };
         if idx + 1 == num_segs {
             ctrlpts.extend_from_slice(&seg.end);
@@ -124,18 +132,21 @@ pub fn interp_local_parabolic(
 }
 
 fn solve_cubic_speed_alpha(chord: &[f64], t0: &[f64], t1: &[f64]) -> f64 {
-    let d = norm(chord);
+    let mut u_chord = vec![0.0_f64; chord.len()];
+    let Some(d) = safe_unit_vec(chord, &mut u_chord) else {
+        return 0.0;
+    };
     let mut t_sum = vec![0.0_f64; chord.len()];
     for i in 0..chord.len() {
         t_sum[i] = t0[i] + t1[i];
     }
     let a = 16.0 - norm_sq(&t_sum);
-    let b = 12.0 * dot(chord, &t_sum);
-    let c = -36.0 * d * d;
-    let disc = b * b - 4.0 * a * c;
-    if a > 1e-12 && disc >= 0.0 {
-        let alpha = (-b + disc.sqrt()) / (2.0 * a);
-        if alpha.is_finite() && alpha > 1e-12 * d {
+    let b_u = 12.0 * dot(&u_chord, &t_sum);
+    let disc_u = b_u * b_u + 144.0 * a;
+    if a > 1e-12 && disc_u >= 0.0 {
+        let ratio = (-b_u + disc_u.sqrt()) / (2.0 * a);
+        let alpha = d * ratio;
+        if alpha.is_finite() && ratio > 1e-12 {
             return alpha;
         }
     }
@@ -152,7 +163,7 @@ pub fn interp_local_cubic(
     let n = num_pts - 1;
 
     let mut alphas = Vec::with_capacity(n);
-    let mut total_alpha = 0.0_f64;
+    let mut max_alpha = 0.0_f64;
     let mut ctrlpts = Vec::with_capacity((2 * n + 2) * dim);
     ctrlpts.extend_from_slice(&points[0..dim]);
 
@@ -168,7 +179,7 @@ pub fn interp_local_cubic(
         }
         let alpha = solve_cubic_speed_alpha(&chord, t0, t1);
         alphas.push(alpha);
-        total_alpha += alpha;
+        max_alpha = max_alpha.max(alpha);
 
         let scale = alpha / 3.0;
         for d in 0..dim {
@@ -180,11 +191,19 @@ pub fn interp_local_cubic(
     }
     ctrlpts.extend_from_slice(&points[n * dim..(n + 1) * dim]);
 
+    let scaled_total: f64 = if max_alpha > 0.0 {
+        alphas.iter().map(|&a| a / max_alpha).sum()
+    } else {
+        1.0
+    };
+
     let mut knots = Vec::with_capacity(2 * n + 6);
     knots.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
     let mut acc = 0.0_f64;
     for &a in &alphas[..n - 1] {
-        acc += a / total_alpha;
+        if max_alpha > 0.0 {
+            acc += (a / max_alpha) / scaled_total;
+        }
         knots.push(acc);
         knots.push(acc);
     }
@@ -205,7 +224,7 @@ fn split_rat_quad_chord(
     let g_fallback = 0.25 * chord_len;
     let r0: Vec<f64> = (0..dim).map(|d| q0[d] + g_fallback * t0[d]).collect();
     let r1: Vec<f64> = (0..dim).map(|d| q1[d] - g_fallback * t1[d]).collect();
-    let mid: Vec<f64> = (0..dim).map(|d| 0.5 * (r0[d] + r1[d])).collect();
+    let mid: Vec<f64> = (0..dim).map(|d| safe_midpoint(r0[d], r1[d])).collect();
     let half_u = 0.5 * chord_len;
     segs.push(RatQuadSeg {
         r: r0,
@@ -240,13 +259,13 @@ pub fn interp_local_rat_quadratic(
         let t1 = &tangents[(k + 1) * dim..(k + 2) * dim];
 
         let chord: Vec<f64> = (0..dim).map(|d| q1[d] - q0[d]).collect();
-        let chord_len = norm(&chord);
-        let chord_dir: Vec<f64> = chord.iter().map(|&v| v / chord_len).collect();
+        let mut chord_dir = vec![0.0_f64; dim];
+        let chord_len = safe_unit_vec(&chord, &mut chord_dir).unwrap_or(0.0);
 
         let col0 = dot(t0, &chord_dir) > 1.0 - 1e-12;
         let col1 = dot(t1, &chord_dir) > 1.0 - 1e-12;
         if col0 && col1 {
-            let mid: Vec<f64> = (0..dim).map(|d| 0.5 * (q0[d] + q1[d])).collect();
+            let mid: Vec<f64> = (0..dim).map(|d| safe_midpoint(q0[d], q1[d])).collect();
             segs.push(RatQuadSeg {
                 r: mid,
                 w1: 1.0,

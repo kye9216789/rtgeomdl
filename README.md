@@ -46,6 +46,7 @@
 | **Core Engine** | Pure Rust (`rtgeomdl-core`) | Pure Python | Fortran / C (`FITPACK`) |
 | **Rational NURBS Curves & Surfaces** | Yes *(full Ch. 1–12)* | Yes | No *(non-rational B-splines only)* |
 | **Rational NURBS Fitting** | Yes *(VarPro / LM + Schur ODR + Conics)* | Limited | No |
+| **Differentiable NURBS (PyTorch & JAX)** | Yes *(GPU/MPS Tier 1 + Analytic VJP/IFT/LSQ Tier 2)* | No | No |
 | **CAD Surface Construction & Modification** | Yes *(Revolved, Loft, Sweep, Gordon, Coons, Ch. 11)* | Partial | No |
 | **Zero-Copy NumPy (`f64`, C-contiguous)** | Yes (`PyO3` + `rust-numpy`) | No (`list[tuple]`) | Yes |
 | **Multi-Threaded Batch & Grid Evaluation** | Yes (`rayon`, work-adaptive) | No | No |
@@ -137,6 +138,32 @@ grid = surface.eval_grid(u, v)  # shape: (128, 128, 3), dtype: float64
 # Global bicubic surface interpolation (A9.4)
 fitted = interpolate_surface(grid, degree_u=3, degree_v=3, method="centripetal")
 ```
+
+### Differentiable NURBS (`rtgeomdl.torch` & `rtgeomdl.jax`)
+
+Install optional bridges with `pip install "rtgeomdl[torch]"` or `pip install "rtgeomdl[jax]"`:
+
+```python
+import numpy as np
+import torch
+from rtgeomdl.torch import NurbsCurveLayer, project_curve_distance
+
+knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+layer = NurbsCurveLayer(knots, degree=2, params=np.linspace(0.0, 1.0, 64))
+
+ctrlpts = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float64, requires_grad=True)
+weights = torch.tensor([1.0, np.sqrt(0.5), 1.0], dtype=torch.float64, requires_grad=True)
+
+# Tier 1: GPU / Apple Silicon MPS native, batched, 1st & 2nd-order autograd
+pts = layer(ctrlpts, weights)
+
+# Tier 2: Analytic Envelope-theorem point-to-NURBS distance gradient
+targets = torch.tensor([[0.4, 0.5], [1.3, 0.8]], dtype=torch.float64, requires_grad=True)
+loss = project_curve_distance(targets, ctrlpts, knots, degree=2, weights=weights, squared=True).mean()
+loss.backward()
+```
+
+Symmetric JAX API (`make_curve_eval_fn`, `make_surface_eval_fn`, `project_curve_distance`, `fit_curve_lsq`, etc.) lives in `rtgeomdl.jax`. See [Differentiable NURBS docs](https://kye9216789.github.io/rtgeomdl/differentiable/).
 
 ### `geomdl` Migration Layer (`rtgeomdl.compat`)
 
@@ -292,6 +319,8 @@ uv run --no-sync python benchmarks/bench_scaling.py --quick
 - [x] **Phase 7:** Real-time **Rational NURBS Fitting** — conic construction & fitting, fixed-weight rational LSQ, analytic Jacobians, and joint control-point & weight optimization (VarPro / Full-LM with Schur ODR)
 - [x] **Phase 8:** Tensor-product `NurbsSurface` evaluation (`A3.5`–`A3.8`, `A4.3`–`A4.4`), normals/curvatures & point projection (`§6.1`–`§6.2`), manipulation (`A5.3`/`A5.5`/`A5.7`/`A5.10`, `§5.4`/`§5.6`/`§6.3`–`§6.5`/`§12.2`), construction (bilinear, extruded, ruled, revolved `A8.1`, spherical triangle `A8.2`, swung, lofted, swept `A10.1`–`A10.2`, Gordon `A10.3`, Coons `A10.4`), fitting (`A9.4`/`A9.5`/`A9.7`), and Ch. 11 surface shape modification (reposition, weight, constrained, warp, flatten, bend)
 - [x] **Phase 9:** Power-basis & CAD exchange (`canonicalize_*_for_exchange`), Ch. 11 curve shape modification, `rtgeomdl.compat` `geomdl` migration layer, GitHub Actions CI, and reproducible Criterion & Python benchmark suites (35 algorithms across 11 suites)
+- [x] **v0.2.0:** Curated flat Rust API facade + snapshots, optional `parallel` Cargo feature, sparse CSR `basis_matrix` & SciPy converters, untrimmed surface tessellation (`TriangleMesh`), `geomdl` JSON exchange, mesh adapters (`trimesh`/`PyVista`/`meshio`), geometric-invariant proptests, and `cargo-fuzz` targets
+- [x] **v0.3.0 (Differentiable NURBS):** Pure-Rust analytic VJP/JVP for curve & surface evaluation/derivatives, Envelope-theorem & KKT-IFT projection gradients, differentiable linear LSQ fitting plans (`CurveLsqDiffPlan` / `SurfaceLsqDiffPlan`), and optional GPU/JIT-native `rtgeomdl.torch` & `rtgeomdl.jax` bridges
 
 ---
 

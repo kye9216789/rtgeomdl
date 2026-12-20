@@ -2,10 +2,8 @@ use super::validate_target_slice;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::knot::{greville_abscissae, multiplicity};
+use crate::param::safe_unit_vec;
 use crate::surface::NurbsSurface;
-
-const SUPPORT_BOUND_EPS: f64 = 1e-15;
-const NORM_EPS: f64 = 1e-15;
 
 fn smooth_bell(s: f64) -> f64 {
     if s <= 0.0 || s >= 1.0 {
@@ -13,6 +11,21 @@ fn smooth_bell(s: f64) -> f64 {
     } else {
         let v = (std::f64::consts::PI * s).sin();
         v * v
+    }
+}
+
+#[inline]
+fn safe_span_ratio(u: f64, u_start: f64, u_end: f64) -> f64 {
+    let span = u_end - u_start;
+    if span.is_finite() {
+        let diff = u - u_start;
+        if diff.is_finite() {
+            diff / span
+        } else {
+            (0.5 * u - 0.5 * u_start) / (0.5 * span)
+        }
+    } else {
+        (0.5 * u - 0.5 * u_start) / (0.5 * u_end - 0.5 * u_start)
     }
 }
 
@@ -59,13 +72,13 @@ fn normalize_unit_vector(
     context: &'static str,
 ) -> Result<Vec<f64>, NurbsError> {
     validate_target_slice(vec_slice, dim, context)?;
-    let norm = vec_slice.iter().map(|&v| v * v).sum::<f64>().sqrt();
-    if !norm.is_finite() || norm <= NORM_EPS {
+    let mut unit = vec![0.0_f64; dim];
+    if safe_unit_vec(vec_slice, &mut unit).is_none() {
         return Err(NurbsError::InvalidRange {
             reason: "direction or normal vector must have non-zero length",
         });
     }
-    Ok(vec_slice.iter().map(|&v| v / norm).collect())
+    Ok(unit)
 }
 
 fn refine_span_uniform(
@@ -78,15 +91,29 @@ fn refine_span_uniform(
     if count == 0 {
         return Vec::new();
     }
-    let step = (u_end - u_start) / ((count + 1) as f64);
+    let denom = (count + 1) as f64;
+    let diff = u_end - u_start;
+    let (half_mode, step) = if diff.is_finite() {
+        (false, diff / denom)
+    } else {
+        (true, (0.5 * u_end - 0.5 * u_start) / denom)
+    };
+    let pos_at = |t_steps: f64| -> f64 {
+        if half_mode {
+            let h = t_steps * step;
+            (u_start + h) + h
+        } else {
+            u_start + t_steps * step
+        }
+    };
     let mut new_knots = Vec::with_capacity(count);
     for k in 1..=count {
-        let base = u_start + (k as f64) * step;
-        let lo = u_start + ((k as f64) - 0.5) * step;
-        let hi = u_start + ((k as f64) + 0.5) * step;
+        let base = pos_at(k as f64);
+        let lo = pos_at((k as f64) - 0.5);
+        let hi = pos_at((k as f64) + 0.5);
         let mut candidate = base;
         if multiplicity(knots, candidate) >= degree {
-            let mut offset = 0.25 * step;
+            let mut offset = if half_mode { 0.5 * step } else { 0.25 * step };
             let mut found = false;
             for _ in 0..16 {
                 let right = base + offset;
@@ -121,11 +148,18 @@ fn support_contained_indices(
     u_start: f64,
     u_end: f64,
 ) -> Vec<usize> {
+    let diff = u_end - u_start;
+    let span_scale = if diff.is_finite() {
+        diff
+    } else {
+        0.5 * u_end - 0.5 * u_start
+    };
+    let bound_eps = (1e-12 * span_scale)
+        .max(8.0 * f64::EPSILON * u_start.abs().max(u_end.abs()))
+        .max(f64::MIN_POSITIVE);
     let mut indices = Vec::new();
     for i in 0..num_ctrlpts {
-        if knots[i] >= u_start - SUPPORT_BOUND_EPS
-            && knots[i + degree + 1] <= u_end + SUPPORT_BOUND_EPS
-        {
+        if knots[i] >= u_start - bound_eps && knots[i + degree + 1] <= u_end + bound_eps {
             indices.push(i);
         }
     }
@@ -181,11 +215,10 @@ pub fn warp_curve(
     let n_ctrl = working.num_ctrlpts();
     let greville = greville_abscissae(p, working.knots())?;
     let active = support_contained_indices(working.knots(), p, n_ctrl, u_start, u_end);
-    let span_len = u_end - u_start;
 
     let mut new_ctrlpts = working.ctrlpts().to_vec();
     for i in active {
-        let s = (greville[i] - u_start) / span_len;
+        let s = safe_span_ratio(greville[i], u_start, u_end);
         let shift = distance * smooth_bell(s);
         if shift != 0.0 {
             let base = i * dim;
@@ -255,17 +288,15 @@ pub fn warp_surface(
     let gv = greville_abscissae(q, working.knots_v())?;
     let active_u = support_contained_indices(working.knots_u(), p, nu, u_range.0, u_range.1);
     let active_v = support_contained_indices(working.knots_v(), q, nv, v_range.0, v_range.1);
-    let span_u = u_range.1 - u_range.0;
-    let span_v = v_range.1 - v_range.0;
 
     let mut new_ctrlpts = working.ctrlpts().to_vec();
     for &i in &active_u {
-        let bell_u = smooth_bell((gu[i] - u_range.0) / span_u);
+        let bell_u = smooth_bell(safe_span_ratio(gu[i], u_range.0, u_range.1));
         if bell_u == 0.0 {
             continue;
         }
         for &j in &active_v {
-            let shift = distance * bell_u * smooth_bell((gv[j] - v_range.0) / span_v);
+            let shift = distance * bell_u * smooth_bell(safe_span_ratio(gv[j], v_range.0, v_range.1));
             if shift != 0.0 {
                 let base = (i * nv + j) * dim;
                 for d in 0..dim {
@@ -452,11 +483,10 @@ pub fn bend_curve(
     let n_ctrl = working.num_ctrlpts();
     let greville = greville_abscissae(p, working.knots())?;
     let active = support_contained_indices(working.knots(), p, n_ctrl, u_start, u_end);
-    let span_len = u_end - u_start;
 
     let mut new_ctrlpts = working.ctrlpts().to_vec();
     for i in active {
-        let beta = factor * smooth_bell((greville[i] - u_start) / span_len);
+        let beta = factor * smooth_bell(safe_span_ratio(greville[i], u_start, u_end));
         if beta != 0.0 {
             let one_minus = 1.0 - beta;
             let base = i * dim;
@@ -531,17 +561,15 @@ pub fn bend_surface(
     let gv = greville_abscissae(q, working.knots_v())?;
     let active_u = support_contained_indices(working.knots_u(), p, nu, u_range.0, u_range.1);
     let active_v = support_contained_indices(working.knots_v(), q, nv, v_range.0, v_range.1);
-    let span_u = u_range.1 - u_range.0;
-    let span_v = v_range.1 - v_range.0;
 
     let mut new_ctrlpts = working.ctrlpts().to_vec();
     for &i in &active_u {
-        let bell_u = smooth_bell((gu[i] - u_range.0) / span_u);
+        let bell_u = smooth_bell(safe_span_ratio(gu[i], u_range.0, u_range.1));
         if bell_u == 0.0 {
             continue;
         }
         for &j in &active_v {
-            let beta = factor * bell_u * smooth_bell((gv[j] - v_range.0) / span_v);
+            let beta = factor * bell_u * smooth_bell(safe_span_ratio(gv[j], v_range.0, v_range.1));
             if beta != 0.0 {
                 let one_minus = 1.0 - beta;
                 let base = (i * nv + j) * dim;

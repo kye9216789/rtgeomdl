@@ -4,7 +4,9 @@ use crate::basis::{
     find_span_side, DersBasisScratch, Side, MAX_DERIV_ORDER,
 };
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, rat_deriv_quotient_1d_unchecked};
+use crate::homog::{
+    geometric_weight_scale, lift_strided_scaled, pow2_max_scale, rat_deriv_quotient_1d_unchecked,
+};
 use crate::parallel::try_for_each_chunk_1;
 
 const DERS_BASIS_OVERHEAD_WORK: usize = 24;
@@ -301,7 +303,7 @@ impl NurbsCurve {
         }
     }
 
-    pub(super) fn eval_ders_into_scratch<'a>(
+    pub(crate) fn eval_ders_into_scratch<'a>(
         &self,
         u: f64,
         order: usize,
@@ -410,9 +412,37 @@ impl NurbsCurve {
                         }
                     }
                 }
+                let u_min = self.knots[p];
+                let u_max = self.knots[num_ctrlpts];
+                if u == u_min && self.knots[0] == u_min {
+                    out[..dim].copy_from_slice(&self.ctrlpts[..dim]);
+                } else if u == u_max && self.knots[self.knots.len() - 1] == u_max {
+                    let last = (num_ctrlpts - 1) * dim;
+                    out[..dim].copy_from_slice(&self.ctrlpts[last..last + dim]);
+                }
                 Ok(())
             }
             Some(weights) => {
+                let mut w_min = f64::INFINITY;
+                let mut w_max = 0.0_f64;
+                for &wj in &weights[first_cp..first_cp + basis_stride] {
+                    if wj < w_min {
+                        w_min = wj;
+                    }
+                    if wj > w_max {
+                        w_max = wj;
+                    }
+                }
+                if !w_max.is_finite() || w_max <= 0.0 {
+                    return Err(NurbsError::ZeroRationalDenominator { u });
+                }
+                let scale = if w_min >= 1e-30 && w_max <= 1e30 {
+                    1.0
+                } else {
+                    pow2_max_scale(w_max)
+                };
+                let inv_scale = 1.0 / scale;
+                let use_mul = inv_scale.is_finite();
                 ad_buf.fill(0.0);
                 wd_buf.fill(0.0);
                 for k in 0..=du {
@@ -421,7 +451,14 @@ impl NurbsCurve {
                     let mut w_k = 0.0;
                     for (j, &nd) in ders_row.iter().enumerate() {
                         let cp_idx = first_cp + j;
-                        let nw = nd * weights[cp_idx];
+                        let wj = if scale == 1.0 {
+                            weights[cp_idx]
+                        } else if use_mul {
+                            weights[cp_idx] * inv_scale
+                        } else {
+                            weights[cp_idx] / scale
+                        };
+                        let nw = nd * wj;
                         w_k += nw;
                         let cp_off = cp_idx * dim;
                         let cp = &self.ctrlpts[cp_off..cp_off + dim];
@@ -431,7 +468,16 @@ impl NurbsCurve {
                     }
                     wd_buf[k] = w_k;
                 }
-                rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, out)
+                rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, out)?;
+                let u_min = self.knots[p];
+                let u_max = self.knots[num_ctrlpts];
+                if u == u_min && self.knots[0] == u_min {
+                    out[..dim].copy_from_slice(&self.ctrlpts[..dim]);
+                } else if u == u_max && self.knots[self.knots.len() - 1] == u_max {
+                    let last = (num_ctrlpts - 1) * dim;
+                    out[..dim].copy_from_slice(&self.ctrlpts[last..last + dim]);
+                }
+                Ok(())
             }
         }
     }
@@ -441,6 +487,16 @@ impl NurbsCurve {
         order: usize,
         r1: usize,
         r2: usize,
+    ) -> Result<Vec<Vec<f64>>, NurbsError> {
+        self.deriv_ctrlpts_scaled(order, r1, r2, 1.0)
+    }
+
+    pub(crate) fn deriv_ctrlpts_scaled(
+        &self,
+        order: usize,
+        r1: usize,
+        r2: usize,
+        w_scale: f64,
     ) -> Result<Vec<Vec<f64>>, NurbsError> {
         let n = self.num_ctrlpts() - 1;
         let p = self.degree;
@@ -472,10 +528,12 @@ impl NurbsCurve {
             None => self.ctrlpts[r1 * dim..(r2 + 1) * dim].to_vec(),
             Some(weights) => {
                 let mut pw = vec![0.0_f64; count0 * ncomp];
-                lift_strided(
+                lift_strided_scaled(
                     &self.ctrlpts[r1 * dim..(r2 + 1) * dim],
                     &weights[r1..=r2],
                     dim,
+                    None,
+                    w_scale,
                     &mut pw,
                 )?;
                 pw
@@ -489,14 +547,31 @@ impl NurbsCurve {
             let mut row = vec![0.0_f64; count * ncomp];
             let prev = &pk[k - 1];
             for i in 0..count {
-                let denom = self.knots[r1 + i + p + 1] - self.knots[r1 + i + k];
-                if denom > 0.0 {
+                let u_hi = self.knots[r1 + i + p + 1];
+                let u_lo = self.knots[r1 + i + k];
+                if u_hi <= u_lo {
+                    continue;
+                }
+                let denom = u_hi - u_lo;
+                let dst = i * ncomp;
+                let p0 = i * ncomp;
+                let p1 = (i + 1) * ncomp;
+                if denom.is_finite() {
                     let scale = tmp / denom;
-                    let dst = i * ncomp;
-                    let p0 = i * ncomp;
-                    let p1 = (i + 1) * ncomp;
+                    if scale.is_finite() {
+                        for c in 0..ncomp {
+                            row[dst + c] = scale * (prev[p1 + c] - prev[p0 + c]);
+                        }
+                    } else {
+                        for c in 0..ncomp {
+                            row[dst + c] = tmp * ((prev[p1 + c] - prev[p0 + c]) / denom);
+                        }
+                    }
+                } else {
+                    let half_denom = 0.5 * u_hi - 0.5 * u_lo;
+                    let half_scale = (0.5 * tmp) / half_denom;
                     for c in 0..ncomp {
-                        row[dst + c] = scale * (prev[p1 + c] - prev[p0 + c]);
+                        row[dst + c] = half_scale * (prev[p1 + c] - prev[p0 + c]);
                     }
                 }
             }
@@ -559,7 +634,11 @@ impl NurbsCurve {
             all_basis_funs_into(span, u, p, &self.knots, &mut all_n, &mut left, &mut right)?;
         }
 
-        let pk = self.deriv_ctrlpts(du, span - p, span)?;
+        let w_scale = match self.weights.as_deref() {
+            Some(w) => geometric_weight_scale(&w[span - p..=span])?,
+            None => 1.0,
+        };
+        let pk = self.deriv_ctrlpts_scaled(du, span - p, span, w_scale)?;
         let mut out = vec![0.0_f64; out_len];
 
         if !self.is_rational() {

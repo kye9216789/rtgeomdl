@@ -1,7 +1,7 @@
 use super::{validate_target_slice, SUPPORT_EPS};
 use crate::basis::{basis_funs, ders_basis_funs_into, find_span};
 use crate::error::NurbsError;
-use crate::homog::rat_deriv_quotient_2d;
+use crate::homog::{pow2_max_scale, rat_deriv_quotient_2d};
 use crate::linalg::{solve_dense_llt, LinalgPar};
 use crate::surface::NurbsSurface;
 
@@ -12,6 +12,45 @@ pub struct SurfaceConstraint {
     pub order_u: usize,
     pub order_v: usize,
     pub target: Vec<f64>,
+}
+
+#[inline]
+fn patch_weight_divisor(
+    weights: &[f64],
+    first_u: usize,
+    first_v: usize,
+    p1: usize,
+    q1: usize,
+    nv: usize,
+) -> f64 {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for r in 0..p1 {
+        let row_base = (first_u + r) * nv + first_v;
+        for &w in &weights[row_base..row_base + q1] {
+            let a = w.abs();
+            if a < w_min {
+                w_min = a;
+            }
+            if a > w_max {
+                w_max = a;
+            }
+        }
+    }
+    if w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
+    } else {
+        pow2_max_scale(w_max)
+    }
+}
+
+#[inline]
+fn scale_w(w: f64, divisor: f64) -> f64 {
+    if divisor == 1.0 {
+        w
+    } else {
+        w / divisor
+    }
 }
 
 fn active_rational_surface_basis(
@@ -36,12 +75,13 @@ fn active_rational_surface_basis(
 
     let w_sum = match surface.weights() {
         Some(weights) => {
+            let w_div = patch_weight_divisor(weights, first_u, first_v, p1, q1, nv);
             let mut sum = 0.0_f64;
             for r in 0..p1 {
                 let row_base = (first_u + r) * nv + first_v;
                 let nu_r = nu_vals[r];
                 for s in 0..q1 {
-                    let nw = nu_r * nv_vals[s] * weights[row_base + s];
+                    let nw = nu_r * nv_vals[s] * scale_w(weights[row_base + s], w_div);
                     r_vals[r * q1 + s] = nw;
                     sum += nw;
                 }
@@ -279,6 +319,7 @@ fn fill_surface_constraint_row(
             }
         }
         Some(weights) => {
+            let w_div = patch_weight_divisor(weights, first_u, first_v, p1, q1, nv);
             let active_count = p1 * q1;
             let grid_cols = b + 1;
             let grid_len = (a + 1) * grid_cols;
@@ -296,7 +337,7 @@ fn fill_surface_constraint_row(
                         let row_base = (first_u + r) * nv + first_v;
                         let du_r = du_row[r];
                         for s in 0..q1 {
-                            let val = du_r * dv_row[s] * weights[row_base + s];
+                            let val = du_r * dv_row[s] * scale_w(weights[row_base + s], w_div);
                             dst[r * q1 + s] = val;
                             w_kl += val;
                         }

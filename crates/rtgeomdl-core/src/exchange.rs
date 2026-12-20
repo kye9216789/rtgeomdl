@@ -1,7 +1,9 @@
 use crate::bezier::{bezier_to_power_matrix, horner1, power_to_bezier_matrix};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
+use crate::homog::geometric_weight_scale;
 use crate::knot::is_clamped;
+use crate::param::safe_midpoint;
 use crate::surface::NurbsSurface;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +78,10 @@ pub fn bspline_to_piecewise_power(
                 end: u_end,
             });
         }
+        let w_scale = match seg.weights() {
+            Some(ws) => geometric_weight_scale(ws)?,
+            None => 1.0,
+        };
         let mut coeffs = vec![0.0_f64; n * dim];
         let mut weight_coeffs = seg.weights().map(|_| vec![0.0_f64; n]);
 
@@ -83,16 +89,54 @@ pub fn bspline_to_piecewise_power(
             let scale = if local_domain {
                 1.0
             } else {
-                span.powi(-(i as i32))
+                let s = span.powi(-(i as i32));
+                if !s.is_finite() || s == 0.0 {
+                    return Err(NurbsError::InvalidRange {
+                        reason: "global power-basis conversion overflows or underflows on extreme knot span",
+                    });
+                }
+                s
             };
             for j in 0..=i {
                 let mij = m_mat[i * n + j] * scale;
-                let wj = seg.weights().map_or(1.0, |ws| ws[j]);
+                if !mij.is_finite() {
+                    return Err(NurbsError::InvalidRange {
+                        reason: "power-basis conversion coefficient overflows finite f64",
+                    });
+                }
+                let wj = seg.weights().map_or(1.0, |ws| {
+                    if w_scale == 1.0 {
+                        ws[j]
+                    } else {
+                        ws[j] / w_scale
+                    }
+                });
                 for d in 0..dim {
-                    coeffs[i * dim + d] += mij * seg.ctrlpts()[j * dim + d] * wj;
+                    coeffs[i * dim + d] += (mij * wj) * seg.ctrlpts()[j * dim + d];
                 }
                 if let Some(ref mut wc) = weight_coeffs {
                     wc[i] += mij * wj;
+                }
+            }
+        }
+
+        for (index, &val) in coeffs.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "power_basis_coeffs",
+                    index,
+                    value: val,
+                });
+            }
+        }
+        if let Some(ref wc) = weight_coeffs {
+            for (index, &val) in wc.iter().enumerate() {
+                if !val.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "power_basis_weight_coeffs",
+                        index,
+                        value: val,
+                    });
                 }
             }
         }
@@ -147,7 +191,7 @@ pub fn piecewise_power_to_bspline(
 
     let mut seg_pw: Vec<Vec<f64>> = Vec::with_capacity(nb);
     let mut seg_w: Vec<Vec<f64>> = Vec::with_capacity(nb);
-    let mut coord_scale = 1.0_f64;
+    let mut coord_scale = 0.0_f64;
 
     for (idx, seg) in segments.iter().enumerate() {
         if seg.degree != p || seg.dim != dim {
@@ -166,12 +210,30 @@ pub fn piecewise_power_to_bspline(
                 actual: seg.coeffs.len(),
             });
         }
+        for (c_idx, &v) in seg.coeffs.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "power_basis_coeffs",
+                    index: c_idx,
+                    value: v,
+                });
+            }
+        }
         if let Some(ref wc) = seg.weight_coeffs {
             if wc.len() != n {
                 return Err(NurbsError::InvalidWeightsLength {
                     expected: n,
                     actual: wc.len(),
                 });
+            }
+            for (w_idx, &v) in wc.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "power_basis_weight_coeffs",
+                        index: w_idx,
+                        value: v,
+                    });
+                }
             }
         }
         if !seg.u_start.is_finite() || !seg.u_end.is_finite() || seg.u_end <= seg.u_start {
@@ -180,10 +242,17 @@ pub fn piecewise_power_to_bspline(
                 end: seg.u_end,
             });
         }
+        let span = seg.u_end - seg.u_start;
+        if !span.is_finite() || span <= 0.0 {
+            return Err(NurbsError::DegenerateDomain {
+                start: seg.u_start,
+                end: seg.u_end,
+            });
+        }
         if idx > 0 {
             let prev_end = segments[idx - 1].u_end;
             let gap = (seg.u_start - prev_end).abs();
-            let scale = prev_end.abs().max(seg.u_start.abs()).max(1.0);
+            let scale = prev_end.abs().max(seg.u_start.abs()).max(span);
             if gap > 1e-9 * scale {
                 return Err(NurbsError::InvalidParameters {
                     reason: "power-basis segments must have contiguous parameter domains",
@@ -191,7 +260,6 @@ pub fn piecewise_power_to_bspline(
             }
         }
 
-        let span = seg.u_end - seg.u_start;
         let mut pw = vec![0.0_f64; n * dim];
         let mut ws = vec![0.0_f64; n];
         for i in 0..n {
@@ -199,7 +267,13 @@ pub fn piecewise_power_to_bspline(
                 let scale = if seg.local_domain {
                     1.0
                 } else {
-                    span.powi(j as i32)
+                    let s = span.powi(j as i32);
+                    if !s.is_finite() {
+                        return Err(NurbsError::InvalidRange {
+                            reason: "global power-basis span power overflows finite f64",
+                        });
+                    }
+                    s
                 };
                 let coeff = m_inv[i * n + j] * scale;
                 for d in 0..dim {
@@ -219,6 +293,13 @@ pub fn piecewise_power_to_bspline(
             }
             for d in 0..dim {
                 let euclid = pw[i * dim + d] / ws[i];
+                if !euclid.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "power_basis_ctrlpts",
+                        index: i * dim + d,
+                        value: euclid,
+                    });
+                }
                 coord_scale = coord_scale.max(euclid.abs());
             }
         }
@@ -226,7 +307,8 @@ pub fn piecewise_power_to_bspline(
         seg_w.push(ws);
     }
 
-    let join_tol = remove_tol.max(1e-9) * coord_scale;
+    let eff_scale = if coord_scale > 0.0 { coord_scale } else { 1.0 };
+    let join_tol = remove_tol.max(1e-9) * eff_scale;
     let total_ctrl = nb * p + 1;
     let mut ctrlpts = Vec::with_capacity(total_ctrl * dim);
     let mut weights = if rational {
@@ -265,7 +347,7 @@ pub fn piecewise_power_to_bspline(
             for d in 0..dim {
                 let p_prev = ctrlpts[prev_last_base + d];
                 let p_curr = seg_pw[s][d] / w_curr;
-                ctrlpts[prev_last_base + d] = 0.5 * (p_prev + p_curr);
+                ctrlpts[prev_last_base + d] = safe_midpoint(p_prev, p_curr);
             }
             for i in 1..n {
                 let w = seg_w[s][i] * ratio;
@@ -339,7 +421,7 @@ fn snap_unit_knots(knots: &[f64], degree: usize, num_ctrlpts: usize, knot_tol: f
     out
 }
 
-fn normalize_or_strip_weights(ws: &[f64]) -> Option<Vec<f64>> {
+fn normalize_or_strip_weights(ws: &[f64]) -> Result<Option<Vec<f64>>, NurbsError> {
     let mut w_min = f64::INFINITY;
     let mut w_max = f64::NEG_INFINITY;
     for &w in ws {
@@ -350,12 +432,29 @@ fn normalize_or_strip_weights(ws: &[f64]) -> Option<Vec<f64>> {
             w_max = w;
         }
     }
-    if (w_max - w_min) <= 1e-12 * w_max {
-        None
-    } else {
-        let w0 = ws[0];
-        Some(ws.iter().map(|&w| w / w0).collect())
+    if w_max > 0.0 && (w_min / w_max) >= 1.0 - 1e-12 {
+        return Ok(None);
     }
+    let w0 = ws[0];
+    let mut by_w0 = Vec::with_capacity(ws.len());
+    let mut w0_ok = true;
+    for &w in ws {
+        let r = w / w0;
+        if !r.is_finite() || r <= 0.0 {
+            w0_ok = false;
+            break;
+        }
+        by_w0.push(r);
+    }
+    if w0_ok {
+        return Ok(Some(by_w0));
+    }
+    let scale = geometric_weight_scale(ws)?;
+    let normalized: Vec<f64> = ws
+        .iter()
+        .map(|&w| if scale == 1.0 { w } else { w / scale })
+        .collect();
+    Ok(Some(normalized))
 }
 
 pub fn canonicalize_curve_for_exchange(
@@ -376,7 +475,10 @@ pub fn canonicalize_curve_for_exchange(
     let p = unit.degree();
     let n_ctrl = unit.num_ctrlpts();
     let knots = snap_unit_knots(unit.knots(), p, n_ctrl, knot_tol);
-    let weights = unit.weights().and_then(normalize_or_strip_weights);
+    let weights = match unit.weights() {
+        Some(ws) => normalize_or_strip_weights(ws)?,
+        None => None,
+    };
 
     NurbsCurve::new(p, unit.dim(), unit.ctrlpts().to_vec(), knots, weights)
 }
@@ -399,7 +501,10 @@ pub fn canonicalize_surface_for_exchange(
     let nv = unit.num_ctrlpts_v();
     let knots_u = snap_unit_knots(unit.knots_u(), pu, nu, knot_tol);
     let knots_v = snap_unit_knots(unit.knots_v(), pv, nv, knot_tol);
-    let weights = unit.weights().and_then(normalize_or_strip_weights);
+    let weights = match unit.weights() {
+        Some(ws) => normalize_or_strip_weights(ws)?,
+        None => None,
+    };
 
     NurbsSurface::new(
         pu,
@@ -529,9 +634,18 @@ mod tests {
         }
         let knots_u = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
         let knots_v = vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
-        let unclamped =
-            NurbsSurface::new(2, 2, nu, nv, 3, ctrlpts.clone(), knots_u.clone(), knots_v.clone(), Some(weights))
-                .unwrap();
+        let unclamped = NurbsSurface::new(
+            2,
+            2,
+            nu,
+            nv,
+            3,
+            ctrlpts.clone(),
+            knots_u.clone(),
+            knots_v.clone(),
+            Some(weights),
+        )
+        .unwrap();
 
         let canon = canonicalize_surface_for_exchange(&unclamped, 1e-12).unwrap();
         assert!(canon.is_clamped_u());

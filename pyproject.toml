@@ -44,6 +44,12 @@ mesh = [
     "meshio>=5.3",
     "trimesh>=4.0",
 ]
+torch = [
+    "torch>=2.2",
+]
+jax = [
+    "jax>=0.4.25",
+]
 dev = [
     "geomdl>=5.3",
     "maturin>=1.7,<2.0",

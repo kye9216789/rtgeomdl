@@ -1,5 +1,6 @@
 use crate::error::NurbsError;
-use crate::param::{dist_sq, dot, norm, norm_sq};
+use crate::homog::pow2_max_scale;
+use crate::param::{dist, dot, norm, safe_unit_vec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TangentMethod {
@@ -7,21 +8,32 @@ pub enum TangentMethod {
     Akima5Point,
 }
 
-#[inline]
-fn cross_mag(a: &[f64], b: &[f64]) -> f64 {
-    let ab = dot(a, b);
-    (norm_sq(a) * norm_sq(b) - ab * ab).max(0.0).sqrt()
+fn chord_norms_and_sin(a: &[f64], b: &[f64]) -> (f64, f64, f64) {
+    let dim = a.len();
+    let mut ua = vec![0.0_f64; dim];
+    let mut ub = vec![0.0_f64; dim];
+    let Some(na) = safe_unit_vec(a, &mut ua) else {
+        return (0.0, 0.0, 0.0);
+    };
+    let Some(nb) = safe_unit_vec(b, &mut ub) else {
+        return (0.0, 0.0, 0.0);
+    };
+    let cos_ab = dot(&ua, &ub);
+    let mut perp = vec![0.0_f64; dim];
+    for d in 0..dim {
+        perp[d] = ub[d] - cos_ab * ua[d];
+    }
+    (na, nb, norm(&perp))
 }
 
-fn normalize_vec(v: &[f64], fallback: &[f64]) -> Vec<f64> {
-    let n = norm(v);
-    let nf = norm(fallback);
-    if n > 0.0 && n > 1e-12 * nf {
-        v.iter().map(|&x| x / n).collect()
-    } else if nf > 0.0 {
-        fallback.iter().map(|&x| x / nf).collect()
+fn normalize_vec_with_scale(v: &[f64], ref_scale: f64, fallback_unit: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0_f64; v.len()];
+    let n = safe_unit_vec(v, &mut out).unwrap_or(0.0);
+    if n > 0.0 && n > 1e-12 * ref_scale {
+        out
+    } else if !fallback_unit.is_empty() {
+        fallback_unit.to_vec()
     } else {
-        let mut out = vec![0.0_f64; v.len()];
         if !out.is_empty() {
             out[0] = 1.0;
         }
@@ -64,26 +76,39 @@ pub fn estimate_tangents(
     }
 
     let n = num_pts - 1;
+    let mut use_quarter = false;
+    for &v in points {
+        if v.abs() > 1e307 {
+            use_quarter = true;
+            break;
+        }
+    }
+
     let mut chords = Vec::with_capacity(n);
+    let mut unit_chords = Vec::with_capacity(n);
     let mut chord_lens = Vec::with_capacity(n);
     for k in 0..n {
         let mut q = vec![0.0_f64; dim];
         for d in 0..dim {
-            q[d] = points[(k + 1) * dim + d] - points[k * dim + d];
+            q[d] = if use_quarter {
+                0.25 * points[(k + 1) * dim + d] - 0.25 * points[k * dim + d]
+            } else {
+                points[(k + 1) * dim + d] - points[k * dim + d]
+            };
         }
-        let len = norm(&q);
-        if len == 0.0 {
+        let mut uq = vec![0.0_f64; dim];
+        let Some(len) = safe_unit_vec(&q, &mut uq) else {
             return Err(NurbsError::DuplicatePoints { index: k + 1 });
-        }
+        };
         chords.push(q);
+        unit_chords.push(uq);
         chord_lens.push(len);
     }
 
     if n == 1 {
-        let t = normalize_vec(&chords[0], &chords[0]);
         let mut out = Vec::with_capacity(2 * dim);
-        out.extend_from_slice(&t);
-        out.extend_from_slice(&t);
+        out.extend_from_slice(&unit_chords[0]);
+        out.extend_from_slice(&unit_chords[0]);
         return Ok(out);
     }
 
@@ -94,21 +119,27 @@ pub fn estimate_tangents(
             for k in 1..n {
                 let d_prev = chord_lens[k - 1];
                 let d_next = chord_lens[k];
-                let denom = d_prev + d_next;
-                let w_prev = d_next / denom;
-                let w_next = d_prev / denom;
+                let m_len = d_prev.max(d_next);
+                let dp = d_prev / m_len;
+                let dn = d_next / m_len;
+                let denom = dp + dn;
+                let w_prev = dn / denom;
+                let w_next = dp / denom;
                 for d in 0..dim {
-                    raw[k][d] =
-                        w_prev * (chords[k - 1][d] / d_prev) + w_next * (chords[k][d] / d_next);
+                    raw[k][d] = w_prev * unit_chords[k - 1][d] + w_next * unit_chords[k][d];
                 }
             }
             for d in 0..dim {
-                raw[0][d] = 2.0 * (chords[0][d] / chord_lens[0]) - raw[1][d];
-                raw[n][d] = 2.0 * (chords[n - 1][d] / chord_lens[n - 1]) - raw[n - 1][d];
+                raw[0][d] = 2.0 * unit_chords[0][d] - raw[1][d];
+                raw[n][d] = 2.0 * unit_chords[n - 1][d] - raw[n - 1][d];
             }
             for k in 0..num_pts {
-                let fallback = if k < n { &chords[k] } else { &chords[n - 1] };
-                let unit = normalize_vec(&raw[k], fallback);
+                let fallback = if k < n {
+                    &unit_chords[k]
+                } else {
+                    &unit_chords[n - 1]
+                };
+                let unit = normalize_vec_with_scale(&raw[k], 1.0, fallback);
                 tangents[k * dim..(k + 1) * dim].copy_from_slice(&unit);
             }
         }
@@ -116,41 +147,58 @@ pub fn estimate_tangents(
             if n == 2 {
                 return estimate_tangents(points, dim, TangentMethod::Bessel);
             }
+            let max_chord_len = chord_lens.iter().copied().fold(0.0_f64, f64::max);
+            let chord_scale = pow2_max_scale(max_chord_len);
+            let scaled_chords: Vec<Vec<f64>> = chords
+                .iter()
+                .map(|c| c.iter().map(|&v| v / chord_scale).collect())
+                .collect();
             let mut ext = Vec::with_capacity(n + 4);
             let mut q0 = vec![0.0_f64; dim];
             let mut qm1 = vec![0.0_f64; dim];
             let mut qn1 = vec![0.0_f64; dim];
             let mut qn2 = vec![0.0_f64; dim];
             for d in 0..dim {
-                q0[d] = 2.0 * chords[0][d] - chords[1][d];
-                qm1[d] = 2.0 * q0[d] - chords[0][d];
-                qn1[d] = 2.0 * chords[n - 1][d] - chords[n - 2][d];
-                qn2[d] = 2.0 * qn1[d] - chords[n - 1][d];
+                q0[d] = 2.0 * scaled_chords[0][d] - scaled_chords[1][d];
+                qm1[d] = 2.0 * q0[d] - scaled_chords[0][d];
+                qn1[d] = 2.0 * scaled_chords[n - 1][d] - scaled_chords[n - 2][d];
+                qn2[d] = 2.0 * qn1[d] - scaled_chords[n - 1][d];
             }
             ext.push(qm1);
             ext.push(q0);
-            ext.extend(chords.iter().cloned());
+            ext.extend(scaled_chords);
             ext.push(qn1);
             ext.push(qn2);
 
             for k in 0..num_pts {
                 let idx = k + 2;
-                let c_left = cross_mag(&ext[idx - 2], &ext[idx - 1]);
-                let c_right = cross_mag(&ext[idx], &ext[idx + 1]);
-                let s_left = norm(&ext[idx - 2]) * norm(&ext[idx - 1]);
-                let s_right = norm(&ext[idx]) * norm(&ext[idx + 1]);
-                let scale = s_left + s_right;
-                let denom = c_left + c_right;
-                let alpha = if scale > 0.0 && denom > 1e-12 * scale {
-                    c_left / denom
+                let (na_l, nb_l, sin_l) = chord_norms_and_sin(&ext[idx - 2], &ext[idx - 1]);
+                let (na_r, nb_r, sin_r) = chord_norms_and_sin(&ext[idx], &ext[idx + 1]);
+                let local_max = na_l.max(nb_l).max(na_r).max(nb_r);
+                let alpha = if local_max > 0.0 {
+                    let s_left = (na_l / local_max) * (nb_l / local_max);
+                    let s_right = (na_r / local_max) * (nb_r / local_max);
+                    let c_left = s_left * sin_l;
+                    let c_right = s_right * sin_r;
+                    let scale = s_left + s_right;
+                    let denom = c_left + c_right;
+                    if scale > 0.0 && denom > 1e-12 * scale {
+                        c_left / denom
+                    } else {
+                        0.5
+                    }
                 } else {
                     0.5
                 };
                 let v: Vec<f64> = (0..dim)
                     .map(|d| (1.0 - alpha) * ext[idx - 1][d] + alpha * ext[idx][d])
                     .collect();
-                let fallback = if k < n { &chords[k] } else { &chords[n - 1] };
-                let unit = normalize_vec(&v, fallback);
+                let fallback = if k < n {
+                    &unit_chords[k]
+                } else {
+                    &unit_chords[n - 1]
+                };
+                let unit = normalize_vec_with_scale(&v, nb_l.max(na_r), fallback);
                 tangents[k * dim..(k + 1) * dim].copy_from_slice(&unit);
             }
         }
@@ -165,7 +213,7 @@ fn cumulative_chord_lengths(pts: &[f64], dim: usize) -> Vec<f64> {
     for k in 1..num_pts {
         let a = &pts[(k - 1) * dim..k * dim];
         let b = &pts[k * dim..(k + 1) * dim];
-        cum[k] = cum[k - 1] + dist_sq(a, b).sqrt();
+        cum[k] = cum[k - 1] + dist(a, b);
     }
     cum
 }
@@ -173,19 +221,19 @@ fn cumulative_chord_lengths(pts: &[f64], dim: usize) -> Vec<f64> {
 pub(super) fn point_to_segment_dist(pt: &[f64], a: &[f64], b: &[f64]) -> f64 {
     let dim = pt.len();
     let ab: Vec<f64> = (0..dim).map(|d| b[d] - a[d]).collect();
-    let ab_sq = norm_sq(&ab);
-    let t = if ab_sq > 0.0 {
+    let mut u_ab = vec![0.0_f64; dim];
+    let ab_len = safe_unit_vec(&ab, &mut u_ab).unwrap_or(0.0);
+    let t = if ab_len > 0.0 {
         let ap: Vec<f64> = (0..dim).map(|d| pt[d] - a[d]).collect();
-        (dot(&ap, &ab) / ab_sq).clamp(0.0, 1.0)
+        (dot(&ap, &u_ab) / ab_len).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let mut d_sq = 0.0_f64;
+    let mut diff = vec![0.0_f64; dim];
     for d in 0..dim {
-        let diff = pt[d] - (a[d] + t * ab[d]);
-        d_sq += diff * diff;
+        diff[d] = pt[d] - (a[d] + t * ab[d]);
     }
-    d_sq.sqrt()
+    norm(&diff)
 }
 
 pub(super) fn detect_corners_and_inflections(
@@ -202,6 +250,8 @@ pub(super) fn detect_corners_and_inflections(
 
     let mut prev_turn_2d = 0.0_f64;
     let mut prev_binormal_3d: Option<[f64; 3]> = None;
+    let mut up = vec![0.0_f64; dim];
+    let mut un = vec![0.0_f64; dim];
 
     for k in 1..(num_pts - 1) {
         let mut pk = k - 1;
@@ -218,8 +268,8 @@ pub(super) fn detect_corners_and_inflections(
         let vn: Vec<f64> = (0..dim)
             .map(|d| pts[nk * dim + d] - pts[k * dim + d])
             .collect();
-        let lp = norm(&vp);
-        let ln = norm(&vn);
+        let lp = safe_unit_vec(&vp, &mut up).unwrap_or(0.0);
+        let ln = safe_unit_vec(&vn, &mut un).unwrap_or(0.0);
         if lp <= 0.0 || ln <= 0.0 {
             continue;
         }
@@ -231,7 +281,7 @@ pub(super) fn detect_corners_and_inflections(
         if norm_tol > 0.0 && perp_dev <= norm_tol {
             continue;
         }
-        let cos_a = (dot(&vp, &vn) / (lp * ln)).clamp(-1.0, 1.0);
+        let cos_a = dot(&up, &un).clamp(-1.0, 1.0);
         if cos_a < cos_thresh {
             if *splits.last().unwrap() < k {
                 splits.push(k);
@@ -241,7 +291,7 @@ pub(super) fn detect_corners_and_inflections(
             continue;
         }
         if dim == 2 {
-            let turn = (vp[0] * vn[1] - vp[1] * vn[0]) / (lp * ln);
+            let turn = up[0] * un[1] - up[1] * un[0];
             if turn.abs() > 1e-4 {
                 if prev_turn_2d != 0.0 && turn * prev_turn_2d < 0.0 && *splits.last().unwrap() < k {
                     splits.push(k);
@@ -249,9 +299,9 @@ pub(super) fn detect_corners_and_inflections(
                 prev_turn_2d = turn;
             }
         } else if dim == 3 {
-            let bx = (vp[1] * vn[2] - vp[2] * vn[1]) / (lp * ln);
-            let by = (vp[2] * vn[0] - vp[0] * vn[2]) / (lp * ln);
-            let bz = (vp[0] * vn[1] - vp[1] * vn[0]) / (lp * ln);
+            let bx = up[1] * un[2] - up[2] * un[1];
+            let by = up[2] * un[0] - up[0] * un[2];
+            let bz = up[0] * un[1] - up[1] * un[0];
             let bn = (bx * bx + by * by + bz * bz).sqrt();
             if bn > 1e-4 {
                 let cur = [bx / bn, by / bn, bz / bn];
@@ -270,14 +320,14 @@ pub(super) fn detect_corners_and_inflections(
     }
 
     if splits.len() == 2 && num_pts > 2 {
-        let end_dist = dist_sq(&pts[(num_pts - 1) * dim..num_pts * dim], &pts[..dim]).sqrt();
+        let end_dist = dist(&pts[(num_pts - 1) * dim..num_pts * dim], &pts[..dim]);
         if end_dist <= 1e-12 {
             let mut best_dist = -1.0_f64;
             let mut farthest = num_pts / 2;
             for k in 1..(num_pts - 1) {
-                let d_sq = dist_sq(&pts[k * dim..(k + 1) * dim], &pts[..dim]);
-                if d_sq > best_dist {
-                    best_dist = d_sq;
+                let d = dist(&pts[k * dim..(k + 1) * dim], &pts[..dim]);
+                if d > best_dist {
+                    best_dist = d;
                     farthest = k;
                 }
             }
@@ -304,6 +354,7 @@ pub(super) fn estimate_tangents_for_approx(
     }
     let window = 3.0 * norm_tol;
     let mut tans = vec![0.0_f64; num_pts * dim];
+    let mut unit_buf = vec![0.0_f64; dim];
     for k in 0..num_pts {
         let mut p_idx = k;
         while p_idx > 0 && cum[k] - cum[p_idx] < window {
@@ -320,8 +371,16 @@ pub(super) fn estimate_tangents_for_approx(
             let alpha = if denom > 0.0 { dp / denom } else { 0.5 };
             (0..dim)
                 .map(|d| {
-                    let vp = (pts[k * dim + d] - pts[p_idx * dim + d]) / dp.max(1e-15);
-                    let vn = (pts[n_idx * dim + d] - pts[k * dim + d]) / dn.max(1e-15);
+                    let vp = if dp > 0.0 {
+                        (pts[k * dim + d] - pts[p_idx * dim + d]) / dp
+                    } else {
+                        0.0
+                    };
+                    let vn = if dn > 0.0 {
+                        (pts[n_idx * dim + d] - pts[k * dim + d]) / dn
+                    } else {
+                        0.0
+                    };
                     (1.0 - alpha) * vp + alpha * vn
                 })
                 .collect()
@@ -334,11 +393,8 @@ pub(super) fn estimate_tangents_for_approx(
                 .map(|d| pts[k * dim + d] - pts[p_idx * dim + d])
                 .collect()
         };
-        let len = norm(&t_vec);
-        if len > 0.0 {
-            for d in 0..dim {
-                tans[k * dim + d] = t_vec[d] / len;
-            }
+        if safe_unit_vec(&t_vec, &mut unit_buf).is_some() {
+            tans[k * dim..(k + 1) * dim].copy_from_slice(&unit_buf);
         } else {
             tans[k * dim] = 1.0;
         }

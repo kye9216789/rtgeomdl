@@ -7,6 +7,9 @@ ConicType
 CoonsSurfaceResult
 CsrMatrix
 CurveConstraint
+CurveEvalVjp
+CurveLsqDiffPlan
+CurveProjectVjp
 FitOptions
 FitResult
 NurbsCurve
@@ -15,6 +18,7 @@ NurbsSurface
 ParamMethod
 PowerBasisSegment
 PreparedCurve
+ProjectDistanceVjp
 ProjectionOptions
 ProjectionResult
 RationalFitOptions
@@ -23,7 +27,10 @@ ReparamMode
 Side
 SurfaceConstraint
 SurfaceCurvature
+SurfaceEvalVjp
 SurfaceFitResult
+SurfaceLsqDiffPlan
+SurfaceProjectVjp
 SurfaceProjectionOptions
 SurfaceProjectionResult
 SurfaceTangentInversion
@@ -56,6 +63,10 @@ classify_implicit_conic
 conic_shape_factor
 constrained_modify
 constrained_modify_surface
+curve_eval_ders_jvp
+curve_eval_ders_vjp
+curve_eval_jvp
+curve_eval_vjp
 de_casteljau1
 de_casteljau2
 deduplicate_consecutive_points
@@ -121,8 +132,12 @@ parameterize_points
 piecewise_power_to_bspline
 point_on_bezier_curve
 power_to_bezier_matrix
+project_curve_distance_vjp
+project_curve_vjp
 project_point
 project_points_batch
+project_surface_distance_vjp
+project_surface_vjp
 rational_conic_to_implicit
 rational_curve_jacobians
 remove_knots_bounded
@@ -131,6 +146,10 @@ reposition_point
 reposition_surface_point
 scale_surface_nonuniform
 solve_tridiagonal
+surface_eval_ders1_vjp
+surface_eval_grid_vjp
+surface_eval_jvp
+surface_eval_vjp
 unique_knots_and_mults
 warp_curve
 warp_surface

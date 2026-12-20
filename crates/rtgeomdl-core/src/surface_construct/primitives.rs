@@ -4,8 +4,7 @@ use crate::conics::make_one_conic_arc;
 use crate::curve::NurbsCurve;
 use crate::curve_ops::make_compatible;
 use crate::error::NurbsError;
-use crate::param::{dot, norm};
-use crate::roots::solve_2x2_closed_form;
+use crate::param::{dot, norm, safe_unit_vec};
 use crate::surface::NurbsSurface;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -67,7 +66,8 @@ pub fn make_extruded_surface(
         });
     }
     let disp: Vec<f64> = direction.iter().map(|&d| distance * d).collect();
-    if norm(&disp) <= 1e-15 {
+    let disp_norm = norm(&disp);
+    if !disp_norm.is_finite() || disp_norm == 0.0 {
         return Err(NurbsError::DegenerateData {
             reason: "extrusion displacement vector must be non-zero",
         });
@@ -193,7 +193,7 @@ pub fn make_revolved_surface(
     let eff_abs = eff_angle.abs();
     let t_hat = normalize3(
         [axis_dir[0], axis_dir[1], axis_dir[2]],
-        1e-15,
+        0.0,
         "revolution axis direction must be non-zero",
     )?;
     let s_origin = [axis_origin[0], axis_origin[1], axis_origin[2]];
@@ -229,6 +229,17 @@ pub fn make_revolved_surface(
     let mut weights = vec![0.0_f64; nu * nv];
 
     let src = profile.ctrlpts();
+    let mut profile_scale = 0.0_f64;
+    for j in 0..nv {
+        let pj = [src[j * 3], src[j * 3 + 1], src[j * 3 + 2]];
+        let diff = [pj[0] - s_origin[0], pj[1] - s_origin[1], pj[2] - s_origin[2]];
+        let d_norm = norm3(diff);
+        if d_norm.is_finite() && d_norm > profile_scale {
+            profile_scale = d_norm;
+        }
+    }
+    let axis_tol = 1e-14 * profile_scale;
+
     for j in 0..nv {
         let pj = [src[j * 3], src[j * 3 + 1], src[j * 3 + 2]];
         let wj = profile.weights().map_or(1.0, |w| w[j]);
@@ -240,9 +251,10 @@ pub fn make_revolved_surface(
             s_origin[2] + proj * t_hat[2],
         ];
         let vr = [pj[0] - oj[0], pj[1] - oj[1], pj[2] - oj[2]];
-        let rj = norm3(vr);
+        let mut x_hat = [0.0_f64; 3];
+        let rj = safe_unit_vec(&vr, &mut x_hat).unwrap_or(0.0);
 
-        if rj <= 1e-14 {
+        if rj <= axis_tol {
             for (i, &wa) in w_arc.iter().enumerate() {
                 let idx = i * nv + j;
                 ctrlpts[idx * 3..idx * 3 + 3].copy_from_slice(&pj);
@@ -251,8 +263,6 @@ pub fn make_revolved_surface(
             continue;
         }
 
-        let inv_r = 1.0 / rj;
-        let x_hat = [vr[0] * inv_r, vr[1] * inv_r, vr[2] * inv_r];
         let y_hat = cross3(t_hat, x_hat);
         let mid_r = rj / wm;
 
@@ -357,17 +367,17 @@ pub fn make_spherical_triangle(
 
     let a_u = normalize3(
         [dir_a[0], dir_a[1], dir_a[2]],
-        1e-15,
+        0.0,
         "dir_a must be non-zero",
     )?;
     let b_u = normalize3(
         [dir_b[0], dir_b[1], dir_b[2]],
-        1e-15,
+        0.0,
         "dir_b must be non-zero",
     )?;
     let c_u = normalize3(
         [dir_c[0], dir_c[1], dir_c[2]],
-        1e-15,
+        0.0,
         "dir_c must be non-zero",
     )?;
 
@@ -408,36 +418,24 @@ pub fn make_spherical_triangle(
         let denom = 1.0 + dot3(q, e3);
         [dot3(q, e1) / denom, dot3(q, e2) / denom]
     };
+    let stereo_tan = |q: [f64; 3], q2: [f64; 2], t: [f64; 3]| -> [f64; 2] {
+        let denom = 1.0 + dot3(q, e3);
+        let t1 = dot3(t, e1);
+        let t2 = dot3(t, e2);
+        let t3 = dot3(t, e3);
+        [(t1 - q2[0] * t3) / denom, (t2 - q2[1] * t3) / denom]
+    };
+
     let a2 = stereographic(a_u);
     let b2 = stereographic(b_u);
     let m2 = stereographic(m_u);
-
-    let a2_sq = a2[0] * a2[0] + a2[1] * a2[1];
-    let m2_sq = m2[0] * m2[0] + m2[1] * m2[1];
-    let b2_sq = b2[0] * b2[0] + b2[1] * b2[1];
-    let (ox, oy) = solve_2x2_closed_form(
-        2.0 * (m2[0] - a2[0]),
-        2.0 * (m2[1] - a2[1]),
-        2.0 * (b2[0] - a2[0]),
-        2.0 * (b2[1] - a2[1]),
-        m2_sq - a2_sq,
-        b2_sq - a2_sq,
-        1e-12,
-    )
-    .ok_or(NurbsError::DegenerateData {
-        reason: "stereographic projection of great circle arc is degenerate",
-    })?;
-
-    let ra = [a2[0] - ox, a2[1] - oy];
-    let rb = [b2[0] - ox, b2[1] - oy];
-    let mut ta = [-ra[1], ra[0]];
-    if ta[0] * (m2[0] - a2[0]) + ta[1] * (m2[1] - a2[1]) < 0.0 {
-        ta = [-ta[0], -ta[1]];
-    }
-    let mut tb = [-rb[1], rb[0]];
-    if tb[0] * (b2[0] - m2[0]) + tb[1] * (b2[1] - m2[1]) < 0.0 {
-        tb = [-tb[0], -tb[1]];
-    }
+    let n_ab = normalize3(
+        cross3(a_u, b_u),
+        1e-14,
+        "spherical triangle great circle is degenerate",
+    )?;
+    let ta = stereo_tan(a_u, a2, cross3(n_ab, a_u));
+    let tb = stereo_tan(b_u, b2, cross3(n_ab, b_u));
 
     let arc = make_one_conic_arc(&a2, &ta, &b2, &tb, &m2)?;
     if !arc.w1.is_finite() || arc.w1 <= 1e-12 {
@@ -539,15 +537,10 @@ pub fn scale_surface_nonuniform(
             let mut axes = vec![0.0_f64; dim * dim];
             for k in 0..dim {
                 let row = &f[k * dim..(k + 1) * dim];
-                let len = norm(row);
-                if len <= 1e-15 {
+                if safe_unit_vec(row, &mut axes[k * dim..(k + 1) * dim]).is_none() {
                     return Err(NurbsError::DegenerateData {
                         reason: "scaling frame axis must be non-zero",
                     });
-                }
-                let inv = 1.0 / len;
-                for d in 0..dim {
-                    axes[k * dim + d] = row[d] * inv;
                 }
             }
             for i in 0..dim {

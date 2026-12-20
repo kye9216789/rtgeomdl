@@ -46,6 +46,35 @@
       "max_corner_twist_mismatch",
       "surface"
     ],
+    "CurveEvalVjp": [
+      "grad_ctrlpts",
+      "grad_u",
+      "grad_weights"
+    ],
+    "CurveLsqDiffPlan": [
+      "degree",
+      "from_points",
+      "knots",
+      "num_ctrlpts",
+      "num_points",
+      "params",
+      "pin_endpoints",
+      "smoothing_lambda",
+      "solve",
+      "vjp"
+    ],
+    "CurveProjectDistanceVjp": [
+      "grad_ctrlpts",
+      "grad_targets",
+      "grad_weights"
+    ],
+    "CurveProjectVjp": [
+      "clamped",
+      "grad_ctrlpts",
+      "grad_targets",
+      "grad_weights",
+      "singular"
+    ],
     "FitResult": [
       "converged",
       "curve",
@@ -190,10 +219,46 @@
       "principal_max",
       "principal_min"
     ],
+    "SurfaceEvalVjp": [
+      "grad_ctrlpts",
+      "grad_u",
+      "grad_v",
+      "grad_weights"
+    ],
     "SurfaceFitResult": [
       "max_error",
       "rms_error",
       "surface"
+    ],
+    "SurfaceLsqDiffPlan": [
+      "degree_u",
+      "degree_v",
+      "from_grid",
+      "knots_u",
+      "knots_v",
+      "num_ctrlpts_u",
+      "num_ctrlpts_v",
+      "num_points_u",
+      "num_points_v",
+      "params_u",
+      "params_v",
+      "pin_endpoints",
+      "smoothing_lambda",
+      "solve",
+      "vjp"
+    ],
+    "SurfaceProjectDistanceVjp": [
+      "grad_ctrlpts",
+      "grad_targets",
+      "grad_weights"
+    ],
+    "SurfaceProjectVjp": [
+      "clamped_u",
+      "clamped_v",
+      "grad_ctrlpts",
+      "grad_targets",
+      "grad_weights",
+      "singular"
     ],
     "SurfaceProjectionResult": [
       "converged",
@@ -225,6 +290,10 @@
     "ConicFitResult",
     "ConvergenceError",
     "CoonsSurfaceResult",
+    "CurveEvalVjp",
+    "CurveLsqDiffPlan",
+    "CurveProjectDistanceVjp",
+    "CurveProjectVjp",
     "DomainError",
     "FitResult",
     "NurbsCurve",
@@ -234,7 +303,11 @@
     "ProjectionResult",
     "SingularSystemError",
     "SurfaceCurvature",
+    "SurfaceEvalVjp",
     "SurfaceFitResult",
+    "SurfaceLsqDiffPlan",
+    "SurfaceProjectDistanceVjp",
+    "SurfaceProjectVjp",
     "SurfaceProjectionResult",
     "SurfaceTangentInversion",
     "TriangleMesh",
@@ -267,6 +340,10 @@
     "conic_shape_factor",
     "constrained_modify",
     "constrained_modify_surface",
+    "curve_eval_ders_jvp",
+    "curve_eval_ders_vjp",
+    "curve_eval_jvp",
+    "curve_eval_vjp",
     "de_casteljau1",
     "de_casteljau2",
     "deduplicate_consecutive_points",
@@ -332,6 +409,10 @@
     "piecewise_power_to_bspline",
     "point_on_bezier_curve",
     "power_to_bezier_matrix",
+    "project_curve_distance_vjp",
+    "project_curve_vjp",
+    "project_surface_distance_vjp",
+    "project_surface_vjp",
     "rational_conic_to_implicit",
     "rational_curve_jacobians",
     "remove_knots_bounded",
@@ -341,6 +422,10 @@
     "solve_tridiagonal",
     "surface_basis_matrices",
     "surface_basis_matrix",
+    "surface_eval_ders1_vjp",
+    "surface_eval_grid_vjp",
+    "surface_eval_jvp",
+    "surface_eval_vjp",
     "to_meshio",
     "to_pyvista",
     "to_scipy_bspline",

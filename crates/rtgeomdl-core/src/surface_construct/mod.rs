@@ -16,6 +16,7 @@ pub use sweep::{
 
 use crate::error::NurbsError;
 use crate::knot::{unique_knots_and_mults, validate_knot_vector};
+use crate::param::{norm, safe_unit_vec};
 use crate::surface::NurbsSurface;
 
 pub(super) fn validate_finite_slice(
@@ -50,7 +51,7 @@ pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[inline]
 pub(super) fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
+    norm(&a)
 }
 
 pub(super) fn normalize3(
@@ -58,12 +59,14 @@ pub(super) fn normalize3(
     tol: f64,
     reason: &'static str,
 ) -> Result<[f64; 3], NurbsError> {
-    let len = norm3(v);
-    if !len.is_finite() || len <= tol {
+    let mut out = [0.0_f64; 3];
+    let Some(len) = safe_unit_vec(&v, &mut out) else {
+        return Err(NurbsError::DegenerateData { reason });
+    };
+    if len <= tol {
         return Err(NurbsError::DegenerateData { reason });
     }
-    let inv = 1.0 / len;
-    Ok([v[0] * inv, v[1] * inv, v[2] * inv])
+    Ok(out)
 }
 
 fn unify_axis_knots(

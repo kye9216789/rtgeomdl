@@ -1,7 +1,9 @@
-use super::{BasisRowCache, ReparamMode};
+use super::{BasisRowCache, QSystemSolver, ReparamMode};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::linalg::{BandedCholesky, SymBandedMatrix};
+use crate::linalg::{
+    fairness_sqrt_rows, BandedCholesky, DenseQrNormal, LinalgPar, SymBandedMatrix,
+};
 use crate::query::{project_points_batch, ProjectionOptions};
 
 #[inline]
@@ -49,9 +51,10 @@ pub(super) fn init_log_weights(
     fix_last_weight: bool,
     eta_bound: f64,
 ) -> (Vec<f64>, Vec<f64>) {
+    let base_ln = init_weights[0].ln();
     let mut eta: Vec<f64> = init_weights
         .iter()
-        .map(|&w| w.ln().clamp(-eta_bound, eta_bound))
+        .map(|&w| (w.ln() - base_ln).clamp(-eta_bound, eta_bound))
         .collect();
     eta[0] = 0.0;
     if fix_last_weight && num_ctrlpts > 1 {
@@ -154,7 +157,23 @@ pub(super) fn compute_point_metric_vectors(
     let all_ders = curve.eval_ders_batch(params, order)?;
     let ders_stride = (order + 1) * dim;
     let (dom_a, dom_b) = curve.domain();
-    let boundary_tol = 1e-12 * (dom_b - dom_a).max(1.0);
+    let dom_w = dom_b - dom_a;
+    let boundary_tol = 1e-12 * if dom_w.is_finite() && dom_w > 0.0 { dom_w } else { 1.0 };
+    let knots = curve.knots();
+    let p_deg = curve.degree();
+    let mut kink_knots = Vec::new();
+    let mut idx = p_deg + 1;
+    while idx < curve.num_ctrlpts() {
+        let val = knots[idx];
+        let mut mult = 1usize;
+        while idx + mult < curve.num_ctrlpts() && knots[idx + mult] == val {
+            mult += 1;
+        }
+        if val > dom_a && val < dom_b && mult >= p_deg {
+            kink_knots.push(val);
+        }
+        idx += mult;
+    }
     let mut t_units = vec![0.0_f64; m * dim];
     let mut speeds = vec![0.0_f64; m];
     let mut proj_factors = vec![0.0_f64; m];
@@ -166,6 +185,9 @@ pub(super) fn compute_point_metric_vectors(
             || u <= dom_a + boundary_tol
             || u >= dom_b - boundary_tol
         {
+            continue;
+        }
+        if kink_knots.iter().any(|&kv| (u - kv).abs() <= boundary_tol) {
             continue;
         }
         let ders = &all_ders[k * ders_stride..(k + 1) * ders_stride];
@@ -375,20 +397,28 @@ pub(super) fn lm_update_damping(mu: f64, actual_red: f64, pred_red: f64) -> f64 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lm_step_converged(
     step_norm: f64,
     param_norm: f64,
     prev_cost: f64,
     cand_cost: f64,
     pred_red: f64,
+    pgrad_norm: f64,
+    mu: f64,
     tol: f64,
 ) -> bool {
+    if cand_cost <= 0.5e-4 * tol * tol {
+        return true;
+    }
+    let grad_tol = tol.sqrt().max(1e-12) * (1.0 + cand_cost);
+    let grad_small = pgrad_norm <= grad_tol;
     let rel_improv = (prev_cost - cand_cost) / prev_cost.max(1e-30);
-    step_norm <= tol * (1.0 + param_norm)
-        || cand_cost <= 0.5e-4 * tol * tol
-        || (rel_improv <= tol
-            && (step_norm <= tol.sqrt() * (1.0 + param_norm)
-                || pred_red <= tol * cand_cost.max(1e-30)))
+    let step_tiny = step_norm <= tol * (1.0 + param_norm);
+    let step_rel = rel_improv <= tol
+        && (step_norm <= tol.sqrt() * (1.0 + param_norm)
+            || pred_red <= tol * cand_cost.max(1e-30));
+    (grad_small && (step_tiny || step_rel)) || (mu <= 1e-2 && step_tiny)
 }
 
 pub(super) fn lm_rejected_converged(pgrad_norm: f64, cur_cost: f64, tol: f64) -> bool {
@@ -402,12 +432,13 @@ pub(super) fn solve_q_metric_given_weights(
     dim: usize,
     degree: usize,
     num_ctrlpts: usize,
+    knots: &[f64],
     weights: &[f64],
     metric: &PointMetricTable,
     fairness: Option<(&SymBandedMatrix, f64)>,
     pin_direct: bool,
     anchor_q: Option<(&[f64], f64)>,
-) -> Result<(Vec<f64>, BandedCholesky, Vec<f64>), NurbsError> {
+) -> Result<(Vec<f64>, QSystemSolver, Vec<f64>), NurbsError> {
     let m = cache.spans.len();
     let n_free_cp = if pin_direct {
         num_ctrlpts.saturating_sub(2)
@@ -415,14 +446,13 @@ pub(super) fn solve_q_metric_given_weights(
         num_ctrlpts
     };
     let n_vars = n_free_cp * dim;
-    let mut q_pts = vec![0.0_f64; num_ctrlpts * dim];
+    let mut p_pts = vec![0.0_f64; num_ctrlpts * dim];
     if pin_direct {
         let last_cp = num_ctrlpts - 1;
         let last_pt = m - 1;
-        for d in 0..dim {
-            q_pts[d] = weights[0] * points[d];
-            q_pts[last_cp * dim + d] = weights[last_cp] * points[last_pt * dim + d];
-        }
+        p_pts[0..dim].copy_from_slice(&points[0..dim]);
+        p_pts[last_cp * dim..num_ctrlpts * dim]
+            .copy_from_slice(&points[last_pt * dim..(last_pt + 1) * dim]);
     }
     let mut w_denom = vec![0.0_f64; m];
     for (k, w_slot) in w_denom.iter_mut().enumerate() {
@@ -431,19 +461,32 @@ pub(super) fn solve_q_metric_given_weights(
         for (j, &nb) in basis.iter().enumerate() {
             w_sum += weights[col_start + j] * nb;
         }
-        if !w_sum.is_finite() || w_sum <= 1e-15 {
+        if !w_sum.is_finite() || w_sum <= 0.0 {
             return Err(NurbsError::ZeroRationalDenominator { u: cache.params[k] });
         }
         *w_slot = w_sum;
     }
     if n_vars == 0 {
         let dummy = SymBandedMatrix::new(0, 0);
-        return Ok((q_pts, BandedCholesky::factor(&dummy)?, w_denom));
+        let mut q_pts = vec![0.0_f64; num_ctrlpts * dim];
+        for i in 0..num_ctrlpts {
+            for d in 0..dim {
+                q_pts[i * dim + d] = weights[i] * p_pts[i * dim + d];
+            }
+        }
+        return Ok((
+            q_pts,
+            QSystemSolver::BandedP {
+                chol: BandedCholesky::factor(&dummy)?,
+                row_weights: Vec::new(),
+            },
+            w_denom,
+        ));
     }
 
     let bw = ((degree + 1) * dim).min(n_vars.saturating_sub(1));
-    let mut sys = SymBandedMatrix::new(n_vars, bw);
-    let mut rhs = vec![0.0_f64; n_vars];
+    let mut sys_p = SymBandedMatrix::new(n_vars, bw);
+    let mut rhs_p = vec![0.0_f64; n_vars];
     let mut target = vec![0.0_f64; dim];
 
     for (k, &w_sum) in w_denom.iter().enumerate() {
@@ -454,9 +497,13 @@ pub(super) fn solve_q_metric_given_weights(
             for (j, &nb) in basis.iter().enumerate() {
                 let i = col_start + j;
                 if i == 0 || i == num_ctrlpts - 1 {
-                    let phi = nb * inv_w;
+                    let r_i = if inv_w.is_finite() {
+                        nb * weights[i] * inv_w
+                    } else {
+                        nb * weights[i] / w_sum
+                    };
                     for d in 0..dim {
-                        target[d] -= phi * q_pts[i * dim + d];
+                        target[d] -= r_i * p_pts[i * dim + d];
                     }
                 }
             }
@@ -484,9 +531,13 @@ pub(super) fn solve_q_metric_given_weights(
                 continue;
             }
             let fa = if pin_direct { ia - 1 } else { ia };
-            let phi_a = na * inv_w;
+            let r_a = if inv_w.is_finite() {
+                na * weights[ia] * inv_w
+            } else {
+                na * weights[ia] / w_sum
+            };
             for d in 0..dim {
-                rhs[fa * dim + d] += phi_a * target[d];
+                rhs_p[fa * dim + d] += r_a * target[d];
             }
             for (b, &nb) in basis.iter().enumerate().take(a + 1) {
                 let ib = col_start + b;
@@ -494,7 +545,12 @@ pub(super) fn solve_q_metric_given_weights(
                     continue;
                 }
                 let fb = if pin_direct { ib - 1 } else { ib };
-                let phi_ab = phi_a * (nb * inv_w);
+                let r_b = if inv_w.is_finite() {
+                    nb * weights[ib] * inv_w
+                } else {
+                    nb * weights[ib] / w_sum
+                };
+                let r_ab = r_a * r_b;
                 if use_m {
                     for da in 0..dim {
                         let ra = fa * dim + da;
@@ -504,21 +560,22 @@ pub(super) fn solve_q_metric_given_weights(
                             let cb = fb * dim + db;
                             let m_val = (if da == db { 1.0 } else { 0.0 }) - pta * tb;
                             if m_val != 0.0 {
-                                sys.add_lower(ra, cb, phi_ab * m_val)?;
+                                sys_p.add_lower(ra, cb, r_ab * m_val)?;
                             }
                         }
                     }
                 } else {
                     for d in 0..dim {
-                        sys.add_lower(fa * dim + d, fb * dim + d, phi_ab)?;
+                        sys_p.add_lower(fa * dim + d, fb * dim + d, r_ab)?;
                     }
                 }
             }
         }
     }
 
-    if let Some((e_mat, lam)) = fairness {
-        if lam > 0.0 {
+    let lam = fairness.map_or(0.0, |(_, l)| l);
+    if let Some((e_mat, l_val)) = fairness {
+        if l_val > 0.0 {
             for i in 0..num_ctrlpts {
                 if pin_direct && (i == 0 || i == num_ctrlpts - 1) {
                     continue;
@@ -527,18 +584,18 @@ pub(super) fn solve_q_metric_given_weights(
                 let j_start = i.saturating_sub(degree);
                 let j_end = (i + degree + 1).min(num_ctrlpts);
                 for j in j_start..j_end {
-                    let e_ij = lam * e_mat.get(i, j) / (weights[i] * weights[j]);
+                    let e_ij = l_val * e_mat.get(i, j);
                     if e_ij == 0.0 {
                         continue;
                     }
                     if pin_direct && (j == 0 || j == num_ctrlpts - 1) {
                         for d in 0..dim {
-                            rhs[fi * dim + d] -= e_ij * q_pts[j * dim + d];
+                            rhs_p[fi * dim + d] -= e_ij * p_pts[j * dim + d];
                         }
                     } else if j <= i {
                         let fj = if pin_direct { j - 1 } else { j };
                         for d in 0..dim {
-                            sys.add_lower(fi * dim + d, fj * dim + d, e_ij)?;
+                            sys_p.add_lower(fi * dim + d, fj * dim + d, e_ij)?;
                         }
                     }
                 }
@@ -546,35 +603,165 @@ pub(super) fn solve_q_metric_given_weights(
         }
     }
 
+    let mut anchor_diag = Vec::new();
+    let mut anchor_ref_p = Vec::new();
     if let Some((q_ref, damp)) = anchor_q {
         if damp > 0.0 {
+            anchor_diag.resize(n_vars, 0.0);
+            anchor_ref_p.resize(n_vars, 0.0);
             for fi in 0..n_free_cp {
                 let i = if pin_direct { fi + 1 } else { fi };
+                let inv_wi = 1.0 / weights[i];
                 for d in 0..dim {
                     let r = fi * dim + d;
-                    let scale = sys.get(r, r).max(1e-6);
+                    let scale = sys_p.get(r, r).max(1e-6);
                     let w_d = damp * scale;
-                    sys.add_lower(r, r, w_d)?;
-                    rhs[r] += w_d * q_ref[i * dim + d];
+                    let p_ref_val = q_ref[i * dim + d] * inv_wi;
+                    anchor_diag[r] = w_d;
+                    anchor_ref_p[r] = p_ref_val;
+                    sys_p.add_lower(r, r, w_d)?;
+                    rhs_p[r] += w_d * p_ref_val;
                 }
             }
         }
     }
 
-    let chol = match BandedCholesky::factor(&sys) {
-        Ok(c) => c,
+    let mut row_weights = Vec::with_capacity(n_vars);
+    for fi in 0..n_free_cp {
+        let i = if pin_direct { fi + 1 } else { fi };
+        for _ in 0..dim {
+            row_weights.push(weights[i]);
+        }
+    }
+
+    let (sol, solver) = match BandedCholesky::factor(&sys_p) {
+        Ok(chol) => {
+            let sol = chol.solve_multi(&rhs_p, 1)?;
+            (sol, QSystemSolver::BandedP { chol, row_weights })
+        }
         Err(_) => {
-            for r in 0..n_vars {
-                sys.add_lower(r, r, 1e-10)?;
+            let mut n_f_rows = 0usize;
+            let f_rows = if lam > 0.0 {
+                let (fr, nf) = fairness_sqrt_rows(knots, degree, num_ctrlpts)?;
+                n_f_rows = nf;
+                fr
+            } else {
+                Vec::new()
+            };
+            let n_anchor_rows = if anchor_diag.is_empty() { 0 } else { n_vars };
+            let total_rows = m * dim + n_f_rows * dim + n_anchor_rows;
+            let mut a_mat = vec![0.0_f64; total_rows * n_vars];
+            let mut b_vec = vec![0.0_f64; total_rows];
+
+            for (k, &w_sum) in w_denom.iter().enumerate() {
+                let (col_start, basis) = cache.row(k);
+                let inv_w = 1.0 / w_sum;
+                target.copy_from_slice(&points[k * dim..(k + 1) * dim]);
+                if pin_direct {
+                    for (j, &nb) in basis.iter().enumerate() {
+                        let i = col_start + j;
+                        if i == 0 || i == num_ctrlpts - 1 {
+                            let r_i = nb * weights[i] * inv_w;
+                            for d in 0..dim {
+                                target[d] -= r_i * p_pts[i * dim + d];
+                            }
+                        }
+                    }
+                }
+                let use_m = metric.active(k);
+                let (t_unit, sqrt_c) = if use_m {
+                    let pf = metric.proj_factor(k).clamp(0.0, 1.0);
+                    let c = pf / (1.0 + (1.0 - pf).max(0.0).sqrt());
+                    (metric.t_unit(k), c)
+                } else {
+                    (&[][..], 0.0)
+                };
+                if use_m {
+                    let td: f64 = target.iter().zip(t_unit.iter()).map(|(&a, &b)| a * b).sum();
+                    for d in 0..dim {
+                        b_vec[k * dim + d] = target[d] - sqrt_c * td * t_unit[d];
+                    }
+                } else {
+                    for d in 0..dim {
+                        b_vec[k * dim + d] = target[d];
+                    }
+                }
+                for (a, &na) in basis.iter().enumerate() {
+                    let ia = col_start + a;
+                    if pin_direct && (ia == 0 || ia == num_ctrlpts - 1) {
+                        continue;
+                    }
+                    let fa = if pin_direct { ia - 1 } else { ia };
+                    let r_a = na * weights[ia] * inv_w;
+                    if use_m {
+                        for da in 0..dim {
+                            let row = k * dim + da;
+                            let cta = sqrt_c * t_unit[da];
+                            for (db, &tb) in t_unit.iter().enumerate() {
+                                let m_half = (if da == db { 1.0 } else { 0.0 }) - cta * tb;
+                                a_mat[row * n_vars + fa * dim + db] += r_a * m_half;
+                            }
+                        }
+                    } else {
+                        for d in 0..dim {
+                            a_mat[(k * dim + d) * n_vars + fa * dim + d] += r_a;
+                        }
+                    }
+                }
             }
-            BandedCholesky::factor(&sys)?
+
+            let mut row_off = m * dim;
+            if n_f_rows > 0 {
+                let s_lam = lam.sqrt();
+                let last_cp = num_ctrlpts - 1;
+                for fr in 0..n_f_rows {
+                    for d in 0..dim {
+                        let row = row_off + fr * dim + d;
+                        if pin_direct {
+                            let f0 = s_lam * f_rows[fr * num_ctrlpts];
+                            let fn_val = s_lam * f_rows[fr * num_ctrlpts + last_cp];
+                            b_vec[row] = -f0 * p_pts[d] - fn_val * p_pts[last_cp * dim + d];
+                        }
+                        for fi in 0..n_free_cp {
+                            let i = if pin_direct { fi + 1 } else { fi };
+                            a_mat[row * n_vars + fi * dim + d] =
+                                s_lam * f_rows[fr * num_ctrlpts + i];
+                        }
+                    }
+                }
+                row_off += n_f_rows * dim;
+            }
+            if n_anchor_rows > 0 {
+                for r in 0..n_vars {
+                    let sw = anchor_diag[r].sqrt();
+                    a_mat[(row_off + r) * n_vars + r] = sw;
+                    b_vec[row_off + r] = sw * anchor_ref_p[r];
+                }
+            }
+
+            let (sol, qr) = DenseQrNormal::factor_and_solve(
+                &a_mat,
+                total_rows,
+                n_vars,
+                &b_vec,
+                1,
+                LinalgPar::Seq,
+            )?;
+            (sol, QSystemSolver::QrP { qr, row_weights })
         }
     };
-    let sol = chol.solve_multi(&rhs, 1)?;
+
     if pin_direct {
-        q_pts[dim..(num_ctrlpts - 1) * dim].copy_from_slice(&sol);
+        p_pts[dim..(num_ctrlpts - 1) * dim].copy_from_slice(&sol);
     } else {
-        q_pts.copy_from_slice(&sol);
+        p_pts.copy_from_slice(&sol);
     }
-    Ok((q_pts, chol, w_denom))
+    let mut q_pts = vec![0.0_f64; num_ctrlpts * dim];
+    for i in 0..num_ctrlpts {
+        let wi = weights[i];
+        for d in 0..dim {
+            q_pts[i * dim + d] = wi * p_pts[i * dim + d];
+        }
+    }
+    Ok((q_pts, solver, w_denom))
 }

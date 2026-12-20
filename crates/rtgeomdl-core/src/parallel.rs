@@ -104,6 +104,34 @@ where
     f(in1, in2, out)
 }
 
+#[inline]
+pub fn try_map_range_chunks<R, E, F>(
+    len: usize,
+    work_per_item: usize,
+    f: F,
+) -> Result<Vec<R>, E>
+where
+    R: Send,
+    E: Send,
+    F: Fn(usize, usize) -> Result<R, E> + Sync,
+{
+    #[cfg(feature = "parallel")]
+    if let Some(chunk_size) = plan_parallel_chunk(len, work_per_item) {
+        let num_chunks = len.div_ceil(chunk_size);
+        return (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let start = c * chunk_size;
+                let end = (start + chunk_size).min(len);
+                f(start, end)
+            })
+            .collect();
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = work_per_item;
+    Ok(vec![f(0, len)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

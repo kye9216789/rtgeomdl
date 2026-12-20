@@ -2,8 +2,48 @@ use super::{CurveDersScratch, NurbsCurve, PreparedCurve};
 use crate::basis::Side;
 use crate::error::NurbsError;
 use crate::parallel::try_for_each_chunk_1;
+use crate::param::{norm as safe_norm, safe_unit_vec};
 use crate::quad::{adaptive_gauss_kronrod, adaptive_gauss_kronrod_batch15};
 use crate::roots::safeguarded_newton_1d;
+
+#[inline]
+fn span_fraction(a: f64, b: f64, u0: f64, u1: f64) -> f64 {
+    let du = b - a;
+    let total_du = u1 - u0;
+    let frac = if du.is_finite() && total_du.is_finite() && total_du > 0.0 {
+        du / total_du
+    } else {
+        (0.5 * b - 0.5 * a) / (0.5 * u1 - 0.5 * u0)
+    };
+    if frac.is_finite() && frac > 0.0 {
+        frac.min(1.0)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn span_x_tol(a: f64, b: f64, seg_len: f64, f_tol: f64) -> f64 {
+    let du = b - a;
+    let span_w = if du.is_finite() {
+        du.abs()
+    } else {
+        2.0 * (0.5 * b - 0.5 * a).abs()
+    };
+    let rel_tol = (f_tol / seg_len.max(f64::MIN_POSITIVE)).clamp(1e-14, 1e-4);
+    let ulp_floor = 4.0 * f64::EPSILON * a.abs().max(b.abs());
+    (span_w * rel_tol * 1e-2).max(ulp_floor).max(f64::MIN_POSITIVE)
+}
+
+#[inline]
+fn lerp_u(a: f64, b: f64, frac: f64) -> f64 {
+    let du = b - a;
+    if du.is_finite() {
+        a + du * frac
+    } else {
+        (1.0 - frac) * a + frac * b
+    }
+}
 
 struct SpanArcBracket {
     a: f64,
@@ -13,47 +53,54 @@ struct SpanArcBracket {
 
 impl NurbsCurve {
     fn normalize_tangent_into(c1: &[f64], u: f64, out: &mut [f64]) -> Result<(), NurbsError> {
-        let norm_sq: f64 = c1.iter().map(|&v| v * v).sum();
-        let norm = norm_sq.sqrt();
-        if !norm.is_finite() || norm == 0.0 {
+        if safe_unit_vec(c1, out).is_none() {
             return Err(NurbsError::ZeroTangent { u });
-        }
-        let inv_norm = 1.0 / norm;
-        for (dst, &src) in out.iter_mut().zip(c1.iter()) {
-            *dst = src * inv_norm;
         }
         Ok(())
     }
 
     fn curvature_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
-        let speed_sq: f64 = c1.iter().map(|&v| v * v).sum();
-        let speed = speed_sq.sqrt();
-        if !speed.is_finite() || speed == 0.0 {
-            return Err(NurbsError::ZeroTangent { u });
+        let dim = c1.len();
+        if dim <= 4 {
+            let mut t = [0.0_f64; 4];
+            let Some(speed) = safe_unit_vec(c1, &mut t[..dim]) else {
+                return Err(NurbsError::ZeroTangent { u });
+            };
+            let mut c2_dot_t = 0.0;
+            for d in 0..dim {
+                c2_dot_t += c2[d] * t[d];
+            }
+            let mut perp = [0.0_f64; 4];
+            for d in 0..dim {
+                perp[d] = c2[d] - c2_dot_t * t[d];
+            }
+            let perp_norm = safe_norm(&perp[..dim]);
+            Ok((perp_norm / speed) / speed)
+        } else {
+            let mut t = vec![0.0_f64; dim];
+            let Some(speed) = safe_unit_vec(c1, &mut t) else {
+                return Err(NurbsError::ZeroTangent { u });
+            };
+            let mut c2_dot_t = 0.0;
+            for d in 0..dim {
+                c2_dot_t += c2[d] * t[d];
+            }
+            let mut perp = vec![0.0_f64; dim];
+            for d in 0..dim {
+                perp[d] = c2[d] - c2_dot_t * t[d];
+            }
+            let perp_norm = safe_norm(&perp);
+            Ok((perp_norm / speed) / speed)
         }
-        let inv_speed = 1.0 / speed;
-
-        let mut c2_dot_t = 0.0;
-        for (&v1, &v2) in c1.iter().zip(c2.iter()) {
-            c2_dot_t += v2 * (v1 * inv_speed);
-        }
-
-        let mut perp_sq = 0.0;
-        for (&v1, &v2) in c1.iter().zip(c2.iter()) {
-            let perp_d = v2 - c2_dot_t * (v1 * inv_speed);
-            perp_sq += perp_d * perp_d;
-        }
-
-        Ok(perp_sq.sqrt() / speed_sq)
     }
 
     fn signed_curvature_2d_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
-        let speed_sq = c1[0] * c1[0] + c1[1] * c1[1];
-        let speed = speed_sq.sqrt();
-        if !speed.is_finite() || speed == 0.0 {
+        let mut t = [0.0_f64; 2];
+        let Some(speed) = safe_unit_vec(&c1[..2], &mut t) else {
             return Err(NurbsError::ZeroTangent { u });
-        }
-        Ok((c1[0] * c2[1] - c1[1] * c2[0]) / (speed_sq * speed))
+        };
+        let cross = t[0] * c2[1] - t[1] * c2[0];
+        Ok((cross / speed) / speed)
     }
 
     pub fn tangent(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
@@ -348,8 +395,7 @@ impl NurbsCurve {
     ) -> Result<f64, NurbsError> {
         let ders = self.eval_ders_into_scratch(u, 1, side, scratch)?;
         let c1 = &ders[self.dim..2 * self.dim];
-        let speed_sq: f64 = c1.iter().map(|&v| v * v).sum();
-        Ok(speed_sq.sqrt())
+        Ok(safe_norm(c1))
     }
 
     fn span_breakpoints(&self, u0: f64, u1: f64) -> Vec<f64> {
@@ -384,6 +430,114 @@ impl NurbsCurve {
         if a == b {
             return Ok(0.0);
         }
+        let h = b - a;
+        let max_abs_ab = a.abs().max(b.abs());
+        if !h.is_finite() || !(1e-30..=1e30).contains(&h) || max_abs_ab > 1e4 * h {
+            let p = self.degree;
+            let n = self.num_ctrlpts() - 1;
+            let span = crate::basis::find_span_side(n, p, a, &self.knots, Side::Right)?;
+            let base = span - p;
+            let rescaled = if h.is_finite() && h > 0.0 {
+                let mut max_neighbor = h;
+                for i in 0..(2 * p + 2) {
+                    let dk = (self.knots[base + i] - a).abs();
+                    if dk.is_finite() && dk > max_neighbor {
+                        max_neighbor = dk;
+                    }
+                }
+                let scale = if max_neighbor / h <= 1e200 {
+                    h
+                } else {
+                    max_neighbor * 1e-150
+                };
+                if scale.is_finite() && scale > 0.0 {
+                    let mut local_knots = Vec::with_capacity(2 * p + 2);
+                    for i in 0..(2 * p + 2) {
+                        let k_val = self.knots[base + i];
+                        let d_raw = k_val - a;
+                        let scaled = if d_raw.is_finite() {
+                            d_raw / scale
+                        } else {
+                            (0.5 * k_val - 0.5 * a) / (0.5 * scale)
+                        };
+                        local_knots.push(scaled);
+                    }
+                    let t_start = 0.0_f64.clamp(local_knots[p], local_knots[p + 1]);
+                    let t_end = (h / scale).clamp(local_knots[p], local_knots[p + 1]);
+                    Some((local_knots, t_start, t_end))
+                } else {
+                    None
+                }
+            } else {
+                let half_sub = 0.5 * b - 0.5 * a;
+                if half_sub.is_finite() && half_sub > 0.0 {
+                    let mut max_neighbor_half = half_sub;
+                    for i in 0..(2 * p + 2) {
+                        let dh = (0.5 * self.knots[base + i] - 0.5 * a).abs();
+                        if dh.is_finite() && dh > max_neighbor_half {
+                            max_neighbor_half = dh;
+                        }
+                    }
+                    let scale_half = if max_neighbor_half / half_sub <= 1e200 {
+                        half_sub
+                    } else {
+                        max_neighbor_half * 1e-150
+                    };
+                    if scale_half.is_finite() && scale_half > 0.0 {
+                        let mut local_knots = Vec::with_capacity(2 * p + 2);
+                        for i in 0..(2 * p + 2) {
+                            let k_val = self.knots[base + i];
+                            let d_raw = k_val - a;
+                            let scaled = if d_raw.is_finite() {
+                                (0.5 * d_raw) / scale_half
+                            } else {
+                                (0.5 * k_val - 0.5 * a) / scale_half
+                            };
+                            local_knots.push(scaled);
+                        }
+                        let t_start = 0.0_f64.clamp(local_knots[p], local_knots[p + 1]);
+                        let t_end = (half_sub / scale_half).clamp(local_knots[p], local_knots[p + 1]);
+                        Some((local_knots, t_start, t_end))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((local_knots, t_start, t_end)) = rescaled {
+                let local_cp = self.ctrlpts[base * self.dim..(span + 1) * self.dim].to_vec();
+                let local_w = self.weights.as_ref().map(|w| w[base..=span].to_vec());
+                if let Ok(local_crv) = NurbsCurve::new(p, self.dim, local_cp, local_knots, local_w)
+                {
+                    let mut local_scratch = local_crv.new_ders_scratch(1)?;
+                    let mut eval_err: Option<NurbsError> = None;
+                    let res = adaptive_gauss_kronrod(
+                        |t| match local_crv.speed_at_with_scratch(
+                            t,
+                            Side::Right,
+                            &mut local_scratch,
+                        ) {
+                            Ok(spd) => spd,
+                            Err(e) => {
+                                if eval_err.is_none() {
+                                    eval_err = Some(e);
+                                }
+                                0.0
+                            }
+                        },
+                        t_start,
+                        t_end,
+                        tol,
+                        20,
+                    )?;
+                    if let Some(e) = eval_err {
+                        return Err(e);
+                    }
+                    return Ok(res.value);
+                }
+            }
+        }
         let mut eval_err: Option<NurbsError> = None;
         let res = adaptive_gauss_kronrod(
             |u| match self.speed_at_with_scratch(u, Side::Right, scratch) {
@@ -416,14 +570,22 @@ impl NurbsCurve {
         if a == b {
             return Ok(0.0);
         }
+        let (sa, sb) = prep.segment_bounds(seg);
+        let h = sb - sa;
+        let t_a = if a <= sa { 0.0 } else { ((a - sa) / h).clamp(0.0, 1.0) };
+        let t_b = if b >= sb { 1.0 } else { ((b - sa) / h).clamp(0.0, 1.0) };
+        if t_b <= t_a {
+            return Ok(0.0);
+        }
+        let t_tol = (tol / h).clamp(f64::MIN_POSITIVE, f64::MAX);
         let res = adaptive_gauss_kronrod_batch15(
-            |nodes, speeds| prep.speeds_in_segment_15(seg, nodes, speeds),
-            a,
-            b,
-            tol,
+            |t_nodes, speeds| prep.speeds_in_segment_t_15(seg, t_nodes, speeds),
+            t_a,
+            t_b,
+            t_tol,
             20,
         )?;
-        Ok(res.value)
+        Ok(res.value * h)
     }
 
     fn solve_span_arc_length_prepared(
@@ -441,6 +603,7 @@ impl NurbsCurve {
         if local_target >= span.seg_len {
             return Ok(span.b);
         }
+        let x_tol = span_x_tol(span.a, span.b, span.seg_len, tol);
         let root = safeguarded_newton_1d(
             |u| {
                 let f = Self::arc_length_span_prepared(prep, seg, span.a, u, quad_tol)?
@@ -451,7 +614,7 @@ impl NurbsCurve {
             span.a,
             span.b,
             u0,
-            tol * 1e-2,
+            x_tol,
             tol,
             64,
         )?;
@@ -503,14 +666,14 @@ impl NurbsCurve {
         if u0 == u1 || self.has_zero_control_polygon() {
             return Ok(0.0);
         }
-        let total_du = u1 - u0;
         let mut total = 0.0;
         for seg in 0..prep.num_segments() {
             let (sa, sb) = prep.segment_bounds(seg);
             let a = sa.max(u0);
             let b = sb.min(u1);
             if b > a {
-                let sub_tol = (tol * (b - a) / total_du).max(1e-15);
+                let frac = span_fraction(a, b, u0, u1);
+                let sub_tol = (tol * frac).max(tol * 1e-6).max(f64::MIN_POSITIVE);
                 total += Self::arc_length_span_prepared(prep, seg, a, b, sub_tol)?;
             }
         }
@@ -547,7 +710,6 @@ impl NurbsCurve {
             return Ok(0.0);
         }
 
-        let total_du = u1 - u0;
         if let Some(prep) = PreparedCurve::try_build(self, 1) {
             let mut total = 0.0;
             for seg in 0..prep.num_segments() {
@@ -555,7 +717,8 @@ impl NurbsCurve {
                 let a = sa.max(u0);
                 let b = sb.min(u1);
                 if b > a {
-                    let sub_tol = (tol * (b - a) / total_du).max(1e-15);
+                    let frac = span_fraction(a, b, u0, u1);
+                    let sub_tol = (tol * frac).max(tol * 1e-6).max(f64::MIN_POSITIVE);
                     total += Self::arc_length_span_prepared(&prep, seg, a, b, sub_tol)?;
                 }
             }
@@ -568,7 +731,8 @@ impl NurbsCurve {
         let mut total = 0.0;
         for w in breaks.windows(2) {
             let (a, b) = (w[0], w[1]);
-            let sub_tol = (tol * (b - a) / total_du).max(1e-15);
+            let frac = span_fraction(a, b, u0, u1);
+            let sub_tol = (tol * frac).max(tol * 1e-6).max(f64::MIN_POSITIVE);
             total += self.arc_length_span_with_scratch(a, b, sub_tol, &mut scratch)?;
         }
 
@@ -596,6 +760,7 @@ impl NurbsCurve {
             return Ok(span.b);
         }
 
+        let x_tol = span_x_tol(span.a, span.b, span.seg_len, tol);
         let root = safeguarded_newton_1d(
             |u| {
                 let f = self.arc_length_span_with_scratch(span.a, u, quad_tol, scratch)?
@@ -607,7 +772,7 @@ impl NurbsCurve {
             span.a,
             span.b,
             u0,
-            tol * 1e-2,
+            x_tol,
             tol,
             64,
         )?;
@@ -638,7 +803,7 @@ impl NurbsCurve {
             return Ok(u_min);
         }
 
-        let quad_tol = (tol * 0.1).clamp(1e-15, 1e-12);
+        let quad_tol = (tol * 0.05).max(f64::MIN_POSITIVE);
         let zero_poly = self.has_zero_control_polygon();
 
         if let Some(prep) = PreparedCurve::try_build(self, 1) {
@@ -671,9 +836,8 @@ impl NurbsCurve {
                 }
             };
 
-            let u0 = span.a
-                + (span.b - span.a)
-                    * (local_target / span.seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+            let frac = (local_target / span.seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+            let u0 = lerp_u(span.a, span.b, frac);
             return Self::solve_span_arc_length_prepared(
                 &prep,
                 seg,
@@ -717,8 +881,8 @@ impl NurbsCurve {
             }
         };
 
-        let u0 = span.a
-            + (span.b - span.a) * (local_target / span.seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+        let frac = (local_target / span.seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+        let u0 = lerp_u(span.a, span.b, frac);
 
         self.solve_span_arc_length(span, local_target, u0, tol, quad_tol, &mut scratch)
     }
@@ -747,7 +911,7 @@ impl NurbsCurve {
             });
         }
 
-        let quad_tol = (tol * 0.1).clamp(1e-15, 1e-12);
+        let quad_tol = (tol * 0.05).max(f64::MIN_POSITIVE);
 
         if let Some(prep) = prep {
             let num_segs = prep.num_segments();
@@ -797,7 +961,7 @@ impl NurbsCurve {
                         {
                             let frac = (local_target / seg_len.max(f64::MIN_POSITIVE))
                                 .clamp(0.0, 1.0);
-                            let u0 = a + (b - a) * frac;
+                            let u0 = lerp_u(a, b, frac);
                             let u = Self::solve_span_arc_length_prepared(
                                 prep,
                                 seg_idx,
@@ -833,7 +997,7 @@ impl NurbsCurve {
                 let seg_len = span_lens[seg_idx];
                 let local_target = (target - cum_len).clamp(0.0, seg_len);
                 let frac = (local_target / seg_len.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
-                let u0 = a + (b - a) * frac;
+                let u0 = lerp_u(a, b, frac);
 
                 let u = Self::solve_span_arc_length_prepared(
                     prep,
@@ -892,7 +1056,7 @@ impl NurbsCurve {
             let local_target = (target - cum_len).clamp(0.0, seg_len);
             let rem_len = (seg_len - prev_local).max(f64::MIN_POSITIVE);
             let frac = ((local_target - prev_local) / rem_len).clamp(0.0, 1.0);
-            let u0 = prev_u + (b - prev_u) * frac;
+            let u0 = lerp_u(prev_u, b, frac);
 
             let u = self.solve_span_arc_length(
                 SpanArcBracket { a, b, seg_len },

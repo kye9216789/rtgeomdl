@@ -744,7 +744,7 @@ class NurbsCurve:
         self,
         target: npt.NDArray[np.float64],
         init_u: Optional[float] = None,
-        point_tol: float = 1e-12,
+        point_tol: Optional[float] = None,
         cosine_tol: float = 1e-12,
         max_iter: int = 64,
         samples_per_span: int = 0,
@@ -756,7 +756,7 @@ class NurbsCurve:
         self,
         targets: npt.NDArray[np.float64],
         init_u: Optional[npt.NDArray[np.float64]] = None,
-        point_tol: float = 1e-12,
+        point_tol: Optional[float] = None,
         cosine_tol: float = 1e-12,
         max_iter: int = 64,
         samples_per_span: int = 0,
@@ -1070,7 +1070,7 @@ class NurbsSurface:
         self,
         target: npt.NDArray[np.float64],
         init_uv: Optional[tuple[float, float]] = None,
-        point_tol: float = 1e-12,
+        point_tol: Optional[float] = None,
         cosine_tol: float = 1e-12,
         max_iter: int = 64,
         samples_per_span_u: int = 0,
@@ -1081,7 +1081,7 @@ class NurbsSurface:
     def project_points_batch(
         self,
         targets: npt.NDArray[np.float64],
-        point_tol: float = 1e-12,
+        point_tol: Optional[float] = None,
         cosine_tol: float = 1e-12,
         max_iter: int = 64,
         samples_per_span_u: int = 0,
@@ -1335,7 +1335,7 @@ def make_coons_surface(
     c1: NurbsCurve,
     d0: NurbsCurve,
     d1: NurbsCurve,
-    corner_tol: float = 1e-9,
+    corner_tol: Optional[float] = None,
 ) -> CoonsSurfaceResult: ...
 
 def make_gordon_surface(
@@ -1343,7 +1343,7 @@ def make_gordon_surface(
     v_curves: Sequence[NurbsCurve],
     u_params: npt.NDArray[np.float64],
     v_params: npt.NDArray[np.float64],
-    tol: float = 1e-9,
+    tol: Optional[float] = None,
 ) -> NurbsSurface: ...
 
 def reposition_surface_point(
@@ -1424,3 +1424,261 @@ def bend_surface(
     refine_u: int = 0,
     refine_v: int = 0,
 ) -> NurbsSurface: ...
+
+class CurveEvalVjp:
+    @property
+    def grad_u(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+
+class SurfaceEvalVjp:
+    @property
+    def grad_u(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_v(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+
+class CurveProjectDistanceVjp:
+    @property
+    def grad_targets(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+
+class SurfaceProjectDistanceVjp:
+    @property
+    def grad_targets(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+
+class CurveProjectVjp:
+    @property
+    def grad_targets(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+    @property
+    def clamped(self) -> npt.NDArray[np.bool_]: ...
+    @property
+    def singular(self) -> npt.NDArray[np.bool_]: ...
+
+class SurfaceProjectVjp:
+    @property
+    def grad_targets(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+    @property
+    def clamped_u(self) -> npt.NDArray[np.bool_]: ...
+    @property
+    def clamped_v(self) -> npt.NDArray[np.bool_]: ...
+    @property
+    def singular(self) -> npt.NDArray[np.bool_]: ...
+
+class CurveLsqDiffPlan:
+    def __init__(
+        self,
+        params: npt.NDArray[np.float64],
+        knots: npt.NDArray[np.float64],
+        degree: int,
+        num_ctrlpts: int,
+        point_weights: Optional[npt.NDArray[np.float64]] = None,
+        pin_endpoints: bool = True,
+        smoothing_lambda: float = 0.0,
+    ) -> None: ...
+    @staticmethod
+    def from_points(
+        points: npt.NDArray[np.float64],
+        degree: int,
+        num_ctrlpts: int,
+        method: _ParamMethodLiteral = "chord",
+        point_weights: Optional[npt.NDArray[np.float64]] = None,
+        pin_endpoints: bool = True,
+        smoothing_lambda: float = 0.0,
+        custom_params: Optional[npt.NDArray[np.float64]] = None,
+        custom_knots: Optional[npt.NDArray[np.float64]] = None,
+    ) -> tuple[CurveLsqDiffPlan, NurbsCurve]: ...
+    @property
+    def degree(self) -> int: ...
+    @property
+    def num_ctrlpts(self) -> int: ...
+    @property
+    def num_points(self) -> int: ...
+    @property
+    def pin_endpoints(self) -> bool: ...
+    @property
+    def smoothing_lambda(self) -> float: ...
+    @property
+    def params(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def knots(self) -> npt.NDArray[np.float64]: ...
+    def solve(self, points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+    def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+class SurfaceLsqDiffPlan:
+    def __init__(
+        self,
+        params_u: npt.NDArray[np.float64],
+        params_v: npt.NDArray[np.float64],
+        knots_u: npt.NDArray[np.float64],
+        knots_v: npt.NDArray[np.float64],
+        degree_u: int,
+        degree_v: int,
+        num_ctrlpts_u: int,
+        num_ctrlpts_v: int,
+        pin_endpoints: bool = True,
+        smoothing_lambda: float = 0.0,
+    ) -> None: ...
+    @staticmethod
+    def from_grid(
+        grid: npt.NDArray[np.float64],
+        degree_u: int,
+        degree_v: int,
+        num_ctrlpts_u: int,
+        num_ctrlpts_v: int,
+        method: _ParamMethodLiteral = "chord",
+        pin_endpoints: bool = True,
+        smoothing_lambda: float = 0.0,
+        custom_params_u: Optional[npt.NDArray[np.float64]] = None,
+        custom_params_v: Optional[npt.NDArray[np.float64]] = None,
+        custom_knots_u: Optional[npt.NDArray[np.float64]] = None,
+        custom_knots_v: Optional[npt.NDArray[np.float64]] = None,
+    ) -> tuple[SurfaceLsqDiffPlan, NurbsSurface]: ...
+    @property
+    def degree_u(self) -> int: ...
+    @property
+    def degree_v(self) -> int: ...
+    @property
+    def num_ctrlpts_u(self) -> int: ...
+    @property
+    def num_ctrlpts_v(self) -> int: ...
+    @property
+    def num_points_u(self) -> int: ...
+    @property
+    def num_points_v(self) -> int: ...
+    @property
+    def params_u(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def params_v(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def knots_u(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def knots_v(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def pin_endpoints(self) -> bool: ...
+    @property
+    def smoothing_lambda(self) -> float: ...
+    def solve(self, grid: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+    def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+def curve_eval_vjp(
+    curve: NurbsCurve,
+    params: npt.NDArray[np.float64],
+    grad_out: npt.NDArray[np.float64],
+) -> CurveEvalVjp: ...
+
+def curve_eval_jvp(
+    curve: NurbsCurve,
+    params: npt.NDArray[np.float64],
+    tan_u: Optional[npt.NDArray[np.float64]] = None,
+    tan_ctrlpts: Optional[npt.NDArray[np.float64]] = None,
+    tan_weights: Optional[npt.NDArray[np.float64]] = None,
+) -> npt.NDArray[np.float64]: ...
+
+def curve_eval_ders_vjp(
+    curve: NurbsCurve,
+    params: npt.NDArray[np.float64],
+    order: int,
+    grad_out: npt.NDArray[np.float64],
+) -> CurveEvalVjp: ...
+
+def curve_eval_ders_jvp(
+    curve: NurbsCurve,
+    params: npt.NDArray[np.float64],
+    order: int,
+    tan_u: Optional[npt.NDArray[np.float64]] = None,
+    tan_ctrlpts: Optional[npt.NDArray[np.float64]] = None,
+    tan_weights: Optional[npt.NDArray[np.float64]] = None,
+) -> npt.NDArray[np.float64]: ...
+
+def surface_eval_vjp(
+    surface: NurbsSurface,
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    grad_out: npt.NDArray[np.float64],
+) -> SurfaceEvalVjp: ...
+
+def surface_eval_jvp(
+    surface: NurbsSurface,
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    tan_u: Optional[npt.NDArray[np.float64]] = None,
+    tan_v: Optional[npt.NDArray[np.float64]] = None,
+    tan_ctrlpts: Optional[npt.NDArray[np.float64]] = None,
+    tan_weights: Optional[npt.NDArray[np.float64]] = None,
+) -> npt.NDArray[np.float64]: ...
+
+def surface_eval_grid_vjp(
+    surface: NurbsSurface,
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    grad_out: npt.NDArray[np.float64],
+) -> SurfaceEvalVjp: ...
+
+def surface_eval_ders1_vjp(
+    surface: NurbsSurface,
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    grad_s: npt.NDArray[np.float64],
+    grad_su: npt.NDArray[np.float64],
+    grad_sv: npt.NDArray[np.float64],
+) -> SurfaceEvalVjp: ...
+
+def project_curve_distance_vjp(
+    curve: NurbsCurve,
+    targets: npt.NDArray[np.float64],
+    params: npt.NDArray[np.float64],
+    grad_dist: npt.NDArray[np.float64],
+    squared: bool = False,
+) -> CurveProjectDistanceVjp: ...
+
+def project_surface_distance_vjp(
+    surface: NurbsSurface,
+    targets: npt.NDArray[np.float64],
+    params_u: npt.NDArray[np.float64],
+    params_v: npt.NDArray[np.float64],
+    grad_dist: npt.NDArray[np.float64],
+    squared: bool = False,
+) -> SurfaceProjectDistanceVjp: ...
+
+def project_curve_vjp(
+    curve: NurbsCurve,
+    targets: npt.NDArray[np.float64],
+    params: npt.NDArray[np.float64],
+    grad_u: Optional[npt.NDArray[np.float64]] = None,
+    grad_points: Optional[npt.NDArray[np.float64]] = None,
+    grad_dist: Optional[npt.NDArray[np.float64]] = None,
+    squared_dist: bool = False,
+) -> CurveProjectVjp: ...
+
+def project_surface_vjp(
+    surface: NurbsSurface,
+    targets: npt.NDArray[np.float64],
+    params_u: npt.NDArray[np.float64],
+    params_v: npt.NDArray[np.float64],
+    grad_u: Optional[npt.NDArray[np.float64]] = None,
+    grad_v: Optional[npt.NDArray[np.float64]] = None,
+    grad_points: Optional[npt.NDArray[np.float64]] = None,
+    grad_dist: Optional[npt.NDArray[np.float64]] = None,
+    squared_dist: bool = False,
+) -> SurfaceProjectVjp: ...

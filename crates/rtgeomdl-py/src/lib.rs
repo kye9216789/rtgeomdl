@@ -1,6 +1,7 @@
 mod basis_py;
 mod convert;
 mod curve_py;
+mod diff_py;
 mod exchange_py;
 mod fitting_py;
 mod modify_py;
@@ -27,6 +28,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     surface_py::register(m)?;
     surface_fit_py::register(m)?;
     surface_construct_py::register(m)?;
+    diff_py::register(m)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

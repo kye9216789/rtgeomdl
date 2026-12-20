@@ -586,13 +586,13 @@ impl PyNurbsCurve {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (target, init_u = None, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
+    #[pyo3(signature = (target, init_u = None, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
     fn project_point(
         &self,
         py: Python<'_>,
         target: PyReadonlyArray1<'_, f64>,
         init_u: Option<f64>,
-        point_tol: f64,
+        point_tol: Option<f64>,
         cosine_tol: f64,
         max_iter: usize,
         samples_per_span: usize,
@@ -614,13 +614,13 @@ impl PyNurbsCurve {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (targets, init_u = None, point_tol = 1e-12, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
+    #[pyo3(signature = (targets, init_u = None, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
     fn project_points_batch(
         &self,
         py: Python<'_>,
         targets: PyReadonlyArray2<'_, f64>,
         init_u: Option<PyReadonlyArray1<'_, f64>>,
-        point_tol: f64,
+        point_tol: Option<f64>,
         cosine_tol: f64,
         max_iter: usize,
         samples_per_span: usize,

@@ -243,44 +243,101 @@ pub fn solve_tridiagonal(
     if scale == 0.0 {
         return Err(NurbsError::SingularSystem { rcond: 0.0 });
     }
-    let pivot_eps = PIVOT_TOL * scale;
 
-    let mut c_prime = vec![0.0_f64; n];
-    let mut x = rhs.to_vec();
-
-    let mut beta = diag[0];
-    if beta.abs() <= pivot_eps {
-        return Err(NurbsError::SingularSystem {
-            rcond: beta.abs() / scale,
-        });
-    }
-    for val in x.iter_mut().take(num_rhs) {
-        *val /= beta;
-    }
-
-    for i in 1..n {
-        c_prime[i - 1] = sup[i - 1] / beta;
-        beta = diag[i] - sub[i - 1] * c_prime[i - 1];
-        if !beta.is_finite() || beta.abs() <= pivot_eps {
-            return Err(NurbsError::SingularSystem {
-                rcond: beta.abs() / scale,
+    let mut rhs_scale = 0.0_f64;
+    for (idx, &v) in rhs.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "tridiagonal_rhs",
+                index: idx,
+                value: v,
             });
         }
-        let inv_beta = 1.0 / beta;
-        let a_i = sub[i - 1];
-        for c in 0..num_rhs {
-            let prev = x[(i - 1) * num_rhs + c];
-            let cur = x[i * num_rhs + c];
-            x[i * num_rhs + c] = (cur - a_i * prev) * inv_beta;
+        rhs_scale = rhs_scale.max(v.abs());
+    }
+    if rhs_scale == 0.0 {
+        return Ok(vec![0.0_f64; n * num_rhs]);
+    }
+
+    let mut s_diag = vec![0.0_f64; n];
+    let mut s_sub = vec![0.0_f64; expected_off];
+    let mut s_sup = vec![0.0_f64; expected_off];
+    for (dst, &v) in s_diag.iter_mut().zip(diag.iter()) {
+        *dst = v / scale;
+    }
+    for (dst, &v) in s_sub.iter_mut().zip(sub.iter()) {
+        *dst = v / scale;
+    }
+    for (dst, &v) in s_sup.iter_mut().zip(sup.iter()) {
+        *dst = v / scale;
+    }
+    let mut s_rhs = vec![0.0_f64; n * num_rhs];
+    for (dst, &v) in s_rhs.iter_mut().zip(rhs.iter()) {
+        *dst = v / rhs_scale;
+    }
+
+    let thomas_pivot_guard = 1e-6_f64;
+    let mut c_prime = vec![0.0_f64; n];
+    let mut x = s_rhs.clone();
+    let mut use_pivoted = false;
+
+    let mut beta = s_diag[0];
+    if !beta.is_finite() || beta.abs() <= thomas_pivot_guard {
+        use_pivoted = true;
+    } else {
+        let inv_beta0 = 1.0 / beta;
+        for val in x.iter_mut().take(num_rhs) {
+            *val *= inv_beta0;
+        }
+        for i in 1..n {
+            c_prime[i - 1] = s_sup[i - 1] / beta;
+            beta = s_diag[i] - s_sub[i - 1] * c_prime[i - 1];
+            if !beta.is_finite() || beta.abs() <= thomas_pivot_guard {
+                use_pivoted = true;
+                break;
+            }
+            let inv_beta = 1.0 / beta;
+            let a_i = s_sub[i - 1];
+            for c in 0..num_rhs {
+                let prev = x[(i - 1) * num_rhs + c];
+                let cur = x[i * num_rhs + c];
+                x[i * num_rhs + c] = (cur - a_i * prev) * inv_beta;
+            }
         }
     }
 
-    for i in (0..n.saturating_sub(1)).rev() {
-        let cp = c_prime[i];
-        for c in 0..num_rhs {
-            let next = x[(i + 1) * num_rhs + c];
-            x[i * num_rhs + c] -= cp * next;
+    if use_pivoted {
+        let mut mat = BandedMatrix::new(n, 1, 1);
+        for i in 0..n {
+            mat.set(i, i, s_diag[i])?;
+            if i + 1 < n {
+                mat.set(i, i + 1, s_sup[i])?;
+                mat.set(i + 1, i, s_sub[i])?;
+            }
         }
+        let plu = BandedPivLu::factor(&mat)?;
+        x = plu.solve_multi(&s_rhs, num_rhs)?;
+    } else {
+        for i in (0..n.saturating_sub(1)).rev() {
+            let cp = c_prime[i];
+            for c in 0..num_rhs {
+                let next = x[(i + 1) * num_rhs + c];
+                x[i * num_rhs + c] -= cp * next;
+            }
+        }
+    }
+
+    let ratio = rhs_scale / scale;
+    for val in x.iter_mut() {
+        let scaled = if ratio.is_finite() {
+            *val * ratio
+        } else {
+            (*val * rhs_scale) / scale
+        };
+        if !scaled.is_finite() {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+        *val = scaled;
     }
 
     Ok(x)
@@ -393,6 +450,50 @@ impl BandedLu {
             let inv_diag = 1.0 / self.lu[i * self.width + self.kl];
             for c in 0..num_rhs {
                 x[i * num_rhs + c] *= inv_diag;
+            }
+        }
+
+        Ok(x)
+    }
+
+    pub fn solve_transpose_multi(
+        &self,
+        rhs: &[f64],
+        num_rhs: usize,
+    ) -> Result<Vec<f64>, NurbsError> {
+        check_rhs_len(rhs, self.n, num_rhs)?;
+        if self.n == 0 || num_rhs == 0 {
+            return Ok(Vec::new());
+        }
+        let mut x = rhs.to_vec();
+
+        for i in 0..self.n {
+            let inv_diag = 1.0 / self.lu[i * self.width + self.kl];
+            for c in 0..num_rhs {
+                x[i * num_rhs + c] *= inv_diag;
+            }
+            let j_end = (i + self.ku + 1).min(self.n);
+            for j in (i + 1)..j_end {
+                let u_ij = self.lu[i * self.width + (j + self.kl - i)];
+                if u_ij != 0.0 {
+                    for c in 0..num_rhs {
+                        let xi = x[i * num_rhs + c];
+                        x[j * num_rhs + c] -= u_ij * xi;
+                    }
+                }
+            }
+        }
+
+        for i in (0..self.n).rev() {
+            let k_start = i.saturating_sub(self.kl);
+            for k in k_start..i {
+                let l_ik = self.lu[i * self.width + (k + self.kl - i)];
+                if l_ik != 0.0 {
+                    for c in 0..num_rhs {
+                        let xi = x[i * num_rhs + c];
+                        x[k * num_rhs + c] -= l_ik * xi;
+                    }
+                }
             }
         }
 
@@ -753,7 +854,7 @@ pub fn solve_cyclic_banded(
         };
     }
 
-    if n <= 2 * r + 4 {
+    let solve_dense_cyclic = || -> Result<Vec<f64>, NurbsError> {
         let mut dense = vec![0.0_f64; n * n];
         for i in 0..n {
             let j_start = i.saturating_sub(band.kl);
@@ -765,7 +866,11 @@ pub fn solve_cyclic_banded(
         for &(row, col, val) in wrapped_entries {
             dense[row * n + col] += val;
         }
-        return solve_dense_lu(&dense, n, rhs, num_rhs, LinalgPar::Seq);
+        solve_dense_lu(&dense, n, rhs, num_rhs, LinalgPar::Seq)
+    };
+
+    if n <= 2 * r + 4 {
+        return solve_dense_cyclic();
     }
 
     let mut u_mat = vec![0.0_f64; n * r];
@@ -777,43 +882,56 @@ pub fn solve_cyclic_banded(
         u_mat[row * r + k] += val;
     }
 
-    let (y_mat, z_mat) = match BandedLu::factor(band) {
-        Ok(lu) => (lu.solve_multi(&u_mat, r)?, lu.solve_multi(rhs, num_rhs)?),
-        Err(_) => {
-            let plu = BandedPivLu::factor(band)?;
-            (plu.solve_multi(&u_mat, r)?, plu.solve_multi(rhs, num_rhs)?)
-        }
-    };
-
-    let mut cap = vec![0.0_f64; r * r];
-    for a in 0..r {
-        let row_idx = cols[a];
-        for b in 0..r {
-            cap[a * r + b] = y_mat[row_idx * r + b];
-        }
-        cap[a * r + a] += 1.0;
-    }
-
-    let mut et_z = vec![0.0_f64; r * num_rhs];
-    for a in 0..r {
-        let row_idx = cols[a];
-        et_z[a * num_rhs..(a + 1) * num_rhs]
-            .copy_from_slice(&z_mat[row_idx * num_rhs..(row_idx + 1) * num_rhs]);
-    }
-
-    let w_mat = solve_dense_lu(&cap, r, &et_z, num_rhs, LinalgPar::Seq)?;
-
-    let mut x_out = z_mat;
-    for i in 0..n {
-        for k in 0..r {
-            let y_ik = y_mat[i * r + k];
-            if y_ik == 0.0 {
-                continue;
+    let woodbury = (|| -> Result<Vec<f64>, NurbsError> {
+        let (y_mat, z_mat) = match BandedLu::factor(band) {
+            Ok(lu) => (lu.solve_multi(&u_mat, r)?, lu.solve_multi(rhs, num_rhs)?),
+            Err(_) => {
+                let plu = BandedPivLu::factor(band)?;
+                (plu.solve_multi(&u_mat, r)?, plu.solve_multi(rhs, num_rhs)?)
             }
-            for d in 0..num_rhs {
-                x_out[i * num_rhs + d] -= y_ik * w_mat[k * num_rhs + d];
+        };
+
+        let y_max = y_mat.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !y_max.is_finite() || (n <= 2048 && y_max > 1e8) {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+
+        let mut cap = vec![0.0_f64; r * r];
+        for a in 0..r {
+            let row_idx = cols[a];
+            for b in 0..r {
+                cap[a * r + b] = y_mat[row_idx * r + b];
+            }
+            cap[a * r + a] += 1.0;
+        }
+
+        let mut et_z = vec![0.0_f64; r * num_rhs];
+        for a in 0..r {
+            let row_idx = cols[a];
+            et_z[a * num_rhs..(a + 1) * num_rhs]
+                .copy_from_slice(&z_mat[row_idx * num_rhs..(row_idx + 1) * num_rhs]);
+        }
+
+        let w_mat = solve_dense_lu(&cap, r, &et_z, num_rhs, LinalgPar::Seq)?;
+
+        let mut x_out = z_mat;
+        for i in 0..n {
+            for k in 0..r {
+                let y_ik = y_mat[i * r + k];
+                if y_ik == 0.0 {
+                    continue;
+                }
+                for d in 0..num_rhs {
+                    x_out[i * num_rhs + d] -= y_ik * w_mat[k * num_rhs + d];
+                }
             }
         }
+        Ok(x_out)
+    })();
+
+    match woodbury {
+        Ok(sol) => Ok(sol),
+        Err(err) if n <= 2048 => solve_dense_cyclic().or(Err(err)),
+        Err(err) => Err(err),
     }
-    Ok(x_out)
 }

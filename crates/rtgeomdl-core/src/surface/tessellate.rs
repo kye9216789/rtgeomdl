@@ -1,31 +1,40 @@
 use super::{NurbsSurface, TriangleMesh};
 use crate::error::NurbsError;
 use crate::knot::unique_knots_and_mults;
+use crate::param::{norm, safe_midpoint, safe_unit_vec};
 
-const DEGENERATE_AREA_REL_SQ: f64 = 1e-28;
-const DEGENERATE_ANGLE_SIN_SQ: f64 = 1e-24;
+const DEGENERATE_AREA_REL: f64 = 1e-14;
+const DEGENERATE_ANGLE_SIN: f64 = 1e-12;
 const MAX_TESSELLATION_VERTS: usize = 16_777_216;
 
-fn tri_nondegenerate_3d(a: &[f64], b: &[f64], c: &[f64], area_floor_sq: f64) -> bool {
-    let abx = b[0] - a[0];
-    let aby = b[1] - a[1];
-    let abz = b[2] - a[2];
-    let acx = c[0] - a[0];
-    let acy = c[1] - a[1];
-    let acz = c[2] - a[2];
-    let cx = aby * acz - abz * acy;
-    let cy = abz * acx - abx * acz;
-    let cz = abx * acy - aby * acx;
-    let cross_sq = cx * cx + cy * cy + cz * cz;
-    if !cross_sq.is_finite() || cross_sq <= area_floor_sq {
+fn tri_nondegenerate_3d(a: &[f64], b: &[f64], c: &[f64], bbox_diag: f64) -> bool {
+    if !bbox_diag.is_finite() || bbox_diag <= 0.0 {
         return false;
     }
-    let ab_sq = abx * abx + aby * aby + abz * abz;
-    let ac_sq = acx * acx + acy * acy + acz * acz;
-    cross_sq > DEGENERATE_ANGLE_SIN_SQ * (ab_sq * ac_sq)
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let mut u_ab = [0.0_f64; 3];
+    let mut u_ac = [0.0_f64; 3];
+    let Some(ab_len) = safe_unit_vec(&ab, &mut u_ab) else {
+        return false;
+    };
+    let Some(ac_len) = safe_unit_vec(&ac, &mut u_ac) else {
+        return false;
+    };
+    let cross_u = [
+        u_ab[1] * u_ac[2] - u_ab[2] * u_ac[1],
+        u_ab[2] * u_ac[0] - u_ab[0] * u_ac[2],
+        u_ab[0] * u_ac[1] - u_ab[1] * u_ac[0],
+    ];
+    let sin_theta = norm(&cross_u);
+    if !sin_theta.is_finite() || sin_theta <= DEGENERATE_ANGLE_SIN {
+        return false;
+    }
+    let rel_area = (ab_len / bbox_diag) * (ac_len / bbox_diag) * sin_theta;
+    rel_area.is_finite() && rel_area > DEGENERATE_AREA_REL
 }
 
-fn vertices_bbox_diag_sq(vertices: &[f64]) -> f64 {
+fn vertices_bbox_diag(vertices: &[f64]) -> f64 {
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     for p in vertices.chunks_exact(3) {
@@ -41,7 +50,15 @@ fn vertices_bbox_diag_sq(vertices: &[f64]) -> f64 {
     let dx = max[0] - min[0];
     let dy = max[1] - min[1];
     let dz = max[2] - min[2];
-    dx * dx + dy * dy + dz * dz
+    if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+        norm(&[dx, dy, dz])
+    } else {
+        2.0 * norm(&[
+            0.5 * max[0] - 0.5 * min[0],
+            0.5 * max[1] - 0.5 * min[1],
+            0.5 * max[2] - 0.5 * min[2],
+        ])
+    }
 }
 
 fn validate_grid_counts(nu: usize, nv: usize) -> Result<(usize, usize, usize), NurbsError> {
@@ -73,30 +90,41 @@ fn validate_grid_counts(nu: usize, nv: usize) -> Result<(usize, usize, usize), N
     Ok((n_verts, uv_len, face_idx_len))
 }
 
-fn dist_sq_midpoint(p0: &[f64], p1: &[f64], mid: &[f64]) -> f64 {
-    let dx = mid[0] - 0.5 * (p0[0] + p1[0]);
-    let dy = mid[1] - 0.5 * (p0[1] + p1[1]);
-    let dz = mid[2] - 0.5 * (p0[2] + p1[2]);
-    dx * dx + dy * dy + dz * dz
+fn dist_midpoint(p0: &[f64], p1: &[f64], mid: &[f64]) -> f64 {
+    let diff = [
+        mid[0] - safe_midpoint(p0[0], p1[0]),
+        mid[1] - safe_midpoint(p0[1], p1[1]),
+        mid[2] - safe_midpoint(p0[2], p1[2]),
+    ];
+    norm(&diff)
 }
 
-fn dist_sq_quad_center(p00: &[f64], p01: &[f64], p10: &[f64], p11: &[f64], mid: &[f64]) -> f64 {
-    let dx = mid[0] - 0.25 * (p00[0] + p01[0] + p10[0] + p11[0]);
-    let dy = mid[1] - 0.25 * (p00[1] + p01[1] + p10[1] + p11[1]);
-    let dz = mid[2] - 0.25 * (p00[2] + p01[2] + p10[2] + p11[2]);
-    dx * dx + dy * dy + dz * dz
+fn dist_quad_center(p00: &[f64], p01: &[f64], p10: &[f64], p11: &[f64], mid: &[f64]) -> f64 {
+    let diff = [
+        mid[0] - safe_midpoint(safe_midpoint(p00[0], p01[0]), safe_midpoint(p10[0], p11[0])),
+        mid[1] - safe_midpoint(safe_midpoint(p00[1], p01[1]), safe_midpoint(p10[1], p11[1])),
+        mid[2] - safe_midpoint(safe_midpoint(p00[2], p01[2]), safe_midpoint(p10[2], p11[2])),
+    ];
+    norm(&diff)
 }
 
 fn linspace_domain(start: f64, end: f64, count: usize) -> Vec<f64> {
     let mut out = Vec::with_capacity(count);
     let denom = (count - 1) as f64;
+    let span = end - start;
+    let span_finite = span.is_finite();
     for i in 0..count {
         if i == 0 {
             out.push(start);
         } else if i + 1 == count {
             out.push(end);
         } else {
-            out.push(start + (end - start) * (i as f64 / denom));
+            let t = i as f64 / denom;
+            if span_finite {
+                out.push(start + span * t);
+            } else {
+                out.push((1.0 - t) * start + t * end);
+            }
         }
     }
     out
@@ -105,7 +133,8 @@ fn linspace_domain(start: f64, end: f64, count: usize) -> Vec<f64> {
 fn initial_span_grid(knots: &[f64], degree: usize, num_ctrlpts: usize) -> Result<Vec<f64>, NurbsError> {
     let u_min = knots[degree];
     let u_max = knots[num_ctrlpts];
-    let knot_tol = 1e-12 * (u_max - u_min);
+    let half_span = (0.5 * u_max - 0.5 * u_min).abs();
+    let knot_tol = 2e-12 * half_span;
     let uniq = unique_knots_and_mults(knots)?;
     let mut base: Vec<f64> = uniq
         .into_iter()
@@ -129,7 +158,7 @@ fn initial_span_grid(knots: &[f64], degree: usize, num_ctrlpts: usize) -> Result
     let mut out = Vec::with_capacity(base.len() * 2);
     for w in base.windows(2) {
         out.push(w[0]);
-        out.push(0.5 * (w[0] + w[1]));
+        out.push(safe_midpoint(w[0], w[1]));
     }
     out.push(base[base.len() - 1]);
     Ok(out)
@@ -169,8 +198,7 @@ impl NurbsSurface {
         }
         let normals = self.normal_batch(&u_flat, &v_flat)?;
 
-        let diag_sq = vertices_bbox_diag_sq(&vertices);
-        let area_floor_sq = DEGENERATE_AREA_REL_SQ * (diag_sq * diag_sq);
+        let bbox_diag = vertices_bbox_diag(&vertices);
         for i in 0..(nu - 1) {
             for j in 0..(nv - 1) {
                 let i00 = i * nv + j;
@@ -183,12 +211,12 @@ impl NurbsSurface {
                 let p10 = &vertices[i10 * 3..i10 * 3 + 3];
                 let p11 = &vertices[i11 * 3..i11 * 3 + 3];
 
-                if tri_nondegenerate_3d(p00, p10, p11, area_floor_sq) {
+                if tri_nondegenerate_3d(p00, p10, p11, bbox_diag) {
                     faces.push(i00 as u32);
                     faces.push(i10 as u32);
                     faces.push(i11 as u32);
                 }
-                if tri_nondegenerate_3d(p00, p11, p01, area_floor_sq) {
+                if tri_nondegenerate_3d(p00, p11, p01, bbox_diag) {
                     faces.push(i00 as u32);
                     faces.push(i11 as u32);
                     faces.push(i01 as u32);
@@ -238,7 +266,6 @@ impl NurbsSurface {
 
         let mut us = initial_span_grid(&self.knots_u, self.degree_u, self.num_ctrlpts_u)?;
         let mut vs = initial_span_grid(&self.knots_v, self.degree_v, self.num_ctrlpts_v)?;
-        let tol_sq = chord_tol * chord_tol;
 
         for _ in 0..max_depth {
             let nu = us.len();
@@ -246,8 +273,8 @@ impl NurbsSurface {
             validate_grid_counts(nu, nv)?;
             let grid = self.eval_grid(&us, &vs)?;
 
-            let mid_u: Vec<f64> = us.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
-            let mid_v: Vec<f64> = vs.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
+            let mid_u: Vec<f64> = us.windows(2).map(|w| safe_midpoint(w[0], w[1])).collect();
+            let mid_v: Vec<f64> = vs.windows(2).map(|w| safe_midpoint(w[0], w[1])).collect();
 
             let u_mids_grid = self.eval_grid(&mid_u, &vs)?;
             let v_mids_grid = self.eval_grid(&us, &mid_v)?;
@@ -261,7 +288,7 @@ impl NurbsSurface {
                     let p0 = &grid[(i * nv + j) * 3..(i * nv + j) * 3 + 3];
                     let p1 = &grid[((i + 1) * nv + j) * 3..((i + 1) * nv + j) * 3 + 3];
                     let pm = &u_mids_grid[(i * nv + j) * 3..(i * nv + j) * 3 + 3];
-                    if dist_sq_midpoint(p0, p1, pm) > tol_sq {
+                    if dist_midpoint(p0, p1, pm) > chord_tol {
                         split_u[i] = true;
                         break;
                     }
@@ -274,7 +301,7 @@ impl NurbsSurface {
                     let p0 = &grid[(i * nv + j) * 3..(i * nv + j) * 3 + 3];
                     let p1 = &grid[(i * nv + j + 1) * 3..(i * nv + j + 1) * 3 + 3];
                     let pm = &v_mids_grid[(i * nv_m + j) * 3..(i * nv_m + j) * 3 + 3];
-                    if dist_sq_midpoint(p0, p1, pm) > tol_sq {
+                    if dist_midpoint(p0, p1, pm) > chord_tol {
                         split_v[j] = true;
                         break;
                     }
@@ -291,7 +318,7 @@ impl NurbsSurface {
                     let p10 = &grid[((i + 1) * nv + j) * 3..((i + 1) * nv + j) * 3 + 3];
                     let p11 = &grid[((i + 1) * nv + j + 1) * 3..((i + 1) * nv + j + 1) * 3 + 3];
                     let pc = &centers_grid[(i * nv_m + j) * 3..(i * nv_m + j) * 3 + 3];
-                    if dist_sq_quad_center(p00, p01, p10, p11, pc) > tol_sq {
+                    if dist_quad_center(p00, p01, p10, p11, pc) > chord_tol {
                         split_u[i] = true;
                         split_v[j] = true;
                     }

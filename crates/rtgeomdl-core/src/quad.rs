@@ -167,6 +167,23 @@ pub fn gauss_legendre_half_rule(order: usize) -> Result<&'static [(f64, f64)], N
     }
 }
 
+#[inline]
+fn interval_mid_half(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let mid = if sum.is_finite() {
+        0.5 * sum
+    } else {
+        0.5 * a + 0.5 * b
+    };
+    let diff = b - a;
+    let half = if diff.is_finite() {
+        0.5 * diff
+    } else {
+        0.5 * b - 0.5 * a
+    };
+    (mid, half)
+}
+
 #[cfg(test)]
 pub fn gauss_legendre<F>(mut f: F, a: f64, b: f64, order: usize) -> Result<f64, NurbsError>
 where
@@ -183,8 +200,7 @@ where
         return Ok(0.0);
     }
 
-    let mid = 0.5 * (a + b);
-    let half = 0.5 * (b - a);
+    let (mid, half) = interval_mid_half(a, b);
     let mut sum = 0.0;
 
     for &(x, w) in table {
@@ -200,30 +216,67 @@ where
 }
 
 #[inline]
-pub fn gauss_kronrod_15_pair<F>(mut f: F, a: f64, b: f64) -> (f64, f64)
+fn gauss_kronrod_15_with_abs<F>(mut f: F, a: f64, b: f64) -> (f64, f64, f64)
 where
     F: FnMut(f64) -> f64,
 {
     if a == b {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
-    let mid = 0.5 * (a + b);
-    let half = 0.5 * (b - a);
+    let (mid, half) = interval_mid_half(a, b);
 
     let f_center = f(mid);
     let mut res_k = GK15_WK[7] * f_center;
     let mut res_g = GK15_WG[3] * f_center;
+    let mut res_abs = GK15_WK[7] * f_center.abs();
 
     for j in 0..7 {
         let dx = half * GK15_X[j];
-        let f_sum = f(mid - dx) + f(mid + dx);
+        let fl = f(mid - dx);
+        let fr = f(mid + dx);
+        let f_sum = fl + fr;
         res_k += GK15_WK[j] * f_sum;
+        res_abs += GK15_WK[j] * (fl.abs() + fr.abs());
         if j % 2 == 1 {
             res_g += GK15_WG[j / 2] * f_sum;
         }
     }
 
-    (half * res_k, half * res_g)
+    (half * res_k, half * res_g, half.abs() * res_abs)
+}
+
+#[cfg(test)]
+#[inline]
+fn gauss_kronrod_15_pair<F>(f: F, a: f64, b: f64) -> (f64, f64)
+where
+    F: FnMut(f64) -> f64,
+{
+    let (k15, g7, _) = gauss_kronrod_15_with_abs(f, a, b);
+    (k15, g7)
+}
+
+#[inline]
+fn quad_noise_floor(lo: f64, hi: f64, total_half: f64, res_abs: f64, stalled: bool) -> f64 {
+    let base = 64.0 * f64::EPSILON * res_abs;
+    if !stalled || total_half == 0.0 {
+        return base;
+    }
+    let scale = lo.abs().max(hi.abs());
+    let domain_ratio = (scale / (2.0 * total_half)).max(1.0);
+    if domain_ratio.is_finite() {
+        base * domain_ratio
+    } else {
+        base
+    }
+}
+
+#[inline]
+fn interval_at_ulp_limit(lo: f64, hi: f64, mid: f64, local_half: f64) -> bool {
+    if mid == lo || mid == hi {
+        return true;
+    }
+    let scale = mid.abs().max(lo.abs()).max(hi.abs());
+    local_half <= 32.0 * f64::EPSILON * scale
 }
 
 pub fn adaptive_gauss_kronrod<F>(
@@ -255,25 +308,32 @@ where
         });
     }
 
-    let total_width = (b - a).abs();
+    let total_half = interval_mid_half(a, b).1.abs();
     let mut total_val = 0.0;
     let mut total_err = 0.0;
     let mut evals = 0usize;
     let mut converged = true;
 
     if max_depth + 2 <= 32 {
-        let mut stack = [(0.0_f64, 0.0_f64, 0usize); 32];
+        let mut stack = [(0.0_f64, 0.0_f64, 0usize, f64::INFINITY); 32];
         let mut sp = 1usize;
-        stack[0] = (a, b, 0);
+        stack[0] = (a, b, 0, f64::INFINITY);
         while sp > 0 {
             sp -= 1;
-            let (lo, hi, depth) = stack[sp];
-            let (k15, g7) = gauss_kronrod_15_pair(&mut f, lo, hi);
+            let (lo, hi, depth, parent_err) = stack[sp];
+            let (k15, g7, res_abs) = gauss_kronrod_15_with_abs(&mut f, lo, hi);
             evals += 15;
             let err = (k15 - g7).abs();
-            let local_tol = tol * ((hi - lo).abs() / total_width);
+            let (mid, local_half_signed) = interval_mid_half(lo, hi);
+            let local_half = local_half_signed.abs();
+            let local_tol = tol * (local_half / total_half);
+            let stalled = depth >= 1 && err >= 0.25 * parent_err;
+            let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
 
-            if err <= local_tol || err <= 1e-15 * k15.abs() {
+            if err <= local_tol
+                || err <= floor
+                || interval_at_ulp_limit(lo, hi, mid, local_half)
+            {
                 total_val += k15;
                 total_err += err;
             } else if depth >= max_depth {
@@ -281,22 +341,28 @@ where
                 total_err += err;
                 converged = false;
             } else {
-                let mid = 0.5 * (lo + hi);
-                stack[sp] = (mid, hi, depth + 1);
-                stack[sp + 1] = (lo, mid, depth + 1);
+                stack[sp] = (mid, hi, depth + 1, err);
+                stack[sp + 1] = (lo, mid, depth + 1, err);
                 sp += 2;
             }
         }
     } else {
-        let mut stack: Vec<(f64, f64, usize)> = Vec::with_capacity(max_depth + 2);
-        stack.push((a, b, 0));
-        while let Some((lo, hi, depth)) = stack.pop() {
-            let (k15, g7) = gauss_kronrod_15_pair(&mut f, lo, hi);
+        let mut stack: Vec<(f64, f64, usize, f64)> = Vec::with_capacity(max_depth + 2);
+        stack.push((a, b, 0, f64::INFINITY));
+        while let Some((lo, hi, depth, parent_err)) = stack.pop() {
+            let (k15, g7, res_abs) = gauss_kronrod_15_with_abs(&mut f, lo, hi);
             evals += 15;
             let err = (k15 - g7).abs();
-            let local_tol = tol * ((hi - lo).abs() / total_width);
+            let (mid, local_half_signed) = interval_mid_half(lo, hi);
+            let local_half = local_half_signed.abs();
+            let local_tol = tol * (local_half / total_half);
+            let stalled = depth >= 1 && err >= 0.25 * parent_err;
+            let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
 
-            if err <= local_tol || err <= 1e-15 * k15.abs() {
+            if err <= local_tol
+                || err <= floor
+                || interval_at_ulp_limit(lo, hi, mid, local_half)
+            {
                 total_val += k15;
                 total_err += err;
             } else if depth >= max_depth {
@@ -304,9 +370,8 @@ where
                 total_err += err;
                 converged = false;
             } else {
-                let mid = 0.5 * (lo + hi);
-                stack.push((mid, hi, depth + 1));
-                stack.push((lo, mid, depth + 1));
+                stack.push((mid, hi, depth + 1, err));
+                stack.push((lo, mid, depth + 1, err));
             }
         }
     }
@@ -349,7 +414,7 @@ where
         });
     }
 
-    let total_width = (b - a).abs();
+    let total_half = interval_mid_half(a, b).1.abs();
     let mut total_val = 0.0;
     let mut total_err = 0.0;
     let mut evals = 0usize;
@@ -357,9 +422,8 @@ where
     let mut nodes = [0.0_f64; 15];
     let mut vals = [0.0_f64; 15];
 
-    let mut eval_interval = |lo: f64, hi: f64| -> Result<(f64, f64), NurbsError> {
-        let mid = 0.5 * (lo + hi);
-        let half = 0.5 * (hi - lo);
+    let mut eval_interval = |lo: f64, hi: f64| -> Result<(f64, f64, f64), NurbsError> {
+        let (mid, half) = interval_mid_half(lo, hi);
         nodes[0] = mid;
         for j in 0..7 {
             let dx = half * GK15_X[j];
@@ -369,29 +433,40 @@ where
         eval15(&nodes, &mut vals)?;
         let mut res_k = GK15_WK[7] * vals[0];
         let mut res_g = GK15_WG[3] * vals[0];
+        let mut res_abs = GK15_WK[7] * vals[0].abs();
         for j in 0..7 {
-            let f_sum = vals[1 + 2 * j] + vals[2 + 2 * j];
+            let fl = vals[1 + 2 * j];
+            let fr = vals[2 + 2 * j];
+            let f_sum = fl + fr;
             res_k += GK15_WK[j] * f_sum;
+            res_abs += GK15_WK[j] * (fl.abs() + fr.abs());
             if j % 2 == 1 {
                 res_g += GK15_WG[j / 2] * f_sum;
             }
         }
-        Ok((half * res_k, half * res_g))
+        Ok((half * res_k, half * res_g, half.abs() * res_abs))
     };
 
     if max_depth + 2 <= 32 {
-        let mut stack = [(0.0_f64, 0.0_f64, 0usize); 32];
+        let mut stack = [(0.0_f64, 0.0_f64, 0usize, f64::INFINITY); 32];
         let mut sp = 1usize;
-        stack[0] = (a, b, 0);
+        stack[0] = (a, b, 0, f64::INFINITY);
         while sp > 0 {
             sp -= 1;
-            let (lo, hi, depth) = stack[sp];
-            let (k15, g7) = eval_interval(lo, hi)?;
+            let (lo, hi, depth, parent_err) = stack[sp];
+            let (k15, g7, res_abs) = eval_interval(lo, hi)?;
             evals += 15;
             let err = (k15 - g7).abs();
-            let local_tol = tol * ((hi - lo).abs() / total_width);
+            let (mid, local_half_signed) = interval_mid_half(lo, hi);
+            let local_half = local_half_signed.abs();
+            let local_tol = tol * (local_half / total_half);
+            let stalled = depth >= 1 && err >= 0.25 * parent_err;
+            let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
 
-            if err <= local_tol || err <= 1e-15 * k15.abs() {
+            if err <= local_tol
+                || err <= floor
+                || interval_at_ulp_limit(lo, hi, mid, local_half)
+            {
                 total_val += k15;
                 total_err += err;
             } else if depth >= max_depth {
@@ -399,22 +474,28 @@ where
                 total_err += err;
                 converged = false;
             } else {
-                let mid = 0.5 * (lo + hi);
-                stack[sp] = (mid, hi, depth + 1);
-                stack[sp + 1] = (lo, mid, depth + 1);
+                stack[sp] = (mid, hi, depth + 1, err);
+                stack[sp + 1] = (lo, mid, depth + 1, err);
                 sp += 2;
             }
         }
     } else {
-        let mut stack: Vec<(f64, f64, usize)> = Vec::with_capacity(max_depth + 2);
-        stack.push((a, b, 0));
-        while let Some((lo, hi, depth)) = stack.pop() {
-            let (k15, g7) = eval_interval(lo, hi)?;
+        let mut stack: Vec<(f64, f64, usize, f64)> = Vec::with_capacity(max_depth + 2);
+        stack.push((a, b, 0, f64::INFINITY));
+        while let Some((lo, hi, depth, parent_err)) = stack.pop() {
+            let (k15, g7, res_abs) = eval_interval(lo, hi)?;
             evals += 15;
             let err = (k15 - g7).abs();
-            let local_tol = tol * ((hi - lo).abs() / total_width);
+            let (mid, local_half_signed) = interval_mid_half(lo, hi);
+            let local_half = local_half_signed.abs();
+            let local_tol = tol * (local_half / total_half);
+            let stalled = depth >= 1 && err >= 0.25 * parent_err;
+            let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
 
-            if err <= local_tol || err <= 1e-15 * k15.abs() {
+            if err <= local_tol
+                || err <= floor
+                || interval_at_ulp_limit(lo, hi, mid, local_half)
+            {
                 total_val += k15;
                 total_err += err;
             } else if depth >= max_depth {
@@ -422,9 +503,8 @@ where
                 total_err += err;
                 converged = false;
             } else {
-                let mid = 0.5 * (lo + hi);
-                stack.push((mid, hi, depth + 1));
-                stack.push((lo, mid, depth + 1));
+                stack.push((mid, hi, depth + 1, err));
+                stack.push((lo, mid, depth + 1, err));
             }
         }
     }

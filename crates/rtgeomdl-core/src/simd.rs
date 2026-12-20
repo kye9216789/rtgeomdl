@@ -207,8 +207,10 @@ impl WithSimd for CubicRunRatD3<'_> {
 
             S::as_mut_simd_f64s(&mut bw).0[0] = w;
             let mut all_ok = true;
+            let mut all_inv_ok = true;
             for &wl in &bw[..lanes] {
                 all_ok &= wl.is_finite() && wl != 0.0;
+                all_inv_ok &= wl.abs() > 1e-300;
             }
             if !all_ok {
                 for (l, &wl) in bw[..lanes].iter().enumerate() {
@@ -220,10 +222,16 @@ impl WithSimd for CubicRunRatD3<'_> {
                 }
             }
 
-            let inv_w = simd.div_f64s(v_one, w);
-            S::as_mut_simd_f64s(&mut bx).0[0] = simd.mul_f64s(x, inv_w);
-            S::as_mut_simd_f64s(&mut by).0[0] = simd.mul_f64s(y, inv_w);
-            S::as_mut_simd_f64s(&mut bz).0[0] = simd.mul_f64s(z, inv_w);
+            if all_inv_ok {
+                let inv_w = simd.div_f64s(v_one, w);
+                S::as_mut_simd_f64s(&mut bx).0[0] = simd.mul_f64s(x, inv_w);
+                S::as_mut_simd_f64s(&mut by).0[0] = simd.mul_f64s(y, inv_w);
+                S::as_mut_simd_f64s(&mut bz).0[0] = simd.mul_f64s(z, inv_w);
+            } else {
+                S::as_mut_simd_f64s(&mut bx).0[0] = simd.div_f64s(x, w);
+                S::as_mut_simd_f64s(&mut by).0[0] = simd.div_f64s(y, w);
+                S::as_mut_simd_f64s(&mut bz).0[0] = simd.div_f64s(z, w);
+            }
 
             for l in 0..lanes {
                 self.out[out_off] = bx[l];
@@ -272,8 +280,10 @@ impl WithSimd for CubicRunRatD3<'_> {
 
             S::as_mut_simd_f64s(&mut bw).0[0] = w;
             let mut all_ok = true;
+            let mut all_inv_ok = true;
             for &wl in &bw[..count] {
                 all_ok &= wl.is_finite() && wl != 0.0;
+                all_inv_ok &= wl.abs() > 1e-300;
             }
             if !all_ok {
                 for (l, &wl) in bw[..count].iter().enumerate() {
@@ -285,10 +295,16 @@ impl WithSimd for CubicRunRatD3<'_> {
                 }
             }
 
-            let inv_w = simd.div_f64s(v_one, w);
-            S::as_mut_simd_f64s(&mut bx).0[0] = simd.mul_f64s(x, inv_w);
-            S::as_mut_simd_f64s(&mut by).0[0] = simd.mul_f64s(y, inv_w);
-            S::as_mut_simd_f64s(&mut bz).0[0] = simd.mul_f64s(z, inv_w);
+            if all_inv_ok {
+                let inv_w = simd.div_f64s(v_one, w);
+                S::as_mut_simd_f64s(&mut bx).0[0] = simd.mul_f64s(x, inv_w);
+                S::as_mut_simd_f64s(&mut by).0[0] = simd.mul_f64s(y, inv_w);
+                S::as_mut_simd_f64s(&mut bz).0[0] = simd.mul_f64s(z, inv_w);
+            } else {
+                S::as_mut_simd_f64s(&mut bx).0[0] = simd.div_f64s(x, w);
+                S::as_mut_simd_f64s(&mut by).0[0] = simd.div_f64s(y, w);
+                S::as_mut_simd_f64s(&mut bz).0[0] = simd.div_f64s(z, w);
+            }
 
             for l in 0..count {
                 self.out[out_off] = bx[l];
@@ -476,8 +492,10 @@ impl WithSimd for GridTileCubicRatD3<'_> {
             }
 
             let mut all_ok = true;
+            let mut all_inv_ok = true;
             for &w in &sw[..s] {
                 all_ok &= w.is_finite() && w != 0.0;
+                all_inv_ok &= w.abs() > 1e-300;
             }
             if !all_ok {
                 return Err(NurbsError::ZeroRationalDenominator {
@@ -485,22 +503,30 @@ impl WithSimd for GridTileCubicRatD3<'_> {
                 });
             }
 
-            let (wv, wt) = S::as_simd_f64s(&sw[..s]);
-            let (iv, it) = S::as_mut_simd_f64s(&mut inv_w[..s]);
-            for i in 0..iv.len() {
-                iv[i] = simd.div_f64s(v_one, wv[i]);
-            }
-            for i in 0..it.len() {
-                it[i] = 1.0 / wt[i];
-            }
-
             let dst_off = local_u * self.row_out_stride + self.tile_out_offset;
             let out_row = &mut self.out_block[dst_off..dst_off + s * 3];
-            for (j, pt) in out_row.chunks_exact_mut(3).enumerate() {
-                let iw = inv_w[j];
-                pt[0] = sx[j] * iw;
-                pt[1] = sy[j] * iw;
-                pt[2] = sz[j] * iw;
+            if all_inv_ok {
+                let (wv, wt) = S::as_simd_f64s(&sw[..s]);
+                let (iv, it) = S::as_mut_simd_f64s(&mut inv_w[..s]);
+                for i in 0..iv.len() {
+                    iv[i] = simd.div_f64s(v_one, wv[i]);
+                }
+                for i in 0..it.len() {
+                    it[i] = 1.0 / wt[i];
+                }
+                for (j, pt) in out_row.chunks_exact_mut(3).enumerate() {
+                    let iw = inv_w[j];
+                    pt[0] = sx[j] * iw;
+                    pt[1] = sy[j] * iw;
+                    pt[2] = sz[j] * iw;
+                }
+            } else {
+                for (j, pt) in out_row.chunks_exact_mut(3).enumerate() {
+                    let wj = sw[j];
+                    pt[0] = sx[j] / wj;
+                    pt[1] = sy[j] / wj;
+                    pt[2] = sz[j] / wj;
+                }
             }
         }
         Ok(())

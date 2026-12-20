@@ -75,10 +75,95 @@ impl HomogCurve {
     }
 }
 
-pub fn lift_strided(
+#[inline]
+pub(crate) fn exact_pow2(exp: i32) -> f64 {
+    let e = exp.clamp(-1074, 1023);
+    if e >= -1022 {
+        f64::from_bits(((e + 1023) as u64) << 52)
+    } else {
+        f64::from_bits(1_u64 << ((e + 1074) as u32))
+    }
+}
+
+#[inline]
+fn binary_exp(x: f64) -> i32 {
+    let bits = x.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    if biased != 0 {
+        biased - 1023
+    } else {
+        let mant = bits & ((1_u64 << 52) - 1);
+        -1022 - (mant.leading_zeros() as i32 - 11)
+    }
+}
+
+#[inline]
+pub(crate) fn pow2_weight_scale(w_min: f64, w_max: f64) -> f64 {
+    if w_min >= 1e-30 && w_max <= 1e30 {
+        return 1.0;
+    }
+    if w_min <= 0.0 || !w_max.is_finite() {
+        return 1.0;
+    }
+    let e_min = binary_exp(w_min);
+    let e_max = binary_exp(w_max);
+    let e_mid = (e_min + e_max) / 2;
+    exact_pow2(e_mid)
+}
+
+#[inline]
+pub(crate) fn pow2_max_scale(w_max: f64) -> f64 {
+    if w_max <= 0.0 || !w_max.is_finite() {
+        return 1.0;
+    }
+    exact_pow2(binary_exp(w_max))
+}
+
+#[inline]
+pub(crate) fn geometric_weight_scale(weights: &[f64]) -> Result<f64, NurbsError> {
+    if weights.is_empty() {
+        return Ok(1.0);
+    }
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (i, &w) in weights.iter().enumerate() {
+        if !w.is_finite() || w <= 0.0 {
+            return Err(NurbsError::NonPositiveWeight {
+                index: i,
+                weight: w,
+            });
+        }
+        if w < w_min {
+            w_min = w;
+        }
+        if w > w_max {
+            w_max = w;
+        }
+    }
+    Ok(pow2_weight_scale(w_min, w_max))
+}
+
+#[inline]
+pub(crate) fn local_weight_scale(weights: &[f64]) -> f64 {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for &w in weights {
+        if w < w_min {
+            w_min = w;
+        }
+        if w > w_max {
+            w_max = w;
+        }
+    }
+    pow2_weight_scale(w_min, w_max)
+}
+
+pub(crate) fn lift_strided_scaled(
     ctrlpts: &[f64],
     weights: &[f64],
     dim: usize,
+    center: Option<&[f64]>,
+    w_scale: f64,
     out: &mut [f64],
 ) -> Result<(), NurbsError> {
     if dim == 0 {
@@ -105,22 +190,42 @@ pub fn lift_strided(
             actual: out.len(),
         });
     }
-
-    for (i, &w) in weights.iter().enumerate() {
-        if !w.is_finite() || w <= 0.0 {
+    let scale = if w_scale.is_finite() && w_scale > 0.0 {
+        w_scale
+    } else {
+        1.0
+    };
+    for (i, &w_raw) in weights.iter().enumerate() {
+        if !w_raw.is_finite() || w_raw <= 0.0 {
             return Err(NurbsError::NonPositiveWeight {
                 index: i,
-                weight: w,
+                weight: w_raw,
             });
         }
+        let w = w_raw / scale;
         let src = i * dim;
         let dst = i * ncomp;
-        for d in 0..dim {
-            out[dst + d] = ctrlpts[src + d] * w;
+        if let Some(c) = center {
+            for d in 0..dim {
+                out[dst + d] = (ctrlpts[src + d] - c[d]) * w;
+            }
+        } else {
+            for d in 0..dim {
+                out[dst + d] = ctrlpts[src + d] * w;
+            }
         }
         out[dst + dim] = w;
     }
     Ok(())
+}
+
+pub fn lift_strided(
+    ctrlpts: &[f64],
+    weights: &[f64],
+    dim: usize,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    lift_strided_scaled(ctrlpts, weights, dim, None, 1.0, out)
 }
 
 pub fn project_strided(
@@ -164,8 +269,14 @@ pub fn project_strided(
         }
         let inv_w = 1.0 / w;
         let dst = i * dim;
-        for d in 0..dim {
-            ctrlpts_out[dst + d] = pw[src + d] * inv_w;
+        if inv_w.is_finite() {
+            for d in 0..dim {
+                ctrlpts_out[dst + d] = pw[src + d] * inv_w;
+            }
+        } else {
+            for d in 0..dim {
+                ctrlpts_out[dst + d] = pw[src + d] / w;
+            }
         }
         *w_slot = w;
     }
@@ -259,6 +370,27 @@ pub(crate) fn rat_deriv_quotient_1d_unchecked(
         return Err(NurbsError::ZeroRationalDenominator { u });
     }
     let inv_w0 = 1.0 / w0;
+    if !inv_w0.is_finite() {
+        for k in 0..=order {
+            let row_k = k * dim;
+            out[row_k..row_k + dim].copy_from_slice(&ad_flat[row_k..row_k + dim]);
+            for (i_m1, &wi) in wd[1..=k].iter().enumerate() {
+                if wi == 0.0 {
+                    continue;
+                }
+                let i = i_m1 + 1;
+                let coeff = binomial(k, i) * wi;
+                let row_prev = (k - i) * dim;
+                for d in 0..dim {
+                    out[row_k + d] -= coeff * out[row_prev + d];
+                }
+            }
+            for d in 0..dim {
+                out[row_k + d] /= w0;
+            }
+        }
+        return Ok(());
+    }
 
     match (dim, order) {
         (3, 0) => rat_deriv_quotient_1d_fixed::<3, 1>(ad_flat, wd, inv_w0, out),
@@ -345,6 +477,52 @@ pub(crate) fn rat_deriv_quotient_2d_unchecked(
         return Err(NurbsError::ZeroRationalDenominator { u });
     }
     let inv_w00 = 1.0 / w00;
+    if !inv_w00.is_finite() {
+        let nv = d_v + 1;
+        for k in 0..=d_u {
+            for l in 0..=d_v {
+                let dst = (k * nv + l) * dim;
+                out[dst..dst + dim].copy_from_slice(&ad_flat[dst..dst + dim]);
+                for (j_m1, &w0j) in wd_flat[1..=l].iter().enumerate() {
+                    if w0j == 0.0 {
+                        continue;
+                    }
+                    let j = j_m1 + 1;
+                    let coeff = binomial(l, j) * w0j;
+                    let prev = (k * nv + (l - j)) * dim;
+                    for d in 0..dim {
+                        out[dst + d] -= coeff * out[prev + d];
+                    }
+                }
+                for i in 1..=k {
+                    let c_ki = binomial(k, i);
+                    let wi0 = wd_flat[i * nv];
+                    if wi0 != 0.0 {
+                        let coeff = c_ki * wi0;
+                        let prev = ((k - i) * nv + l) * dim;
+                        for d in 0..dim {
+                            out[dst + d] -= coeff * out[prev + d];
+                        }
+                    }
+                    for j in 1..=l {
+                        let wij = wd_flat[i * nv + j];
+                        if wij == 0.0 {
+                            continue;
+                        }
+                        let coeff = c_ki * binomial(l, j) * wij;
+                        let prev = ((k - i) * nv + (l - j)) * dim;
+                        for d in 0..dim {
+                            out[dst + d] -= coeff * out[prev + d];
+                        }
+                    }
+                }
+                for d in 0..dim {
+                    out[dst + d] /= w00;
+                }
+            }
+        }
+        return Ok(());
+    }
 
     match (dim, d_u, d_v) {
         (3, 0, 0) => rat_deriv_quotient_2d_fixed::<3, 1, 1>(ad_flat, wd_flat, inv_w00, out),

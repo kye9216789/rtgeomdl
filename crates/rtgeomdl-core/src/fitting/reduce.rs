@@ -3,6 +3,68 @@ use crate::curve::NurbsCurve;
 use crate::curve_ops::{removal_bound, removal_commit, removal_try, ChunkMetric};
 use crate::error::NurbsError;
 use crate::knot::unique_knots_and_mults;
+use crate::param::safe_midpoint;
+
+#[inline]
+fn safe_knot_ratio(num_a: f64, num_b: f64, den_a: f64, den_b: f64) -> f64 {
+    let num = num_a - num_b;
+    let den = den_a - den_b;
+    if num.is_finite() && den.is_finite() {
+        if den == 0.0 {
+            0.0
+        } else {
+            num / den
+        }
+    } else {
+        let hn = 0.5 * num_a - 0.5 * num_b;
+        let hd = 0.5 * den_a - 0.5 * den_b;
+        if hd == 0.0 {
+            0.0
+        } else {
+            hn / hd
+        }
+    }
+}
+
+fn bbox_center_and_extent(ctrlpts: &[f64], dim: usize) -> (Vec<f64>, f64) {
+    let mut min = vec![f64::INFINITY; dim];
+    let mut max = vec![f64::NEG_INFINITY; dim];
+    for pt in ctrlpts.chunks_exact(dim) {
+        for d in 0..dim {
+            if pt[d] < min[d] {
+                min[d] = pt[d];
+            }
+            if pt[d] > max[d] {
+                max[d] = pt[d];
+            }
+        }
+    }
+    let mut center = vec![0.0_f64; dim];
+    let mut extent = 0.0_f64;
+    for d in 0..dim {
+        center[d] = safe_midpoint(min[d], max[d]);
+        let diff = max[d] - min[d];
+        let span = if diff.is_finite() {
+            diff
+        } else {
+            2.0 * (0.5 * max[d] - 0.5 * min[d])
+        };
+        if span > extent {
+            extent = span;
+        }
+    }
+    (center, extent)
+}
+
+fn center_ctrlpts(ctrlpts: &[f64], center: &[f64], dim: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(ctrlpts.len());
+    for pt in ctrlpts.chunks_exact(dim) {
+        for d in 0..dim {
+            out.push(pt[d] - center[d]);
+        }
+    }
+    out
+}
 
 pub fn knot_removal_error_bound(curve: &NurbsCurve, knot_index: usize) -> Result<f64, NurbsError> {
     if curve.is_rational() {
@@ -27,15 +89,18 @@ pub fn knot_removal_error_bound(curve: &NurbsCurve, knot_index: usize) -> Result
     }
 
     let p = curve.degree();
+    let dim = curve.dim();
     let n = curve.num_ctrlpts() - 1;
     let (r, s) = find_span_mult(n, p, u, knots)?;
+    let (center, _) = bbox_center_and_extent(curve.ctrlpts(), dim);
+    let centered = center_ctrlpts(curve.ctrlpts(), &center, dim);
     let metric = ChunkMetric::from_curve(curve);
-    let raw_bound = removal_bound(curve.ctrlpts(), curve.dim(), knots, p, r, s, metric)?;
+    let raw_bound = removal_bound(&centered, dim, knots, p, r, s, metric)?;
     if (p + s) % 2 == 0 {
         Ok(raw_bound)
     } else {
         let fout = (2 * r - s - p) / 2;
-        let alpha = (u - knots[fout]) / (knots[fout + p + 1] - knots[fout]);
+        let alpha = safe_knot_ratio(u, knots[fout], knots[fout + p + 1], knots[fout]);
         Ok(alpha * raw_bound)
     }
 }
@@ -109,16 +174,16 @@ pub fn remove_knots_bounded_with_errors(
         None => vec![0.0_f64; params.len()],
     };
 
-    let mut cur_curve = curve.clone();
-    let p = cur_curve.degree();
-    let dim = cur_curve.dim();
-    let coord_scale = cur_curve
-        .ctrlpts()
-        .iter()
-        .fold(0.0_f64, |acc, &v| acc.max(v.abs()))
-        .max(1.0);
-    let exact_eps = 1e-13_f64 * coord_scale;
-    let effective_tol = max_error.max(exact_eps);
+    let p = curve.degree();
+    let dim = curve.dim();
+    let (center, bbox_extent) = bbox_center_and_extent(curve.ctrlpts(), dim);
+    let centered_pts = center_ctrlpts(curve.ctrlpts(), &center, dim);
+    let mut cur_curve = NurbsCurve::new(p, dim, centered_pts, curve.knots().to_vec(), None)?;
+    let effective_tol = if max_error == 0.0 {
+        1e-13_f64 * bbox_extent
+    } else {
+        max_error
+    };
 
     loop {
         let knots = cur_curve.knots().to_vec();
@@ -144,7 +209,7 @@ pub fn remove_knots_bounded_with_errors(
             let coeff = if (p + s) % 2 == 0 {
                 raw
             } else {
-                let alpha = (u_int - knots[fout]) / (knots[fout + p + 1] - knots[fout]);
+                let alpha = safe_knot_ratio(u_int, knots[fout], knots[fout + p + 1], knots[fout]);
                 alpha * raw
             };
             candidates.push((coeff, r, s, u_int));
@@ -210,7 +275,14 @@ pub fn remove_knots_bounded_with_errors(
         }
     }
 
-    Ok((cur_curve, errors))
+    let mut final_pts = cur_curve.ctrlpts().to_vec();
+    for pt in final_pts.chunks_exact_mut(dim) {
+        for (val, &c) in pt.iter_mut().zip(center.iter()) {
+            *val += c;
+        }
+    }
+    let out_curve = NurbsCurve::new(p, dim, final_pts, cur_curve.knots().to_vec(), None)?;
+    Ok((out_curve, errors))
 }
 
 #[cfg(test)]

@@ -7,8 +7,8 @@ use super::{
 use crate::conics::{make_one_conic_arc, ConicBezierArc};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::fitting::{normalize_data, FitResult};
-use crate::param::{deduplicate_consecutive_points, dist_sq, dot, norm, norm_sq};
+use crate::fitting::{normalize_data, scaled_max_rms, FitResult};
+use crate::param::{deduplicate_consecutive_points, dist, dot, norm, norm_sq, safe_unit_vec};
 use crate::query::project_points_batch;
 use crate::roots::solve_2x2_closed_form;
 
@@ -33,7 +33,7 @@ fn chord_params_slice(pts: &[f64], dim: usize, ks: usize, ke: usize) -> Vec<f64>
     for idx in 1..count {
         let prev = &pts[(ks + idx - 1) * dim..(ks + idx) * dim];
         let cur = &pts[(ks + idx) * dim..(ks + idx + 1) * dim];
-        total += dist_sq(cur, prev).sqrt();
+        total += dist(cur, prev);
         u[idx] = total;
     }
     if total > 0.0 {
@@ -221,9 +221,9 @@ fn fit_single_cubic_piece(
     for (i, &t) in params.iter().enumerate().take(count - 1).skip(1) {
         eval_cubic_bezier(&piece, t, &mut eval_buf);
         let q = &pts[(ks + i) * dim..(ks + i + 1) * dim];
-        let dist = dist_sq(&eval_buf, q).sqrt();
-        if dist > max_err {
-            max_err = dist;
+        let d = dist(&eval_buf, q);
+        if d > max_err {
+            max_err = d;
             worst_idx = ks + i;
         }
     }
@@ -281,27 +281,37 @@ pub fn approx_local_cubic(
 ) -> Result<FitResult, NurbsError> {
     validate_approx_args(max_error, corner_angle_deg)?;
     let raw_norm = normalize_data(points, dim)?;
-    let clean = deduplicate_consecutive_points(points, dim, 1e-14 * raw_norm.scale)?;
-    let num_pts = clean.len() / dim;
+    let clean_norm = deduplicate_consecutive_points(&raw_norm.points, dim, 1e-14)?;
+    let num_pts = clean_norm.len() / dim;
     if num_pts < 2 {
         return Err(NurbsError::DegenerateData {
             reason: "at least 2 distinct points are required",
         });
     }
+    let norm_max_error = {
+        let ratio = max_error / raw_norm.scale;
+        if ratio.is_finite() {
+            ratio
+        } else {
+            f64::MAX
+        }
+    };
 
     let cos_thresh = corner_angle_deg.to_radians().cos();
     let mut split_indices = vec![0usize];
+    let mut u_prev = vec![0.0_f64; dim];
+    let mut u_next = vec![0.0_f64; dim];
     for k in 1..(num_pts - 1) {
         let v_prev: Vec<f64> = (0..dim)
-            .map(|d| clean[k * dim + d] - clean[(k - 1) * dim + d])
+            .map(|d| clean_norm[k * dim + d] - clean_norm[(k - 1) * dim + d])
             .collect();
         let v_next: Vec<f64> = (0..dim)
-            .map(|d| clean[(k + 1) * dim + d] - clean[k * dim + d])
+            .map(|d| clean_norm[(k + 1) * dim + d] - clean_norm[k * dim + d])
             .collect();
-        let n1 = norm(&v_prev);
-        let n2 = norm(&v_next);
-        if n1 > 0.0 && n2 > 0.0 {
-            let cos_ang = (dot(&v_prev, &v_next) / (n1 * n2)).clamp(-1.0, 1.0);
+        if safe_unit_vec(&v_prev, &mut u_prev).is_some()
+            && safe_unit_vec(&v_next, &mut u_next).is_some()
+        {
+            let cos_ang = dot(&u_prev, &u_next).clamp(-1.0, 1.0);
             if cos_ang < cos_thresh {
                 split_indices.push(k);
             }
@@ -314,7 +324,7 @@ pub fn approx_local_cubic(
     for run_idx in 0..num_runs {
         let r_start = split_indices[run_idx];
         let r_end = split_indices[run_idx + 1];
-        let sub_pts = &clean[r_start * dim..(r_end + 1) * dim];
+        let sub_pts = &clean_norm[r_start * dim..(r_end + 1) * dim];
         let sub_tans = estimate_tangents(sub_pts, dim, method)?;
         let before_len = pieces.len();
         fit_run_recursive(
@@ -323,7 +333,7 @@ pub fn approx_local_cubic(
             dim,
             0,
             r_end - r_start,
-            max_error,
+            norm_max_error,
             &mut pieces,
         );
         if run_idx + 1 < num_runs && pieces.len() > before_len {
@@ -381,17 +391,25 @@ pub fn approx_local_cubic(
         }
     }
 
+    let curve_norm = NurbsCurve::new(3, dim, ctrlpts.clone(), knots.clone(), None)?;
+    raw_norm.unscale_ctrlpts(&mut ctrlpts);
     let curve = NurbsCurve::new(3, dim, ctrlpts, knots, None)?;
-    let proj = project_points_batch(&curve, &clean, None, None)?;
-    let max_proj = proj.distances.iter().copied().fold(0.0_f64, f64::max);
-    let rms_proj = (proj.distances.iter().map(|&d| d * d).sum::<f64>() / num_pts as f64).sqrt();
+    let proj = project_points_batch(&curve_norm, &clean_norm, None, None)?;
+    let (norm_max_proj, norm_rms_proj) = scaled_max_rms(&proj.distances);
+    let max_proj = norm_max_proj * raw_norm.scale;
+    let rms_proj = norm_rms_proj * raw_norm.scale;
+    let slack = if max_error == 0.0 {
+        1e-12 * raw_norm.scale
+    } else {
+        1e-12 * max_error
+    };
 
     Ok(FitResult {
         curve,
         max_error: max_proj,
         rms_error: rms_proj,
         iterations: num_pieces,
-        converged: max_proj <= max_error + 1e-12,
+        converged: max_proj <= max_error + slack,
     })
 }
 
@@ -485,9 +503,9 @@ fn fit_rat_quad_recursive(
         let mut best_dist = -1.0_f64;
         let mut split = (ks + ke) / 2;
         for k in (ks + 1)..ke {
-            let d_sq = dist_sq(&pts[k * dim..(k + 1) * dim], q0);
-            if d_sq > best_dist {
-                best_dist = d_sq;
+            let d = dist(&pts[k * dim..(k + 1) * dim], q0);
+            if d > best_dist {
+                best_dist = d;
                 split = k;
             }
         }
@@ -679,10 +697,14 @@ pub fn approx_local_rat_quadratic(
     )?;
 
     let proj = project_points_batch(&curve_norm, &clean_norm, None, None)?;
-    let max_proj = proj.distances.iter().copied().fold(0.0_f64, f64::max) * raw_norm.scale;
-    let rms_proj = (proj.distances.iter().map(|&d| d * d).sum::<f64>() / num_pts as f64).sqrt()
-        * raw_norm.scale;
-    let slack = 1e-12 * raw_norm.scale;
+    let (norm_max_proj, norm_rms_proj) = scaled_max_rms(&proj.distances);
+    let max_proj = norm_max_proj * raw_norm.scale;
+    let rms_proj = norm_rms_proj * raw_norm.scale;
+    let slack = if max_error == 0.0 {
+        1e-12 * raw_norm.scale
+    } else {
+        1e-12 * max_error
+    };
 
     Ok(FitResult {
         curve,

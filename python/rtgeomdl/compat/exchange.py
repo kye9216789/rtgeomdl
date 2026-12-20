@@ -128,14 +128,29 @@ def _deserialize_surface(entry: dict[str, Any]) -> BSpline.Surface:
     rational = bool(entry.get("rational", False))
     nu = int(entry["size_u"])
     nv = int(entry["size_v"])
+    if nu <= 0 or nv <= 0:
+        raise ValueError(f"surface size_u and size_v must be positive, got ({nu}, {nv})")
     cp_block = entry["control_points"]
-    pts_arr = np.asarray(cp_block["points"], dtype=np.float64).reshape(nu, nv, -1)
+    raw_pts = cp_block["points"]
+    if not isinstance(raw_pts, Sequence) or len(raw_pts) == 0:
+        raise ValueError("surface control_points.points must be a non-empty sequence")
+    pts_raw = np.asarray(raw_pts, dtype=np.float64)
+    if pts_raw.ndim != 2 or pts_raw.shape[0] != nu * nv or pts_raw.shape[1] == 0:
+        raise ValueError(
+            f"surface control_points.points must have shape ({nu * nv}, dim) with dim > 0, got {pts_raw.shape}"
+        )
+    pts_arr = pts_raw.reshape(nu, nv, pts_raw.shape[1])
     if rational:
         weights = cp_block.get("weights")
         if weights is None:
             w_arr = np.ones((nu, nv), dtype=np.float64)
         else:
-            w_arr = np.asarray(weights, dtype=np.float64).reshape(nu, nv)
+            w_raw = np.asarray(weights, dtype=np.float64).reshape(-1)
+            if w_raw.size != nu * nv:
+                raise ValueError(
+                    f"surface control_points.weights must have length {nu * nv}, got {w_raw.size}"
+                )
+            w_arr = w_raw.reshape(nu, nv)
         surf: BSpline.Surface = NURBS.Surface()
         surf.degree_u = int(entry["degree_u"])
         surf.degree_v = int(entry["degree_v"])

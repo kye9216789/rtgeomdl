@@ -3,14 +3,16 @@ use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::fitting::interpolate::interpolate_curve;
 use crate::fitting::reduce::remove_knots_bounded_with_errors;
-use crate::fitting::{compute_eval_errors, normalize_data, FitOptions, FitResult};
+use crate::fitting::{compute_eval_errors, normalize_data, scaled_max_rms, FitOptions, FitResult};
 use crate::knot::{approx_knots, is_clamped, unique_knots_and_mults, validate_knot_vector};
 use crate::linalg::{
-    check_schoenberg_whitney, fairness_matrix_banded, normal_equations_banded, solve_dense_llt,
-    solve_dense_lu, solve_dense_qr_lstsq, BandedCholesky, LinalgPar, SymBandedMatrix,
+    check_schoenberg_whitney, fairness_matrix_banded, fairness_sqrt_rows, normal_equations_banded,
+    solve_dense_constrained_qr, solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq,
+    BandedCholesky, LinalgPar, SymBandedMatrix,
 };
 use crate::param::{
-    deduplicate_consecutive_points, parameterize_points, validate_params_nondecreasing,
+    deduplicate_consecutive_points, parameterize_points, safe_midpoint,
+    validate_params_nondecreasing,
 };
 use crate::query::{project_points_batch, ProjectionOptions};
 
@@ -126,6 +128,42 @@ fn assemble_dense_design(
     Ok(mat)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn assemble_stacked_design_and_rhs(
+    params: &[f64],
+    point_weights: Option<&[f64]>,
+    points: &[f64],
+    dim: usize,
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+    smoothing_lambda: f64,
+) -> Result<(Vec<f64>, Vec<f64>, usize), NurbsError> {
+    let m = params.len();
+    let mut a_mat = assemble_dense_design(params, point_weights, knots, degree, num_ctrlpts)?;
+    let mut b_rhs = vec![0.0_f64; m * dim];
+    for k in 0..m {
+        let sw = point_weights.map_or(1.0, |ws| ws[k].sqrt());
+        for d in 0..dim {
+            b_rhs[k * dim + d] = sw * points[k * dim + d];
+        }
+    }
+    let mut total_rows = m;
+    if smoothing_lambda > 0.0 {
+        let (f_rows, n_f_rows) = fairness_sqrt_rows(knots, degree, num_ctrlpts)?;
+        if n_f_rows > 0 {
+            let s_lam = smoothing_lambda.sqrt();
+            a_mat.reserve(n_f_rows * num_ctrlpts);
+            for v in f_rows {
+                a_mat.push(s_lam * v);
+            }
+            b_rhs.resize((m + n_f_rows) * dim, 0.0);
+            total_rows += n_f_rows;
+        }
+    }
+    Ok((a_mat, b_rhs, total_rows))
+}
+
 pub fn approximate_curve(
     points: &[f64],
     dim: usize,
@@ -189,9 +227,11 @@ pub fn approximate_curve(
         None => approx_knots(degree, num_ctrlpts, &params)?,
     };
 
+    let half_dom = (0.5 * knots[num_ctrlpts] - 0.5 * knots[degree]).abs();
+    let dom_tol = 2e-12 * half_dom;
     let can_direct_pin = is_clamped(&knots, degree)
-        && (params[0] - knots[degree]).abs() <= 1e-12
-        && (params[num_pts - 1] - knots[num_ctrlpts]).abs() <= 1e-12;
+        && (params[0] - knots[degree]).abs() <= dom_tol
+        && (params[num_pts - 1] - knots[num_ctrlpts]).abs() <= dom_tol;
     if opts.pin_endpoints && !can_direct_pin {
         let constraints = vec![
             CurveConstraint::Point {
@@ -253,7 +293,33 @@ pub fn approximate_curve(
                 }
             }
             let sub_sys = extract_interior_sym_banded(&sys)?;
-            let sol = BandedCholesky::factor(&sub_sys)?.solve_multi(&rhs_int, dim)?;
+            let sol = match BandedCholesky::factor(&sub_sys) {
+                Ok(chol) => chol.solve_multi(&rhs_int, dim)?,
+                Err(_) => {
+                    let (a_full, mut b_full, total_rows) = assemble_stacked_design_and_rhs(
+                        &params,
+                        None,
+                        &norm.points,
+                        dim,
+                        &knots,
+                        degree,
+                        num_ctrlpts,
+                        opts.smoothing_lambda,
+                    )?;
+                    let mut a_int = vec![0.0_f64; total_rows * n_int];
+                    for row in 0..total_rows {
+                        let a_row0 = a_full[row * num_ctrlpts];
+                        let a_rown = a_full[row * num_ctrlpts + last_cp];
+                        for d in 0..dim {
+                            b_full[row * dim + d] -=
+                                a_row0 * ctrlpts[d] + a_rown * ctrlpts[last_cp * dim + d];
+                        }
+                        a_int[row * n_int..(row + 1) * n_int]
+                            .copy_from_slice(&a_full[row * num_ctrlpts + 1..row * num_ctrlpts + last_cp]);
+                    }
+                    solve_dense_qr_lstsq(&a_int, total_rows, n_int, &b_full, dim, LinalgPar::Seq)?
+                }
+            };
             ctrlpts[dim..(num_ctrlpts - 1) * dim].copy_from_slice(&sol);
         }
     } else {
@@ -268,18 +334,26 @@ pub fn approximate_curve(
         )?;
         ctrlpts = match BandedCholesky::factor(&sys) {
             Ok(chol) => chol.solve_multi(&rhs, dim)?,
-            Err(_) if opts.smoothing_lambda == 0.0 => {
-                let design = assemble_dense_design(&params, None, &knots, degree, num_ctrlpts)?;
-                solve_dense_qr_lstsq(
-                    &design,
-                    num_pts,
-                    num_ctrlpts,
+            Err(_) => {
+                let (a_full, b_full, total_rows) = assemble_stacked_design_and_rhs(
+                    &params,
+                    None,
                     &norm.points,
+                    dim,
+                    &knots,
+                    degree,
+                    num_ctrlpts,
+                    opts.smoothing_lambda,
+                )?;
+                solve_dense_qr_lstsq(
+                    &a_full,
+                    total_rows,
+                    num_ctrlpts,
+                    &b_full,
                     dim,
                     LinalgPar::Seq,
                 )?
             }
-            Err(e) => return Err(e),
         };
     }
 
@@ -353,7 +427,11 @@ pub fn approximate_curve_constrained(
     };
 
     let mut deduped: Vec<CurveConstraint> = Vec::with_capacity(constraints.len());
-    let val_tol = 1e-12 * norm.scale;
+    let half_dom = (0.5 * knots[num_ctrlpts] - 0.5 * knots[degree]).abs();
+    let param_tol = 4.0 * f64::EPSILON * half_dom;
+    let values_equal = |a: f64, b: f64| -> bool {
+        (a - b).abs() <= 2.0 * f64::EPSILON * a.abs().max(b.abs())
+    };
     for cons in constraints {
         let is_exact_dup = deduped.iter().any(|existing| match (existing, cons) {
             (
@@ -366,12 +444,12 @@ pub fn approximate_curve_constrained(
                     coords: c2,
                 },
             ) => {
-                (p1 - p2).abs() <= 1e-14
+                (p1 - p2).abs() <= param_tol
                     && c1.len() == c2.len()
                     && c1
                         .iter()
                         .zip(c2.iter())
-                        .all(|(&a, &b)| (a - b).abs() <= val_tol)
+                        .all(|(&a, &b)| values_equal(a, b))
             }
             (
                 CurveConstraint::FirstDeriv {
@@ -383,12 +461,12 @@ pub fn approximate_curve_constrained(
                     deriv: d2,
                 },
             ) => {
-                (p1 - p2).abs() <= 1e-14
+                (p1 - p2).abs() <= param_tol
                     && d1.len() == d2.len()
                     && d1
                         .iter()
                         .zip(d2.iter())
-                        .all(|(&a, &b)| (a - b).abs() <= val_tol)
+                        .all(|(&a, &b)| values_equal(a, b))
             }
             _ => false,
         });
@@ -454,8 +532,38 @@ pub fn approximate_curve_constrained(
             num_ctrlpts,
         )?;
 
+        let solve_stacked_constrained = || -> Result<Vec<f64>, NurbsError> {
+            let (a_full, b_full, total_rows) = assemble_stacked_design_and_rhs(
+                &params,
+                point_weights,
+                &norm.points,
+                dim,
+                &knots,
+                degree,
+                num_ctrlpts,
+                opts.smoothing_lambda,
+            )?;
+            if total_rows < num_ctrlpts - k_cons {
+                return Err(NurbsError::SingularSystem { rcond: 0.0 });
+            }
+            solve_dense_constrained_qr(
+                &a_full,
+                total_rows,
+                num_ctrlpts,
+                &b_full,
+                &m_mat,
+                k_cons,
+                &t_rhs,
+                dim,
+                LinalgPar::Seq,
+            )
+        };
+
         if k_cons == 0 {
-            BandedCholesky::factor(&ntn)?.solve_multi(&b_rhs, dim)?
+            match BandedCholesky::factor(&ntn) {
+                Ok(chol) => chol.solve_multi(&b_rhs, dim)?,
+                Err(_) => solve_stacked_constrained()?,
+            }
         } else if let Ok(chol) = BandedCholesky::factor(&ntn) {
             let mut m_t = vec![0.0_f64; num_ctrlpts * k_cons];
             for row in 0..k_cons {
@@ -488,44 +596,27 @@ pub fn approximate_curve_constrained(
                 }
             }
 
-            let multipliers = match solve_dense_llt(&schur, k_cons, &schur_rhs, dim, LinalgPar::Seq)
-            {
-                Ok(sol) => sol,
-                Err(_) => solve_dense_lu(&schur, k_cons, &schur_rhs, dim, LinalgPar::Seq)?,
-            };
+            let mult_res = solve_dense_llt(&schur, k_cons, &schur_rhs, dim, LinalgPar::Seq)
+                .or_else(|_| solve_dense_lu(&schur, k_cons, &schur_rhs, dim, LinalgPar::Seq));
 
-            let mut p_out = p0;
-            for col in 0..num_ctrlpts {
-                for d in 0..dim {
-                    let mut corr = 0.0_f64;
-                    for j in 0..k_cons {
-                        corr += y_mat[col * k_cons + j] * multipliers[j * dim + d];
+            match mult_res {
+                Ok(multipliers) => {
+                    let mut p_out = p0;
+                    for col in 0..num_ctrlpts {
+                        for d in 0..dim {
+                            let mut corr = 0.0_f64;
+                            for j in 0..k_cons {
+                                corr += y_mat[col * k_cons + j] * multipliers[j * dim + d];
+                            }
+                            p_out[col * dim + d] -= corr;
+                        }
                     }
-                    p_out[col * dim + d] -= corr;
+                    p_out
                 }
+                Err(_) => solve_stacked_constrained()?,
             }
-            p_out
         } else {
-            let total = num_ctrlpts + k_cons;
-            let mut kkt = vec![0.0_f64; total * total];
-            for i in 0..num_ctrlpts {
-                for j in 0..num_ctrlpts {
-                    kkt[i * total + j] = ntn.get(i, j);
-                }
-            }
-            for row in 0..k_cons {
-                for col in 0..num_ctrlpts {
-                    let v = m_mat[row * num_ctrlpts + col];
-                    kkt[col * total + (num_ctrlpts + row)] = v;
-                    kkt[(num_ctrlpts + row) * total + col] = v;
-                }
-            }
-            let mut kkt_rhs = vec![0.0_f64; total * dim];
-            kkt_rhs[0..num_ctrlpts * dim].copy_from_slice(&b_rhs);
-            kkt_rhs[num_ctrlpts * dim..total * dim].copy_from_slice(&t_rhs);
-
-            let full_sol = solve_dense_lu(&kkt, total, &kkt_rhs, dim, LinalgPar::Seq)?;
-            full_sol[0..num_ctrlpts * dim].to_vec()
+            solve_stacked_constrained()?
         }
     };
 
@@ -558,7 +649,7 @@ fn insert_midpoint_in_worst_span(
 ) -> Result<Vec<f64>, NurbsError> {
     let num_ctrlpts = knots.len() - degree - 1;
     let span = find_span(num_ctrlpts - 1, degree, worst_u, knots)?;
-    let mid = 0.5 * (knots[span] + knots[span + 1]);
+    let mid = safe_midpoint(knots[span], knots[span + 1]);
     let mut out = Vec::with_capacity(knots.len() + 1);
     let pos = knots.partition_point(|&k| k <= mid);
     out.extend_from_slice(&knots[..pos]);
@@ -636,7 +727,7 @@ fn update_strict_monotone_params(params: &mut [f64], projected: &[f64], dom_a: f
         } else if prev[k] > lo && prev[k] < hi {
             params[k] = prev[k];
         } else {
-            params[k] = 0.5 * (lo + hi);
+            params[k] = safe_midpoint(lo, hi);
         }
     }
 }
@@ -657,15 +748,22 @@ pub fn approximate_curve_to_tolerance(
     validate_fit_options(&opts)?;
 
     let raw_norm = normalize_data(points, dim)?;
-    let dedup_tol = 1e-14 * raw_norm.scale;
-    let clean_pts = deduplicate_consecutive_points(points, dim, dedup_tol)?;
-    let num_pts = clean_pts.len() / dim;
+    let clean_norm = deduplicate_consecutive_points(&raw_norm.points, dim, 1e-14)?;
+    let num_pts = clean_norm.len() / dim;
     if degree == 0 || degree >= num_pts {
         return Err(NurbsError::InvalidDegree {
             degree,
             num_ctrlpts: num_pts,
         });
     }
+    let norm_max_error = {
+        let ratio = max_error / raw_norm.scale;
+        if ratio.is_finite() {
+            ratio
+        } else {
+            f64::MAX
+        }
+    };
 
     let proj_tol = if opts.tol > 0.0 {
         opts.tol.min(1e-10)
@@ -678,19 +776,23 @@ pub fn approximate_curve_to_tolerance(
         ..ProjectionOptions::default()
     };
 
-    let mut params = parameterize_points(&clean_pts, dim, opts.param_method)?;
+    let mut params = parameterize_points(&clean_norm, dim, opts.param_method)?;
     let mut poly_knots = Vec::with_capacity(num_pts + 2);
     poly_knots.push(params[0]);
     poly_knots.extend_from_slice(&params);
     poly_knots.push(params[num_pts - 1]);
-    let mut cur_curve = NurbsCurve::new(1, dim, clean_pts.clone(), poly_knots, None)?;
+    let mut cur_curve = NurbsCurve::new(1, dim, clean_norm.clone(), poly_knots, None)?;
     let mut point_errors = vec![0.0_f64; num_pts];
 
     let mut iterations = 0usize;
     for deg in 1..=degree {
         iterations += 1;
-        let (reduced, errs) =
-            remove_knots_bounded_with_errors(&cur_curve, &params, max_error, Some(&point_errors))?;
+        let (reduced, errs) = remove_knots_bounded_with_errors(
+            &cur_curve,
+            &params,
+            norm_max_error,
+            Some(&point_errors),
+        )?;
         cur_curve = reduced;
         point_errors = errs;
         if deg == degree {
@@ -699,22 +801,28 @@ pub fn approximate_curve_to_tolerance(
         let next_deg = deg + 1;
         let elevated_knots = elevate_knot_vector_once(cur_curve.knots())?;
         cur_curve =
-            fit_pinned_on_knots(&clean_pts, dim, next_deg, &params, &elevated_knots, &opts)?;
+            fit_pinned_on_knots(&clean_norm, dim, next_deg, &params, &elevated_knots, &opts)?;
 
         let mut proj =
-            project_points_batch(&cur_curve, &clean_pts, Some(&params), Some(proj_opts))?;
+            project_points_batch(&cur_curve, &clean_norm, Some(&params), Some(proj_opts))?;
         let (dom_a, dom_b) = cur_curve.domain();
         update_strict_monotone_params(&mut params, &proj.params, dom_a, dom_b);
 
         for _ in 1..opts.param_correct_iters {
             let cur_max = proj.distances.iter().copied().fold(0.0_f64, f64::max);
-            if cur_max <= max_error {
+            if cur_max <= norm_max_error {
                 break;
             }
-            let refined =
-                fit_pinned_on_knots(&clean_pts, dim, next_deg, &params, cur_curve.knots(), &opts)?;
+            let refined = fit_pinned_on_knots(
+                &clean_norm,
+                dim,
+                next_deg,
+                &params,
+                cur_curve.knots(),
+                &opts,
+            )?;
             let ref_proj =
-                project_points_batch(&refined, &clean_pts, Some(&params), Some(proj_opts))?;
+                project_points_batch(&refined, &clean_norm, Some(&params), Some(proj_opts))?;
             let ref_max = ref_proj.distances.iter().copied().fold(0.0_f64, f64::max);
             if ref_max < cur_max {
                 cur_curve = refined;
@@ -728,9 +836,14 @@ pub fn approximate_curve_to_tolerance(
         point_errors.copy_from_slice(&proj.distances);
     }
 
-    let (mut final_curve, _) =
-        remove_knots_bounded_with_errors(&cur_curve, &params, max_error, Some(&point_errors))?;
-    let mut proj = project_points_batch(&final_curve, &clean_pts, Some(&params), Some(proj_opts))?;
+    let (mut final_curve, _) = remove_knots_bounded_with_errors(
+        &cur_curve,
+        &params,
+        norm_max_error,
+        Some(&point_errors),
+    )?;
+    let mut proj =
+        project_points_batch(&final_curve, &clean_norm, Some(&params), Some(proj_opts))?;
     let mut worst_idx = 0usize;
     let mut max_proj_err = 0.0_f64;
     for (k, &d) in proj.distances.iter().enumerate() {
@@ -742,7 +855,7 @@ pub fn approximate_curve_to_tolerance(
 
     let max_refine_steps = opts.max_iter.max(1);
     let mut refine_step = 0usize;
-    while max_proj_err > max_error
+    while max_proj_err > norm_max_error
         && final_curve.num_ctrlpts() < num_pts
         && refine_step < max_refine_steps
     {
@@ -750,9 +863,10 @@ pub fn approximate_curve_to_tolerance(
         iterations += 1;
         let next_knots =
             insert_midpoint_in_worst_span(final_curve.knots(), degree, proj.params[worst_idx])?;
-        let candidate = fit_pinned_on_knots(&clean_pts, dim, degree, &params, &next_knots, &opts)?;
+        let candidate =
+            fit_pinned_on_knots(&clean_norm, dim, degree, &params, &next_knots, &opts)?;
         let cand_proj =
-            project_points_batch(&candidate, &clean_pts, Some(&params), Some(proj_opts))?;
+            project_points_batch(&candidate, &clean_norm, Some(&params), Some(proj_opts))?;
         let mut cand_max = 0.0_f64;
         let mut cand_worst = 0usize;
         for (k, &d) in cand_proj.distances.iter().enumerate() {
@@ -770,28 +884,38 @@ pub fn approximate_curve_to_tolerance(
         update_strict_monotone_params(&mut params, &proj.params, dom_a, dom_b);
     }
 
-    let (compressed, _) =
-        remove_knots_bounded_with_errors(&final_curve, &params, max_error, Some(&proj.distances))?;
-    let comp_proj = project_points_batch(&compressed, &clean_pts, Some(&params), Some(proj_opts))?;
+    let (compressed, _) = remove_knots_bounded_with_errors(
+        &final_curve,
+        &params,
+        norm_max_error,
+        Some(&proj.distances),
+    )?;
+    let comp_proj =
+        project_points_batch(&compressed, &clean_norm, Some(&params), Some(proj_opts))?;
     let comp_max = comp_proj.distances.iter().copied().fold(0.0_f64, f64::max);
-    if comp_max <= max_error || comp_max <= max_proj_err {
+    if comp_max <= norm_max_error || comp_max <= max_proj_err {
         final_curve = compressed;
         proj = comp_proj;
-        max_proj_err = comp_max;
     }
 
-    let rms_error = (proj.distances.iter().map(|&d| d * d).sum::<f64>() / num_pts as f64).sqrt();
+    let (norm_max_out, norm_rms_out) = scaled_max_rms(&proj.distances);
+    let max_error_out = norm_max_out * raw_norm.scale;
+    let rms_error_out = norm_rms_out * raw_norm.scale;
     let exact_slack = if max_error == 0.0 {
         1e-13 * raw_norm.scale
     } else {
         0.0
     };
-    let converged = max_proj_err <= max_error + exact_slack;
+    let converged = max_error_out <= max_error + exact_slack;
+
+    let mut ctrlpts = final_curve.ctrlpts().to_vec();
+    raw_norm.unscale_ctrlpts(&mut ctrlpts);
+    let out_curve = NurbsCurve::new(degree, dim, ctrlpts, final_curve.knots().to_vec(), None)?;
 
     Ok(FitResult {
-        curve: final_curve,
-        max_error: max_proj_err,
-        rms_error,
+        curve: out_curve,
+        max_error: max_error_out,
+        rms_error: rms_error_out,
         iterations,
         converged,
     })

@@ -4,6 +4,7 @@ use crate::surface_py::PyNurbsSurface;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
 };
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
     bezier_to_power_matrix as core_bezier_to_power_matrix,
@@ -33,10 +34,48 @@ impl PyPowerBasisSegment {
         weight_coeffs: Option<PyReadonlyArray1<'_, f64>>,
         local_domain: bool,
     ) -> PyResult<Self> {
+        let n_terms = degree
+            .checked_add(1)
+            .ok_or_else(|| PyValueError::new_err("degree overflows usize"))?;
         let shape = coeffs.shape();
         let dim = shape[1];
+        if dim == 0 {
+            return Err(PyValueError::new_err("coeffs must have positive dimension"));
+        }
+        if shape[0] != n_terms {
+            return Err(PyValueError::new_err(format!(
+                "coeffs must have degree + 1 ({n_terms}) rows, got {}",
+                shape[0]
+            )));
+        }
+        if !u_start.is_finite() || !u_end.is_finite() || u_start >= u_end {
+            return Err(PyValueError::new_err(
+                "segment domain bounds must be finite with u_start < u_end",
+            ));
+        }
         let coeff_slice = as_c_slice_2d(&coeffs, "coeffs")?;
-        let w_vec = opt_c_slice_1d(weight_coeffs.as_ref(), "weight_coeffs")?.map(|s| s.to_vec());
+        if let Some((idx, &val)) = coeff_slice.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "non-finite value in coeffs at index {idx}: {val}"
+            )));
+        }
+        let w_vec = match opt_c_slice_1d(weight_coeffs.as_ref(), "weight_coeffs")? {
+            Some(ws) => {
+                if ws.len() != n_terms {
+                    return Err(PyValueError::new_err(format!(
+                        "weight_coeffs must have length degree + 1 ({n_terms}), got {}",
+                        ws.len()
+                    )));
+                }
+                if let Some((idx, &val)) = ws.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                    return Err(PyValueError::new_err(format!(
+                        "non-finite value in weight_coeffs at index {idx}: {val}"
+                    )));
+                }
+                Some(ws.to_vec())
+            }
+            None => None,
+        };
         Ok(Self {
             inner: CorePowerBasisSegment {
                 degree,
@@ -111,12 +150,25 @@ impl PyPowerBasisSegment {
     }
 }
 
+const MAX_POWER_BASIS_MATRIX_DEGREE: usize = 512;
+
+fn checked_matrix_dim(degree: usize) -> PyResult<usize> {
+    if degree > MAX_POWER_BASIS_MATRIX_DEGREE {
+        return Err(PyValueError::new_err(format!(
+            "degree {degree} exceeds maximum supported power-basis matrix degree {MAX_POWER_BASIS_MATRIX_DEGREE}"
+        )));
+    }
+    degree
+        .checked_add(1)
+        .ok_or_else(|| PyValueError::new_err("degree overflows usize"))
+}
+
 #[pyfunction]
 fn bezier_to_power_matrix<'py>(
     py: Python<'py>,
     degree: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let n = degree + 1;
+    let n = checked_matrix_dim(degree)?;
     let mat = core_bezier_to_power_matrix(degree);
     vec_to_pyarray2(py, n, n, mat)
 }
@@ -126,7 +178,7 @@ fn power_to_bezier_matrix<'py>(
     py: Python<'py>,
     degree: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let n = degree + 1;
+    let n = checked_matrix_dim(degree)?;
     let mat = core_power_to_bezier_matrix(degree);
     vec_to_pyarray2(py, n, n, mat)
 }

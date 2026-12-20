@@ -4,10 +4,74 @@ use crate::basis::{
     find_span_side, DersBasisScratch, Side, MAX_SURFACE_DERIV_ORDER,
 };
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, rat_deriv_quotient_2d_unchecked};
+use crate::homog::{lift_strided_scaled, pow2_max_scale, rat_deriv_quotient_2d_unchecked};
 use crate::parallel::try_for_each_chunk_2;
 
 const DERS_BASIS_OVERHEAD: usize = 48;
+
+#[inline]
+fn patch_weight_scale(
+    weights: &[f64],
+    first_u: usize,
+    first_v: usize,
+    p1: usize,
+    q1: usize,
+    nv: usize,
+) -> f64 {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for r in 0..p1 {
+        let row_base = (first_u + r) * nv + first_v;
+        for &w in &weights[row_base..row_base + q1] {
+            let a = w.abs();
+            if a < w_min {
+                w_min = a;
+            }
+            if a > w_max {
+                w_max = a;
+            }
+        }
+    }
+    if w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
+    } else {
+        pow2_max_scale(w_max)
+    }
+}
+
+#[inline]
+fn scale_w(w: f64, divisor: f64) -> f64 {
+    if divisor == 1.0 {
+        w
+    } else {
+        w / divisor
+    }
+}
+
+#[inline]
+fn scaled_diff_step(tmp: f64, k_hi: f64, k_lo: f64, p1_val: f64, p0_val: f64) -> f64 {
+    let denom = k_hi - k_lo;
+    if denom > 0.0 {
+        let diff = p1_val - p0_val;
+        if denom.is_finite() {
+            let scale = tmp / denom;
+            if scale.is_finite() {
+                scale * diff
+            } else {
+                (tmp * diff) / denom
+            }
+        } else {
+            let half_denom = 0.5 * k_hi - 0.5 * k_lo;
+            if half_denom > 0.0 {
+                (0.5 * tmp * diff) / half_denom
+            } else {
+                0.0
+            }
+        }
+    } else {
+        0.0
+    }
+}
 
 fn zero_upper_triangle(out: &mut [f64], order: usize, dim: usize) {
     let rows = order + 1;
@@ -279,7 +343,7 @@ impl NurbsSurface {
         Ok(())
     }
 
-    pub(super) fn eval_ders_into_scratch<'a>(
+    pub(crate) fn eval_ders_into_scratch<'a>(
         &self,
         u: f64,
         v: f64,
@@ -539,6 +603,7 @@ impl NurbsSurface {
                 Ok(())
             }
             Some(weights) => {
+                let ws = patch_weight_scale(weights, first_u, first_v, p1, q1, nv);
                 if p <= 3 && q <= 3 && dim == 3 && order <= 2 {
                     let mut ad_s = [0.0_f64; 27];
                     let mut wd_s = [0.0_f64; 9];
@@ -549,7 +614,7 @@ impl NurbsSurface {
                             let row_base = (first_u + r) * nv + first_v;
                             for (s, ta_s) in ta.iter_mut().enumerate().take(q1) {
                                 let cp_idx = row_base + s;
-                                let nw = nu_val * weights[cp_idx];
+                                let nw = nu_val * scale_w(weights[cp_idx], ws);
                                 let cp_off = cp_idx * 3;
                                 ta_s[0] += nw * self.ctrlpts[cp_off];
                                 ta_s[1] += nw * self.ctrlpts[cp_off + 1];
@@ -598,7 +663,7 @@ impl NurbsSurface {
                         let row_base = (first_u + r) * nv + first_v;
                         for (s, tw_slot) in temp_w.iter_mut().enumerate() {
                             let cp_idx = row_base + s;
-                            let nw = nu_val * weights[cp_idx];
+                            let nw = nu_val * scale_w(weights[cp_idx], ws);
                             *tw_slot += nw;
                             let cp_off = cp_idx * dim;
                             let cp = &self.ctrlpts[cp_off..cp_off + dim];
@@ -634,6 +699,10 @@ impl NurbsSurface {
     }
 
     pub fn deriv_ctrlpts(&self, order: usize) -> Result<Vec<Vec<f64>>, NurbsError> {
+        self.deriv_ctrlpts_scaled(order, 1.0)
+    }
+
+    fn deriv_ctrlpts_scaled(&self, order: usize, w_scale: f64) -> Result<Vec<Vec<f64>>, NurbsError> {
         if order > MAX_SURFACE_DERIV_ORDER {
             return Err(NurbsError::InvalidRange {
                 reason: "surface derivative order exceeds maximum supported order (256)",
@@ -660,7 +729,7 @@ impl NurbsSurface {
             None => self.ctrlpts.clone(),
             Some(weights) => {
                 let mut pw = vec![0.0_f64; nu * nv * ncomp];
-                lift_strided(&self.ctrlpts, weights, dim, &mut pw)?;
+                lift_strided_scaled(&self.ctrlpts, weights, dim, None, w_scale, &mut pw)?;
                 pw
             }
         };
@@ -673,14 +742,15 @@ impl NurbsSurface {
             let mut cur = vec![0.0_f64; cur_nu * v_row_stride];
             let prev = &pkl[(k - 1) * rows];
             for i in 0..cur_nu {
-                let denom = self.knots_u[i + p + 1] - self.knots_u[i + k];
-                if denom > 0.0 {
-                    let scale = tmp / denom;
+                let k_hi = self.knots_u[i + p + 1];
+                let k_lo = self.knots_u[i + k];
+                if k_hi > k_lo {
                     let dst_off = i * v_row_stride;
                     let p0_off = i * v_row_stride;
                     let p1_off = (i + 1) * v_row_stride;
                     for c in 0..v_row_stride {
-                        cur[dst_off + c] = scale * (prev[p1_off + c] - prev[p0_off + c]);
+                        cur[dst_off + c] =
+                            scaled_diff_step(tmp, k_hi, k_lo, prev[p1_off + c], prev[p0_off + c]);
                     }
                 }
             }
@@ -700,14 +770,15 @@ impl NurbsSurface {
                     let prev_row = i * prev_nv;
                     let cur_row = i * cur_nv;
                     for j in 0..cur_nv {
-                        let denom = self.knots_v[j + q + 1] - self.knots_v[j + l];
-                        if denom > 0.0 {
-                            let scale = tmp / denom;
+                        let k_hi = self.knots_v[j + q + 1];
+                        let k_lo = self.knots_v[j + l];
+                        if k_hi > k_lo {
                             let dst = (cur_row + j) * ncomp;
                             let p0 = (prev_row + j) * ncomp;
                             let p1 = (prev_row + j + 1) * ncomp;
                             for c in 0..ncomp {
-                                cur[dst + c] = scale * (prev[p1 + c] - prev[p0 + c]);
+                                cur[dst + c] =
+                                    scaled_diff_step(tmp, k_hi, k_lo, prev[p1 + c], prev[p0 + c]);
                             }
                         }
                     }
@@ -767,10 +838,14 @@ impl NurbsSurface {
             all_basis_funs_into(span_v, v, q, &self.knots_v, &mut all_nv, &mut left, &mut right)?;
         }
 
-        let pkl = self.deriv_ctrlpts(order)?;
-        let mut out = vec![0.0_f64; out_len];
         let first_u = span_u - p;
         let first_v = span_v - q;
+        let w_scale = self
+            .weights
+            .as_deref()
+            .map_or(1.0, |w| patch_weight_scale(w, first_u, first_v, p1, q1, nv));
+        let pkl = self.deriv_ctrlpts_scaled(order, w_scale)?;
+        let mut out = vec![0.0_f64; out_len];
 
         if !self.is_rational() {
             for k in 0..=du {

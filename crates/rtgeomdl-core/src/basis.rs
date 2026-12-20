@@ -132,14 +132,211 @@ pub(crate) fn span_recip_len(degree: usize) -> usize {
 }
 
 #[inline]
-pub(crate) fn fill_span_reciprocals(span: usize, degree: usize, knots: &[f64], recip: &mut [f64]) {
+pub(crate) fn fill_span_reciprocals(
+    span: usize,
+    degree: usize,
+    knots: &[f64],
+    recip: &mut [f64],
+) -> bool {
+    let mut ok = true;
     let mut idx = 0;
     for j in 1..=degree {
         for r in 0..j {
             let d = knots[span + r + 1] - knots[span + r + 1 - j];
-            recip[idx] = if d == 0.0 { 0.0 } else { 1.0 / d };
+            if d == 0.0 {
+                recip[idx] = 0.0;
+            } else if d.is_finite() {
+                let inv = 1.0 / d;
+                if inv.is_finite() {
+                    recip[idx] = inv;
+                } else {
+                    recip[idx] = 0.0;
+                    ok = false;
+                }
+            } else {
+                recip[idx] = 0.0;
+                ok = false;
+            }
             idx += 1;
         }
+    }
+    if !ok && !recip.is_empty() {
+        recip[0] = f64::NAN;
+    }
+    ok
+}
+
+#[inline]
+fn safe_knot_ratios(u: f64, k_left: f64, k_right: f64) -> (f64, f64) {
+    let d = k_right - k_left;
+    if d == 0.0 {
+        return (0.0, 0.0);
+    }
+    if d.is_finite() {
+        let dl = u - k_left;
+        let dr = k_right - u;
+        if dl.is_finite() && dr.is_finite() {
+            return (dr / d, dl / d);
+        }
+    }
+    let hl = 0.5 * k_left;
+    let hr = 0.5 * k_right;
+    let hu = 0.5 * u;
+    let hd = hr - hl;
+    if hd == 0.0 || !hd.is_finite() {
+        (0.0, 0.0)
+    } else {
+        ((hr - hu) / hd, (hu - hl) / hd)
+    }
+}
+
+#[inline]
+fn safe_div_knot_span(num: f64, k_left: f64, k_right: f64) -> f64 {
+    let d = k_right - k_left;
+    if d == 0.0 {
+        return 0.0;
+    }
+    if d.is_finite() {
+        num / d
+    } else {
+        let hd = 0.5 * k_right - 0.5 * k_left;
+        if hd == 0.0 || !hd.is_finite() {
+            0.0
+        } else {
+            (0.5 * num) / hd
+        }
+    }
+}
+
+fn basis_funs_direct(span: usize, u: f64, degree: usize, knots: &[f64], basis: &mut [f64]) {
+    basis[0] = 1.0;
+    for j in 1..=degree {
+        let mut saved = 0.0;
+        for r in 0..j {
+            let k_left = knots[span + r + 1 - j];
+            let k_right = knots[span + r + 1];
+            let (wr, wl) = safe_knot_ratios(u, k_left, k_right);
+            let old = basis[r];
+            basis[r] = saved + old * wr;
+            saved = old * wl;
+        }
+        basis[j] = saved;
+    }
+}
+
+fn all_basis_funs_direct(span: usize, u: f64, degree: usize, knots: &[f64], out: &mut [f64]) {
+    let stride = degree + 1;
+    out[0] = 1.0;
+    for j in 1..=degree {
+        let mut saved = 0.0;
+        for r in 0..j {
+            let k_left = knots[span + r + 1 - j];
+            let k_right = knots[span + r + 1];
+            let (wr, wl) = safe_knot_ratios(u, k_left, k_right);
+            let old = out[r * stride + (j - 1)];
+            out[r * stride + j] = saved + old * wr;
+            saved = old * wl;
+        }
+        out[j * stride + j] = saved;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ders_basis_funs_direct(
+    span: usize,
+    u: f64,
+    degree: usize,
+    order: usize,
+    knots: &[f64],
+    ders: &mut [f64],
+    ndu: &mut [f64],
+    a: &mut [f64],
+) {
+    let stride = degree + 1;
+    let du = order.min(degree);
+    if order > degree {
+        ders[(du + 1) * stride..].fill(0.0);
+    }
+
+    ndu[0] = 1.0;
+    for j in 1..=degree {
+        let mut saved = 0.0;
+        for r in 0..j {
+            let k_left = knots[span + r + 1 - j];
+            let k_right = knots[span + r + 1];
+            let (wr, wl) = safe_knot_ratios(u, k_left, k_right);
+            let old = ndu[r * stride + (j - 1)];
+            ndu[r * stride + j] = saved + old * wr;
+            saved = old * wl;
+        }
+        ndu[j * stride + j] = saved;
+    }
+
+    for j in 0..=degree {
+        ders[j] = ndu[j * stride + degree];
+    }
+    if du == 0 {
+        return;
+    }
+
+    for r in 0..=degree {
+        let mut s1 = 0usize;
+        let mut s2 = 1usize;
+        a[0] = 1.0;
+
+        for k in 1..=du {
+            let mut d = 0.0;
+            let rk = r as isize - k as isize;
+            let pk = degree as isize - k as isize;
+            let pk_u = pk as usize;
+            let span_deg = pk_u + 1;
+
+            if r >= k {
+                let rk_u = rk as usize;
+                let k_left = knots[span + rk_u + 1 - span_deg];
+                let k_right = knots[span + rk_u + 1];
+                let val = safe_div_knot_span(a[s1 * stride], k_left, k_right);
+                a[s2 * stride] = val;
+                d = val * ndu[rk_u * stride + pk_u];
+            }
+
+            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+            let j2 = if (r as isize - 1) <= pk {
+                k - 1
+            } else {
+                degree - r
+            };
+
+            for j in j1..=j2 {
+                let idx = (rk + j as isize) as usize;
+                let k_left = knots[span + idx + 1 - span_deg];
+                let k_right = knots[span + idx + 1];
+                let diff = a[s1 * stride + j] - a[s1 * stride + j - 1];
+                let val = safe_div_knot_span(diff, k_left, k_right);
+                a[s2 * stride + j] = val;
+                d += val * ndu[idx * stride + pk_u];
+            }
+
+            if r <= pk_u {
+                let k_left = knots[span + r + 1 - span_deg];
+                let k_right = knots[span + r + 1];
+                let val = safe_div_knot_span(-a[s1 * stride + k - 1], k_left, k_right);
+                a[s2 * stride + k] = val;
+                d += val * ndu[r * stride + pk_u];
+            }
+
+            ders[k * stride + r] = d;
+            std::mem::swap(&mut s1, &mut s2);
+        }
+    }
+
+    let mut r_fac = degree as f64;
+    for k in 1..=du {
+        let row = &mut ders[k * stride..(k + 1) * stride];
+        for val in row.iter_mut() {
+            *val *= r_fac;
+        }
+        r_fac *= (degree - k) as f64;
     }
 }
 
@@ -150,6 +347,11 @@ pub(crate) fn basis_funs_deg3_with_recip(
     knots: &[f64],
     recip: &[f64; 6],
 ) -> [f64; 4] {
+    if recip[0].is_nan() {
+        let mut basis = [0.0; 4];
+        basis_funs_direct(span, u, 3, knots, &mut basis);
+        return basis;
+    }
     let l1 = u - knots[span];
     let r1 = knots[span + 1] - u;
     let t0 = recip[0];
@@ -192,6 +394,10 @@ pub(crate) fn basis_funs_with_recip(
     left: &mut [f64],
     right: &mut [f64],
 ) {
+    if degree > 0 && recip[0].is_nan() {
+        basis_funs_direct(span, u, degree, knots, basis);
+        return;
+    }
     basis[0] = 1.0;
     let mut idx = 0;
     for j in 1..=degree {
@@ -437,6 +643,10 @@ fn all_basis_funs_with_recip(
     left: &mut [f64],
     right: &mut [f64],
 ) {
+    if degree > 0 && recip[0].is_nan() {
+        all_basis_funs_direct(span, u, degree, knots, out);
+        return;
+    }
     let stride = degree + 1;
     out[0] = 1.0;
 
@@ -668,6 +878,10 @@ fn ders_basis_funs_kernel_with_recip(
     left: &mut [f64],
     right: &mut [f64],
 ) {
+    if degree > 0 && recip[0].is_nan() {
+        ders_basis_funs_direct(span, u, degree, order, knots, ders, ndu, a);
+        return;
+    }
     let stride = degree + 1;
     let du = order.min(degree);
     if order > degree {
@@ -829,12 +1043,8 @@ fn one_basis_fun_kernel(degree: usize, knots: &[f64], i: usize, u: f64, n_buf: &
         let mut saved = if n_buf[0] == 0.0 {
             0.0
         } else {
-            let denom = knots[i + k] - knots[i];
-            if denom == 0.0 {
-                0.0
-            } else {
-                ((u - knots[i]) * n_buf[0]) / denom
-            }
+            let (_, wl) = safe_knot_ratios(u, knots[i], knots[i + k]);
+            n_buf[0] * wl
         };
 
         for j in 0..=(degree - k) {
@@ -844,14 +1054,10 @@ fn one_basis_fun_kernel(degree: usize, knots: &[f64], i: usize, u: f64, n_buf: &
                 n_buf[j] = saved;
                 saved = 0.0;
             } else {
-                let denom = u_right - u_left;
-                let temp = if denom == 0.0 {
-                    0.0
-                } else {
-                    n_buf[j + 1] / denom
-                };
-                n_buf[j] = saved + (u_right - u) * temp;
-                saved = (u - u_left) * temp;
+                let (wr, wl) = safe_knot_ratios(u, u_left, u_right);
+                let val = n_buf[j + 1];
+                n_buf[j] = saved + val * wr;
+                saved = val * wl;
             }
         }
     }
@@ -940,12 +1146,8 @@ fn ders_one_basis_fun_kernel(
         let mut saved = if n_tbl[k - 1] == 0.0 {
             0.0
         } else {
-            let denom = knots[i + k] - knots[i];
-            if denom == 0.0 {
-                0.0
-            } else {
-                ((u - knots[i]) * n_tbl[k - 1]) / denom
-            }
+            let (_, wl) = safe_knot_ratios(u, knots[i], knots[i + k]);
+            n_tbl[k - 1] * wl
         };
 
         for j in 0..=(degree - k) {
@@ -956,10 +1158,9 @@ fn ders_one_basis_fun_kernel(
                 n_tbl[j * stride + k] = saved;
                 saved = 0.0;
             } else {
-                let denom = u_right - u_left;
-                let temp = if denom == 0.0 { 0.0 } else { next_val / denom };
-                n_tbl[j * stride + k] = saved + (u_right - u) * temp;
-                saved = (u - u_left) * temp;
+                let (wr, wl) = safe_knot_ratios(u, u_left, u_right);
+                n_tbl[j * stride + k] = saved + next_val * wr;
+                saved = next_val * wl;
             }
         }
     }
@@ -976,12 +1177,7 @@ fn ders_one_basis_fun_kernel(
             let mut saved = if nd[0] == 0.0 {
                 0.0
             } else {
-                let denom = knots[i + degree - k + jj] - knots[i];
-                if denom == 0.0 {
-                    0.0
-                } else {
-                    nd[0] / denom
-                }
+                safe_div_knot_span(nd[0], knots[i], knots[i + degree - k + jj])
             };
             let factor = (degree - k + jj) as f64;
             for j in 0..=(k - jj) {
@@ -991,8 +1187,7 @@ fn ders_one_basis_fun_kernel(
                     nd[j] = factor * saved;
                     saved = 0.0;
                 } else {
-                    let denom = u_right - u_left;
-                    let temp = if denom == 0.0 { 0.0 } else { nd[j + 1] / denom };
+                    let temp = safe_div_knot_span(nd[j + 1], u_left, u_right);
                     nd[j] = factor * (saved - temp);
                     saved = temp;
                 }

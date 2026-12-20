@@ -1,0 +1,1483 @@
+use super::*;
+use crate::conics::make_nurbs_circle;
+use crate::curve::NurbsCurve;
+use crate::error::NurbsError;
+use crate::surface::NurbsSurface;
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+fn sample_curve(degree: usize, dim: usize, rational: bool, scale: f64) -> NurbsCurve {
+    let n = degree + 4;
+    let mut knots = vec![0.0; degree + 1];
+    for i in 1..(n - degree) {
+        knots.push(i as f64 / (n - degree) as f64);
+    }
+    knots.extend(std::iter::repeat_n(1.0, degree + 1));
+
+    let mut ctrlpts = Vec::with_capacity(n * dim);
+    let mut weights = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f64 / (n - 1) as f64;
+        for d in 0..dim {
+            let v = scale * (t * (d as f64 + 1.0) + 0.35 * ((i * 5 + d * 3) as f64).sin());
+            ctrlpts.push(v);
+        }
+        weights.push(0.4 + 1.8 * ((i as f64) * 0.9 + 0.2).sin().abs());
+    }
+    NurbsCurve::new(degree, dim, ctrlpts, knots, rational.then_some(weights)).unwrap()
+}
+
+fn sample_surface(pu: usize, pv: usize, dim: usize, rational: bool) -> NurbsSurface {
+    let nu = pu + 3;
+    let nv = pv + 2;
+    let mut ku = vec![0.0; pu + 1];
+    for i in 1..(nu - pu) {
+        ku.push(i as f64 / (nu - pu) as f64);
+    }
+    ku.extend(std::iter::repeat_n(1.0, pu + 1));
+
+    let mut kv = vec![0.0; pv + 1];
+    for j in 1..(nv - pv) {
+        kv.push(j as f64 / (nv - pv) as f64);
+    }
+    kv.extend(std::iter::repeat_n(1.0, pv + 1));
+
+    let mut ctrlpts = Vec::with_capacity(nu * nv * dim);
+    let mut weights = Vec::with_capacity(nu * nv);
+    for i in 0..nu {
+        for j in 0..nv {
+            let u = i as f64 / (nu - 1) as f64;
+            let v = j as f64 / (nv - 1) as f64;
+            for d in 0..dim {
+                let base = match d {
+                    0 => 2.0 * u - 0.5 * v,
+                    1 => 1.5 * v + 0.3 * (u * 3.0).cos(),
+                    _ => 0.4 * ((i * 3 + j * 5 + d) as f64).sin() + 0.2 * u * v,
+                };
+                ctrlpts.push(base);
+            }
+            weights.push(0.5 + 1.5 * ((i * 2 + j * 3) as f64 * 0.6).cos().abs());
+        }
+    }
+    NurbsSurface::new(pu, pv, nu, nv, dim, ctrlpts, ku, kv, rational.then_some(weights)).unwrap()
+}
+
+#[test]
+fn test_curve_eval_vjp_jvp_fd_adjoint_and_weight_invariance() {
+    let params = [0.05, 0.21, 0.47, 0.73, 0.94];
+    for &degree in &[1usize, 2, 3, 5] {
+        for &dim in &[1usize, 2, 3, 4] {
+            for &rational in &[false, true] {
+                for &scale in &[1e-5, 1.0, 1e5] {
+                    if degree == 5 && scale != 1.0 {
+                        continue;
+                    }
+                    let curve = sample_curve(degree, dim, rational, scale);
+                    let grad_out: Vec<f64> = (0..params.len() * dim)
+                        .map(|i| ((i as f64 + 1.0) * 0.73).sin())
+                        .collect();
+
+                    let vjp = curve_eval_vjp(&curve, &params, &grad_out).unwrap();
+                    assert_eq!(vjp.grad_u.len(), params.len());
+                    assert_eq!(vjp.grad_ctrlpts.len(), curve.ctrlpts().len());
+                    assert_eq!(vjp.grad_weights.is_some(), rational);
+
+                    let tan_u: Vec<f64> = (0..params.len())
+                        .map(|i| ((i as f64 + 2.0) * 0.51).cos())
+                        .collect();
+                    let tan_p: Vec<f64> = (0..curve.ctrlpts().len())
+                        .map(|i| scale * ((i as f64 + 1.0) * 0.29).sin())
+                        .collect();
+                    let tan_w = rational.then(|| {
+                        (0..curve.num_ctrlpts())
+                            .map(|i| ((i as f64 + 3.0) * 0.43).cos())
+                            .collect::<Vec<_>>()
+                    });
+
+                    let jvp = curve_eval_jvp(
+                        &curve,
+                        &params,
+                        Some(&tan_u),
+                        Some(&tan_p),
+                        tan_w.as_deref(),
+                    )
+                    .unwrap();
+
+                    let lhs = dot(&grad_out, &jvp);
+                    let mut rhs = dot(&vjp.grad_u, &tan_u) + dot(&vjp.grad_ctrlpts, &tan_p);
+                    if let (Some(gw), Some(tw)) = (vjp.grad_weights.as_deref(), tan_w.as_deref()) {
+                        rhs += dot(gw, tw);
+                        let inv_check = dot(curve.weights().unwrap(), gw).abs();
+                        let gw_norm = gw.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+                        assert!(
+                            inv_check <= 1e-12 * gw_norm,
+                            "weight scale invariance violated: {inv_check} (norm={gw_norm})"
+                        );
+                    }
+                    let adj_scale = lhs.abs().max(rhs.abs()).max(1.0);
+                    assert!(
+                        (lhs - rhs).abs() <= 1e-12 * adj_scale,
+                        "adjoint mismatch p={degree} dim={dim} rat={rational} scale={scale}: {lhs} vs {rhs}"
+                    );
+
+                    if scale == 1.0 && dim <= 3 {
+                        let eps = 1e-6;
+                        for k in 0..params.len() {
+                            let mut p_plus = params;
+                            let mut p_minus = params;
+                            p_plus[k] += eps;
+                            p_minus[k] -= eps;
+                            let f_plus = dot(&grad_out, &curve.eval_batch(&p_plus).unwrap());
+                            let f_minus = dot(&grad_out, &curve.eval_batch(&p_minus).unwrap());
+                            let fd = (f_plus - f_minus) / (2.0 * eps);
+                            let sc = fd.abs().max(vjp.grad_u[k].abs()).max(1.0);
+                            assert!(
+                                (vjp.grad_u[k] - fd).abs() <= 1e-6 * sc,
+                                "grad_u FD mismatch p={degree} dim={dim} rat={rational} k={k}: {} vs {fd}",
+                                vjp.grad_u[k]
+                            );
+                        }
+
+                        for j in 0..curve.ctrlpts().len() {
+                            let mut cp_plus = curve.ctrlpts().to_vec();
+                            let mut cp_minus = curve.ctrlpts().to_vec();
+                            cp_plus[j] += eps;
+                            cp_minus[j] -= eps;
+                            let c_plus = NurbsCurve::new(
+                                degree,
+                                dim,
+                                cp_plus,
+                                curve.knots().to_vec(),
+                                curve.weights().map(|w| w.to_vec()),
+                            )
+                            .unwrap();
+                            let c_minus = NurbsCurve::new(
+                                degree,
+                                dim,
+                                cp_minus,
+                                curve.knots().to_vec(),
+                                curve.weights().map(|w| w.to_vec()),
+                            )
+                            .unwrap();
+                            let fd = (dot(&grad_out, &c_plus.eval_batch(&params).unwrap())
+                                - dot(&grad_out, &c_minus.eval_batch(&params).unwrap()))
+                                / (2.0 * eps);
+                            let sc = fd.abs().max(vjp.grad_ctrlpts[j].abs()).max(1.0);
+                            assert!(
+                                (vjp.grad_ctrlpts[j] - fd).abs() <= 1e-6 * sc,
+                                "grad_p FD mismatch p={degree} dim={dim} rat={rational} j={j}: {} vs {fd}",
+                                vjp.grad_ctrlpts[j]
+                            );
+                        }
+
+                        if let Some(ws) = curve.weights() {
+                            let gw = vjp.grad_weights.as_deref().unwrap();
+                            for j in 0..ws.len() {
+                                let mut w_plus = ws.to_vec();
+                                let mut w_minus = ws.to_vec();
+                                w_plus[j] += eps;
+                                w_minus[j] -= eps;
+                                let c_plus = NurbsCurve::new(
+                                    degree,
+                                    dim,
+                                    curve.ctrlpts().to_vec(),
+                                    curve.knots().to_vec(),
+                                    Some(w_plus),
+                                )
+                                .unwrap();
+                                let c_minus = NurbsCurve::new(
+                                    degree,
+                                    dim,
+                                    curve.ctrlpts().to_vec(),
+                                    curve.knots().to_vec(),
+                                    Some(w_minus),
+                                )
+                                .unwrap();
+                                let fd = (dot(&grad_out, &c_plus.eval_batch(&params).unwrap())
+                                    - dot(&grad_out, &c_minus.eval_batch(&params).unwrap()))
+                                    / (2.0 * eps);
+                                let sc = fd.abs().max(gw[j].abs()).max(1.0);
+                                assert!(
+                                    (gw[j] - fd).abs() <= 1e-6 * sc,
+                                    "grad_w FD mismatch p={degree} dim={dim} j={j}: {} vs {fd}",
+                                    gw[j]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_curve_eval_ders_vjp_jvp_including_order_gt_degree_on_rational_circle() {
+    let circle = make_nurbs_circle(
+        &[0.0, 0.0, 0.0],
+        &[1.0, 0.0, 0.0],
+        &[0.0, 1.0, 0.0],
+        2.5,
+        0.0,
+        std::f64::consts::TAU,
+    )
+    .unwrap();
+    let bspline = sample_curve(3, 3, false, 1.0);
+    let params = [0.08, 0.37, 0.62, 0.89];
+
+    for (label, curve, orders) in [
+        ("rat_circle_p2", &circle, &[0usize, 1, 2, 3, 4][..]),
+        ("bspline_p3", &bspline, &[0usize, 1, 2, 3, 4][..]),
+    ] {
+        let dim = curve.dim();
+        let rational = curve.is_rational();
+        for &order in orders {
+            let stride = (order + 1) * dim;
+            let grad_out: Vec<f64> = (0..params.len() * stride)
+                .map(|i| ((i as f64 + 1.0) * 0.61).sin())
+                .collect();
+
+            let vjp = curve_eval_ders_vjp(curve, &params, order, &grad_out).unwrap();
+            let tan_u: Vec<f64> = (0..params.len())
+                .map(|i| ((i as f64 + 1.0) * 0.33).cos())
+                .collect();
+            let tan_p: Vec<f64> = (0..curve.ctrlpts().len())
+                .map(|i| ((i as f64 + 2.0) * 0.47).sin())
+                .collect();
+            let tan_w = rational.then(|| {
+                (0..curve.num_ctrlpts())
+                    .map(|i| ((i as f64 + 1.0) * 0.23).cos())
+                    .collect::<Vec<_>>()
+            });
+
+            let jvp = curve_eval_ders_jvp(
+                curve,
+                &params,
+                order,
+                Some(&tan_u),
+                Some(&tan_p),
+                tan_w.as_deref(),
+            )
+            .unwrap();
+
+            let lhs = dot(&grad_out, &jvp);
+            let mut rhs = dot(&vjp.grad_u, &tan_u) + dot(&vjp.grad_ctrlpts, &tan_p);
+            if let (Some(gw), Some(tw)) = (vjp.grad_weights.as_deref(), tan_w.as_deref()) {
+                rhs += dot(gw, tw);
+                let inv_check = dot(curve.weights().unwrap(), gw).abs();
+                let gw_norm = gw.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+                assert!(
+                    inv_check <= 1e-11 * gw_norm,
+                    "{label} order={order} weight scale invariance: {inv_check}"
+                );
+            }
+            let sc = lhs.abs().max(rhs.abs()).max(1.0);
+            assert!(
+                (lhs - rhs).abs() <= 1e-11 * sc,
+                "{label} order={order} adjoint mismatch: {lhs} vs {rhs}"
+            );
+
+            let eps = 1e-6;
+            let eval_scalar = |c: &NurbsCurve, ps: &[f64]| {
+                dot(&grad_out, &c.eval_ders_batch(ps, order).unwrap())
+            };
+
+            let mut p_plus = params;
+            let mut p_minus = params;
+            p_plus[1] += eps;
+            p_minus[1] -= eps;
+            let fd_u = (eval_scalar(curve, &p_plus) - eval_scalar(curve, &p_minus)) / (2.0 * eps);
+            let sc_u = fd_u.abs().max(vjp.grad_u[1].abs()).max(1.0);
+            assert!(
+                (vjp.grad_u[1] - fd_u).abs() <= 1e-5 * sc_u,
+                "{label} order={order} grad_u FD: {} vs {fd_u}",
+                vjp.grad_u[1]
+            );
+
+            for j in [0usize, 3, curve.ctrlpts().len() - 1] {
+                let mut cp_plus = curve.ctrlpts().to_vec();
+                let mut cp_minus = curve.ctrlpts().to_vec();
+                cp_plus[j] += eps;
+                cp_minus[j] -= eps;
+                let c_plus = NurbsCurve::new(
+                    curve.degree(),
+                    dim,
+                    cp_plus,
+                    curve.knots().to_vec(),
+                    curve.weights().map(|w| w.to_vec()),
+                )
+                .unwrap();
+                let c_minus = NurbsCurve::new(
+                    curve.degree(),
+                    dim,
+                    cp_minus,
+                    curve.knots().to_vec(),
+                    curve.weights().map(|w| w.to_vec()),
+                )
+                .unwrap();
+                let fd_p = (eval_scalar(&c_plus, &params) - eval_scalar(&c_minus, &params))
+                    / (2.0 * eps);
+                let sc_p = fd_p.abs().max(vjp.grad_ctrlpts[j].abs()).max(1.0);
+                assert!(
+                    (vjp.grad_ctrlpts[j] - fd_p).abs() <= 1e-5 * sc_p,
+                    "{label} order={order} grad_p[{j}] FD: {} vs {fd_p}",
+                    vjp.grad_ctrlpts[j]
+                );
+            }
+
+            if let Some(ws) = curve.weights() {
+                let gw = vjp.grad_weights.as_deref().unwrap();
+                for j in [0usize, 2, ws.len() - 1] {
+                    let mut w_plus = ws.to_vec();
+                    let mut w_minus = ws.to_vec();
+                    w_plus[j] += eps;
+                    w_minus[j] -= eps;
+                    let c_plus = NurbsCurve::new(
+                        curve.degree(),
+                        dim,
+                        curve.ctrlpts().to_vec(),
+                        curve.knots().to_vec(),
+                        Some(w_plus),
+                    )
+                    .unwrap();
+                    let c_minus = NurbsCurve::new(
+                        curve.degree(),
+                        dim,
+                        curve.ctrlpts().to_vec(),
+                        curve.knots().to_vec(),
+                        Some(w_minus),
+                    )
+                    .unwrap();
+                    let fd_w = (eval_scalar(&c_plus, &params) - eval_scalar(&c_minus, &params))
+                        / (2.0 * eps);
+                    let sc_w = fd_w.abs().max(gw[j].abs()).max(1.0);
+                    assert!(
+                        (gw[j] - fd_w).abs() <= 1e-5 * sc_w,
+                        "{label} order={order} grad_w[{j}] FD: {} vs {fd_w}",
+                        gw[j]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_curve_vjp_c0_kink_right_limit_and_error_guards() {
+    let knots = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+    let ctrlpts = vec![0.0, 0.0, 0.5, 1.0, 1.0, 0.0, 1.5, -1.0, 2.0, 0.5];
+    let curve = NurbsCurve::new(2, 2, ctrlpts, knots, None).unwrap();
+    let grad_out = [0.7, -1.3];
+    let vjp = curve_eval_vjp(&curve, &[0.5], &grad_out).unwrap();
+    let eps = 1e-7;
+    let f0 = dot(&grad_out, &curve.eval(0.5).unwrap());
+    let f_right = dot(&grad_out, &curve.eval(0.5 + eps).unwrap());
+    let fd_right = (f_right - f0) / eps;
+    assert!((vjp.grad_u[0] - fd_right).abs() < 1e-5);
+
+    let empty = curve_eval_vjp(&curve, &[], &[]).unwrap();
+    assert!(empty.grad_u.is_empty());
+    assert_eq!(empty.grad_ctrlpts, vec![0.0; 10]);
+    assert!(empty.grad_weights.is_none());
+
+    assert!(matches!(
+        curve_eval_vjp(&curve, &[1.1], &grad_out),
+        Err(NurbsError::ParameterOutOfDomain { .. })
+    ));
+    assert!(matches!(
+        curve_eval_vjp(&curve, &[0.5], &[f64::NAN, 1.0]),
+        Err(NurbsError::NonFiniteValue { .. })
+    ));
+    assert!(matches!(
+        curve_eval_vjp(&curve, &[0.5], &[1.0]),
+        Err(NurbsError::OutputBufferMismatch { .. })
+    ));
+    assert!(matches!(
+        curve_eval_jvp(&curve, &[0.5], None, None, Some(&[1.0; 5])),
+        Err(NurbsError::InvalidParameters { .. })
+    ));
+}
+
+#[test]
+fn test_surface_eval_batch_grid_and_ders1_vjp_jvp_fd_and_adjoint() {
+    let us = [0.07, 0.34, 0.68, 0.91];
+    let vs = [0.11, 0.45, 0.79];
+
+    for &rational in &[false, true] {
+        let surf = sample_surface(2, 3, 3, rational);
+        let dim = surf.dim();
+
+        let mut flat_u = Vec::new();
+        let mut flat_v = Vec::new();
+        for &u in &us {
+            for &v in &vs {
+                flat_u.push(u);
+                flat_v.push(v);
+            }
+        }
+        let grad_grid: Vec<f64> = (0..us.len() * vs.len() * dim)
+            .map(|i| ((i as f64 + 1.0) * 0.57).sin())
+            .collect();
+
+        let batch_vjp = surface_eval_vjp(&surf, &flat_u, &flat_v, &grad_grid).unwrap();
+        let grid_vjp = surface_eval_grid_vjp(&surf, &us, &vs, &grad_grid).unwrap();
+
+        for r in 0..us.len() {
+            let sum_u: f64 = (0..vs.len()).map(|c| batch_vjp.grad_u[r * vs.len() + c]).sum();
+            assert!((grid_vjp.grad_u[r] - sum_u).abs() <= 1e-13 * sum_u.abs().max(1.0));
+        }
+        for c in 0..vs.len() {
+            let sum_v: f64 = (0..us.len()).map(|r| batch_vjp.grad_v[r * vs.len() + c]).sum();
+            assert!((grid_vjp.grad_v[c] - sum_v).abs() <= 1e-13 * sum_v.abs().max(1.0));
+        }
+        for (a, b) in grid_vjp.grad_ctrlpts.iter().zip(batch_vjp.grad_ctrlpts.iter()) {
+            assert!((a - b).abs() <= 1e-13 * b.abs().max(1.0));
+        }
+        if let (Some(gw1), Some(gw2)) = (&grid_vjp.grad_weights, &batch_vjp.grad_weights) {
+            for (a, b) in gw1.iter().zip(gw2.iter()) {
+                assert!((a - b).abs() <= 1e-13 * b.abs().max(1.0));
+            }
+            let inv = dot(surf.weights().unwrap(), gw1).abs();
+            let norm = gw1.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+            assert!(inv <= 1e-12 * norm);
+        }
+
+        let tan_u: Vec<f64> = (0..flat_u.len()).map(|i| ((i as f64 + 1.0) * 0.41).cos()).collect();
+        let tan_v: Vec<f64> = (0..flat_v.len()).map(|i| ((i as f64 + 2.0) * 0.63).sin()).collect();
+        let tan_p: Vec<f64> = (0..surf.ctrlpts().len())
+            .map(|i| ((i as f64 + 1.0) * 0.19).sin())
+            .collect();
+        let tan_w = rational.then(|| {
+            (0..surf.num_ctrlpts_u() * surf.num_ctrlpts_v())
+                .map(|i| ((i as f64 + 1.0) * 0.37).cos())
+                .collect::<Vec<_>>()
+        });
+        let jvp = surface_eval_jvp(
+            &surf,
+            &flat_u,
+            &flat_v,
+            Some(&tan_u),
+            Some(&tan_v),
+            Some(&tan_p),
+            tan_w.as_deref(),
+        )
+        .unwrap();
+        let lhs = dot(&grad_grid, &jvp);
+        let mut rhs = dot(&batch_vjp.grad_u, &tan_u)
+            + dot(&batch_vjp.grad_v, &tan_v)
+            + dot(&batch_vjp.grad_ctrlpts, &tan_p);
+        if let (Some(gw), Some(tw)) = (batch_vjp.grad_weights.as_deref(), tan_w.as_deref()) {
+            rhs += dot(gw, tw);
+        }
+        assert!((lhs - rhs).abs() <= 1e-12 * lhs.abs().max(rhs.abs()).max(1.0));
+
+        let eps = 1e-6;
+        let grad_s: Vec<f64> = (0..flat_u.len() * dim)
+            .map(|i| ((i as f64 + 1.0) * 0.31).sin())
+            .collect();
+        let grad_su: Vec<f64> = (0..flat_u.len() * dim)
+            .map(|i| ((i as f64 + 2.0) * 0.53).cos())
+            .collect();
+        let grad_sv: Vec<f64> = (0..flat_u.len() * dim)
+            .map(|i| ((i as f64 + 3.0) * 0.71).sin())
+            .collect();
+
+        let d1_vjp =
+            surface_eval_ders1_vjp(&surf, &flat_u, &flat_v, &grad_s, &grad_su, &grad_sv).unwrap();
+        if let Some(gw) = d1_vjp.grad_weights.as_deref() {
+            let inv = dot(surf.weights().unwrap(), gw).abs();
+            let norm = gw.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+            assert!(
+                inv <= 1e-11 * norm,
+                "surface ders1 weight scale invariance violated: {inv}"
+            );
+        }
+
+        let eval_d1_obj = |s: &NurbsSurface, pu_arr: &[f64], pv_arr: &[f64]| {
+            let mut acc = 0.0_f64;
+            for k in 0..pu_arr.len() {
+                let d = s.eval_ders(pu_arr[k], pv_arr[k], 1).unwrap();
+                let s0 = &d[0..dim];
+                let sv0 = &d[dim..2 * dim];
+                let su0 = &d[2 * dim..3 * dim];
+                acc += dot(&grad_s[k * dim..(k + 1) * dim], s0)
+                    + dot(&grad_su[k * dim..(k + 1) * dim], su0)
+                    + dot(&grad_sv[k * dim..(k + 1) * dim], sv0);
+            }
+            acc
+        };
+
+        let mut u_p = flat_u.clone();
+        let mut u_m = flat_u.clone();
+        u_p[4] += eps;
+        u_m[4] -= eps;
+        let fd_u = (eval_d1_obj(&surf, &u_p, &flat_v) - eval_d1_obj(&surf, &u_m, &flat_v))
+            / (2.0 * eps);
+        assert!(
+            (d1_vjp.grad_u[4] - fd_u).abs() <= 1e-5 * fd_u.abs().max(1.0),
+            "surface ders1 grad_u FD: {} vs {fd_u}",
+            d1_vjp.grad_u[4]
+        );
+
+        let mut v_p = flat_v.clone();
+        let mut v_m = flat_v.clone();
+        v_p[4] += eps;
+        v_m[4] -= eps;
+        let fd_v = (eval_d1_obj(&surf, &flat_u, &v_p) - eval_d1_obj(&surf, &flat_u, &v_m))
+            / (2.0 * eps);
+        assert!(
+            (d1_vjp.grad_v[4] - fd_v).abs() <= 1e-5 * fd_v.abs().max(1.0),
+            "surface ders1 grad_v FD: {} vs {fd_v}",
+            d1_vjp.grad_v[4]
+        );
+
+        for j in [0usize, 11, surf.ctrlpts().len() - 1] {
+            let mut cp_p = surf.ctrlpts().to_vec();
+            let mut cp_m = surf.ctrlpts().to_vec();
+            cp_p[j] += eps;
+            cp_m[j] -= eps;
+            let sp = NurbsSurface::new(
+                surf.degree_u(),
+                surf.degree_v(),
+                surf.num_ctrlpts_u(),
+                surf.num_ctrlpts_v(),
+                dim,
+                cp_p,
+                surf.knots_u().to_vec(),
+                surf.knots_v().to_vec(),
+                surf.weights().map(|w| w.to_vec()),
+            )
+            .unwrap();
+            let sm = NurbsSurface::new(
+                surf.degree_u(),
+                surf.degree_v(),
+                surf.num_ctrlpts_u(),
+                surf.num_ctrlpts_v(),
+                dim,
+                cp_m,
+                surf.knots_u().to_vec(),
+                surf.knots_v().to_vec(),
+                surf.weights().map(|w| w.to_vec()),
+            )
+            .unwrap();
+            let fd_p = (eval_d1_obj(&sp, &flat_u, &flat_v) - eval_d1_obj(&sm, &flat_u, &flat_v))
+                / (2.0 * eps);
+            assert!(
+                (d1_vjp.grad_ctrlpts[j] - fd_p).abs() <= 1e-5 * fd_p.abs().max(1.0),
+                "surface ders1 grad_p[{j}] FD: {} vs {fd_p}",
+                d1_vjp.grad_ctrlpts[j]
+            );
+        }
+
+        if let Some(ws) = surf.weights() {
+            let gw = d1_vjp.grad_weights.as_deref().unwrap();
+            for j in [0usize, 5, ws.len() - 1] {
+                let mut w_p = ws.to_vec();
+                let mut w_m = ws.to_vec();
+                w_p[j] += eps;
+                w_m[j] -= eps;
+                let sp = NurbsSurface::new(
+                    surf.degree_u(),
+                    surf.degree_v(),
+                    surf.num_ctrlpts_u(),
+                    surf.num_ctrlpts_v(),
+                    dim,
+                    surf.ctrlpts().to_vec(),
+                    surf.knots_u().to_vec(),
+                    surf.knots_v().to_vec(),
+                    Some(w_p),
+                )
+                .unwrap();
+                let sm = NurbsSurface::new(
+                    surf.degree_u(),
+                    surf.degree_v(),
+                    surf.num_ctrlpts_u(),
+                    surf.num_ctrlpts_v(),
+                    dim,
+                    surf.ctrlpts().to_vec(),
+                    surf.knots_u().to_vec(),
+                    surf.knots_v().to_vec(),
+                    Some(w_m),
+                )
+                .unwrap();
+                let fd_w = (eval_d1_obj(&sp, &flat_u, &flat_v)
+                    - eval_d1_obj(&sm, &flat_u, &flat_v))
+                    / (2.0 * eps);
+                assert!(
+                    (gw[j] - fd_w).abs() <= 1e-5 * fd_w.abs().max(1.0),
+                    "surface ders1 grad_w[{j}] FD: {} vs {fd_w}",
+                    gw[j]
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn test_diff_eval_rayon_parity_and_determinism() {
+    let curve = sample_curve(3, 3, true, 1.0);
+    let m = 4096usize;
+    let params: Vec<f64> = (0..m).map(|i| i as f64 / (m - 1) as f64).collect();
+    let grad_out: Vec<f64> = (0..m * 3).map(|i| ((i as f64) * 0.13).sin()).collect();
+
+    let pool_1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let pool_4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let r1 = pool_1.install(|| curve_eval_vjp(&curve, &params, &grad_out).unwrap());
+    let r4_a = pool_4.install(|| curve_eval_vjp(&curve, &params, &grad_out).unwrap());
+    let r4_b = pool_4.install(|| curve_eval_vjp(&curve, &params, &grad_out).unwrap());
+
+    assert_eq!(r4_a, r4_b);
+    assert_eq!(r1.grad_u, r4_a.grad_u);
+    for (a, b) in r1.grad_ctrlpts.iter().zip(r4_a.grad_ctrlpts.iter()) {
+        assert!((a - b).abs() <= 1e-11 * a.abs().max(1.0));
+    }
+    for (a, b) in r1
+        .grad_weights
+        .as_deref()
+        .unwrap()
+        .iter()
+        .zip(r4_a.grad_weights.as_deref().unwrap().iter())
+    {
+        assert!((a - b).abs() <= 1e-11 * a.abs().max(1.0));
+    }
+}
+
+#[test]
+fn test_project_curve_envelope_and_ift_circle_oracle_fd_boundary_kink_and_singular() {
+    let radius = 2.5;
+    let circle = make_nurbs_circle(
+        &[0.0, 0.0, 0.0],
+        &[1.0, 0.0, 0.0],
+        &[0.0, 1.0, 0.0],
+        radius,
+        0.0,
+        std::f64::consts::PI,
+    )
+    .unwrap();
+    let dim = circle.dim();
+
+    let targets = [3.6, 2.2, 0.4, 0.8, 1.1, -0.3];
+    let proj = circle.project_points_batch(&targets, None, None).unwrap();
+    let grad_d = [1.3, -0.7];
+
+    for &squared in &[false, true] {
+        let env = project_curve_distance_vjp(&circle, &targets, &proj.params, &grad_d, squared)
+            .unwrap();
+        let gw = env.grad_weights.as_deref().unwrap();
+        let inv = dot(circle.weights().unwrap(), gw).abs();
+        let gw_norm = gw.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+        assert!(inv <= 1e-12 * gw_norm);
+
+        let eval_obj = |c: &NurbsCurve, xs: &[f64]| {
+            let pr = c.project_points_batch(xs, Some(&proj.params), None).unwrap();
+            let mut acc = 0.0;
+            for (k, &gd_k) in grad_d.iter().enumerate() {
+                let val = if squared {
+                    pr.distances[k] * pr.distances[k]
+                } else {
+                    pr.distances[k]
+                };
+                acc += gd_k * val;
+            }
+            acc
+        };
+
+        let eps = 1e-6;
+        for i in 0..targets.len() {
+            let mut xp = targets;
+            let mut xm = targets;
+            xp[i] += eps;
+            xm[i] -= eps;
+            let fd = (eval_obj(&circle, &xp) - eval_obj(&circle, &xm)) / (2.0 * eps);
+            assert!(
+                (env.grad_targets[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+                "circle env grad_x[{i}] sq={squared}: {} vs {fd}",
+                env.grad_targets[i]
+            );
+        }
+        for j in 0..circle.ctrlpts().len() {
+            let mut cp = circle.ctrlpts().to_vec();
+            let mut cm = circle.ctrlpts().to_vec();
+            cp[j] += eps;
+            cm[j] -= eps;
+            let c_p = NurbsCurve::new(
+                circle.degree(),
+                dim,
+                cp,
+                circle.knots().to_vec(),
+                circle.weights().map(|w| w.to_vec()),
+            )
+            .unwrap();
+            let c_m = NurbsCurve::new(
+                circle.degree(),
+                dim,
+                cm,
+                circle.knots().to_vec(),
+                circle.weights().map(|w| w.to_vec()),
+            )
+            .unwrap();
+            let fd = (eval_obj(&c_p, &targets) - eval_obj(&c_m, &targets)) / (2.0 * eps);
+            assert!(
+                (env.grad_ctrlpts[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+                "circle env grad_p[{j}] sq={squared}: {} vs {fd}",
+                env.grad_ctrlpts[j]
+            );
+        }
+        for j in 0..circle.num_ctrlpts() {
+            let mut wp = circle.weights().unwrap().to_vec();
+            let mut wm = circle.weights().unwrap().to_vec();
+            wp[j] += eps;
+            wm[j] -= eps;
+            let c_p = NurbsCurve::new(
+                circle.degree(),
+                dim,
+                circle.ctrlpts().to_vec(),
+                circle.knots().to_vec(),
+                Some(wp),
+            )
+            .unwrap();
+            let c_m = NurbsCurve::new(
+                circle.degree(),
+                dim,
+                circle.ctrlpts().to_vec(),
+                circle.knots().to_vec(),
+                Some(wm),
+            )
+            .unwrap();
+            let fd = (eval_obj(&c_p, &targets) - eval_obj(&c_m, &targets)) / (2.0 * eps);
+            assert!(
+                (gw[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+                "circle env grad_w[{j}] sq={squared}: {} vs {fd}",
+                gw[j]
+            );
+        }
+    }
+
+    let grad_u = [0.9, -1.1];
+    let grad_pts = [0.4, -0.6, 0.3, -0.5, 0.8, 0.2];
+    let ift = project_curve_vjp(
+        &circle,
+        &targets,
+        &proj.params,
+        Some(&grad_u),
+        Some(&grad_pts),
+        Some(&grad_d),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ift.clamped, vec![false, false]);
+    assert_eq!(ift.singular, vec![false, false]);
+
+    let eval_ift_obj = |c: &NurbsCurve, xs: &[f64]| {
+        let pr = c.project_points_batch(xs, Some(&proj.params), None).unwrap();
+        dot(&grad_u, &pr.params) + dot(&grad_pts, &pr.points) + dot(&grad_d, &pr.distances)
+    };
+    let eps = 1e-6;
+    for i in 0..targets.len() {
+        let mut xp = targets;
+        let mut xm = targets;
+        xp[i] += eps;
+        xm[i] -= eps;
+        let fd = (eval_ift_obj(&circle, &xp) - eval_ift_obj(&circle, &xm)) / (2.0 * eps);
+        assert!(
+            (ift.grad_targets[i] - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+            "circle IFT grad_x[{i}]: {} vs {fd}",
+            ift.grad_targets[i]
+        );
+    }
+    for j in [0usize, 4, 7, circle.ctrlpts().len() - 1] {
+        let mut cp = circle.ctrlpts().to_vec();
+        let mut cm = circle.ctrlpts().to_vec();
+        cp[j] += eps;
+        cm[j] -= eps;
+        let c_p = NurbsCurve::new(
+            circle.degree(),
+            dim,
+            cp,
+            circle.knots().to_vec(),
+            circle.weights().map(|w| w.to_vec()),
+        )
+        .unwrap();
+        let c_m = NurbsCurve::new(
+            circle.degree(),
+            dim,
+            cm,
+            circle.knots().to_vec(),
+            circle.weights().map(|w| w.to_vec()),
+        )
+        .unwrap();
+        let fd = (eval_ift_obj(&c_p, &targets) - eval_ift_obj(&c_m, &targets)) / (2.0 * eps);
+        assert!(
+            (ift.grad_ctrlpts[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+            "circle IFT grad_p[{j}]: {} vs {fd}",
+            ift.grad_ctrlpts[j]
+        );
+    }
+    let gw_ift = ift.grad_weights.as_deref().unwrap();
+    for j in 0..circle.num_ctrlpts() {
+        let mut wp = circle.weights().unwrap().to_vec();
+        let mut wm = circle.weights().unwrap().to_vec();
+        wp[j] += eps;
+        wm[j] -= eps;
+        let c_p = NurbsCurve::new(
+            circle.degree(),
+            dim,
+            circle.ctrlpts().to_vec(),
+            circle.knots().to_vec(),
+            Some(wp),
+        )
+        .unwrap();
+        let c_m = NurbsCurve::new(
+            circle.degree(),
+            dim,
+            circle.ctrlpts().to_vec(),
+            circle.knots().to_vec(),
+            Some(wm),
+        )
+        .unwrap();
+        let fd = (eval_ift_obj(&c_p, &targets) - eval_ift_obj(&c_m, &targets)) / (2.0 * eps);
+        assert!(
+            (gw_ift[j] - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+            "circle IFT grad_w[{j}]: {} vs {fd}",
+            gw_ift[j]
+        );
+    }
+
+    let center = [0.0, 0.0, 0.0];
+    let focal = project_curve_vjp(
+        &circle,
+        &center,
+        &[0.35],
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(focal.singular, vec![true]);
+    assert!(focal.grad_targets.iter().all(|v| v.is_finite() && *v == 0.0));
+
+    let on_pt = circle.eval(0.4).unwrap();
+    let on_env = project_curve_distance_vjp(&circle, &on_pt, &[0.4], &[1.0], false).unwrap();
+    assert!(on_env.grad_targets.iter().all(|v| v.is_finite() && *v == 0.0));
+    assert!(on_env.grad_ctrlpts.iter().all(|v| v.is_finite() && *v == 0.0));
+
+    let past_end = [3.5, -1.5, 0.0];
+    let pr_end = circle.project_points_batch(&past_end, None, None).unwrap();
+    assert!(pr_end.params[0] <= 1e-12);
+    let end_ift = project_curve_vjp(
+        &circle,
+        &past_end,
+        &pr_end.params,
+        Some(&[1.0]),
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(end_ift.clamped, vec![true]);
+    let end_env = project_curve_distance_vjp(&circle, &past_end, &pr_end.params, &[1.0], false)
+        .unwrap();
+    for d in 0..3 {
+        assert!((end_ift.grad_targets[d] - end_env.grad_targets[d]).abs() <= 1e-13);
+    }
+
+    let kink_curve = NurbsCurve::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.5, 0.8, 1.0, 0.0, 1.5, 0.8, 2.0, 0.0],
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let kink_target = [1.0, -0.6];
+    let pr_kink = kink_curve.project_points_batch(&kink_target, None, None).unwrap();
+    assert!((pr_kink.params[0] - 0.5).abs() < 1e-10);
+    let kink_ift = project_curve_vjp(
+        &kink_curve,
+        &kink_target,
+        &pr_kink.params,
+        Some(&[1.0]),
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(kink_ift.clamped, vec![true]);
+    assert!((kink_ift.grad_targets[0]).abs() <= 1e-12);
+    assert!((kink_ift.grad_targets[1] - (-1.0)).abs() <= 1e-12);
+}
+
+#[test]
+fn test_project_surface_envelope_and_ift_interior_edge_corner_and_on_surface() {
+    for &rational in &[false, true] {
+        let surf = sample_surface(2, 2, 3, rational);
+        let dim = surf.dim();
+
+        let s_int = surf.eval(0.42, 0.58).unwrap();
+        let n_int = surf.normal(0.42, 0.58).unwrap();
+        let x_int = [
+            s_int[0] + 0.35 * n_int[0],
+            s_int[1] + 0.35 * n_int[1],
+            s_int[2] + 0.35 * n_int[2],
+        ];
+
+        let s_u0 = surf.eval(0.0, 0.37).unwrap();
+        let d_u0 = surf.eval_ders(0.0, 0.37, 1).unwrap();
+        let sv_u0 = &d_u0[dim..2 * dim];
+        let su_u0 = &d_u0[2 * dim..3 * dim];
+        let alpha_u = dot(su_u0, sv_u0) / dot(sv_u0, sv_u0);
+        let x_u_edge = [
+            s_u0[0] - 0.25 * (su_u0[0] - alpha_u * sv_u0[0]),
+            s_u0[1] - 0.25 * (su_u0[1] - alpha_u * sv_u0[1]),
+            s_u0[2] - 0.25 * (su_u0[2] - alpha_u * sv_u0[2]),
+        ];
+
+        let s_v1 = surf.eval(0.43, 1.0).unwrap();
+        let d_v1 = surf.eval_ders(0.43, 1.0, 1).unwrap();
+        let sv_v1 = &d_v1[dim..2 * dim];
+        let su_v1 = &d_v1[2 * dim..3 * dim];
+        let alpha_v = dot(sv_v1, su_v1) / dot(su_v1, su_v1);
+        let x_v_edge = [
+            s_v1[0] + 0.25 * (sv_v1[0] - alpha_v * su_v1[0]),
+            s_v1[1] + 0.25 * (sv_v1[1] - alpha_v * su_v1[1]),
+            s_v1[2] + 0.25 * (sv_v1[2] - alpha_v * su_v1[2]),
+        ];
+
+        let s_c00 = surf.eval(0.0, 0.0).unwrap();
+        let x_corner = [s_c00[0] - 1.5, s_c00[1] - 1.5, s_c00[2] - 0.5];
+
+        let mut targets = Vec::new();
+        targets.extend_from_slice(&x_int);
+        targets.extend_from_slice(&x_u_edge);
+        targets.extend_from_slice(&x_v_edge);
+        targets.extend_from_slice(&x_corner);
+
+        let proj = surf.project_points_batch(&targets, None).unwrap();
+        let grad_u = [0.7, -0.4, 0.5, 0.9];
+        let grad_v = [-0.6, 0.8, -0.3, -0.5];
+        let grad_pts: Vec<f64> = (0..targets.len())
+            .map(|i| ((i as f64 + 1.0) * 0.43).sin())
+            .collect();
+        let grad_d = [1.1, -0.9, 0.6, 0.8];
+
+        let env = project_surface_distance_vjp(
+            &surf,
+            &targets,
+            &proj.params_u,
+            &proj.params_v,
+            &grad_d,
+            true,
+        )
+        .unwrap();
+        let ift = project_surface_vjp(
+            &surf,
+            &targets,
+            &proj.params_u,
+            &proj.params_v,
+            Some(&grad_u),
+            Some(&grad_v),
+            Some(&grad_pts),
+            Some(&grad_d),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(ift.clamped_u, vec![false, true, false, true]);
+        assert_eq!(ift.clamped_v, vec![false, false, true, true]);
+        assert_eq!(ift.singular, vec![false, false, false, false]);
+
+        if let Some(gw) = ift.grad_weights.as_deref() {
+            let inv = dot(surf.weights().unwrap(), gw).abs();
+            let norm = gw.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+            assert!(inv <= 1e-11 * norm);
+        }
+
+        let eps = 1e-6;
+        let eval_env_obj = |s: &NurbsSurface, xs: &[f64]| {
+            let pr = s.project_points_batch(xs, None).unwrap();
+            (0..4)
+                .map(|k| grad_d[k] * pr.distances[k] * pr.distances[k])
+                .sum::<f64>()
+        };
+        let eval_ift_obj = |s: &NurbsSurface, xs: &[f64]| {
+            let pr = s.project_points_batch(xs, None).unwrap();
+            dot(&grad_u, &pr.params_u)
+                + dot(&grad_v, &pr.params_v)
+                + dot(&grad_pts, &pr.points)
+                + dot(&grad_d, &pr.distances)
+        };
+
+        for i in 0..targets.len() {
+            let mut xp = targets.clone();
+            let mut xm = targets.clone();
+            xp[i] += eps;
+            xm[i] -= eps;
+            let fd_env = (eval_env_obj(&surf, &xp) - eval_env_obj(&surf, &xm)) / (2.0 * eps);
+            assert!(
+                (env.grad_targets[i] - fd_env).abs() <= 1e-4 * fd_env.abs().max(1.0),
+                "surf env grad_x[{i}] rat={rational}: {} vs {fd_env}",
+                env.grad_targets[i]
+            );
+            let fd_ift = (eval_ift_obj(&surf, &xp) - eval_ift_obj(&surf, &xm)) / (2.0 * eps);
+            assert!(
+                (ift.grad_targets[i] - fd_ift).abs() <= 1e-4 * fd_ift.abs().max(1.0),
+                "surf IFT grad_x[{i}] rat={rational}: {} vs {fd_ift}",
+                ift.grad_targets[i]
+            );
+        }
+
+        for j in [0usize, 7, 19, surf.ctrlpts().len() - 1] {
+            let mut cp = surf.ctrlpts().to_vec();
+            let mut cm = surf.ctrlpts().to_vec();
+            cp[j] += eps;
+            cm[j] -= eps;
+            let sp = NurbsSurface::new(
+                surf.degree_u(),
+                surf.degree_v(),
+                surf.num_ctrlpts_u(),
+                surf.num_ctrlpts_v(),
+                dim,
+                cp,
+                surf.knots_u().to_vec(),
+                surf.knots_v().to_vec(),
+                surf.weights().map(|w| w.to_vec()),
+            )
+            .unwrap();
+            let sm = NurbsSurface::new(
+                surf.degree_u(),
+                surf.degree_v(),
+                surf.num_ctrlpts_u(),
+                surf.num_ctrlpts_v(),
+                dim,
+                cm,
+                surf.knots_u().to_vec(),
+                surf.knots_v().to_vec(),
+                surf.weights().map(|w| w.to_vec()),
+            )
+            .unwrap();
+            let fd_ift = (eval_ift_obj(&sp, &targets) - eval_ift_obj(&sm, &targets)) / (2.0 * eps);
+            assert!(
+                (ift.grad_ctrlpts[j] - fd_ift).abs() <= 1e-4 * fd_ift.abs().max(1.0),
+                "surf IFT grad_p[{j}] rat={rational}: {} vs {fd_ift}",
+                ift.grad_ctrlpts[j]
+            );
+        }
+
+        if let Some(ws) = surf.weights() {
+            let gw = ift.grad_weights.as_deref().unwrap();
+            for j in [0usize, 6, ws.len() - 1] {
+                let mut wp = ws.to_vec();
+                let mut wm = ws.to_vec();
+                wp[j] += eps;
+                wm[j] -= eps;
+                let sp = NurbsSurface::new(
+                    surf.degree_u(),
+                    surf.degree_v(),
+                    surf.num_ctrlpts_u(),
+                    surf.num_ctrlpts_v(),
+                    dim,
+                    surf.ctrlpts().to_vec(),
+                    surf.knots_u().to_vec(),
+                    surf.knots_v().to_vec(),
+                    Some(wp),
+                )
+                .unwrap();
+                let sm = NurbsSurface::new(
+                    surf.degree_u(),
+                    surf.degree_v(),
+                    surf.num_ctrlpts_u(),
+                    surf.num_ctrlpts_v(),
+                    dim,
+                    surf.ctrlpts().to_vec(),
+                    surf.knots_u().to_vec(),
+                    surf.knots_v().to_vec(),
+                    Some(wm),
+                )
+                .unwrap();
+                let fd_w =
+                    (eval_ift_obj(&sp, &targets) - eval_ift_obj(&sm, &targets)) / (2.0 * eps);
+                assert!(
+                    (gw[j] - fd_w).abs() <= 1e-4 * fd_w.abs().max(1.0),
+                    "surf IFT grad_w[{j}]: {} vs {fd_w}",
+                    gw[j]
+                );
+            }
+        }
+
+        let on_env =
+            project_surface_distance_vjp(&surf, &s_int, &[0.42], &[0.58], &[1.0], false).unwrap();
+        assert!(on_env.grad_targets.iter().all(|v| v.is_finite() && *v == 0.0));
+        assert!(on_env.grad_ctrlpts.iter().all(|v| v.is_finite() && *v == 0.0));
+    }
+}
+
+#[test]
+fn test_curve_lsq_diff_plan_matches_approximate_curve_adjoint_and_fd() {
+    use crate::fitting::approximate::approximate_curve;
+    use crate::fitting::FitOptions;
+    use crate::param::ParamMethod;
+
+    let dim = 3usize;
+    let m = 21usize;
+    let mut points = Vec::with_capacity(m * dim);
+    for k in 0..m {
+        let t = k as f64 / (m - 1) as f64;
+        points.push(2.0 * t + 0.1 * (t * 7.0).sin());
+        points.push((t * 4.5).sin() + 0.2 * t);
+        points.push(0.5 * (t * 3.0).cos() - 0.15 * t * t);
+    }
+
+    let cases = [
+        (3usize, 8usize, false, 0.0_f64, false),
+        (3, 8, true, 0.0, false),
+        (3, 8, false, 0.05, false),
+        (3, 8, true, 0.05, false),
+        (3, 8, false, 0.02, true),
+        (3, 8, true, 0.02, true),
+        (3, m, false, 0.0, false),
+        (3, m, true, 0.0, false),
+        (1, 2, true, 0.0, false),
+    ];
+
+    let weights: Vec<f64> = (0..m).map(|k| 0.5 + ((k as f64) * 0.7).sin().abs()).collect();
+
+    for &(degree, n_ctrl, pin, lam, use_w) in &cases {
+        let pw = use_w.then_some(weights.as_slice());
+        let (plan, curve) = CurveLsqDiffPlan::from_points(
+            &points,
+            dim,
+            degree,
+            n_ctrl,
+            ParamMethod::ChordLength,
+            pw,
+            pin,
+            lam,
+            None,
+            None,
+        )
+        .unwrap();
+
+        if !use_w {
+            let opts = FitOptions {
+                param_method: ParamMethod::ChordLength,
+                pin_endpoints: pin,
+                smoothing_lambda: lam,
+                ..FitOptions::default()
+            };
+            let ref_fit = approximate_curve(
+                &points,
+                dim,
+                degree,
+                n_ctrl,
+                Some(opts),
+                Some(plan.params()),
+                Some(plan.knots()),
+            )
+            .unwrap();
+            for (a, b) in curve.ctrlpts().iter().zip(ref_fit.curve.ctrlpts().iter()) {
+                assert!(
+                    (a - b).abs() <= 1e-12 * a.abs().max(1.0),
+                    "LSQ parity mismatch deg={degree} n={n_ctrl} pin={pin} lam={lam}: {a} vs {b}"
+                );
+            }
+        }
+
+        let grad_p: Vec<f64> = (0..n_ctrl * dim)
+            .map(|i| ((i as f64 + 1.0) * 0.67).sin())
+            .collect();
+        let dq: Vec<f64> = (0..m * dim)
+            .map(|i| ((i as f64 + 2.0) * 0.41).cos())
+            .collect();
+
+        let grad_q = plan.vjp(&grad_p, dim).unwrap();
+        let dp = plan.solve(&dq, dim).unwrap();
+        let lhs = dot(&grad_p, &dp);
+        let rhs = dot(&grad_q, &dq);
+        let sc = lhs.abs().max(rhs.abs()).max(1.0);
+        assert!(
+            (lhs - rhs).abs() <= 1e-12 * sc,
+            "LSQ curve adjoint mismatch deg={degree} n={n_ctrl} pin={pin} lam={lam} w={use_w}: {lhs} vs {rhs}"
+        );
+
+        let eps = 1e-6;
+        for idx in [0usize, 1, 9, points.len() - 2, points.len() - 1] {
+            let mut qp = points.clone();
+            let mut qm = points.clone();
+            qp[idx] += eps;
+            qm[idx] -= eps;
+            let fp = dot(&grad_p, &plan.solve(&qp, dim).unwrap());
+            let fm = dot(&grad_p, &plan.solve(&qm, dim).unwrap());
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(
+                (grad_q[idx] - fd).abs() <= 1e-7 * fd.abs().max(1.0),
+                "LSQ curve FD mismatch idx={idx} deg={degree} n={n_ctrl} pin={pin} lam={lam} w={use_w}: {} vs {fd}",
+                grad_q[idx]
+            );
+        }
+    }
+}
+
+#[test]
+fn test_surface_lsq_diff_plan_matches_approximate_surface_adjoint_and_fd() {
+    use crate::fitting::surface::approximate_surface;
+    use crate::fitting::FitOptions;
+    use crate::param::ParamMethod;
+
+    let nu_pts = 9usize;
+    let nv_pts = 8usize;
+    let dim = 3usize;
+    let mut grid = Vec::with_capacity(nu_pts * nv_pts * dim);
+    for i in 0..nu_pts {
+        let u = i as f64 / (nu_pts - 1) as f64;
+        for j in 0..nv_pts {
+            let v = j as f64 / (nv_pts - 1) as f64;
+            grid.push(2.0 * u + 0.1 * (v * 3.0).sin());
+            grid.push(1.5 * v - 0.1 * (u * 2.5).cos());
+            grid.push(0.4 * (u * 3.0).sin() * (v * 3.0).cos() + 0.2 * u * v);
+        }
+    }
+
+    let cases = [
+        (2usize, 3usize, 5usize, 5usize, false, 0.0_f64),
+        (2, 3, 5, 5, true, 0.0),
+        (2, 3, 5, 5, false, 0.03),
+        (2, 3, 5, 5, true, 0.03),
+        (2, 2, nu_pts, nv_pts, false, 0.0),
+        (2, 2, nu_pts, 5, true, 0.01),
+    ];
+
+    for &(pu, pv, nu_c, nv_c, pin, lam) in &cases {
+        let (plan, surf) = SurfaceLsqDiffPlan::from_grid(
+            &grid,
+            nu_pts,
+            nv_pts,
+            dim,
+            pu,
+            pv,
+            nu_c,
+            nv_c,
+            ParamMethod::ChordLength,
+            pin,
+            lam,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let opts = FitOptions {
+            param_method: ParamMethod::ChordLength,
+            pin_endpoints: pin,
+            smoothing_lambda: lam,
+            ..FitOptions::default()
+        };
+        let ref_fit =
+            approximate_surface(&grid, nu_pts, nv_pts, dim, pu, pv, nu_c, nv_c, &opts).unwrap();
+        for (a, b) in surf.ctrlpts().iter().zip(ref_fit.surface.ctrlpts().iter()) {
+            assert!(
+                (a - b).abs() <= 1e-11 * a.abs().max(1.0),
+                "surface LSQ parity mismatch pin={pin} lam={lam} nu={nu_c} nv={nv_c}: {a} vs {b}"
+            );
+        }
+
+        let grad_p: Vec<f64> = (0..nu_c * nv_c * dim)
+            .map(|i| ((i as f64 + 1.0) * 0.59).sin())
+            .collect();
+        let dgrid: Vec<f64> = (0..grid.len())
+            .map(|i| ((i as f64 + 3.0) * 0.37).cos())
+            .collect();
+
+        let grad_q = plan.vjp(&grad_p, dim).unwrap();
+        let dp = plan.solve(&dgrid, dim).unwrap();
+        let lhs = dot(&grad_p, &dp);
+        let rhs = dot(&grad_q, &dgrid);
+        let sc = lhs.abs().max(rhs.abs()).max(1.0);
+        assert!(
+            (lhs - rhs).abs() <= 1e-12 * sc,
+            "surface LSQ adjoint mismatch pin={pin} lam={lam} nu={nu_c} nv={nv_c}: {lhs} vs {rhs}"
+        );
+
+        let eps = 1e-6;
+        for idx in [0usize, 5, 37, grid.len() - 1] {
+            let mut gp = grid.clone();
+            let mut gm = grid.clone();
+            gp[idx] += eps;
+            gm[idx] -= eps;
+            let fp = dot(&grad_p, &plan.solve(&gp, dim).unwrap());
+            let fm = dot(&grad_p, &plan.solve(&gm, dim).unwrap());
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(
+                (grad_q[idx] - fd).abs() <= 1e-7 * fd.abs().max(1.0),
+                "surface LSQ FD mismatch idx={idx} pin={pin} lam={lam}: {} vs {fd}",
+                grad_q[idx]
+            );
+        }
+        assert_eq!(plan.pin_endpoints(), pin);
+        assert_eq!(plan.smoothing_lambda(), lam);
+    }
+}
+
+#[test]
+fn test_carbon_audit_p0_and_p1_regressions() {
+    let kv_open = crate::knot::generate_periodic(3, 6).unwrap();
+    let cp_open = vec![
+        0.0, 0.0, 1.0, 0.5, 2.0, 0.0, 3.0, 0.5, 4.0, 0.0, 5.0, 0.5,
+    ];
+    let open_crv = NurbsCurve::new(3, 2, cp_open, kv_open.clone(), None).unwrap();
+    assert!(!open_crv.is_periodic(1e-12));
+    let target_open = [-3.0, 0.0];
+    let pr_open = open_crv.project_points_batch(&target_open, None, None).unwrap();
+    let vjp_open = project_curve_vjp(
+        &open_crv,
+        &target_open,
+        &pr_open.params,
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(vjp_open.clamped, vec![true]);
+    assert!(vjp_open.grad_targets.iter().all(|&v| v.abs() <= 1e-15));
+
+    let kink_crv = NurbsCurve::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.5, 0.8, 1.0, 0.0, 1.5, 0.8, 2.0, 0.0],
+        vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let t_kink = [1.0, -0.6];
+    let r_exact = project_curve_vjp(
+        &kink_crv,
+        &t_kink,
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    let r_left = project_curve_vjp(
+        &kink_crv,
+        &t_kink,
+        &[0.5 - 1e-13],
+        Some(&[1.0]),
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(r_exact.clamped, vec![true]);
+    assert_eq!(r_left.clamped, vec![true]);
+    for (a, b) in r_exact.grad_targets.iter().zip(r_left.grad_targets.iter()) {
+        assert!((a - b).abs() <= 1e-11, "left-of-kink mismatch: {a} vs {b}");
+    }
+
+    let ku_strip = vec![0.0, 0.0, 1.0, 1.0];
+    let kv_strip = vec![0.0, 0.0, 1.0, 1.0];
+    let strip = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        3,
+        vec![
+            0.0, 0.0, 0.0, 0.0, 1e-3, 0.0, 1e3, 0.0, 0.0, 1e3, 1e-3, 0.0,
+        ],
+        ku_strip,
+        kv_strip,
+        None,
+    )
+    .unwrap();
+    let t_strip = [500.0, 5e-4, 1.0];
+    let s_v1 = project_surface_vjp(
+        &strip,
+        &t_strip,
+        &[0.5],
+        &[0.5],
+        None,
+        None,
+        None,
+        Some(&[1.0]),
+        false,
+    )
+    .unwrap();
+    let s_v2 = project_surface_vjp(
+        &strip,
+        &t_strip,
+        &[0.5],
+        &[0.5],
+        Some(&[1.0]),
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(s_v1.singular, vec![false]);
+    assert_eq!(s_v2.singular, vec![false]);
+    assert!((s_v2.grad_targets[0] - 1e-3).abs() <= 1e-12);
+    assert!((s_v2.grad_targets[1] - 1e3).abs() <= 1e-9);
+    assert!(s_v2.grad_targets[2].abs() <= 1e-12);
+
+    let pts_huge = vec![
+        -1e308, -1e308, -5e307, -2e307, -1e307, 1e307, 1e307, -1e307, 5e307, 2e307, 1e308, 1e308,
+    ];
+    let t_huge: Vec<f64> = (0..6).map(|i| i as f64 / 5.0).collect();
+    let k_huge = crate::knot::approx_knots(2, 4, &t_huge).unwrap();
+    let plan_huge = CurveLsqDiffPlan::new(&t_huge, &k_huge, 2, 4, None, true, 0.0).unwrap();
+    let solved_huge = plan_huge.solve(&pts_huge, 2).unwrap();
+    assert!(solved_huge.iter().all(|v| v.is_finite()));
+
+    let narrow = NurbsCurve::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0, 0.0],
+        vec![0.0, 0.0, 0.0, 1e-5, 1e-5, 1e-5],
+        None,
+    )
+    .unwrap();
+    let len_large_tol = narrow.arc_length(0.0, 1e-5, 1e306).unwrap();
+    assert!(len_large_tol.is_finite() && len_large_tol > 1.0);
+
+    let rat_end = NurbsCurve::new(
+        2,
+        2,
+        vec![1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        Some(vec![3.0, 7.0, 11.0]),
+    )
+    .unwrap();
+    let d0_start = rat_end.eval_ders(0.0, 2).unwrap();
+    let d0_end = rat_end.eval_ders(1.0, 2).unwrap();
+    assert_eq!(&d0_start[..2], &[1.0, 0.0]);
+    assert_eq!(&d0_end[..2], &[0.0, 1.0]);
+
+    let disc_crv = NurbsCurve::new(
+        1,
+        2,
+        vec![-2.0, 0.0, 0.0, 0.0, 0.0, 10.0, 2.0, 10.0],
+        vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let r_disc = project_curve_vjp(
+        &disc_crv,
+        &[-1.0, 10.0],
+        &[0.5],
+        Some(&[1.0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(r_disc.clamped, vec![true]);
+    assert!(r_disc.grad_targets.iter().all(|&v| v.abs() <= 1e-15));
+}

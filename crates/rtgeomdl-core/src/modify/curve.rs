@@ -3,23 +3,53 @@ use crate::basis::{basis_funs, ders_basis_funs_into, find_span};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::fitting::approximate::CurveConstraint;
+use crate::homog::pow2_max_scale;
 use crate::linalg::{solve_dense_llt, LinalgPar};
 
-fn active_rational_basis(
-    curve: &NurbsCurve,
-    u: f64,
-) -> Result<(usize, Vec<f64>, Vec<f64>, f64), NurbsError> {
+#[inline]
+fn local_weight_divisor(weights: &[f64]) -> f64 {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for &w in weights {
+        let a = w.abs();
+        if a < w_min {
+            w_min = a;
+        }
+        if a > w_max {
+            w_max = a;
+        }
+    }
+    if w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
+    } else {
+        pow2_max_scale(w_max)
+    }
+}
+
+#[inline]
+fn scale_w(w: f64, divisor: f64) -> f64 {
+    if divisor == 1.0 {
+        w
+    } else {
+        w / divisor
+    }
+}
+
+type ActiveRationalBasis = (usize, Vec<f64>, Vec<f64>, f64, f64);
+
+fn active_rational_basis(curve: &NurbsCurve, u: f64) -> Result<ActiveRationalBasis, NurbsError> {
     let p = curve.degree();
     let n_ctrl = curve.num_ctrlpts();
     let span = find_span(n_ctrl - 1, p, u, curve.knots())?;
     let n_vals = basis_funs(span, u, p, curve.knots())?;
     let mut r_vals = vec![0.0_f64; p + 1];
-    let w_sum = match curve.weights() {
+    let (w_sum_scaled, w_div) = match curve.weights() {
         Some(weights) => {
+            let first = span - p;
+            let w_div = local_weight_divisor(&weights[first..=span]);
             let mut sum = 0.0_f64;
             for j in 0..=p {
-                let idx = span - p + j;
-                let nw = n_vals[j] * weights[idx];
+                let nw = n_vals[j] * scale_w(weights[first + j], w_div);
                 r_vals[j] = nw;
                 sum += nw;
             }
@@ -29,14 +59,14 @@ fn active_rational_basis(
             for v in &mut r_vals {
                 *v /= sum;
             }
-            sum
+            (sum, w_div)
         }
         None => {
             r_vals.copy_from_slice(&n_vals);
-            1.0
+            (1.0, 1.0)
         }
     };
-    Ok((span, n_vals, r_vals, w_sum))
+    Ok((span, n_vals, r_vals, w_sum_scaled, w_div))
 }
 
 pub fn reposition_point(
@@ -56,7 +86,7 @@ pub fn reposition_point(
     validate_target_slice(target, dim, "target")?;
 
     let p = curve.degree();
-    let (span, _, r_vals, _) = active_rational_basis(curve, u)?;
+    let (span, _, r_vals, _, _) = active_rational_basis(curve, u)?;
     let first = span - p;
     if ctrlpt_index < first || ctrlpt_index > span {
         return Err(NurbsError::InvalidRange {
@@ -113,7 +143,7 @@ pub fn modify_weight(
     }
 
     let p = curve.degree();
-    let (span, _, r_vals, _) = active_rational_basis(curve, u)?;
+    let (span, _, r_vals, _, _) = active_rational_basis(curve, u)?;
     let first = span - p;
     if ctrlpt_index < first || ctrlpt_index > span {
         return Err(NurbsError::InvalidRange {
@@ -178,7 +208,7 @@ pub fn modify_two_weights(
     }
 
     let p = curve.degree();
-    let (span, n_vals, _, w_sum) = active_rational_basis(curve, u)?;
+    let (span, n_vals, _, w_sum_scaled, w_div) = active_rational_basis(curve, u)?;
     let first = span - p;
     if first_index < first || first_index + 1 > span {
         return Err(NurbsError::InvalidRange {
@@ -198,9 +228,19 @@ pub fn modify_two_weights(
         .weights()
         .map(|w| w.to_vec())
         .unwrap_or_else(|| vec![1.0_f64; n_ctrl]);
-    let delta = beta * w_sum;
-    let w0_new = weights[first_index] + delta / n0;
-    let w1_new = weights[first_index + 1] - delta / n1;
+    let delta_scaled = beta * w_sum_scaled;
+    let w0_scaled = scale_w(weights[first_index], w_div) + delta_scaled / n0;
+    let w1_scaled = scale_w(weights[first_index + 1], w_div) - delta_scaled / n1;
+    let w0_new = if w_div == 1.0 {
+        w0_scaled
+    } else {
+        w0_scaled * w_div
+    };
+    let w1_new = if w_div == 1.0 {
+        w1_scaled
+    } else {
+        w1_scaled * w_div
+    };
     if !w0_new.is_finite() || !w1_new.is_finite() || w0_new <= 0.0 || w1_new <= 0.0 {
         return Err(NurbsError::InvalidRange {
             reason: "requested beta requires non-positive neighboring weights",
@@ -242,7 +282,7 @@ pub fn constrained_modify(
         match constraint {
             CurveConstraint::Point { param, coords } => {
                 validate_target_slice(coords, dim, "constraint_coords")?;
-                let (span, _, r_vals, _) = active_rational_basis(curve, *param)?;
+                let (span, _, r_vals, _, _) = active_rational_basis(curve, *param)?;
                 let first = span - p;
                 for j in 0..=p {
                     a_mat[row * n_ctrl + first + j] = r_vals[j];
@@ -261,21 +301,24 @@ pub fn constrained_modify(
                 let first = span - p;
                 match curve.weights() {
                     Some(weights) => {
+                        let w_div = local_weight_divisor(&weights[first..=span]);
                         let mut w0 = 0.0_f64;
                         let mut w1 = 0.0_f64;
                         for j in 0..=p {
-                            let wj = weights[first + j];
+                            let wj = scale_w(weights[first + j], w_div);
                             w0 += n0[j] * wj;
                             w1 += n1[j] * wj;
                         }
                         if !w0.is_finite() || w0 <= 0.0 {
                             return Err(NurbsError::ZeroRationalDenominator { u: *param });
                         }
-                        let inv_w0_sq = 1.0 / (w0 * w0);
+                        let inv_w0 = 1.0 / w0;
+                        let w1_over_w0 = w1 * inv_w0;
                         for j in 0..=p {
-                            let wj = weights[first + j];
+                            let wj = scale_w(weights[first + j], w_div);
+                            let r0_j = (n0[j] * wj) * inv_w0;
                             a_mat[row * n_ctrl + first + j] =
-                                (n1[j] * wj * w0 - n0[j] * wj * w1) * inv_w0_sq;
+                                (n1[j] * wj) * inv_w0 - r0_j * w1_over_w0;
                         }
                     }
                     None => {

@@ -7,6 +7,7 @@ mod tests;
 
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
+use crate::param::{dist as safe_dist, norm as safe_norm};
 
 pub use compat::make_compatible;
 #[cfg(test)]
@@ -26,22 +27,16 @@ pub(crate) fn center_points(ctrlpts: &[f64], dim: usize) -> (Vec<f64>, Vec<f64>,
     let inv_n = 1.0 / (n_pts as f64);
     for pt in ctrlpts.chunks_exact(dim) {
         for d in 0..dim {
-            origin[d] += pt[d];
+            origin[d] += pt[d] * inv_n;
         }
-    }
-    for v in &mut origin {
-        *v *= inv_n;
     }
     let mut shifted = vec![0.0_f64; ctrlpts.len()];
     let mut max_radius = 0.0_f64;
     for (src, dst) in ctrlpts.chunks_exact(dim).zip(shifted.chunks_exact_mut(dim)) {
-        let mut norm_sq = 0.0_f64;
         for d in 0..dim {
-            let s = src[d] - origin[d];
-            dst[d] = s;
-            norm_sq += s * s;
+            dst[d] = src[d] - origin[d];
         }
-        let r = norm_sq.sqrt();
+        let r = safe_norm(dst);
         if r > max_radius {
             max_radius = r;
         }
@@ -70,7 +65,7 @@ impl ChunkMetric {
         let dim = curve.dim();
         let mut max_p = 0.0_f64;
         for pt in curve.ctrlpts().chunks_exact(dim) {
-            let norm = pt.iter().map(|&v| v * v).sum::<f64>().sqrt();
+            let norm = safe_norm(pt);
             if norm > max_p {
                 max_p = norm;
             }
@@ -126,20 +121,12 @@ impl ChunkMetric {
                 if w < w_min {
                     w_min = w;
                 }
-                let inv_w = 1.0 / w;
-                let norm = chunk[..dim]
-                    .iter()
-                    .map(|&v| {
-                        let p = v * inv_w;
-                        p * p
-                    })
-                    .sum::<f64>()
-                    .sqrt();
-                if norm > max_p {
-                    max_p = norm;
+                let p_norm = safe_norm(&chunk[..dim]) / w;
+                if p_norm > max_p {
+                    max_p = p_norm;
                 }
             } else {
-                let norm = chunk.iter().map(|&v| v * v).sum::<f64>().sqrt();
+                let norm = safe_norm(chunk);
                 if norm > max_p {
                     max_p = norm;
                 }
@@ -156,7 +143,7 @@ impl ChunkMetric {
     #[inline]
     pub fn homog_tol(&self, tol: f64) -> f64 {
         if self.rational {
-            tol * self.global_w_min / (1.0 + self.global_max_p)
+            (tol / (1.0 + self.global_max_p)) * self.global_w_min
         } else {
             tol
         }
@@ -165,7 +152,7 @@ impl ChunkMetric {
     #[inline]
     pub fn euclidean_err_bound(&self, homog_err: f64) -> f64 {
         if self.rational {
-            homog_err * (1.0 + self.global_max_p) / self.global_w_min
+            (homog_err / self.global_w_min) * (1.0 + self.global_max_p)
         } else {
             homog_err
         }
@@ -178,15 +165,7 @@ impl ChunkMetric {
             .chunks_exact(self.chunk_len)
             .zip(b.chunks_exact(self.chunk_len))
         {
-            let d = ca
-                .iter()
-                .zip(cb.iter())
-                .map(|(&va, &vb)| {
-                    let diff = va - vb;
-                    diff * diff
-                })
-                .sum::<f64>()
-                .sqrt();
+            let d = safe_dist(ca, cb);
             if d > max_d {
                 max_d = d;
             }

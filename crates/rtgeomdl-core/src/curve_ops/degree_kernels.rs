@@ -1,8 +1,21 @@
 use super::kernels::{decompose_bezier_kernel, validate_super_buffer};
 use super::{BezierSegment, ChunkMetric, RemovalPlan};
+use crate::basis::{basis_funs_into, find_span};
 use crate::bezier::{bernstein, binomial};
 use crate::error::NurbsError;
-use crate::knot::{is_clamped, unique_knots_and_mults};
+use crate::knot::{greville_abscissae, is_clamped, unique_knots_and_mults};
+use crate::linalg::{collocation_banded, BandedPivLu};
+
+#[inline]
+fn safe_knot_ratio(num_hi: f64, num_lo: f64, den_hi: f64, den_lo: f64) -> f64 {
+    let num = num_hi - num_lo;
+    let den = den_hi - den_lo;
+    if num.is_finite() && den.is_finite() {
+        num / den
+    } else {
+        (0.5 * num_hi - 0.5 * num_lo) / (0.5 * den_hi - 0.5 * den_lo)
+    }
+}
 
 struct RemovalWindow {
     degree: usize,
@@ -46,9 +59,13 @@ fn eval_removal_step(
     while j - i > win.t {
         let iu = i as usize;
         let ju = j as usize;
-        let alfi = (win.u - knots[iu]) / (knots[(i + ord + win.t) as usize] - knots[iu]);
-        let alfj = (win.u - knots[(j - win.t) as usize])
-            / (knots[(j + ord) as usize] - knots[(j - win.t) as usize]);
+        let alfi = safe_knot_ratio(win.u, knots[iu], knots[(i + ord + win.t) as usize], knots[iu]);
+        let alfj = safe_knot_ratio(
+            win.u,
+            knots[(j - win.t) as usize],
+            knots[(j + ord) as usize],
+            knots[(j - win.t) as usize],
+        );
 
         let dst_i = (ii as usize) * ncomp;
         let prev_i = ((ii - 1) as usize) * ncomp;
@@ -85,7 +102,7 @@ fn eval_removal_step(
         metric.max_chunk_distance(&temp[a_off..a_off + ncomp], &temp[b_off..b_off + ncomp])
     } else {
         let iu = i as usize;
-        let alfi = (win.u - knots[iu]) / (knots[(i + ord + win.t) as usize] - knots[iu]);
+        let alfi = safe_knot_ratio(win.u, knots[iu], knots[(i + ord + win.t) as usize], knots[iu]);
         let one_minus_i = 1.0 - alfi;
         let a_off = ((ii + win.t + 1) as usize) * ncomp;
         let b_off = ((ii - 1) as usize) * ncomp;
@@ -314,14 +331,15 @@ fn reassemble_with_joint_removal<F>(
     segments: &[BezierSegment],
     ncomp: usize,
     q: usize,
+    joint_discontinuous: &[bool],
     mut plan_joint: F,
 ) -> Result<(Vec<f64>, Vec<f64>), NurbsError>
 where
     F: FnMut(usize, &[f64], &[f64], usize, usize) -> Result<Option<RemovalPlan>, NurbsError>,
 {
     let k_seg = segments.len();
-    let mut out_pw = Vec::with_capacity((k_seg * q + 1) * ncomp);
-    let mut out_kn = Vec::with_capacity(k_seg * q + q + 2);
+    let mut out_pw = Vec::with_capacity((k_seg * (q + 1)) * ncomp);
+    let mut out_kn = Vec::with_capacity(k_seg * (q + 1) + q + 2);
     out_pw.extend_from_slice(&segments[0].pw);
     out_kn.extend(std::iter::repeat_n(segments[0].u0, q + 1));
 
@@ -330,6 +348,11 @@ where
 
     for k in 1..k_seg {
         let seg = &segments[k];
+        if joint_discontinuous[k - 1] {
+            out_pw.extend_from_slice(&seg.pw);
+            out_kn.extend(std::iter::repeat_n(seg.u0, q + 1));
+            continue;
+        }
         let joint = out_pw.len() / ncomp - 1;
         let lo = joint - q;
 
@@ -364,6 +387,119 @@ where
     }
 
     out_kn.extend(std::iter::repeat_n(segments[k_seg - 1].u1, q + 1));
+    Ok((out_pw, out_kn))
+}
+
+fn elevate_continuous_component_collocation(
+    pw: &[f64],
+    ncomp: usize,
+    knots: &[f64],
+    degree: usize,
+    times: usize,
+    metric: ChunkMetric,
+) -> Result<(Vec<f64>, Vec<f64>), NurbsError> {
+    let ph = degree + times;
+    let unique = unique_knots_and_mults(knots)?;
+    let mut u_elev = Vec::with_capacity(knots.len() + unique.len() * times);
+    for &(u_val, mult) in &unique {
+        u_elev.extend(std::iter::repeat_n(u_val, mult + times));
+    }
+    let n_new = u_elev.len() - ph - 1;
+    let tau = greville_abscissae(ph, &u_elev)?;
+
+    let num_old = pw.len() / ncomp;
+    let n_old = num_old - 1;
+    let u_min = knots[degree];
+    let u_max = knots[num_old];
+
+    let mut basis = vec![0.0_f64; degree + 1];
+    let mut left = vec![0.0_f64; degree + 1];
+    let mut right = vec![0.0_f64; degree + 1];
+    let mut rhs = vec![0.0_f64; n_new * ncomp];
+
+    for (row, &u) in tau.iter().enumerate() {
+        let dst = row * ncomp;
+        if u == u_min {
+            rhs[dst..dst + ncomp].copy_from_slice(&pw[..ncomp]);
+            continue;
+        }
+        if u == u_max {
+            rhs[dst..dst + ncomp].copy_from_slice(&pw[n_old * ncomp..]);
+            continue;
+        }
+        let span = find_span(n_old, degree, u, knots)?;
+        basis_funs_into(span, u, degree, knots, &mut basis, &mut left, &mut right)?;
+        let first = span - degree;
+        for (j, &nb) in basis.iter().enumerate() {
+            let src = (first + j) * ncomp;
+            for c in 0..ncomp {
+                rhs[dst + c] += nb * pw[src + c];
+            }
+        }
+    }
+
+    let mat = collocation_banded(&tau, &u_elev, ph, n_new)?;
+    let lu = BandedPivLu::factor(&mat)?;
+    let out_pw = lu.solve_multi(&rhs, ncomp)?;
+    for i in 0..n_new {
+        let pt = &out_pw[i * ncomp..(i + 1) * ncomp];
+        if !pt.iter().all(|v| v.is_finite()) || !metric.all_weights_positive(pt) {
+            return Err(NurbsError::ConvergenceFailure {
+                reason: "degree elevation collocation produced invalid control points",
+                iterations: 0,
+            });
+        }
+    }
+    Ok((out_pw, u_elev))
+}
+
+fn elevate_degree_collocation(
+    pw: &[f64],
+    ncomp: usize,
+    knots: &[f64],
+    degree: usize,
+    times: usize,
+    metric: ChunkMetric,
+) -> Result<(Vec<f64>, Vec<f64>), NurbsError> {
+    let unique = unique_knots_and_mults(knots)?;
+    let mut split_points = Vec::new();
+    let mut cursor = unique[0].1;
+    for &(u_val, mult) in &unique[1..unique.len() - 1] {
+        if mult == degree + 1 {
+            split_points.push((cursor, u_val));
+        }
+        cursor += mult;
+    }
+
+    if split_points.is_empty() {
+        return elevate_continuous_component_collocation(pw, ncomp, knots, degree, times, metric);
+    }
+
+    let ph = degree + times;
+    let num_ctrlpts = pw.len() / ncomp;
+    let mut out_pw = Vec::new();
+    let mut out_kn = Vec::new();
+    let mut cp_start = 0usize;
+
+    for (idx, &(split_lo, _)) in split_points
+        .iter()
+        .chain(std::iter::once(&(num_ctrlpts, 0.0)))
+        .enumerate()
+    {
+        let sub_pw = &pw[cp_start * ncomp..split_lo * ncomp];
+        let sub_knots = &knots[cp_start..split_lo + degree + 1];
+        let (comp_pw, comp_kn) = elevate_continuous_component_collocation(
+            sub_pw, ncomp, sub_knots, degree, times, metric,
+        )?;
+        out_pw.extend_from_slice(&comp_pw);
+        if idx == 0 {
+            out_kn.extend_from_slice(&comp_kn);
+        } else {
+            out_kn.extend_from_slice(&comp_kn[ph + 1..]);
+        }
+        cp_start = split_lo;
+    }
+
     Ok((out_pw, out_kn))
 }
 
@@ -418,30 +554,48 @@ pub fn elevate_degree_kernel(
         });
     }
 
-    reassemble_with_joint_removal(&elevated_segments, ncomp, ph, |j, wpw, wkn, r, s| {
-        let remove_count = degree.saturating_sub(unique[j + 1].1);
-        if remove_count == 0 {
-            return Ok(None);
+    let joint_discontinuous: Vec<bool> = (0..elevated_segments.len().saturating_sub(1))
+        .map(|j| unique[j + 1].1 == degree + 1)
+        .collect();
+
+    let reassembled = reassemble_with_joint_removal(
+        &elevated_segments,
+        ncomp,
+        ph,
+        &joint_discontinuous,
+        |j, wpw, wkn, r, s| {
+            let remove_count = degree.saturating_sub(unique[j + 1].1);
+            if remove_count == 0 {
+                return Ok(None);
+            }
+            let plan = removal_try(
+                wpw,
+                ncomp,
+                wkn,
+                ph,
+                r,
+                s,
+                remove_count,
+                f64::INFINITY,
+                metric,
+            )?;
+            if plan.removals != remove_count {
+                return Err(NurbsError::ConvergenceFailure {
+                    reason: "degree elevation knot re-assembly failed",
+                    iterations: plan.removals,
+                });
+            }
+            Ok(Some(plan))
+        },
+    );
+
+    match reassembled {
+        Ok(res) => Ok(res),
+        Err(NurbsError::ConvergenceFailure { .. }) => {
+            elevate_degree_collocation(pw, ncomp, knots, degree, times, metric)
         }
-        let plan = removal_try(
-            wpw,
-            ncomp,
-            wkn,
-            ph,
-            r,
-            s,
-            remove_count,
-            f64::INFINITY,
-            metric,
-        )?;
-        if plan.removals != remove_count {
-            return Err(NurbsError::ConvergenceFailure {
-                reason: "degree elevation knot re-assembly failed",
-                iterations: plan.removals,
-            });
-        }
-        Ok(Some(plan))
-    })
+        Err(e) => Err(e),
+    }
 }
 
 pub fn degree_reduce_bezier_kernel(
@@ -608,8 +762,15 @@ pub fn degree_reduce_kernel(
     }
 
     let p_new = degree - 1;
-    let (cur_pw, cur_knots) =
-        reassemble_with_joint_removal(&reduced_segments, ncomp, p_new, |j, wpw, wkn, r, s| {
+    let joint_discontinuous: Vec<bool> = (0..reduced_segments.len().saturating_sub(1))
+        .map(|j| unique[j + 1].1 == degree + 1)
+        .collect();
+    let (cur_pw, cur_knots) = reassemble_with_joint_removal(
+        &reduced_segments,
+        ncomp,
+        p_new,
+        &joint_discontinuous,
+        |j, wpw, wkn, r, s| {
             let remove_count = degree.saturating_sub(unique[j + 1].1);
             if remove_count == 0 {
                 return Ok(None);
@@ -634,7 +795,8 @@ pub fn degree_reduce_kernel(
                 }
             }
             Ok(None)
-        })?;
+        },
+    )?;
 
     Ok((cur_pw, cur_knots, metric.euclidean_err_bound(max_homog_err)))
 }

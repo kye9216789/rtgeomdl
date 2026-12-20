@@ -21,9 +21,141 @@ pub(crate) fn norm_sq(a: &[f64]) -> f64 {
 
 #[inline]
 pub(crate) fn norm(a: &[f64]) -> f64 {
-    norm_sq(a).sqrt()
+    let mut max_abs = 0.0_f64;
+    for &x in a {
+        let ax = x.abs();
+        if !ax.is_finite() {
+            return ax;
+        }
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for &x in a {
+        let s = x / max_abs;
+        sum += s * s;
+    }
+    max_abs * sum.sqrt()
 }
 
+#[inline]
+pub(crate) fn dist(a: &[f64], b: &[f64]) -> f64 {
+    let mut max_abs = 0.0_f64;
+    let mut overflow = false;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = (x - y).abs();
+        if d.is_nan() {
+            return f64::NAN;
+        }
+        if d.is_infinite() {
+            overflow = true;
+            break;
+        }
+        if d > max_abs {
+            max_abs = d;
+        }
+    }
+    if !overflow {
+        if max_abs == 0.0 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let s = (x - y) / max_abs;
+            sum += s * s;
+        }
+        return max_abs * sum.sqrt();
+    }
+    let mut half_max = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let dh = (0.5 * x - 0.5 * y).abs();
+        if !dh.is_finite() {
+            return dh;
+        }
+        if dh > half_max {
+            half_max = dh;
+        }
+    }
+    if half_max == 0.0 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let s = (0.5 * x - 0.5 * y) / half_max;
+        sum += s * s;
+    }
+    2.0 * (half_max * sum.sqrt())
+}
+
+#[inline]
+pub(crate) fn half_dist(a: &[f64], b: &[f64]) -> f64 {
+    let mut half_max = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let dh = (0.5 * x - 0.5 * y).abs();
+        if !dh.is_finite() {
+            return dh;
+        }
+        if dh > half_max {
+            half_max = dh;
+        }
+    }
+    if half_max == 0.0 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let s = (0.5 * x - 0.5 * y) / half_max;
+        sum += s * s;
+    }
+    half_max * sum.sqrt()
+}
+
+#[inline]
+pub(crate) fn safe_unit_vec(v: &[f64], out: &mut [f64]) -> Option<f64> {
+    let mut max_abs = 0.0_f64;
+    for &x in v {
+        let ax = x.abs();
+        if !ax.is_finite() {
+            return None;
+        }
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
+    if max_abs == 0.0 {
+        return None;
+    }
+    let mut sum = 0.0_f64;
+    for (&x, dst) in v.iter().zip(out.iter_mut()) {
+        let s = x / max_abs;
+        *dst = s;
+        sum += s * s;
+    }
+    let scaled_norm = sum.sqrt();
+    if scaled_norm == 0.0 || !scaled_norm.is_finite() {
+        return None;
+    }
+    for dst in out.iter_mut().take(v.len()) {
+        *dst /= scaled_norm;
+    }
+    Some(max_abs * scaled_norm)
+}
+
+#[inline]
+pub(crate) fn safe_midpoint(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if sum.is_finite() {
+        0.5 * sum
+    } else {
+        0.5 * a + 0.5 * b
+    }
+}
+
+#[cfg(test)]
 #[inline]
 pub(crate) fn dist_sq(a: &[f64], b: &[f64]) -> f64 {
     a.iter()
@@ -37,7 +169,28 @@ pub(crate) fn dist_sq(a: &[f64], b: &[f64]) -> f64 {
 
 #[inline]
 fn segment_distance(a: &[f64], b: &[f64]) -> f64 {
-    dist_sq(a, b).sqrt()
+    dist(a, b)
+}
+
+fn normalize_chords_and_total(chords: &mut [f64]) -> f64 {
+    let mut max_c = 0.0_f64;
+    for &c in chords.iter() {
+        if !c.is_finite() {
+            return f64::NAN;
+        }
+        if c > max_c {
+            max_c = c;
+        }
+    }
+    if max_c == 0.0 {
+        return 0.0;
+    }
+    let mut total = 0.0_f64;
+    for c in chords.iter_mut() {
+        *c /= max_c;
+        total += *c;
+    }
+    total
 }
 
 #[inline]
@@ -174,23 +327,44 @@ pub fn parameterize_points(
     }
 
     let mut chords = Vec::with_capacity(n);
-    let mut total = 0.0;
+    let mut use_half = false;
     for k in 1..n_pts {
         let a = &points[(k - 1) * dim..k * dim];
         let b = &points[k * dim..(k + 1) * dim];
-        let dist = segment_distance(a, b);
-        if dist == 0.0 {
+        let d = segment_distance(a, b);
+        if d == 0.0 {
             return Err(NurbsError::DuplicatePoints { index: k });
         }
+        if !d.is_finite() {
+            use_half = true;
+            break;
+        }
         let step = match method {
-            ParamMethod::ChordLength => dist,
-            ParamMethod::Centripetal => dist.sqrt(),
+            ParamMethod::ChordLength => d,
+            ParamMethod::Centripetal => d.sqrt(),
             ParamMethod::Uniform => unreachable!(),
         };
         chords.push(step);
-        total += step;
+    }
+    if use_half {
+        chords.clear();
+        for k in 1..n_pts {
+            let a = &points[(k - 1) * dim..k * dim];
+            let b = &points[k * dim..(k + 1) * dim];
+            let d = half_dist(a, b);
+            if d == 0.0 {
+                return Err(NurbsError::DuplicatePoints { index: k });
+            }
+            let step = match method {
+                ParamMethod::ChordLength => d,
+                ParamMethod::Centripetal => d.sqrt(),
+                ParamMethod::Uniform => unreachable!(),
+            };
+            chords.push(step);
+        }
     }
 
+    let total = normalize_chords_and_total(&mut chords);
     if total == 0.0 || !total.is_finite() {
         return Err(NurbsError::DegenerateData {
             reason: "total chord length is zero or non-finite",
@@ -200,9 +374,13 @@ pub fn parameterize_points(
     let mut u = Vec::with_capacity(n_pts);
     u.push(0.0);
     let mut acc = 0.0;
-    for &step in &chords[..n - 1] {
+    for (idx, &step) in chords[..n - 1].iter().enumerate() {
         acc += step;
-        u.push(acc / total);
+        let uk = acc / total;
+        if !uk.is_finite() || uk <= u[idx] || uk >= 1.0 {
+            return Err(NurbsError::DuplicatePoints { index: idx + 1 });
+        }
+        u.push(uk);
     }
     u.push(1.0);
     Ok(u)
@@ -220,26 +398,50 @@ pub fn parameterize_closed_points(
     }
 
     let mut chords = Vec::with_capacity(n_pts);
-    let mut total = 0.0;
+    let mut use_half = false;
     for k in 0..n_pts {
         let next = (k + 1) % n_pts;
         let a = &points[k * dim..(k + 1) * dim];
         let b = &points[next * dim..(next + 1) * dim];
-        let dist = segment_distance(a, b);
-        if dist == 0.0 {
+        let d = segment_distance(a, b);
+        if d == 0.0 {
             return Err(NurbsError::DuplicatePoints {
                 index: if next == 0 { n_pts - 1 } else { next },
             });
         }
+        if !d.is_finite() {
+            use_half = true;
+            break;
+        }
         let step = match method {
-            ParamMethod::ChordLength => dist,
-            ParamMethod::Centripetal => dist.sqrt(),
+            ParamMethod::ChordLength => d,
+            ParamMethod::Centripetal => d.sqrt(),
             ParamMethod::Uniform => unreachable!(),
         };
         chords.push(step);
-        total += step;
+    }
+    if use_half {
+        chords.clear();
+        for k in 0..n_pts {
+            let next = (k + 1) % n_pts;
+            let a = &points[k * dim..(k + 1) * dim];
+            let b = &points[next * dim..(next + 1) * dim];
+            let d = half_dist(a, b);
+            if d == 0.0 {
+                return Err(NurbsError::DuplicatePoints {
+                    index: if next == 0 { n_pts - 1 } else { next },
+                });
+            }
+            let step = match method {
+                ParamMethod::ChordLength => d,
+                ParamMethod::Centripetal => d.sqrt(),
+                ParamMethod::Uniform => unreachable!(),
+            };
+            chords.push(step);
+        }
     }
 
+    let total = normalize_chords_and_total(&mut chords);
     if total == 0.0 || !total.is_finite() {
         return Err(NurbsError::DegenerateData {
             reason: "total closed chord length is zero or non-finite",
@@ -249,9 +451,13 @@ pub fn parameterize_closed_points(
     let mut u = Vec::with_capacity(n_pts);
     u.push(0.0);
     let mut acc = 0.0;
-    for &step in &chords[..n_pts - 1] {
+    for (idx, &step) in chords[..n_pts - 1].iter().enumerate() {
         acc += step;
-        u.push(acc / total);
+        let uk = acc / total;
+        if !uk.is_finite() || uk <= u[idx] || uk >= 1.0 {
+            return Err(NurbsError::DuplicatePoints { index: idx + 1 });
+        }
+        u.push(uk);
     }
     Ok(u)
 }
@@ -302,30 +508,45 @@ pub fn parameterize_grid(
     }
 
     let mut uk = vec![0.0; nu];
-    let mut cds_u = vec![0.0; nu];
+    let mut cds_u = vec![0.0; nu - 1];
     let mut num_u = 0usize;
 
     for l in 0..nv {
-        let mut total = 0.0;
-        for (k, cd) in cds_u.iter_mut().enumerate().take(nu).skip(1) {
-            let a_off = ((k - 1) * nv + l) * dim;
-            let b_off = (k * nv + l) * dim;
-            let dist = segment_distance(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
-            let step = match method {
-                ParamMethod::ChordLength => dist,
-                ParamMethod::Centripetal => dist.sqrt(),
+        let mut use_half = false;
+        for (k, cd) in cds_u.iter_mut().enumerate() {
+            let a_off = (k * nv + l) * dim;
+            let b_off = ((k + 1) * nv + l) * dim;
+            let d = segment_distance(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
+            if !d.is_finite() {
+                use_half = true;
+                break;
+            }
+            *cd = match method {
+                ParamMethod::ChordLength => d,
+                ParamMethod::Centripetal => d.sqrt(),
                 ParamMethod::Uniform => unreachable!(),
             };
-            *cd = step;
-            total += step;
         }
-        if total == 0.0 {
+        if use_half {
+            for (k, cd) in cds_u.iter_mut().enumerate() {
+                let a_off = (k * nv + l) * dim;
+                let b_off = ((k + 1) * nv + l) * dim;
+                let d = half_dist(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
+                *cd = match method {
+                    ParamMethod::ChordLength => d,
+                    ParamMethod::Centripetal => d.sqrt(),
+                    ParamMethod::Uniform => unreachable!(),
+                };
+            }
+        }
+        let total = normalize_chords_and_total(&mut cds_u);
+        if total == 0.0 || !total.is_finite() {
             continue;
         }
         num_u += 1;
         let mut d = 0.0;
         for k in 1..(nu - 1) {
-            d += cds_u[k];
+            d += cds_u[k - 1];
             uk[k] += d / total;
         }
     }
@@ -343,36 +564,51 @@ pub fn parameterize_grid(
     uk[nu - 1] = 1.0;
 
     for k in 1..nu {
-        if uk[k] <= uk[k - 1] {
+        if !uk[k].is_finite() || uk[k] <= uk[k - 1] {
             return Err(NurbsError::DuplicatePoints { index: k });
         }
     }
 
     let mut vl = vec![0.0; nv];
-    let mut cds_v = vec![0.0; nv];
+    let mut cds_v = vec![0.0; nv - 1];
     let mut num_v = 0usize;
 
     for k in 0..nu {
-        let mut total = 0.0;
-        for (l, cd) in cds_v.iter_mut().enumerate().take(nv).skip(1) {
-            let a_off = (k * nv + (l - 1)) * dim;
-            let b_off = (k * nv + l) * dim;
-            let dist = segment_distance(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
-            let step = match method {
-                ParamMethod::ChordLength => dist,
-                ParamMethod::Centripetal => dist.sqrt(),
+        let mut use_half = false;
+        for (l, cd) in cds_v.iter_mut().enumerate() {
+            let a_off = (k * nv + l) * dim;
+            let b_off = (k * nv + l + 1) * dim;
+            let d = segment_distance(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
+            if !d.is_finite() {
+                use_half = true;
+                break;
+            }
+            *cd = match method {
+                ParamMethod::ChordLength => d,
+                ParamMethod::Centripetal => d.sqrt(),
                 ParamMethod::Uniform => unreachable!(),
             };
-            *cd = step;
-            total += step;
         }
-        if total == 0.0 {
+        if use_half {
+            for (l, cd) in cds_v.iter_mut().enumerate() {
+                let a_off = (k * nv + l) * dim;
+                let b_off = (k * nv + l + 1) * dim;
+                let d = half_dist(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
+                *cd = match method {
+                    ParamMethod::ChordLength => d,
+                    ParamMethod::Centripetal => d.sqrt(),
+                    ParamMethod::Uniform => unreachable!(),
+                };
+            }
+        }
+        let total = normalize_chords_and_total(&mut cds_v);
+        if total == 0.0 || !total.is_finite() {
             continue;
         }
         num_v += 1;
         let mut d = 0.0;
         for l in 1..(nv - 1) {
-            d += cds_v[l];
+            d += cds_v[l - 1];
             vl[l] += d / total;
         }
     }
@@ -390,7 +626,7 @@ pub fn parameterize_grid(
     vl[nv - 1] = 1.0;
 
     for l in 1..nv {
-        if vl[l] <= vl[l - 1] {
+        if !vl[l].is_finite() || vl[l] <= vl[l - 1] {
             return Err(NurbsError::DuplicatePoints { index: l });
         }
     }

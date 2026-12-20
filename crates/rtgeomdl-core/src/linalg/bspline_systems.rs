@@ -331,3 +331,77 @@ pub fn fairness_matrix_banded(
 
     Ok(energy)
 }
+
+pub(crate) fn fairness_sqrt_rows(
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+) -> Result<(Vec<f64>, usize), NurbsError> {
+    if num_ctrlpts == 0 {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    let expected_knots = num_ctrlpts + degree + 1;
+    if knots.len() != expected_knots {
+        return Err(NurbsError::InvalidKnotVectorLength {
+            expected: expected_knots,
+            actual: knots.len(),
+        });
+    }
+    if degree <= 1 {
+        return Ok((Vec::new(), 0));
+    }
+
+    let req_order = degree - 1;
+    let sub_panels = req_order.div_ceil(16);
+    let gl_order = req_order.min(16);
+    let half_rule = gauss_legendre_half_rule(gl_order)?;
+    let mut ders = vec![0.0_f64; 3 * (degree + 1)];
+    let mut basis_scratch = DersBasisScratch::new(degree);
+    let d2_off = 2 * (degree + 1);
+    let mut rows: Vec<f64> = Vec::new();
+    let mut n_rows = 0usize;
+
+    let mut push_node = |span: usize, u: f64, w_quad: f64| {
+        let sqrt_w = w_quad.sqrt();
+        let col_start = span - degree;
+        ders_basis_funs_with_scratch(span, u, degree, 2, knots, &mut ders, &mut basis_scratch);
+        let d2 = &ders[d2_off..d2_off + degree + 1];
+        let base = rows.len();
+        rows.resize(base + num_ctrlpts, 0.0);
+        for (i, &di) in d2.iter().enumerate() {
+            rows[base + col_start + i] = sqrt_w * di;
+        }
+        n_rows += 1;
+    };
+
+    for span in degree..num_ctrlpts {
+        let a = knots[span];
+        let b = knots[span + 1];
+        if b <= a {
+            continue;
+        }
+        let panel_len = (b - a) / sub_panels as f64;
+        for panel in 0..sub_panels {
+            let pa = a + panel as f64 * panel_len;
+            let pb = if panel + 1 == sub_panels {
+                b
+            } else {
+                pa + panel_len
+            };
+            let half = 0.5 * (pb - pa);
+            let mid = 0.5 * (pa + pb);
+            for &(xi, wi) in half_rule {
+                let w_quad = half * wi;
+                if xi == 0.0 {
+                    push_node(span, mid, w_quad);
+                } else {
+                    let dx = half * xi;
+                    push_node(span, mid - dx, w_quad);
+                    push_node(span, mid + dx, w_quad);
+                }
+            }
+        }
+    }
+
+    Ok((rows, n_rows))
+}

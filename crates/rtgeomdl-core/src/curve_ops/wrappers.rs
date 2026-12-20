@@ -7,14 +7,13 @@ use super::{center_points, unshift_points, ChunkMetric};
 use crate::basis::find_span_mult;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::homog::{lift_strided, project_strided, HomogCurve};
+use crate::homog::{
+    geometric_weight_scale, lift_strided_scaled, local_weight_scale, project_strided, HomogCurve,
+};
 use crate::knot::{is_clamped, is_periodic_knots};
+use crate::param::dist as safe_dist;
 
-fn curve_from_homog(hc: &HomogCurve) -> Result<NurbsCurve, NurbsError> {
-    let (ctrlpts, weights) = hc.to_euclidean()?;
-    NurbsCurve::new(hc.degree, hc.dim, ctrlpts, hc.knots.clone(), weights)
-}
-
+#[cfg(test)]
 pub(super) fn curve_to_homog(curve: &NurbsCurve) -> Result<HomogCurve, NurbsError> {
     HomogCurve::from_euclidean(
         curve.degree(),
@@ -25,40 +24,70 @@ pub(super) fn curve_to_homog(curve: &NurbsCurve) -> Result<HomogCurve, NurbsErro
     )
 }
 
-fn curve_to_centered_homog(
-    curve: &NurbsCurve,
-) -> Result<(HomogCurve, Option<Vec<f64>>, ChunkMetric), NurbsError> {
+type CenteredHomog = (HomogCurve, Option<Vec<f64>>, f64, ChunkMetric);
+
+fn curve_to_centered_homog(curve: &NurbsCurve) -> Result<CenteredHomog, NurbsError> {
     match curve.weights() {
         Some(weights) => {
             let dim = curve.dim();
             let (shifted, origin, max_radius) = center_points(curve.ctrlpts(), dim);
-            let w_min = weights.iter().copied().fold(f64::INFINITY, f64::min);
-            let hc = HomogCurve::from_euclidean(
-                curve.degree(),
+            let w_scale = geometric_weight_scale(weights)?;
+            let mut pw = vec![0.0_f64; curve.num_ctrlpts() * (dim + 1)];
+            lift_strided_scaled(&shifted, weights, dim, None, w_scale, &mut pw)?;
+            let w_min = weights
+                .iter()
+                .map(|&w| w / w_scale)
+                .fold(f64::INFINITY, f64::min);
+            let hc = HomogCurve {
+                degree: curve.degree(),
                 dim,
-                &shifted,
-                curve.knots().to_vec(),
-                Some(weights),
-            )?;
+                rational: true,
+                pw,
+                knots: curve.knots().to_vec(),
+            };
             let metric = ChunkMetric {
                 chunk_len: dim + 1,
                 rational: true,
                 global_w_min: w_min,
                 global_max_p: max_radius,
             };
-            Ok((hc, Some(origin), metric))
+            Ok((hc, Some(origin), w_scale, metric))
         }
-        None => Ok((curve_to_homog(curve)?, None, ChunkMetric::from_curve(curve))),
+        None => {
+            let hc = HomogCurve::from_euclidean(
+                curve.degree(),
+                curve.dim(),
+                curve.ctrlpts(),
+                curve.knots().to_vec(),
+                None,
+            )?;
+            Ok((hc, None, 1.0, ChunkMetric::from_curve(curve)))
+        }
     }
 }
 
 fn curve_from_centered_homog(
     hc: &HomogCurve,
     origin: Option<&[f64]>,
+    w_scale: f64,
 ) -> Result<NurbsCurve, NurbsError> {
-    let (mut ctrlpts, weights) = hc.to_euclidean()?;
+    let (mut ctrlpts, mut weights) = hc.to_euclidean()?;
     if let Some(orig) = origin {
         unshift_points(&mut ctrlpts, hc.dim, orig);
+    }
+    if let Some(ref mut ws) = weights {
+        if w_scale != 1.0
+            && w_scale.is_finite()
+            && w_scale > 0.0
+            && ws.iter().all(|&w| {
+                let r = w * w_scale;
+                r.is_finite() && r > 0.0
+            })
+        {
+            for w in ws.iter_mut() {
+                *w *= w_scale;
+            }
+        }
     }
     NurbsCurve::new(hc.degree, hc.dim, ctrlpts, hc.knots.clone(), weights)
 }
@@ -76,15 +105,7 @@ impl NurbsCurve {
         for j in 0..p {
             let a = &ctrlpts[j * dim..(j + 1) * dim];
             let b = &ctrlpts[(wrap_start + j) * dim..(wrap_start + j + 1) * dim];
-            let dist_sq: f64 = a
-                .iter()
-                .zip(b.iter())
-                .map(|(&va, &vb)| {
-                    let d = va - vb;
-                    d * d
-                })
-                .sum();
-            if dist_sq.sqrt() > tol {
+            if safe_dist(a, b) > tol {
                 return false;
             }
         }
@@ -110,19 +131,23 @@ impl NurbsCurve {
         if times == 0 || (self.is_clamped() && (u == u_min || u == u_max)) {
             return Ok(self.clone());
         }
-        let hc = curve_to_homog(self)?;
+        let (hc, origin, w_scale, _metric) = curve_to_centered_homog(self)?;
         let (pw, knots) = insert_knot_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree, u, times)?;
-        curve_from_homog(&HomogCurve {
-            degree: hc.degree,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw,
-            knots,
-        })
+        curve_from_centered_homog(
+            &HomogCurve {
+                degree: hc.degree,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw,
+                knots,
+            },
+            origin.as_deref(),
+            w_scale,
+        )
     }
 
     pub fn eval_corner_cut(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
-        let hc = curve_to_homog(self)?;
+        let (hc, origin, _w_scale, _metric) = curve_to_centered_homog(self)?;
         let pt_w = eval_corner_cut_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree, u)?;
         if !hc.rational {
             return Ok(pt_w);
@@ -130,6 +155,11 @@ impl NurbsCurve {
         let mut pt = vec![0.0_f64; hc.dim];
         let mut w = [0.0_f64; 1];
         project_strided(&pt_w, hc.dim, &mut pt, &mut w)?;
+        if let Some(orig) = origin {
+            for d in 0..hc.dim {
+                pt[d] += orig[d];
+            }
+        }
         Ok(pt)
     }
 
@@ -137,15 +167,19 @@ impl NurbsCurve {
         if new_knots.is_empty() {
             return Ok(self.clone());
         }
-        let hc = curve_to_homog(self)?;
+        let (hc, origin, w_scale, _metric) = curve_to_centered_homog(self)?;
         let (pw, knots) = refine_knots_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree, new_knots)?;
-        curve_from_homog(&HomogCurve {
-            degree: hc.degree,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw,
-            knots,
-        })
+        curve_from_centered_homog(
+            &HomogCurve {
+                degree: hc.degree,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw,
+                knots,
+            },
+            origin.as_deref(),
+            w_scale,
+        )
     }
 
     pub fn split(&self, u: f64) -> Result<(NurbsCurve, NurbsCurve), NurbsError> {
@@ -160,7 +194,7 @@ impl NurbsCurve {
         let (k, s) = find_span_mult(n, p, u, self.knots())?;
         let r = p.saturating_sub(s);
 
-        let hc = curve_to_homog(self)?;
+        let (hc, origin, w_scale, _metric) = curve_to_centered_homog(self)?;
         let ncomp = hc.ncomp();
         let (ins_pw, ins_knots) = insert_knot_kernel(&hc.pw, ncomp, &hc.knots, p, u, r)?;
 
@@ -177,25 +211,33 @@ impl NurbsCurve {
         right_knots.push(u);
         right_knots.extend_from_slice(&ins_knots[(k_new - p + 1)..]);
 
-        let left = curve_from_homog(&HomogCurve {
-            degree: p,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw: left_pw,
-            knots: left_knots,
-        })?;
-        let right = curve_from_homog(&HomogCurve {
-            degree: p,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw: right_pw,
-            knots: right_knots,
-        })?;
+        let left = curve_from_centered_homog(
+            &HomogCurve {
+                degree: p,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw: left_pw,
+                knots: left_knots,
+            },
+            origin.as_deref(),
+            w_scale,
+        )?;
+        let right = curve_from_centered_homog(
+            &HomogCurve {
+                degree: p,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw: right_pw,
+                knots: right_knots,
+            },
+            origin.as_deref(),
+            w_scale,
+        )?;
         Ok((left, right))
     }
 
     pub fn decompose_bezier(&self) -> Result<Vec<NurbsCurve>, NurbsError> {
-        let hc = curve_to_homog(self)?;
+        let (hc, origin, w_scale, _metric) = curve_to_centered_homog(self)?;
         let p = hc.degree;
         let segments = decompose_bezier_kernel(&hc.pw, hc.ncomp(), &hc.knots, p)?;
         let mut curves = Vec::with_capacity(segments.len());
@@ -203,13 +245,17 @@ impl NurbsCurve {
             let mut knots = Vec::with_capacity(2 * (p + 1));
             knots.extend(std::iter::repeat_n(seg.u0, p + 1));
             knots.extend(std::iter::repeat_n(seg.u1, p + 1));
-            curves.push(curve_from_homog(&HomogCurve {
-                degree: p,
-                dim: hc.dim,
-                rational: hc.rational,
-                pw: seg.pw,
-                knots,
-            })?);
+            curves.push(curve_from_centered_homog(
+                &HomogCurve {
+                    degree: p,
+                    dim: hc.dim,
+                    rational: hc.rational,
+                    pw: seg.pw,
+                    knots,
+                },
+                origin.as_deref(),
+                w_scale,
+            )?);
         }
         Ok(curves)
     }
@@ -218,27 +264,35 @@ impl NurbsCurve {
         if self.is_clamped() {
             return Ok(self.clone());
         }
-        let hc = curve_to_homog(self)?;
+        let (hc, origin, w_scale, _metric) = curve_to_centered_homog(self)?;
         let (pw, knots) = clamp_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree)?;
-        curve_from_homog(&HomogCurve {
-            degree: hc.degree,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw,
-            knots,
-        })
+        curve_from_centered_homog(
+            &HomogCurve {
+                degree: hc.degree,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw,
+                knots,
+            },
+            origin.as_deref(),
+            w_scale,
+        )
     }
 
     pub fn unclamp(&self) -> Result<NurbsCurve, NurbsError> {
-        let hc = curve_to_homog(self)?;
+        let (hc, origin, w_scale, _metric) = curve_to_centered_homog(self)?;
         let (pw, knots) = unclamp_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree)?;
-        curve_from_homog(&HomogCurve {
-            degree: hc.degree,
-            dim: hc.dim,
-            rational: hc.rational,
-            pw,
-            knots,
-        })
+        curve_from_centered_homog(
+            &HomogCurve {
+                degree: hc.degree,
+                dim: hc.dim,
+                rational: hc.rational,
+                pw,
+                knots,
+            },
+            origin.as_deref(),
+            w_scale,
+        )
     }
 
     pub fn reverse(&self) -> Result<NurbsCurve, NurbsError> {
@@ -338,10 +392,13 @@ impl NurbsCurve {
         let num_ctrlpts = self.num_ctrlpts();
         let mut pw_in = vec![0.0_f64; num_ctrlpts * hdim];
         match self.weights() {
-            Some(w) => lift_strided(self.ctrlpts(), w, dim, &mut pw_in)?,
+            Some(w) => {
+                let w_scale = local_weight_scale(w);
+                lift_strided_scaled(self.ctrlpts(), w, dim, None, w_scale, &mut pw_in)?;
+            }
             None => {
                 let ones = vec![1.0_f64; num_ctrlpts];
-                lift_strided(self.ctrlpts(), &ones, dim, &mut pw_in)?;
+                lift_strided_scaled(self.ctrlpts(), &ones, dim, None, 1.0, &mut pw_in)?;
             }
         }
 
@@ -366,7 +423,7 @@ impl NurbsCurve {
         let w0 = out_weights[0];
         let all_equal = out_weights
             .iter()
-            .all(|&w| (w - w0).abs() <= 1e-14 * w0.abs().max(1.0));
+            .all(|&w| (w - w0).abs() <= 1e-14 * w0.abs());
         let weights_opt = if all_equal && !self.is_rational() {
             None
         } else {
@@ -390,11 +447,31 @@ impl NurbsCurve {
             });
         }
         let (u_min, u_max) = self.domain();
-        let scale = (s_max - s_min) / (u_max - u_min);
+        let u_span = u_max - u_min;
+        let s_span = s_max - s_min;
+        let u_finite = u_span.is_finite();
+        let s_finite = s_span.is_finite();
+        let u_half_span = 0.5 * u_max - 0.5 * u_min;
         let mut new_knots: Vec<f64> = self
             .knots()
             .iter()
-            .map(|&u| s_min + (u - u_min) * scale)
+            .map(|&u| {
+                let t = if u_finite {
+                    let du = u - u_min;
+                    if du.is_finite() {
+                        du / u_span
+                    } else {
+                        (0.5 * u - 0.5 * u_min) / u_half_span
+                    }
+                } else {
+                    (0.5 * u - 0.5 * u_min) / u_half_span
+                };
+                if s_finite {
+                    s_min + t * s_span
+                } else {
+                    (1.0 - t) * s_min + t * s_max
+                }
+            })
             .collect();
         let p = self.degree();
         let num_ctrlpts = self.num_ctrlpts();
@@ -484,7 +561,17 @@ impl NurbsCurve {
             log_scales.push(log_prod);
         }
 
-        let log_anchor = log_scales[0];
+        let mut log_min = f64::INFINITY;
+        let mut log_max = f64::NEG_INFINITY;
+        for &ls in &log_scales {
+            if ls < log_min {
+                log_min = ls;
+            }
+            if ls > log_max {
+                log_max = ls;
+            }
+        }
+        let log_anchor = 0.5 * (log_min + log_max);
         let mut new_weights = Vec::with_capacity(num_ctrlpts);
         for (i, &log_s) in log_scales.iter().enumerate() {
             let base_w = self.weights().map_or(1.0, |w| w[i]);
@@ -543,7 +630,7 @@ impl NurbsCurve {
             return Ok((self.clone(), 0));
         }
 
-        let (hc, origin, metric) = curve_to_centered_homog(self)?;
+        let (hc, origin, w_scale, metric) = curve_to_centered_homog(self)?;
         let (pw, knots, removed) =
             remove_knot_kernel(&hc.pw, hc.ncomp(), &hc.knots, p, r, s, num, tol, metric)?;
         if removed == 0 {
@@ -558,6 +645,7 @@ impl NurbsCurve {
                 knots,
             },
             origin.as_deref(),
+            w_scale,
         )?;
         Ok((curve, removed))
     }
@@ -569,7 +657,7 @@ impl NurbsCurve {
             }
             return Ok(self.clone());
         }
-        let (hc, origin, metric) = curve_to_centered_homog(self)?;
+        let (hc, origin, w_scale, metric) = curve_to_centered_homog(self)?;
         let (pw, knots) =
             elevate_degree_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree, times, metric)?;
         curve_from_centered_homog(
@@ -581,6 +669,7 @@ impl NurbsCurve {
                 knots,
             },
             origin.as_deref(),
+            w_scale,
         )
     }
 
@@ -590,7 +679,7 @@ impl NurbsCurve {
                 reason: "degree reduction tolerance must be finite and non-negative",
             });
         }
-        let (hc, origin, metric) = curve_to_centered_homog(self)?;
+        let (hc, origin, w_scale, metric) = curve_to_centered_homog(self)?;
         let (pw, knots, max_err) =
             degree_reduce_kernel(&hc.pw, hc.ncomp(), &hc.knots, hc.degree, tol, metric)?;
         let curve = curve_from_centered_homog(
@@ -602,6 +691,7 @@ impl NurbsCurve {
                 knots,
             },
             origin.as_deref(),
+            w_scale,
         )?;
         Ok((curve, max_err))
     }

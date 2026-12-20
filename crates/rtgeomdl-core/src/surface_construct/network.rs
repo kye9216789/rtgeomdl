@@ -5,7 +5,7 @@ use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::fitting::surface::interpolate_surface_with_params;
 use crate::knot::average_knots;
-use crate::param::{dist_sq, validate_params_strict};
+use crate::param::{dist, norm, safe_midpoint, validate_params_strict};
 use crate::surface::NurbsSurface;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,12 +15,10 @@ pub struct CoonsSurfaceResult {
 }
 
 fn twist_mismatch_norm(c1_d: &[f64], c0_d: &[f64], d1_d: &[f64], d0_d: &[f64]) -> f64 {
-    let mut acc = 0.0_f64;
-    for d in 0..c1_d.len() {
-        let diff = (c1_d[d] - c0_d[d]) - (d1_d[d] - d0_d[d]);
-        acc += diff * diff;
-    }
-    acc.sqrt()
+    let diffs: Vec<f64> = (0..c1_d.len())
+        .map(|d| (c1_d[d] - c0_d[d]) - (d1_d[d] - d0_d[d]))
+        .collect();
+    norm(&diffs)
 }
 
 pub fn make_coons_surface(
@@ -72,7 +70,7 @@ pub fn make_coons_surface(
         (&c1_1, &d1_1),
     ];
     for &(a, b) in &corners {
-        if dist_sq(a, b).sqrt() > corner_tol {
+        if dist(a, b) > corner_tol {
             return Err(NurbsError::InvalidParameters {
                 reason: "Coons boundary curves do not meet within corner_tol",
             });
@@ -80,7 +78,10 @@ pub fn make_coons_surface(
     }
 
     let avg = |a: &[f64], b: &[f64]| -> Vec<f64> {
-        a.iter().zip(b.iter()).map(|(&x, &y)| 0.5 * (x + y)).collect()
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| safe_midpoint(x, y))
+            .collect()
     };
     let s00 = avg(&c0_0, &d0_0);
     let s10 = avg(&c0_1, &d1_0);
@@ -191,14 +192,14 @@ pub fn make_gordon_surface(
         for (k, &vk) in v_params.iter().enumerate() {
             let pc = u_norm[k].eval(ul)?;
             let pd = v_norm[l].eval(vk)?;
-            if dist_sq(&pc, &pd).sqrt() > tol {
+            if dist(&pc, &pd) > tol {
                 return Err(NurbsError::DegenerateData {
                     reason: "Gordon curve network intersection mismatch exceeds tolerance",
                 });
             }
             let base = (l * nv_net + k) * dim;
             for d in 0..dim {
-                q_grid[base + d] = 0.5 * (pc[d] + pd[d]);
+                q_grid[base + d] = safe_midpoint(pc[d], pd[d]);
             }
         }
     }

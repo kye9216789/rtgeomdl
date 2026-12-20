@@ -4,9 +4,9 @@ use crate::error::NurbsError;
 use crate::fitting::{normalize_data, FitOptions};
 use crate::knot::{approx_knots, average_knots, validate_knot_vector};
 use crate::linalg::{
-    check_schoenberg_whitney, collocation_banded, fairness_matrix_banded, normal_equations_banded,
-    solve_dense_llt, solve_dense_lu, BandedCholesky, BandedLu, BandedMatrix, LinalgPar,
-    SymBandedMatrix,
+    check_schoenberg_whitney, collocation_banded, fairness_matrix_banded, fairness_sqrt_rows,
+    normal_equations_banded, solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq,
+    BandedCholesky, BandedLu, BandedMatrix, LinalgPar, SymBandedMatrix,
 };
 use crate::param::{parameterize_grid, validate_params_strict, ParamMethod};
 use crate::surface::NurbsSurface;
@@ -131,6 +131,124 @@ fn solve_sym_banded_multi_rhs(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn solve_lsq_axis_qr_multi_rhs(
+    params: &[f64],
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+    rhs: &[f64],
+    n_rhs: usize,
+    pin_endpoints: bool,
+    smoothing_lambda: f64,
+) -> Result<Vec<f64>, NurbsError> {
+    let m = params.len();
+    let n = num_ctrlpts - 1;
+    let (mut f_rows_data, f_nrows) = if smoothing_lambda > 0.0 {
+        fairness_sqrt_rows(knots, degree, num_ctrlpts)?
+    } else {
+        (Vec::new(), 0)
+    };
+    if f_nrows > 0 {
+        let sqrt_lam = smoothing_lambda.sqrt();
+        for val in &mut f_rows_data {
+            *val *= sqrt_lam;
+        }
+    }
+    let total_rows = m + f_nrows;
+
+    if pin_endpoints {
+        let mut out = vec![0.0_f64; num_ctrlpts * n_rhs];
+        let last_cp = num_ctrlpts - 1;
+        out[0..n_rhs].copy_from_slice(&rhs[0..n_rhs]);
+        out[last_cp * n_rhs..num_ctrlpts * n_rhs]
+            .copy_from_slice(&rhs[(m - 1) * n_rhs..m * n_rhs]);
+        if num_ctrlpts == 2 {
+            return Ok(out);
+        }
+        let n_int = num_ctrlpts - 2;
+        let p0 = &out[0..n_rhs];
+        let pn = &out[last_cp * n_rhs..num_ctrlpts * n_rhs];
+        let mut a_mat = vec![0.0_f64; total_rows * n_int];
+        let mut b_mat = vec![0.0_f64; total_rows * n_rhs];
+        let mut basis = vec![0.0_f64; degree + 1];
+        let mut left = vec![0.0_f64; degree + 1];
+        let mut right = vec![0.0_f64; degree + 1];
+
+        for (k, &u) in params.iter().enumerate() {
+            let span = find_span(n, degree, u, knots)?;
+            basis_funs_into(span, u, degree, knots, &mut basis, &mut left, &mut right)?;
+            let col_start = span - degree;
+            let dst_b = &mut b_mat[k * n_rhs..(k + 1) * n_rhs];
+            dst_b.copy_from_slice(&rhs[k * n_rhs..(k + 1) * n_rhs]);
+            for (a, &na) in basis.iter().enumerate() {
+                if na == 0.0 {
+                    continue;
+                }
+                let col = col_start + a;
+                if col == 0 {
+                    for c in 0..n_rhs {
+                        dst_b[c] -= na * p0[c];
+                    }
+                } else if col == last_cp {
+                    for c in 0..n_rhs {
+                        dst_b[c] -= na * pn[c];
+                    }
+                } else {
+                    a_mat[k * n_int + (col - 1)] = na;
+                }
+            }
+        }
+        for r in 0..f_nrows {
+            let f_row = &f_rows_data[r * num_ctrlpts..(r + 1) * num_ctrlpts];
+            let a_row = &mut a_mat[(m + r) * n_int..(m + r + 1) * n_int];
+            a_row.copy_from_slice(&f_row[1..last_cp]);
+            let f0 = f_row[0];
+            let fn_last = f_row[last_cp];
+            let dst_b = &mut b_mat[(m + r) * n_rhs..(m + r + 1) * n_rhs];
+            if f0 != 0.0 {
+                for c in 0..n_rhs {
+                    dst_b[c] -= f0 * p0[c];
+                }
+            }
+            if fn_last != 0.0 {
+                for c in 0..n_rhs {
+                    dst_b[c] -= fn_last * pn[c];
+                }
+            }
+        }
+        let sol = solve_dense_qr_lstsq(&a_mat, total_rows, n_int, &b_mat, n_rhs, LinalgPar::Seq)?;
+        out[n_rhs..last_cp * n_rhs].copy_from_slice(&sol);
+        return Ok(out);
+    }
+
+    let mut a_mat = vec![0.0_f64; total_rows * num_ctrlpts];
+    let mut b_mat = vec![0.0_f64; total_rows * n_rhs];
+    let mut basis = vec![0.0_f64; degree + 1];
+    let mut left = vec![0.0_f64; degree + 1];
+    let mut right = vec![0.0_f64; degree + 1];
+    for (k, &u) in params.iter().enumerate() {
+        let span = find_span(n, degree, u, knots)?;
+        basis_funs_into(span, u, degree, knots, &mut basis, &mut left, &mut right)?;
+        let col_start = span - degree;
+        for (a, &na) in basis.iter().enumerate() {
+            a_mat[k * num_ctrlpts + col_start + a] = na;
+        }
+        b_mat[k * n_rhs..(k + 1) * n_rhs].copy_from_slice(&rhs[k * n_rhs..(k + 1) * n_rhs]);
+    }
+    if f_nrows > 0 {
+        a_mat[m * num_ctrlpts..].copy_from_slice(&f_rows_data);
+    }
+    solve_dense_qr_lstsq(
+        &a_mat,
+        total_rows,
+        num_ctrlpts,
+        &b_mat,
+        n_rhs,
+        LinalgPar::Seq,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_lsq_axis_multi_rhs(
     params: &[f64],
     knots: &[f64],
@@ -145,6 +263,18 @@ fn solve_lsq_axis_multi_rhs(
     if num_ctrlpts == m && smoothing_lambda == 0.0 {
         return solve_collocation_multi_rhs(params, knots, degree, rhs, n_rhs);
     }
+    if smoothing_lambda >= 1e12 {
+        return solve_lsq_axis_qr_multi_rhs(
+            params,
+            knots,
+            degree,
+            num_ctrlpts,
+            rhs,
+            n_rhs,
+            pin_endpoints,
+            smoothing_lambda,
+        );
+    }
 
     let mut sys = normal_equations_banded(params, None, knots, degree, num_ctrlpts)?;
     if smoothing_lambda > 0.0 {
@@ -152,11 +282,12 @@ fn solve_lsq_axis_multi_rhs(
         sys.add_scaled_inplace(&fairness, smoothing_lambda)?;
     }
 
-    if pin_endpoints {
+    let banded_res = if pin_endpoints {
         let mut out = vec![0.0_f64; num_ctrlpts * n_rhs];
         let last_cp = num_ctrlpts - 1;
         out[0..n_rhs].copy_from_slice(&rhs[0..n_rhs]);
-        out[last_cp * n_rhs..num_ctrlpts * n_rhs].copy_from_slice(&rhs[(m - 1) * n_rhs..m * n_rhs]);
+        out[last_cp * n_rhs..num_ctrlpts * n_rhs]
+            .copy_from_slice(&rhs[(m - 1) * n_rhs..m * n_rhs]);
 
         if num_ctrlpts == 2 {
             return Ok(out);
@@ -180,12 +311,27 @@ fn solve_lsq_axis_multi_rhs(
         }
 
         let sub_sys = extract_interior_sym_banded(&sys)?;
-        let sol = solve_sym_banded_multi_rhs(&sub_sys, &rhs_int, n_rhs)?;
-        out[n_rhs..last_cp * n_rhs].copy_from_slice(&sol);
-        Ok(out)
+        solve_sym_banded_multi_rhs(&sub_sys, &rhs_int, n_rhs).map(|sol| {
+            out[n_rhs..last_cp * n_rhs].copy_from_slice(&sol);
+            out
+        })
     } else {
         let nt_rhs = assemble_nt_rhs(params, rhs, n_rhs, knots, degree, num_ctrlpts)?;
         solve_sym_banded_multi_rhs(&sys, &nt_rhs, n_rhs)
+    };
+
+    match banded_res {
+        Ok(sol) => Ok(sol),
+        Err(_) => solve_lsq_axis_qr_multi_rhs(
+            params,
+            knots,
+            degree,
+            num_ctrlpts,
+            rhs,
+            n_rhs,
+            pin_endpoints,
+            smoothing_lambda,
+        ),
     }
 }
 

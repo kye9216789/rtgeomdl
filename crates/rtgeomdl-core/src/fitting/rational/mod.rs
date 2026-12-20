@@ -18,11 +18,12 @@ use crate::basis::{basis_funs_cached, find_span_from_hint, span_recip_len};
 use crate::conics::ConicType;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::fitting::{normalize_data, FitResult};
+use crate::fitting::{normalize_data, scaled_max_rms, FitResult};
+use crate::homog::geometric_weight_scale;
 use crate::knot::{approx_knots, is_clamped, validate_knot_vector};
 use crate::linalg::{
-    check_schoenberg_whitney, fairness_matrix_banded, solve_dense_qr_lstsq, BandedCholesky,
-    LinalgPar, SymBandedMatrix,
+    check_schoenberg_whitney, fairness_matrix_banded, fairness_sqrt_rows, BandedCholesky,
+    DenseQrNormal, LinalgPar, SymBandedMatrix,
 };
 use crate::param::{
     parameterize_points, validate_params_nondecreasing as validate_params_for_fit, ParamMethod,
@@ -217,6 +218,96 @@ pub(super) fn eval_curve_from_cache(
     (evals, w_vals)
 }
 
+pub(super) enum QSystemSolver {
+    BandedP {
+        chol: BandedCholesky,
+        row_weights: Vec<f64>,
+    },
+    QrP {
+        qr: DenseQrNormal,
+        row_weights: Vec<f64>,
+    },
+}
+
+impl QSystemSolver {
+    pub(super) fn solve_q_multi(
+        &self,
+        rhs_q: &[f64],
+        num_cols: usize,
+    ) -> Result<Vec<f64>, NurbsError> {
+        let row_weights = match self {
+            Self::BandedP { row_weights, .. } | Self::QrP { row_weights, .. } => {
+                row_weights.as_slice()
+            }
+        };
+        let n_rows = row_weights.len();
+        if n_rows == 0 || num_cols == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rhs_p = vec![0.0_f64; n_rows * num_cols];
+        for (r, &wr) in row_weights.iter().enumerate() {
+            let off = r * num_cols;
+            for c in 0..num_cols {
+                rhs_p[off + c] = wr * rhs_q[off + c];
+            }
+        }
+        let mut sol = match self {
+            Self::BandedP { chol, .. } => chol.solve_multi(&rhs_p, num_cols)?,
+            Self::QrP { qr, .. } => qr.solve_normal_multi(&rhs_p, num_cols)?,
+        };
+        for (r, &wr) in row_weights.iter().enumerate() {
+            let off = r * num_cols;
+            for c in 0..num_cols {
+                sol[off + c] *= wr;
+            }
+        }
+        Ok(sol)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_stacked_rational_p_design(
+    cache: &BasisRowCache,
+    w_denom: &[f64],
+    points: &[f64],
+    dim: usize,
+    degree: usize,
+    num_ctrlpts: usize,
+    knots: &[f64],
+    weights: &[f64],
+    smoothing_lambda: f64,
+) -> Result<(Vec<f64>, Vec<f64>, usize), NurbsError> {
+    let m = cache.spans.len();
+    let mut a_mat = vec![0.0_f64; m * num_ctrlpts];
+    for (k, &w_sum) in w_denom.iter().enumerate() {
+        let (col_start, basis) = cache.row(k);
+        let inv_w = 1.0 / w_sum;
+        for (j, &nb) in basis.iter().enumerate() {
+            let col = col_start + j;
+            a_mat[k * num_ctrlpts + col] = if inv_w.is_finite() {
+                nb * weights[col] * inv_w
+            } else {
+                nb * weights[col] / w_sum
+            };
+        }
+    }
+    let mut b_rhs = points.to_vec();
+    let mut total_rows = m;
+    if smoothing_lambda > 0.0 {
+        let (f_rows, n_f_rows) = fairness_sqrt_rows(knots, degree, num_ctrlpts)?;
+        if n_f_rows > 0 {
+            let s_lam = smoothing_lambda.sqrt();
+            a_mat.reserve(n_f_rows * num_ctrlpts);
+            for v in f_rows {
+                a_mat.push(s_lam * v);
+            }
+            b_rhs.resize((m + n_f_rows) * dim, 0.0);
+            total_rows += n_f_rows;
+        }
+    }
+    Ok((a_mat, b_rhs, total_rows))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_q_given_weights(
     cache: &BasisRowCache,
@@ -224,13 +315,14 @@ pub(super) fn solve_q_given_weights(
     dim: usize,
     degree: usize,
     num_ctrlpts: usize,
+    knots: &[f64],
     weights: &[f64],
     fairness: Option<(&SymBandedMatrix, f64)>,
     pin_direct: bool,
-) -> Result<(Vec<f64>, BandedCholesky, Vec<f64>), NurbsError> {
+) -> Result<(Vec<f64>, QSystemSolver, Vec<f64>), NurbsError> {
     let m = cache.spans.len();
-    let mut sys = SymBandedMatrix::new(num_ctrlpts, degree);
-    let mut rhs = vec![0.0_f64; num_ctrlpts * dim];
+    let mut sys_p = SymBandedMatrix::new(num_ctrlpts, degree);
+    let mut rhs_p = vec![0.0_f64; num_ctrlpts * dim];
     let mut w_denom = vec![0.0_f64; m];
 
     for (k, w_slot) in w_denom.iter_mut().enumerate() {
@@ -239,7 +331,7 @@ pub(super) fn solve_q_given_weights(
         for (j, &nb) in basis.iter().enumerate() {
             w_sum += weights[col_start + j] * nb;
         }
-        if !w_sum.is_finite() || w_sum <= 1e-15 {
+        if !w_sum.is_finite() || w_sum <= 0.0 {
             return Err(NurbsError::ZeroRationalDenominator { u: cache.params[k] });
         }
         *w_slot = w_sum;
@@ -247,44 +339,57 @@ pub(super) fn solve_q_given_weights(
         let pt = &points[k * dim..(k + 1) * dim];
         for (a, &na) in basis.iter().enumerate() {
             let row = col_start + a;
-            let phi_a = na * inv_w;
+            let r_a = if inv_w.is_finite() {
+                na * weights[row] * inv_w
+            } else {
+                na * weights[row] / w_sum
+            };
             for d in 0..dim {
-                rhs[row * dim + d] += phi_a * pt[d];
+                rhs_p[row * dim + d] += r_a * pt[d];
             }
             for (b, &nb) in basis.iter().enumerate().take(a + 1) {
                 let col = col_start + b;
-                let phi_b = nb * inv_w;
-                sys.add_lower(row, col, phi_a * phi_b)?;
+                let r_b = if inv_w.is_finite() {
+                    nb * weights[col] * inv_w
+                } else {
+                    nb * weights[col] / w_sum
+                };
+                sys_p.add_lower(row, col, r_a * r_b)?;
             }
         }
     }
 
-    if let Some((e_mat, lam)) = fairness {
-        if lam > 0.0 {
-            for i in 0..num_ctrlpts {
-                let j_start = i.saturating_sub(degree);
-                for j in j_start..=i {
-                    let e_ij = e_mat.get(i, j);
-                    if e_ij != 0.0 {
-                        sys.add_lower(i, j, lam * e_ij / (weights[i] * weights[j]))?;
-                    }
-                }
-            }
+    let lam = fairness.map_or(0.0, |(_, l)| l);
+    if let Some((e_mat, l_val)) = fairness {
+        if l_val > 0.0 {
+            sys_p.add_scaled_inplace(e_mat, l_val)?;
         }
     }
 
-    let mut q_pts = vec![0.0_f64; num_ctrlpts * dim];
-    if pin_direct {
+    let mut p_pts = vec![0.0_f64; num_ctrlpts * dim];
+    let solver = if pin_direct {
         let last_cp = num_ctrlpts - 1;
         let last_pt = m - 1;
-        for d in 0..dim {
-            q_pts[d] = weights[0] * points[d];
-            q_pts[last_cp * dim + d] = weights[last_cp] * points[last_pt * dim + d];
-        }
+        p_pts[0..dim].copy_from_slice(&points[0..dim]);
+        p_pts[last_cp * dim..num_ctrlpts * dim]
+            .copy_from_slice(&points[last_pt * dim..(last_pt + 1) * dim]);
         if num_ctrlpts <= 2 {
             let dummy = SymBandedMatrix::new(0, 0);
             let chol = BandedCholesky::factor(&dummy)?;
-            return Ok((q_pts, chol, w_denom));
+            let mut q_pts = vec![0.0_f64; num_ctrlpts * dim];
+            for i in 0..num_ctrlpts {
+                for d in 0..dim {
+                    q_pts[i * dim + d] = weights[i] * p_pts[i * dim + d];
+                }
+            }
+            return Ok((
+                q_pts,
+                QSystemSolver::BandedP {
+                    chol,
+                    row_weights: Vec::new(),
+                },
+                w_denom,
+            ));
         }
         let n_int = num_ctrlpts - 2;
         let bw = degree.min(n_int.saturating_sub(1));
@@ -292,59 +397,85 @@ pub(super) fn solve_q_given_weights(
         let mut rhs_int = vec![0.0_f64; n_int * dim];
         for r in 0..n_int {
             let row_full = r + 1;
-            let a_r0 = sys.get(row_full, 0);
-            let a_rn = sys.get(row_full, last_cp);
+            let a_r0 = sys_p.get(row_full, 0);
+            let a_rn = sys_p.get(row_full, last_cp);
             for d in 0..dim {
-                rhs_int[r * dim + d] =
-                    rhs[row_full * dim + d] - a_r0 * q_pts[d] - a_rn * q_pts[last_cp * dim + d];
+                rhs_int[r * dim + d] = rhs_p[row_full * dim + d]
+                    - a_r0 * p_pts[d]
+                    - a_rn * p_pts[last_cp * dim + d];
             }
             let c_start = r.saturating_sub(bw);
             for c in c_start..=r {
-                sub_sys.add_lower(r, c, sys.get(row_full, c + 1))?;
+                sub_sys.add_lower(r, c, sys_p.get(row_full, c + 1))?;
             }
         }
-        let chol = match BandedCholesky::factor(&sub_sys) {
-            Ok(c) => c,
+        let row_weights = weights[1..last_cp].to_vec();
+        match BandedCholesky::factor(&sub_sys) {
+            Ok(chol) => {
+                let sol = chol.solve_multi(&rhs_int, dim)?;
+                p_pts[dim..last_cp * dim].copy_from_slice(&sol);
+                QSystemSolver::BandedP { chol, row_weights }
+            }
             Err(_) => {
-                for r in 0..n_int {
-                    sub_sys.add_lower(r, r, 1e-12)?;
-                }
-                BandedCholesky::factor(&sub_sys)?
-            }
-        };
-        let sol = chol.solve_multi(&rhs_int, dim)?;
-        q_pts[dim..(num_ctrlpts - 1) * dim].copy_from_slice(&sol);
-        return Ok((q_pts, chol, w_denom));
-    }
-
-    let chol = match BandedCholesky::factor(&sys) {
-        Ok(c) => c,
-        Err(_) => {
-            if fairness.is_none_or(|(_, lam)| lam == 0.0) {
-                let mut design = vec![0.0_f64; m * num_ctrlpts];
-                for (k, &w_sum) in w_denom.iter().enumerate() {
-                    let (col_start, basis) = cache.row(k);
-                    let inv_w = 1.0 / w_sum;
-                    for (j, &nb) in basis.iter().enumerate() {
-                        design[k * num_ctrlpts + col_start + j] = nb * inv_w;
+                let (a_full, mut b_full, total_rows) = assemble_stacked_rational_p_design(
+                    cache, &w_denom, points, dim, degree, num_ctrlpts, knots, weights, lam,
+                )?;
+                let mut a_int = vec![0.0_f64; total_rows * n_int];
+                for row in 0..total_rows {
+                    let a_r0 = a_full[row * num_ctrlpts];
+                    let a_rn = a_full[row * num_ctrlpts + last_cp];
+                    for d in 0..dim {
+                        b_full[row * dim + d] -=
+                            a_r0 * p_pts[d] + a_rn * p_pts[last_cp * dim + d];
                     }
+                    a_int[row * n_int..(row + 1) * n_int]
+                        .copy_from_slice(&a_full[row * num_ctrlpts + 1..row * num_ctrlpts + last_cp]);
                 }
-                let q_qr =
-                    solve_dense_qr_lstsq(&design, m, num_ctrlpts, points, dim, LinalgPar::Seq)?;
-                for r in 0..num_ctrlpts {
-                    sys.add_lower(r, r, 1e-12)?;
-                }
-                let chol_reg = BandedCholesky::factor(&sys)?;
-                return Ok((q_qr, chol_reg, w_denom));
+                let (sol, qr) = DenseQrNormal::factor_and_solve(
+                    &a_int,
+                    total_rows,
+                    n_int,
+                    &b_full,
+                    dim,
+                    LinalgPar::Seq,
+                )?;
+                p_pts[dim..last_cp * dim].copy_from_slice(&sol);
+                QSystemSolver::QrP { qr, row_weights }
             }
-            for r in 0..num_ctrlpts {
-                sys.add_lower(r, r, 1e-12)?;
+        }
+    } else {
+        let row_weights = weights.to_vec();
+        match BandedCholesky::factor(&sys_p) {
+            Ok(chol) => {
+                p_pts = chol.solve_multi(&rhs_p, dim)?;
+                QSystemSolver::BandedP { chol, row_weights }
             }
-            BandedCholesky::factor(&sys)?
+            Err(_) => {
+                let (a_full, b_full, total_rows) = assemble_stacked_rational_p_design(
+                    cache, &w_denom, points, dim, degree, num_ctrlpts, knots, weights, lam,
+                )?;
+                let (sol, qr) = DenseQrNormal::factor_and_solve(
+                    &a_full,
+                    total_rows,
+                    num_ctrlpts,
+                    &b_full,
+                    dim,
+                    LinalgPar::Seq,
+                )?;
+                p_pts = sol;
+                QSystemSolver::QrP { qr, row_weights }
+            }
         }
     };
-    let q_sol = chol.solve_multi(&rhs, dim)?;
-    Ok((q_sol, chol, w_denom))
+
+    let mut q_pts = vec![0.0_f64; num_ctrlpts * dim];
+    for i in 0..num_ctrlpts {
+        let wi = weights[i];
+        for d in 0..dim {
+            q_pts[i * dim + d] = wi * p_pts[i * dim + d];
+        }
+    }
+    Ok((q_pts, solver, w_denom))
 }
 
 pub(super) fn q_to_ctrlpts(q_pts: &[f64], weights: &[f64], dim: usize) -> Vec<f64> {
@@ -419,10 +550,15 @@ pub fn fit_rational_fixed_weights(
         None => approx_knots(degree, num_ctrlpts, &params)?,
     };
 
+    let half_dom = (0.5 * knots[num_ctrlpts] - 0.5 * knots[degree]).abs();
+    let dom_tol = 2e-12 * half_dom;
     let pin_direct = pin_endpoints
         && is_clamped(&knots, degree)
-        && (params[0] - knots[degree]).abs() <= 1e-12
-        && (params[num_pts - 1] - knots[num_ctrlpts]).abs() <= 1e-12;
+        && (params[0] - knots[degree]).abs() <= dom_tol
+        && (params[num_pts - 1] - knots[num_ctrlpts]).abs() <= dom_tol;
+
+    let w_scale = geometric_weight_scale(weights)?;
+    let norm_weights: Vec<f64> = weights.iter().map(|&w| w / w_scale).collect();
 
     let cache = BasisRowCache::build(&params, &knots, degree, num_ctrlpts)?;
     let fairness = if smoothing_lambda > 0.0 {
@@ -436,12 +572,13 @@ pub fn fit_rational_fixed_weights(
         dim,
         degree,
         num_ctrlpts,
-        weights,
+        &knots,
+        &norm_weights,
         fairness.as_ref().map(|e| (e, smoothing_lambda)),
         pin_direct,
     )?;
 
-    let mut ctrlpts = q_to_ctrlpts(&q_pts, weights, dim);
+    let mut ctrlpts = q_to_ctrlpts(&q_pts, &norm_weights, dim);
     norm.unscale_ctrlpts(&mut ctrlpts);
     let curve = NurbsCurve::new(degree, dim, ctrlpts, knots, Some(weights.to_vec()))?;
     let (max_error, rms_error) = crate::fitting::compute_eval_errors(&curve, &params, points)?;
@@ -548,10 +685,12 @@ pub fn fit_rational_curve(
         None => approx_knots(degree, num_ctrlpts, &params)?,
     };
 
+    let half_dom = (0.5 * knots[num_ctrlpts] - 0.5 * knots[degree]).abs();
+    let dom_tol = 2e-12 * half_dom;
     let pin_direct = opts.pin_endpoints
         && is_clamped(&knots, degree)
-        && (params[0] - knots[degree]).abs() <= 1e-12
-        && (params[num_pts - 1] - knots[num_ctrlpts]).abs() <= 1e-12;
+        && (params[0] - knots[degree]).abs() <= dom_tol
+        && (params[num_pts - 1] - knots[num_ctrlpts]).abs() <= dom_tol;
 
     let fix_last_weight = num_ctrlpts == degree + 1 && opts.reparam != ReparamMode::None;
 
@@ -577,8 +716,8 @@ pub fn fit_rational_curve(
                     });
                 }
             }
-            let s0 = ws[0];
-            ws.iter().map(|&w| w / s0).collect()
+            let w_scale = geometric_weight_scale(ws)?;
+            ws.iter().map(|&w| w / w_scale).collect()
         }
         None if opts.use_sk_init => {
             let cache = BasisRowCache::build(&params, &knots, degree, num_ctrlpts)?;
@@ -588,6 +727,7 @@ pub fn fit_rational_curve(
                 dim,
                 degree,
                 num_ctrlpts,
+                &knots,
                 pin_direct,
                 fix_last_weight,
                 opts.max_weight_ratio,
@@ -652,10 +792,8 @@ pub fn fit_rational_curve(
 
     let (max_error, rms_error) = if opts.reparam != ReparamMode::None {
         let proj = project_points_batch(&curve_norm, &norm.points, Some(&params), None)?;
-        let mx = proj.distances.iter().copied().fold(0.0_f64, f64::max) * norm.scale;
-        let rms = (proj.distances.iter().map(|&d| d * d).sum::<f64>() / num_pts as f64).sqrt()
-            * norm.scale;
-        (mx, rms)
+        let (mx_norm, rms_norm) = scaled_max_rms(&proj.distances);
+        (mx_norm * norm.scale, rms_norm * norm.scale)
     } else {
         crate::fitting::compute_eval_errors(&curve, &params, points)?
     };

@@ -7,6 +7,8 @@ pub use global::{approximate_surface, interpolate_surface, interpolate_surface_w
 pub use local::local_interpolate_surface;
 
 use crate::error::NurbsError;
+use crate::fitting::scaled_max_rms;
+use crate::param::dist;
 use crate::surface::NurbsSurface;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,20 +44,10 @@ pub fn compute_surface_eval_errors(
         return Ok((0.0, 0.0));
     }
     let evals = surface.eval_grid(params_u, params_v)?;
-    let mut max_err = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
+    let mut dists = Vec::with_capacity(total_pts);
     for idx in 0..total_pts {
         let base = idx * dim;
-        let mut d_sq = 0.0_f64;
-        for d in 0..dim {
-            let diff = evals[base + d] - grid[base + d];
-            d_sq += diff * diff;
-        }
-        let dist = d_sq.sqrt();
-        if dist > max_err {
-            max_err = dist;
-        }
-        sum_sq += d_sq;
+        dists.push(dist(&evals[base..base + dim], &grid[base..base + dim]));
     }
-    Ok((max_err, (sum_sq / total_pts as f64).sqrt()))
+    Ok(scaled_max_rms(&dists))
 }

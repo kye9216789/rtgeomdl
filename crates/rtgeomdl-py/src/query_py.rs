@@ -184,13 +184,57 @@ impl PyBatchProjection {
     }
 }
 
+pub(crate) fn aabb_bounds_scale(lo: &[f64], hi: &[f64]) -> f64 {
+    let mut half_max = 0.0_f64;
+    for (&a, &b) in lo.iter().zip(hi.iter()) {
+        if !a.is_finite() || !b.is_finite() {
+            return 0.0;
+        }
+        let h = (0.5 * b - 0.5 * a).abs();
+        if h > half_max {
+            half_max = h;
+        }
+    }
+    if half_max > 0.0 && half_max.is_finite() {
+        let mut ssq = 0.0_f64;
+        for (&a, &b) in lo.iter().zip(hi.iter()) {
+            let r = (0.5 * b - 0.5 * a) / half_max;
+            ssq += r * r;
+        }
+        let half_diag = half_max * ssq.sqrt();
+        let full = 2.0 * half_diag;
+        if full.is_finite() {
+            full
+        } else {
+            half_diag
+        }
+    } else {
+        lo.iter()
+            .chain(hi.iter())
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max)
+    }
+}
+
+pub(crate) fn aabb_geom_scale(aabb: &CoreAabb) -> f64 {
+    aabb_bounds_scale(&aabb.min, &aabb.max)
+}
+
+pub(crate) fn default_relative_tol(scale: f64, rel: f64) -> f64 {
+    if scale > 0.0 && scale.is_finite() {
+        (rel * scale).max(f64::MIN_POSITIVE)
+    } else {
+        rel
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_point(
     py: Python<'_>,
     curve: &CoreNurbsCurve,
     target: PyReadonlyArray1<'_, f64>,
     init_u: Option<f64>,
-    point_tol: f64,
+    point_tol: Option<f64>,
     cosine_tol: f64,
     max_iter: usize,
     samples_per_span: usize,
@@ -198,8 +242,10 @@ pub(crate) fn project_point(
     periodic: Option<bool>,
 ) -> PyResult<PyProjectionResult> {
     let pt_slice = as_c_slice_1d(&target, "target")?;
+    let resolved_point_tol =
+        point_tol.unwrap_or_else(|| default_relative_tol(aabb_geom_scale(&curve.hull_aabb()), 1e-12));
     let opts = CoreProjectionOptions {
-        point_tol,
+        point_tol: resolved_point_tol,
         cosine_tol,
         max_iter,
         samples_per_span,
@@ -218,7 +264,7 @@ pub(crate) fn project_points_batch(
     curve: &CoreNurbsCurve,
     targets: PyReadonlyArray2<'_, f64>,
     init_u: Option<PyReadonlyArray1<'_, f64>>,
-    point_tol: f64,
+    point_tol: Option<f64>,
     cosine_tol: f64,
     max_iter: usize,
     samples_per_span: usize,
@@ -236,8 +282,10 @@ pub(crate) fn project_points_batch(
     }
     let target_slice = as_c_slice_2d(&targets, "targets")?;
     let init_slice = opt_c_slice_1d(init_u.as_ref(), "init_u")?;
+    let resolved_point_tol =
+        point_tol.unwrap_or_else(|| default_relative_tol(aabb_geom_scale(&curve.hull_aabb()), 1e-12));
     let opts = CoreProjectionOptions {
-        point_tol,
+        point_tol: resolved_point_tol,
         cosine_tol,
         max_iter,
         samples_per_span,
