@@ -2,6 +2,15 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.3.3] - 2026-12-21
+
+### Changed
+- **Single-`bmm` Batched Block-Banded SpMM (`RTGEOMDL-139`):** Replaced the per-block Python loop in `NurbsCurveLayer` and `NurbsSurfaceLayer(grid=True)` (`M > 128`) with a zero-copy single-`torch.bmm` batched block-banded contraction (`_build_bmm_basis`, `_BlockBandedBmmFwd`/`_BlockBandedBmmBwd`, with exact-divisor chunking, zero duplicate clamped window columns, MPS deterministic slice-`add_` fallback, and variable-width block fallback for irregular knots) plus a streamlined `weights=None` fast path. On NVIDIA RTX 4090 (`M=256, N=1024, B=64, deg=5, deriv_order=2, fp32`), this accelerates eager mode `1.92–2.18×` (`0.667 ms` sorted / `0.727 ms` unsorted, beating Dense), accelerates CUDA Graph `2.12–2.27×` (`0.076–0.078 ms`), and cuts peak VRAM by `~9 MB` (`17.9–20.1 MB`).
+- **Non-Persistent Precomputed Execution Buffers (`RTGEOMDL-141`):** Registered all deterministic precomputed basis, window, and permutation buffers on `NurbsCurveLayer` and `NurbsSurfaceLayer` with `persistent=False`, eliminating checkpoint bloat and allowing `load_state_dict(..., strict=True)` cleanly across sorted/unsorted and re-gridded evaluation layers without corrupting layer buffers.
+
+### Fixed
+- **JAX Tier 2 `B=0` Domain & Singleton-Weight Validation Parity (`RTGEOMDL-138`):** Restored full `u`/`v` domain and singleton-weight value validation on `B=0` empty batches across `eval_curve`, `eval_curve_ders`, `eval_surface`, and `eval_surface_grid` in `rtgeomdl.jax` — validating synchronously on concrete eager inputs (matching `rtgeomdl.torch`) and via non-elidable `jax.debug.callback` with `stop_gradient` inside `jax.jit` / `jax.grad` / `jax.vmap`.
+
 ## [0.3.2] - 2026-12-21
 
 ### Added

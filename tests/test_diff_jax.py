@@ -852,12 +852,66 @@ def test_jax_tier2_empty_batch_and_singleton_weights() -> None:
     with pytest.raises(ValueError):
         rtj.eval_curve_ders(u, jnp.empty((0, n_ctrl, 3), dtype=jnp.float64), knots, deg, -1)
 
+    p0 = jnp.zeros((0, n_ctrl, 3), dtype=jnp.float64)
+    u_ood = jnp.array([1.5], dtype=jnp.float64)
+    w_neg = jnp.array([[-1.0, 1.0, 1.0, 1.0, 1.0, 1.0]], dtype=jnp.float64)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve(u_ood, p0, knots, deg)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve(u, p0, knots, deg, w_neg)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve_ders(u_ood, p0, knots, deg, 2)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve_ders(u, p0, knots, deg, 2, w_neg)
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, p_: rtj.eval_curve(u_, p_, knots, deg))(u_ood, p0).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, p_, w_: rtj.eval_curve(u_, p_, knots, deg, w_))(
+            u, p0, w_neg
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, p_: rtj.eval_curve_ders(u_, p_, knots, deg, 2))(
+            u_ood, p0
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, p_, w_: rtj.eval_curve_ders(u_, p_, knots, deg, 2, w_))(
+            u, p0, w_neg
+        ).block_until_ready()
+
     pu, pv, nu, nv = 2, 2, 4, 5
     ku = rt.generate_uniform_knots(pu, nu)
     kv = rt.generate_uniform_knots(pv, nv)
     su = jnp.linspace(0.1, 0.9, 4, dtype=jnp.float64)
     sv = jnp.linspace(0.2, 0.8, 4, dtype=jnp.float64)
     sv_grid = jnp.linspace(0.2, 0.8, 3, dtype=jnp.float64)
+
+    sp0 = jnp.zeros((0, nu, nv, 3), dtype=jnp.float64)
+    su_ood = jnp.array([1.5, 0.5, 0.5, 0.5], dtype=jnp.float64)
+    sw_neg = jnp.ones((1, nu, nv), dtype=jnp.float64).at[0, 1, 2].set(-0.5)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_surface(su_ood, sv, sp0, ku, kv, pu, pv)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_surface(su, sv, sp0, ku, kv, pu, pv, sw_neg)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_surface_grid(su_ood, sv_grid, sp0, ku, kv, pu, pv)
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_surface_grid(su, sv_grid, sp0, ku, kv, pu, pv, sw_neg)
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, v_, p_: rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv))(
+            su_ood, sv, sp0
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, v_, p_, w_: rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv, w_))(
+            su, sv, sp0, sw_neg
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, v_, p_: rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv))(
+            su_ood, sv_grid, sp0
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, v_, p_, w_: rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv, w_))(
+            su, sv_grid, sp0, sw_neg
+        ).block_until_ready()
 
     for sp_shape, sw_shape, expected_batch in (
         ((0, nu, nv, 3), None, (0,)),

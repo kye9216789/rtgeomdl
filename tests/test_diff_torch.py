@@ -1626,3 +1626,63 @@ def test_torch_validate_weights_guards_and_aminmax() -> None:
     sw_ok = torch.ones((2, 4, 4), dtype=torch.float64)
     with pytest.raises(RuntimeError, match="validate_weights=True"):
         torch.func.vmap(slayer)(scp, sw_ok)
+
+
+def test_torch_bmm_block_banded_and_non_persistent_state_dict() -> None:
+    rng = np.random.default_rng(139)
+    n_ctrl = 256
+    deg = 5
+    kv = rt.generate_uniform_knots(deg, n_ctrl)
+    for m_samples in (64, 67):
+        u_sorted = np.linspace(0.0, 1.0, m_samples, dtype=np.float64)
+        u_unsorted = rng.permutation(u_sorted)
+        for d_ord in (0, 2):
+            ls = rtt.NurbsCurveLayer(kv, deg, u_sorted, deriv_order=d_ord, dtype=torch.float64)
+            lu = rtt.NurbsCurveLayer(kv, deg, u_unsorted, deriv_order=d_ord, dtype=torch.float64)
+            assert ls.block_basis is not None and ls.block_win_idx is not None
+            assert ls.block_perm is None and ls.block_inv_perm is None
+            assert lu.block_basis is not None and lu.block_win_idx is not None
+            assert lu.block_perm is not None and lu.block_inv_perm is not None
+            assert ls.state_dict() == {} and lu.state_dict() == {}
+
+            cp = torch.tensor(rng.standard_normal((2, n_ctrl, 2)), dtype=torch.float64, requires_grad=True)
+            ref_u = (
+                rtt.eval_curve(torch.tensor(u_unsorted), cp.detach(), kv, deg)
+                if d_ord == 0
+                else rtt.eval_curve_ders(torch.tensor(u_unsorted), cp.detach(), kv, deg, d_ord)
+            )
+            lu.load_state_dict(ls.state_dict(), strict=True)
+            torch.testing.assert_close(lu(cp), ref_u, atol=1e-9, rtol=1e-11)
+            assert torch.autograd.gradcheck(lambda p: lu(p), (cp[:1, :, :1].detach().requires_grad_(True),))
+            assert torch.autograd.gradgradcheck(lambda p: lu(p), (cp[:1, :, :1].detach().requires_grad_(True),))
+            torch.testing.assert_close(torch.func.vmap(lu)(cp), lu(cp), atol=1e-11, rtol=1e-11)
+
+            comp_u = torch.compile(lu, backend="aot_eager", fullgraph=True)
+            torch.testing.assert_close(comp_u(cp), ref_u, atol=1e-9, rtol=1e-11)
+
+    kv_v = rt.generate_uniform_knots(2, 6)
+    us_s = np.linspace(0.0, 1.0, 67, dtype=np.float64)
+    us_u = rng.permutation(us_s)
+    vs_s = np.linspace(0.0, 1.0, 5, dtype=np.float64)
+    sls = rtt.NurbsSurfaceLayer(kv, kv_v, deg, 2, us_s, vs_s, grid=True, dtype=torch.float64)
+    slu = rtt.NurbsSurfaceLayer(kv, kv_v, deg, 2, us_u, vs_s, grid=True, dtype=torch.float64)
+    assert sls.u_block_win_idx is not None and slu.u_block_win_idx is not None
+    assert sls.state_dict() == {} and slu.state_dict() == {}
+    slu.load_state_dict(sls.state_dict(), strict=True)
+    scp = torch.tensor(rng.standard_normal((n_ctrl, 6, 2)), dtype=torch.float64, requires_grad=True)
+    ref_su = rtt.eval_surface_grid(torch.tensor(us_u), torch.tensor(vs_s), scp.detach(), kv, kv_v, deg, 2)
+    torch.testing.assert_close(slu(scp), ref_su, atol=1e-11, rtol=1e-11)
+
+    if torch.backends.mps.is_available():
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        try:
+            torch.use_deterministic_algorithms(True)
+            lm = rtt.NurbsCurveLayer(
+                kv, deg, np.linspace(0.0, 1.0, 67, dtype=np.float64), deriv_order=2, dtype=torch.float32, device="mps"
+            )
+            cpm = torch.randn((2, n_ctrl, 3), device="mps", dtype=torch.float32, requires_grad=True)
+            outm = lm(cpm)
+            outm.square().mean().backward()
+            assert cpm.grad is not None and torch.isfinite(cpm.grad).all()
+        finally:
+            torch.use_deterministic_algorithms(prev_det)

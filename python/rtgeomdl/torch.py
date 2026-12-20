@@ -298,6 +298,72 @@ def _build_dense_basis(
 
 
 _BlockMeta = tuple[tuple[int, int, int, int, int, int], ...]
+_BmmMeta = tuple[int, int, int, tuple[int, ...]]
+
+
+def _build_bmm_basis(
+    col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
+) -> tuple[np.ndarray, np.ndarray, _BmmMeta, np.ndarray | None, np.ndarray | None] | None:
+    m, k1, p1 = basis_np.shape
+    if m == 0 or n_ctrl == 0:
+        return None
+    perm = np.argsort(col_idx_np[:, 0], kind="stable").astype(np.int64)
+    is_id = np.array_equal(perm, np.arange(m, dtype=np.int64))
+    ci = col_idx_np if is_id else col_idx_np[perm]
+    bv = basis_np if is_id else basis_np[perm]
+    target_w = max(40, 2 * p1)
+    est = max(1, math.ceil(n_ctrl / max(1, target_w - p1)))
+    k_blk = est
+    for cand in range(est, min(m, est + 4) + 1):
+        if m % cand == 0:
+            k_blk = cand
+            break
+    cm = math.ceil(m / k_blk)
+    k_blk = math.ceil(m / cm)
+    if k_blk > _BLOCK_BASIS_MAX_BLOCKS or m < 8 * k_blk:
+        return None
+    blocks: list[tuple[int, int, int, int]] = []
+    w_max = 0
+    for bi in range(k_blk):
+        s = bi * cm
+        e = min(m, s + cm)
+        c_lo = int(ci[s:e].min())
+        c_hi = int(ci[s:e].max()) + 1
+        blocks.append((c_lo, c_hi, s, e))
+        if c_hi - c_lo > w_max:
+            w_max = c_hi - c_lo
+    total_elems = k_blk * cm * k1 * w_max
+    if (
+        w_max <= 0
+        or w_max > n_ctrl
+        or total_elems > _BLOCK_BASIS_MAX_ELEMS
+        or total_elems * 2 > m * k1 * n_ctrl
+    ):
+        return None
+    b_pack = np.zeros((k_blk, cm * k1, w_max), dtype=np.float64)
+    win_idx = np.empty((k_blk, w_max), dtype=np.int64)
+    win_starts: list[int] = []
+    for bi, (c_lo, _c_hi, s, e) in enumerate(blocks):
+        ws = min(c_lo, n_ctrl - w_max)
+        win_starts.append(ws)
+        cur_m = e - s
+        loc = np.zeros((cur_m, k1, w_max), dtype=np.float64)
+        rr = np.arange(cur_m, dtype=np.int64)[:, None]
+        for k in range(k1):
+            loc[rr, k, ci[s:e] - ws] = bv[s:e, k, :]
+        b_pack[bi, : cur_m * k1, :] = loc.reshape(cur_m * k1, w_max)
+        win_idx[bi] = ws + np.arange(w_max, dtype=np.int64)
+    inv_perm: np.ndarray | None = None
+    if not is_id:
+        inv_perm = np.empty(m, dtype=np.int64)
+        inv_perm[perm] = np.arange(m, dtype=np.int64)
+    return (
+        np.ascontiguousarray(b_pack),
+        np.ascontiguousarray(win_idx.reshape(-1)),
+        (k_blk, cm, w_max, tuple(win_starts)),
+        None if is_id else perm,
+        inv_perm,
+    )
 
 
 def _pack_block_basis_ordered(
@@ -449,6 +515,154 @@ def _contract_dense_1d(
     if k1 == 1:
         return out.reshape(*batch, dim, n_samples).movedim(-2, -1)
     return out.reshape(*batch, dim, n_samples, k1).movedim(-3, -1)
+
+
+def _contract_bmm_plain(
+    field: Tensor,
+    b_pack: Tensor,
+    win_flat: Tensor,
+    inv_perm: Tensor | None,
+    n_samples: int,
+    k1: int,
+    bmm_meta: _BmmMeta,
+) -> Tensor:
+    k_blk, cm, w_max, _ = bmm_meta
+    batch = field.shape[:-2]
+    n_ctrl = field.shape[-2]
+    dim = field.shape[-1]
+    if n_samples == 0 or field.numel() == 0:
+        return field.new_empty(
+            (*batch, n_samples, dim) if k1 == 1 else (*batch, n_samples, k1, dim)
+        )
+    bd = math.prod(batch) * dim
+    field_m = field if not batch else field.movedim(-2, 0).reshape(n_ctrl, bd)
+    x_blk = field_m.index_select(0, win_flat).view(k_blk, w_max, bd)
+    y_blk = torch.bmm(b_pack, x_blk)
+    if k1 == 1:
+        y = y_blk.view(k_blk * cm, *batch, dim)
+        if k_blk * cm != n_samples:
+            y = y[:n_samples]
+        if inv_perm is not None:
+            y = y.index_select(0, inv_perm)
+        return y if not batch else y.movedim(0, -2)
+    y = y_blk.view(k_blk * cm, k1, *batch, dim)
+    if k_blk * cm != n_samples:
+        y = y[:n_samples]
+    if inv_perm is not None:
+        y = y.index_select(0, inv_perm)
+    return y if not batch else y.movedim((0, 1), (-3, -2))
+
+
+class _BlockBandedBmmFwd(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        field: Tensor,
+        b_pack: Tensor,
+        win_flat: Tensor,
+        perm: Tensor | None,
+        inv_perm: Tensor | None,
+        n_samples: int,
+        k1: int,
+        bmm_meta: _BmmMeta,
+    ) -> Tensor:
+        if perm is not None and inv_perm is not None:
+            ctx.save_for_backward(b_pack, win_flat, perm, inv_perm)
+        else:
+            ctx.save_for_backward(b_pack, win_flat)
+        ctx.n_ctrl = field.shape[-2]
+        ctx.n_samples = n_samples
+        ctx.k1 = k1
+        ctx.bmm_meta = bmm_meta
+        return _contract_bmm_plain(field, b_pack, win_flat, inv_perm, n_samples, k1, bmm_meta)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
+        saved = ctx.saved_tensors
+        b_pack, win_flat = saved[0], saved[1]
+        perm = saved[2] if len(saved) == 4 else None
+        inv_perm = saved[3] if len(saved) == 4 else None
+        gf = _BlockBandedBmmBwd.apply(
+            grad_out, b_pack, win_flat, perm, inv_perm, ctx.n_ctrl, ctx.n_samples, ctx.k1, ctx.bmm_meta
+        )
+        return gf, None, None, None, None, None, None, None
+
+
+class _BlockBandedBmmBwd(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        grad_out: Tensor,
+        b_pack: Tensor,
+        win_flat: Tensor,
+        perm: Tensor | None,
+        inv_perm: Tensor | None,
+        n_ctrl: int,
+        n_samples: int,
+        k1: int,
+        bmm_meta: _BmmMeta,
+    ) -> Tensor:
+        if perm is not None and inv_perm is not None:
+            ctx.save_for_backward(b_pack, win_flat, perm, inv_perm)
+        else:
+            ctx.save_for_backward(b_pack, win_flat)
+        ctx.n_samples = n_samples
+        ctx.k1 = k1
+        ctx.bmm_meta = bmm_meta
+        k_blk, cm, w_max, win_starts = bmm_meta
+        batch = grad_out.shape[:-2] if k1 == 1 else grad_out.shape[:-3]
+        dim = grad_out.shape[-1]
+        if n_samples == 0 or grad_out.numel() == 0:
+            return grad_out.new_zeros((*batch, n_ctrl, dim))
+        bd = math.prod(batch) * dim
+        pad = k_blk * cm - n_samples
+        if not batch:
+            g = grad_out if perm is None else grad_out.index_select(0, perm)
+            if k1 == 1:
+                if pad > 0:
+                    g = torch.nn.functional.pad(g, (0, 0, 0, pad))
+                g_blk = g.reshape(k_blk, cm, dim)
+            else:
+                if pad > 0:
+                    g = torch.nn.functional.pad(g, (0, 0, 0, 0, 0, pad))
+                g_blk = g.reshape(k_blk, cm * k1, dim)
+            dx = torch.bmm(b_pack.transpose(1, 2), g_blk)
+            gf = grad_out.new_zeros((n_ctrl, dim))
+            if _is_mps_deterministic(grad_out.device):
+                for bi, ws in enumerate(win_starts):
+                    gf[ws : ws + w_max].add_(dx[bi])
+            else:
+                gf.index_add_(0, win_flat, dx.reshape(k_blk * w_max, dim))
+            return gf
+        g_m = (
+            grad_out.movedim(-2, 0).reshape(n_samples, bd)
+            if k1 == 1
+            else grad_out.movedim((-3, -2), (0, 1)).reshape(n_samples, k1 * bd)
+        )
+        if perm is not None:
+            g_m = g_m.index_select(0, perm)
+        if pad > 0:
+            g_m = torch.nn.functional.pad(g_m, (0, 0, 0, pad))
+        g_blk = g_m.view(k_blk, cm * k1, bd)
+        dx = torch.bmm(b_pack.transpose(1, 2), g_blk)
+        gf = grad_out.new_zeros((n_ctrl, bd))
+        if _is_mps_deterministic(grad_out.device):
+            for bi, ws in enumerate(win_starts):
+                gf[ws : ws + w_max].add_(dx[bi])
+        else:
+            gf.index_add_(0, win_flat, dx.reshape(k_blk * w_max, bd))
+        return gf.view(n_ctrl, *batch, dim).movedim(0, -2).contiguous()
+
+    @staticmethod
+    def backward(ctx: Any, grad_field: Tensor) -> tuple[Tensor | None, ...]:
+        saved = ctx.saved_tensors
+        b_pack, win_flat = saved[0], saved[1]
+        perm = saved[2] if len(saved) == 4 else None
+        inv_perm = saved[3] if len(saved) == 4 else None
+        go = _BlockBandedBmmFwd.apply(
+            grad_field, b_pack, win_flat, perm, inv_perm, ctx.n_samples, ctx.k1, ctx.bmm_meta
+        )
+        return go, None, None, None, None, None, None, None, None
 
 
 def _contract_block_plain(
@@ -801,11 +1015,31 @@ def _contract_axis_chunked(
     return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
 
 
+def _select_block_plan(
+    col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
+) -> tuple[
+    np.ndarray | None,
+    _BmmMeta | None,
+    np.ndarray | None,
+    _BlockMeta | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    bmm = _build_bmm_basis(col_idx_np, basis_np, n_ctrl)
+    if bmm is not None:
+        return bmm[0], bmm[2], bmm[1], None, bmm[3], bmm[4]
+    blk = _build_block_basis(col_idx_np, basis_np, n_ctrl)
+    if blk is not None:
+        return blk[0], None, None, blk[1], blk[2], blk[3]
+    return None, None, None, None, None, None
+
+
 class NurbsCurveLayer(nn.Module):
     col_indices: Tensor
     basis_vals: Tensor
     dense_basis: Tensor | None
     block_basis: Tensor | None
+    block_win_idx: Tensor | None
     block_perm: Tensor | None
     block_inv_perm: Tensor | None
 
@@ -837,45 +1071,63 @@ class NurbsCurveLayer(nn.Module):
         self._col_indices_np = col_idx_np
         self._basis_vals_f64 = basis_np
         self._dense_basis_f64 = _build_dense_basis(col_idx_np, basis_np, n_ctrl)
-        block_pack = (
-            _build_block_basis(col_idx_np, basis_np, n_ctrl)
-            if self._dense_basis_f64 is None
-            else None
-        )
-        self._block_basis_f64 = None if block_pack is None else block_pack[0]
-        self._block_meta: _BlockMeta | None = None if block_pack is None else block_pack[1]
-        block_perm_np = None if block_pack is None else block_pack[2]
-        block_inv_perm_np = None if block_pack is None else block_pack[3]
+        if self._dense_basis_f64 is None:
+            (
+                self._block_basis_f64,
+                self._bmm_meta,
+                block_win_np,
+                self._block_meta,
+                block_perm_np,
+                block_inv_perm_np,
+            ) = _select_block_plan(col_idx_np, basis_np, n_ctrl)
+        else:
+            self._block_basis_f64 = None
+            self._bmm_meta = None
+            block_win_np = None
+            self._block_meta = None
+            block_perm_np = None
+            block_inv_perm_np = None
         self.register_buffer(
             "col_indices",
             torch.from_numpy(col_idx_np).to(device=eff_dev),
+            persistent=False,
         )
         self.register_buffer(
             "basis_vals",
             torch.from_numpy(basis_np).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
         )
-        if self._dense_basis_f64 is not None:
-            self.register_buffer(
-                "dense_basis",
-                torch.from_numpy(self._dense_basis_f64).to(device=eff_dev, dtype=buf_dtype),
-            )
-        else:
-            self.register_buffer("dense_basis", None)
-        if self._block_basis_f64 is not None:
-            self.register_buffer(
-                "block_basis",
-                torch.from_numpy(self._block_basis_f64).to(device=eff_dev, dtype=buf_dtype),
-            )
-        else:
-            self.register_buffer("block_basis", None)
+        self.register_buffer(
+            "dense_basis",
+            None
+            if self._dense_basis_f64 is None
+            else torch.from_numpy(self._dense_basis_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "block_basis",
+            None
+            if self._block_basis_f64 is None
+            else torch.from_numpy(self._block_basis_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "block_win_idx",
+            None if block_win_np is None else torch.from_numpy(block_win_np).to(device=eff_dev),
+            persistent=False,
+        )
         if block_perm_np is not None and block_inv_perm_np is not None:
-            self.register_buffer("block_perm", torch.from_numpy(block_perm_np).to(device=eff_dev))
             self.register_buffer(
-                "block_inv_perm", torch.from_numpy(block_inv_perm_np).to(device=eff_dev)
+                "block_perm", torch.from_numpy(block_perm_np).to(device=eff_dev), persistent=False
+            )
+            self.register_buffer(
+                "block_inv_perm",
+                torch.from_numpy(block_inv_perm_np).to(device=eff_dev),
+                persistent=False,
             )
         else:
-            self.register_buffer("block_perm", None)
-            self.register_buffer("block_inv_perm", None)
+            self.register_buffer("block_perm", None, persistent=False)
+            self.register_buffer("block_inv_perm", None, persistent=False)
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsCurveLayer:
         super()._apply(fn, recurse=recurse)
@@ -920,11 +1172,7 @@ class NurbsCurveLayer(nn.Module):
             dense = _select_basis_tensor(self.dense_basis, self._dense_basis_f64, dev, acc_dtype)
             return _contract_dense_1d(dense, field, self.num_ctrlpts, self.num_samples, k1)
 
-        if (
-            self.block_basis is not None
-            and self._block_basis_f64 is not None
-            and self._block_meta is not None
-        ):
+        if self.block_basis is not None and self._block_basis_f64 is not None:
             bb = _select_basis_tensor(self.block_basis, self._block_basis_f64, dev, acc_dtype)
             perm = (
                 None
@@ -940,13 +1188,27 @@ class NurbsCurveLayer(nn.Module):
                     else self.block_inv_perm.to(device=dev)
                 )
             )
-            if _is_functorch_tensor(field):
-                return _contract_block_plain(
-                    field, bb, self.num_samples, k1, self._block_meta, inv_perm
+            if self._bmm_meta is not None and self.block_win_idx is not None:
+                win_flat = (
+                    self.block_win_idx
+                    if self.block_win_idx.device == dev
+                    else self.block_win_idx.to(device=dev)
                 )
-            return _BlockBandedCurveFwd.apply(
-                field, bb, perm, inv_perm, self.num_samples, k1, self._block_meta
-            )
+                if _is_functorch_tensor(field):
+                    return _contract_bmm_plain(
+                        field, bb, win_flat, inv_perm, self.num_samples, k1, self._bmm_meta
+                    )
+                return _BlockBandedBmmFwd.apply(
+                    field, bb, win_flat, perm, inv_perm, self.num_samples, k1, self._bmm_meta
+                )
+            if self._block_meta is not None:
+                if _is_functorch_tensor(field):
+                    return _contract_block_plain(
+                        field, bb, self.num_samples, k1, self._block_meta, inv_perm
+                    )
+                return _BlockBandedCurveFwd.apply(
+                    field, bb, perm, inv_perm, self.num_samples, k1, self._block_meta
+                )
 
         if _is_mps_deterministic(dev):
             return self._contract_field_chunked(field)
@@ -974,16 +1236,25 @@ class NurbsCurveLayer(nn.Module):
             raise ValueError(
                 f"expected ctrlpts.shape[-2] == {self.num_ctrlpts}, got {ctrlpts.shape[-2]}"
             )
+        if weights is None:
+            work_dtype = (
+                ctrlpts.dtype if ctrlpts.is_floating_point() else _promote_dtypes(ctrlpts, None)
+            )
+            ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
+            acc_dtype = (
+                work_dtype
+                if self.out_dtype is None and work_dtype in (torch.float32, torch.float64)
+                else torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
+            )
+            ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
+            out = self._contract_field(ctrl_w)
+            return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
+
         _require_same_device(ctrlpts, ("weights", weights))
         work_dtype = _promote_dtypes(ctrlpts, weights)
         ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
         acc_dtype = torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
         ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
-
-        if weights is None:
-            out = self._contract_field(ctrl_w)
-            return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
-
         if weights.ndim < 1:
             raise ValueError(f"expected weights with ndim >= 1, got shape {tuple(weights.shape)}")
         if weights.shape[-1] != self.num_ctrlpts:
@@ -1015,6 +1286,8 @@ class NurbsSurfaceLayer(nn.Module):
     v_dense: Tensor | None
     u_block_basis: Tensor | None
     v_block_basis: Tensor | None
+    u_block_win_idx: Tensor | None
+    v_block_win_idx: Tensor | None
     u_block_perm: Tensor | None
     u_block_inv_perm: Tensor | None
     v_block_perm: Tensor | None
@@ -1062,80 +1335,118 @@ class NurbsSurfaceLayer(nn.Module):
         self._v_vals_f64 = np.ascontiguousarray(v_vals_np[:, 0, :], dtype=np.float64)
         u_dense_np = _build_dense_basis(u_idx_np, u_vals_np, nu) if self.grid else None
         v_dense_np = _build_dense_basis(v_idx_np, v_vals_np, nv) if self.grid else None
-        u_block = (
-            _build_block_basis(u_idx_np, u_vals_np, nu)
-            if self.grid and u_dense_np is None
-            else None
-        )
-        v_block = (
-            _build_block_basis(v_idx_np, v_vals_np, nv)
-            if self.grid and v_dense_np is None
-            else None
-        )
         self._u_dense_f64 = u_dense_np
         self._v_dense_f64 = v_dense_np
-        self._u_block_f64 = None if u_block is None else u_block[0]
-        self._u_block_meta: _BlockMeta | None = None if u_block is None else u_block[1]
-        u_perm_np = None if u_block is None else u_block[2]
-        u_inv_perm_np = None if u_block is None else u_block[3]
-        self._v_block_f64 = None if v_block is None else v_block[0]
-        self._v_block_meta: _BlockMeta | None = None if v_block is None else v_block[1]
-        v_perm_np = None if v_block is None else v_block[2]
-        v_inv_perm_np = None if v_block is None else v_block[3]
-        self.register_buffer("u_indices", torch.from_numpy(u_idx_np).to(device=eff_dev))
+        if self.grid and u_dense_np is None:
+            (
+                self._u_block_f64,
+                self._u_bmm_meta,
+                u_win_np,
+                self._u_block_meta,
+                u_perm_np,
+                u_inv_perm_np,
+            ) = _select_block_plan(u_idx_np, u_vals_np, nu)
+        else:
+            self._u_block_f64 = None
+            self._u_bmm_meta = None
+            u_win_np = None
+            self._u_block_meta = None
+            u_perm_np = None
+            u_inv_perm_np = None
+        if self.grid and v_dense_np is None:
+            (
+                self._v_block_f64,
+                self._v_bmm_meta,
+                v_win_np,
+                self._v_block_meta,
+                v_perm_np,
+                v_inv_perm_np,
+            ) = _select_block_plan(v_idx_np, v_vals_np, nv)
+        else:
+            self._v_block_f64 = None
+            self._v_bmm_meta = None
+            v_win_np = None
+            self._v_block_meta = None
+            v_perm_np = None
+            v_inv_perm_np = None
+        self.register_buffer(
+            "u_indices", torch.from_numpy(u_idx_np).to(device=eff_dev), persistent=False
+        )
         self.register_buffer(
             "u_vals",
             torch.from_numpy(self._u_vals_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
         )
-        self.register_buffer("v_indices", torch.from_numpy(v_idx_np).to(device=eff_dev))
+        self.register_buffer(
+            "v_indices", torch.from_numpy(v_idx_np).to(device=eff_dev), persistent=False
+        )
         self.register_buffer(
             "v_vals",
             torch.from_numpy(self._v_vals_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
         )
-        if u_dense_np is not None:
-            self.register_buffer(
-                "u_dense",
-                torch.from_numpy(u_dense_np).to(device=eff_dev, dtype=buf_dtype),
-            )
-        else:
-            self.register_buffer("u_dense", None)
-        if v_dense_np is not None:
-            self.register_buffer(
-                "v_dense",
-                torch.from_numpy(v_dense_np).to(device=eff_dev, dtype=buf_dtype),
-            )
-        else:
-            self.register_buffer("v_dense", None)
-        if self._u_block_f64 is not None:
-            self.register_buffer(
-                "u_block_basis",
-                torch.from_numpy(self._u_block_f64).to(device=eff_dev, dtype=buf_dtype),
-            )
-        else:
-            self.register_buffer("u_block_basis", None)
+        self.register_buffer(
+            "u_dense",
+            None
+            if u_dense_np is None
+            else torch.from_numpy(u_dense_np).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "v_dense",
+            None
+            if v_dense_np is None
+            else torch.from_numpy(v_dense_np).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "u_block_basis",
+            None
+            if self._u_block_f64 is None
+            else torch.from_numpy(self._u_block_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "u_block_win_idx",
+            None if u_win_np is None else torch.from_numpy(u_win_np).to(device=eff_dev),
+            persistent=False,
+        )
         if u_perm_np is not None and u_inv_perm_np is not None:
-            self.register_buffer("u_block_perm", torch.from_numpy(u_perm_np).to(device=eff_dev))
             self.register_buffer(
-                "u_block_inv_perm", torch.from_numpy(u_inv_perm_np).to(device=eff_dev)
+                "u_block_perm", torch.from_numpy(u_perm_np).to(device=eff_dev), persistent=False
+            )
+            self.register_buffer(
+                "u_block_inv_perm",
+                torch.from_numpy(u_inv_perm_np).to(device=eff_dev),
+                persistent=False,
             )
         else:
-            self.register_buffer("u_block_perm", None)
-            self.register_buffer("u_block_inv_perm", None)
-        if self._v_block_f64 is not None:
-            self.register_buffer(
-                "v_block_basis",
-                torch.from_numpy(self._v_block_f64).to(device=eff_dev, dtype=buf_dtype),
-            )
-        else:
-            self.register_buffer("v_block_basis", None)
+            self.register_buffer("u_block_perm", None, persistent=False)
+            self.register_buffer("u_block_inv_perm", None, persistent=False)
+        self.register_buffer(
+            "v_block_basis",
+            None
+            if self._v_block_f64 is None
+            else torch.from_numpy(self._v_block_f64).to(device=eff_dev, dtype=buf_dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "v_block_win_idx",
+            None if v_win_np is None else torch.from_numpy(v_win_np).to(device=eff_dev),
+            persistent=False,
+        )
         if v_perm_np is not None and v_inv_perm_np is not None:
-            self.register_buffer("v_block_perm", torch.from_numpy(v_perm_np).to(device=eff_dev))
             self.register_buffer(
-                "v_block_inv_perm", torch.from_numpy(v_inv_perm_np).to(device=eff_dev)
+                "v_block_perm", torch.from_numpy(v_perm_np).to(device=eff_dev), persistent=False
+            )
+            self.register_buffer(
+                "v_block_inv_perm",
+                torch.from_numpy(v_inv_perm_np).to(device=eff_dev),
+                persistent=False,
             )
         else:
-            self.register_buffer("v_block_perm", None)
-            self.register_buffer("v_block_inv_perm", None)
+            self.register_buffer("v_block_perm", None, persistent=False)
+            self.register_buffer("v_block_inv_perm", None, persistent=False)
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsSurfaceLayer:
         super()._apply(fn, recurse=recurse)
@@ -1156,14 +1467,24 @@ class NurbsSurfaceLayer(nn.Module):
         dtype = field.dtype
         if axis == "u":
             dense_buf, dense_f64 = self.u_dense, self._u_dense_f64
-            blk_buf, blk_f64, blk_meta = self.u_block_basis, self._u_block_f64, self._u_block_meta
+            blk_buf, blk_f64 = self.u_block_basis, self._u_block_f64
+            bmm_meta, win_buf, blk_meta = (
+                self._u_bmm_meta,
+                self.u_block_win_idx,
+                self._u_block_meta,
+            )
             blk_perm, blk_inv_perm = self.u_block_perm, self.u_block_inv_perm
             val_buf, val_f64 = self.u_vals, self._u_vals_f64
             idx_buf, idx_np = self.u_indices, self._u_indices_np
             n_ctrl, n_samples = self.num_ctrlpts_u, self.num_samples_u
         else:
             dense_buf, dense_f64 = self.v_dense, self._v_dense_f64
-            blk_buf, blk_f64, blk_meta = self.v_block_basis, self._v_block_f64, self._v_block_meta
+            blk_buf, blk_f64 = self.v_block_basis, self._v_block_f64
+            bmm_meta, win_buf, blk_meta = (
+                self._v_bmm_meta,
+                self.v_block_win_idx,
+                self._v_block_meta,
+            )
             blk_perm, blk_inv_perm = self.v_block_perm, self.v_block_inv_perm
             val_buf, val_f64 = self.v_vals, self._v_vals_f64
             idx_buf, idx_np = self.v_indices, self._v_indices_np
@@ -1172,7 +1493,7 @@ class NurbsSurfaceLayer(nn.Module):
         if dense_buf is not None and dense_f64 is not None:
             dense = _select_basis_tensor(dense_buf, dense_f64, dev, dtype)
             return _contract_dense_1d(dense, field, n_ctrl, n_samples, 1)
-        if blk_buf is not None and blk_f64 is not None and blk_meta is not None:
+        if blk_buf is not None and blk_f64 is not None:
             bb = _select_basis_tensor(blk_buf, blk_f64, dev, dtype)
             perm = (
                 None
@@ -1184,9 +1505,17 @@ class NurbsSurfaceLayer(nn.Module):
                 if blk_inv_perm is None
                 else (blk_inv_perm if blk_inv_perm.device == dev else blk_inv_perm.to(device=dev))
             )
-            if _is_functorch_tensor(field):
-                return _contract_block_plain(field, bb, n_samples, 1, blk_meta, inv_perm)
-            return _BlockBandedCurveFwd.apply(field, bb, perm, inv_perm, n_samples, 1, blk_meta)
+            if bmm_meta is not None and win_buf is not None:
+                win_flat = win_buf if win_buf.device == dev else win_buf.to(device=dev)
+                if _is_functorch_tensor(field):
+                    return _contract_bmm_plain(field, bb, win_flat, inv_perm, n_samples, 1, bmm_meta)
+                return _BlockBandedBmmFwd.apply(
+                    field, bb, win_flat, perm, inv_perm, n_samples, 1, bmm_meta
+                )
+            if blk_meta is not None:
+                if _is_functorch_tensor(field):
+                    return _contract_block_plain(field, bb, n_samples, 1, blk_meta, inv_perm)
+                return _BlockBandedCurveFwd.apply(field, bb, perm, inv_perm, n_samples, 1, blk_meta)
         if _is_mps_deterministic(dev):
             return _contract_axis_chunked(idx_np, val_f64, n_ctrl, field)
         vals = _select_basis_tensor(val_buf, val_f64, dev, dtype).unsqueeze(1)
@@ -1306,14 +1635,25 @@ class NurbsSurfaceLayer(nn.Module):
                 f"expected ctrlpts.shape[-3:-1] == ({self.num_ctrlpts_u}, {self.num_ctrlpts_v}), "
                 f"got ({ctrlpts.shape[-3]}, {ctrlpts.shape[-2]})"
             )
+        if weights is None:
+            work_dtype = (
+                ctrlpts.dtype if ctrlpts.is_floating_point() else _promote_dtypes(ctrlpts, None)
+            )
+            ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
+            acc_dtype = (
+                work_dtype
+                if self.out_dtype is None and work_dtype in (torch.float32, torch.float64)
+                else torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
+            )
+            ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
+            out = self._contract_tensor(ctrl_w)
+            return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
+
         _require_same_device(ctrlpts, ("weights", weights))
         work_dtype = _promote_dtypes(ctrlpts, weights)
         ret_dtype = work_dtype if self.out_dtype is None else self.out_dtype
         acc_dtype = torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
         ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
-        if weights is None:
-            out = self._contract_tensor(ctrl_w)
-            return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
 
         if weights.ndim < 2:
             raise ValueError(f"expected weights with ndim >= 2, got shape {tuple(weights.shape)}")

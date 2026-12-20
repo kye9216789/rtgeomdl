@@ -517,6 +517,108 @@ def _validate_empty_surface_batch(
         dummy.eval_batch(np.full(v_s.shape, u_min, dtype=np.float64), v_s)
 
 
+def _check_empty_curve_jax(
+    u: jax.Array,
+    n_ctrl: int,
+    dim: int,
+    weights: jax.Array | None,
+    w_shape: tuple[int, ...] | None,
+    shared_w: bool,
+    knots_np: np.ndarray,
+    deg: int,
+    order: int | None = None,
+) -> None:
+    if order is not None and order < 0:
+        raise ValueError(f"order must be non-negative, got {order}")
+    w_struct = None if w_shape is None else np.ones((w_shape[-1],), dtype=np.float64)
+    NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_struct)
+    w_val = weights if (weights is not None and shared_w) else None
+    u_traced = isinstance(u, jax.core.Tracer)
+    w_traced = w_val is not None and isinstance(w_val, jax.core.Tracer)
+    if not u_traced and not w_traced:
+        u_s = _snap_params_to_domain(_host_f64(u), knots_np, deg, u.dtype)
+        w_np = None if w_val is None else _host_f64(w_val)
+        _validate_empty_curve_batch(u_s, n_ctrl, dim, w_np, True, knots_np, deg, order)
+        return
+    u_dtype = u.dtype
+    if w_val is None:
+
+        def _cb_u(u_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_dtype)
+            _validate_empty_curve_batch(u_s, n_ctrl, dim, None, True, knots_np, deg, order)
+
+        jax.debug.callback(_cb_u, jax.lax.stop_gradient(u))
+    else:
+
+        def _cb_uw(u_h: Any, w_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_dtype)
+            _validate_empty_curve_batch(
+                u_s, n_ctrl, dim, _host_f64(w_h), True, knots_np, deg, order
+            )
+
+        jax.debug.callback(_cb_uw, jax.lax.stop_gradient(u), jax.lax.stop_gradient(w_val))
+
+
+def _check_empty_surface_jax(
+    u: jax.Array,
+    v: jax.Array,
+    nu: int,
+    nv: int,
+    dim: int,
+    weights: jax.Array | None,
+    w_shape: tuple[int, ...] | None,
+    shared_w: bool,
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    pu: int,
+    pv: int,
+    is_grid: bool,
+) -> None:
+    if not is_grid and u.shape[0] != v.shape[0]:
+        raise ValueError(f"expected len(u) == len(v), got {u.shape[0]} vs {v.shape[0]}")
+    w_struct = None if w_shape is None else np.ones((w_shape[-2], w_shape[-1]), dtype=np.float64)
+    NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_struct)
+    w_val = weights if (weights is not None and shared_w) else None
+    u_traced = isinstance(u, jax.core.Tracer)
+    v_traced = isinstance(v, jax.core.Tracer)
+    w_traced = w_val is not None and isinstance(w_val, jax.core.Tracer)
+    if not u_traced and not v_traced and not w_traced:
+        u_s = _snap_params_to_domain(_host_f64(u), ku_np, pu, u.dtype)
+        v_s = _snap_params_to_domain(_host_f64(v), kv_np, pv, v.dtype)
+        w_np = None if w_val is None else _host_f64(w_val)
+        _validate_empty_surface_batch(
+            u_s, v_s, nu, nv, dim, w_np, True, ku_np, kv_np, pu, pv, is_grid
+        )
+        return
+    u_dtype = u.dtype
+    v_dtype = v.dtype
+    if w_val is None:
+
+        def _cb_uv(u_h: Any, v_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_dtype)
+            _validate_empty_surface_batch(
+                u_s, v_s, nu, nv, dim, None, True, ku_np, kv_np, pu, pv, is_grid
+            )
+
+        jax.debug.callback(_cb_uv, jax.lax.stop_gradient(u), jax.lax.stop_gradient(v))
+    else:
+
+        def _cb_uvw(u_h: Any, v_h: Any, w_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_dtype)
+            _validate_empty_surface_batch(
+                u_s, v_s, nu, nv, dim, _host_f64(w_h), True, ku_np, kv_np, pu, pv, is_grid
+            )
+
+        jax.debug.callback(
+            _cb_uvw,
+            jax.lax.stop_gradient(u),
+            jax.lax.stop_gradient(v),
+            jax.lax.stop_gradient(w_val),
+        )
+
+
 def _host_eval_curve(
     u_s: np.ndarray,
     p_np: np.ndarray,
@@ -828,8 +930,7 @@ def eval_curve(
     n_ctrl, dim = p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
     if batch and math.prod(batch) == 0:
-        w_check = None if w_shape is None else np.ones((w_shape[-1],), dtype=np.float64)
-        NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_check)
+        _check_empty_curve_jax(u, n_ctrl, dim, weights, w_shape, shared_w, knots_np, deg)
         return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
@@ -971,8 +1072,7 @@ def eval_curve_ders(
         raise ValueError(f"order must be non-negative, got {k_order}")
     out_shape = (*batch, m, k_order + 1, dim)
     if batch and math.prod(batch) == 0:
-        w_check = None if w_shape is None else np.ones((w_shape[-1],), dtype=np.float64)
-        NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_check)
+        _check_empty_curve_jax(u, n_ctrl, dim, weights, w_shape, shared_w, knots_np, deg, k_order)
         return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
@@ -1116,12 +1216,9 @@ def eval_surface(
     nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
     if batch and math.prod(batch) == 0:
-        if u.shape[0] != v.shape[0]:
-            raise ValueError(f"expected len(u) == len(v), got {u.shape[0]} vs {v.shape[0]}")
-        w_check = (
-            None if w_shape is None else np.ones((w_shape[-2], w_shape[-1]), dtype=np.float64)
+        _check_empty_surface_jax(
+            u, v, nu, nv, dim, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
         )
-        NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_check)
         return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
@@ -1310,10 +1407,9 @@ def eval_surface_grid(
     nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
     out_shape = (*batch, mu, mv, dim)
     if batch and math.prod(batch) == 0:
-        w_check = (
-            None if w_shape is None else np.ones((w_shape[-2], w_shape[-1]), dtype=np.float64)
+        _check_empty_surface_jax(
+            us, vs, nu, nv, dim, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
         )
-        NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_check)
         return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
