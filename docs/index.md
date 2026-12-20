@@ -1,34 +1,171 @@
-# rtgeomdl
+# rtgeomdl (`v0.3.4`)
 
-**Real-time pure Rust NURBS math kernel and rational fitting library with zero-copy Python/NumPy bindings.**
+Pure-Rust NURBS curve and tensor-product surface engine with zero-copy Python/NumPy bindings and optional PyTorch and JAX differentiation bridges.
 
-> Independent clean-room Rust implementation inspired by `geomdl` and *The NURBS Book* (Piegl & Tiller, 2nd Ed.). Not affiliated with or endorsed by the original `geomdl` authors.
+> Independent clean-room Rust implementation inspired by `geomdl` and *The NURBS Book* (Piegl & Tiller, 2nd Ed.). Not affiliated with or endorsed by the `geomdl` authors.
 
-## Four Core Verbs
+---
 
-1. **Evaluate:** SIMD-accelerated (`pulp` ARM64 NEON / x86_64 AVX2+FMA) curve & tensor-product surface evaluation, arbitrary-order derivatives, curvature, arc-length resampling, and uniform/adaptive untrimmed tessellation (`TriangleMesh`).
-2. **Project:** Top-K AABB + safeguarded Newton foot-point projection onto curves and surfaces (`project_point`, `project_points_batch`).
-3. **Fit:** Global/local B-spline interpolation & approximation (`A9.1`–`A9.12`) plus joint nonlinear **rational NURBS fitting** (VarPro / banded Levenberg–Marquardt + Schur ODR & conic fitting).
-4. **Differentiate:** Pure-Rust analytic VJP/JVP for curve & surface evaluation/derivatives, Envelope-theorem & KKT-IFT projection gradients, and differentiable linear LSQ plans, with optional GPU/JIT-native **`rtgeomdl.torch`** and **`rtgeomdl.jax`** bridges (see [Differentiable NURBS](differentiable.md)), plus sparse CSR `basis_matrix`, `scipy.interpolate` converters, `rtgeomdl.compat`, and `trimesh`/`PyVista`/`meshio` adapters.
+## Installation
+
+=== "Python"
+
+    !!! note "Supported Python Version and Platforms (`v0.3.x`)"
+        `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels are published for **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
+
+    ```bash
+    pip install rtgeomdl
+    ```
+
+    Install optional extras as needed:
+
+    ```bash
+    pip install "rtgeomdl[torch]"        # PyTorch >= 2.2 (CPU, CUDA, Apple MPS)
+    pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU; installs CPU-only jaxlib on Linux)
+    pip install "rtgeomdl[jax-cuda12]"   # JAX with NVIDIA CUDA 12 on Linux
+    pip install "rtgeomdl[jax-cuda13]"   # JAX with NVIDIA CUDA 13 on Linux
+    pip install "rtgeomdl[scipy]"        # SciPy >= 1.13 BSpline/NdBSpline converters & CSR matrices
+    pip install "rtgeomdl[mesh]"         # trimesh >= 4.0 and meshio >= 5.3
+    pip install "rtgeomdl[docs]"         # MkDocs Material and mkdocstrings[python]
+    ```
+
+    `pyvista` is not included in `rtgeomdl[mesh]`. Install it separately with `pip install pyvista` to use `rtgeomdl.to_pyvista`.
+
+=== "Rust (`rtgeomdl-core`)"
+
+    ```bash
+    cargo add rtgeomdl-core
+    ```
+
+    Disable the default `parallel` (Rayon) feature for single-threaded, `wasm32`, or embedded targets:
+
+    ```bash
+    cargo add rtgeomdl-core --no-default-features
+    ```
+
+---
+
+## Core Operations
+
+`rtgeomdl` implements four core operations (explicit non-goals are listed in [`SCOPE.md`](https://github.com/kye9216789/rtgeomdl/blob/main/SCOPE.md)):
+
+1. **Evaluate** — SIMD-accelerated (`pulp` ARM64 NEON / x86_64 AVX2+FMA) curve and tensor-product surface evaluation, arbitrary-order rational derivatives, curvature, arc-length resampling, sparse CSR basis matrices, and untrimmed surface tessellation (`TriangleMesh`).
+2. **Project** — Convex-hull AABB pruning + safeguarded Newton closest-point projection onto curves and surfaces (`project_point`, `project_points_batch`).
+3. **Fit** — Global/local B-spline interpolation and approximation (`A9.1`–`A9.12`) plus joint nonlinear rational NURBS fitting (VarPro / banded Levenberg–Marquardt + Schur ODR and conic arc fitting).
+4. **Differentiate** — Pure-Rust analytic VJP/JVP for evaluation and derivatives, Envelope-theorem and 4-state KKT-IFT projection gradients, exact implicit differentiable linear LSQ fitting, and optional PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) bridges.
+
+---
 
 ## Quickstart
 
-```python
-import numpy as np
-import rtgeomdl as rg
+=== "Evaluate & Fit (NumPy)"
 
-theta = np.linspace(0.0, np.pi, 1000, dtype=np.float64)
-scan = np.ascontiguousarray(np.column_stack([2.0 * np.cos(theta), np.sin(theta)]))
+    ```python
+    import numpy as np
+    import rtgeomdl as rg
 
-fit = rg.fit_rational_curve(scan, degree=2, num_ctrlpts=9, strategy="auto", reparam="schur_odr")
-u = np.linspace(0.0, 1.0, 2000, dtype=np.float64)
-pts = fit.curve.eval_batch(u)
-B = rg.basis_matrix(fit.curve, u, rational=True)
-assert np.allclose(B @ fit.curve.ctrlpts, pts)
-```
+    theta = np.linspace(0.0, np.pi, 1000, dtype=np.float64)
+    scan = np.ascontiguousarray(
+        np.column_stack([2.0 * np.cos(theta), np.sin(theta)]),
+        dtype=np.float64,
+    )
 
-## Rust Core (`rtgeomdl-core`)
+    fit = rg.fit_rational_curve(
+        scan, degree=2, num_ctrlpts=9, strategy="auto", reparam="schur_odr"
+    )
+    u = np.linspace(0.0, 1.0, 2000, dtype=np.float64)
+    pts = fit.curve.eval_batch(u)
 
-- `#![forbid(unsafe_code)]` across the entire core crate.
-- Optional `parallel` Cargo feature (`default = ["parallel"]`): disable with `--no-default-features` for single-threaded or WASM/embedded builds.
-- Curated flat public facade (`rtgeomdl_core::*`) guarded by snapshot tests and `cargo-deny`.
+    B = rg.basis_matrix(fit.curve, u, rational=True)
+    assert np.allclose(B @ fit.curve.ctrlpts, pts)
+    ```
+
+=== "Differentiate (PyTorch)"
+
+    ```python
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from rtgeomdl.torch import NurbsCurveLayer, project_curve_distance
+
+    knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    layer = NurbsCurveLayer(knots, degree=2, params=np.linspace(0.0, 1.0, 64))
+
+    ctrlpts = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float64, requires_grad=True)
+    raw_weights = torch.tensor([0.0, -0.5, 0.0], dtype=torch.float64, requires_grad=True)
+    weights = F.softplus(raw_weights) + 1e-4
+
+    pts = layer(ctrlpts, weights)
+    targets = torch.tensor([[0.4, 0.5], [1.3, 0.8]], dtype=torch.float64)
+    loss = project_curve_distance(targets, ctrlpts, knots, degree=2, weights=weights, squared=True).mean()
+    loss.backward()
+    ```
+
+=== "Differentiate (JAX)"
+
+    ```python
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from rtgeomdl import jax as rtj
+
+    jax.config.update("jax_enable_x64", True)
+
+    knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    eval_fn = jax.jit(rtj.make_curve_eval_fn(knots, degree=2, params=np.linspace(0.0, 1.0, 64)))
+
+    ctrlpts = jnp.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=jnp.float64)
+    weights = jnp.array([1.0, np.sqrt(0.5), 1.0], dtype=jnp.float64)
+
+    grad_p, grad_w = jax.grad(lambda p, w: jnp.sum(eval_fn(p, w) ** 2), argnums=(0, 1))(ctrlpts, weights)
+    ```
+
+=== "Rust (`rtgeomdl-core`)"
+
+    ```rust
+    use std::f64::consts::FRAC_1_SQRT_2;
+    use rtgeomdl_core::NurbsCurve;
+
+    fn main() -> Result<(), rtgeomdl_core::NurbsError> {
+        let curve = NurbsCurve::from_points(
+            2,
+            &[[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
+        )?;
+
+        let params: Vec<f64> = (0..10_000).map(|i| i as f64 / 9_999.0).collect();
+        let flat_pts = curve.eval_batch(&params)?;
+        assert_eq!(flat_pts.len(), 20_000);
+        Ok(())
+    }
+    ```
+
+---
+
+## Which Module Should I Use?
+
+| Task | Module / Entry Point |
+| :--- | :--- |
+| Fast NumPy curve/surface evaluation, fitting, projection, tessellation | `import rtgeomdl as rg` ([Core API](api/core.md)) |
+| PyTorch training, GPU/MPS layers, 2nd-order AD, CUDA Graphs | `from rtgeomdl.torch import NurbsCurveLayer, NurbsSurfaceLayer` ([PyTorch API](api/torch.md)) |
+| PyTorch dynamic `u`/`v` evaluation, point-to-NURBS distance, differentiable LSQ | `rtgeomdl.torch` Tier 2 ops ([PyTorch API](api/torch.md)) |
+| JAX `jit`/`vmap`/`grad` NURBS evaluation, projection, differentiable LSQ | `from rtgeomdl import jax as rtj` ([JAX API](api/jax.md)) |
+| Sparse CSR basis matrices and SciPy `BSpline`/`NdBSpline` conversion | `rtgeomdl` interop functions ([Interop API](api/interop.md)) |
+| Porting existing `geomdl` scripts | `from rtgeomdl.compat import NURBS, BSpline, fitting, operations` ([Compat API](api/compat.md)) |
+
+---
+
+## Documentation Map
+
+| Section | Page | Summary |
+| :--- | :--- | :--- |
+| **User Guide** | [Core Concepts & Contracts](concepts.md) | Knots, homogeneous weights, C-contiguous `float64` & `out=` rules, tolerances, exception hierarchy |
+| **User Guide** | [Differentiable NURBS](differentiable.md) | Tier 1/2 compatibility matrix, `block_basis`, `persistent=False` checkpoints, `autocast`/`out_dtype`, `validate_weights`, math, tutorials |
+| **User Guide** | [Showcases & Mesh Adapters](showcases.md) | CNC feedrate, 1 kHz robotics projection, `TriangleMesh` + `trimesh`/`meshio`/`pyvista` |
+| **User Guide** | [Migrating from `geomdl`](migration-geomdl.md) | `rtgeomdl.compat` parity matrix, unsupported scope, `.to_rtgeomdl()` |
+| **User Guide** | [Upgrading from SciPy](migration-scipy.md) | Bidirectional `BSpline`/`NdBSpline` converters and sparse CSR rational/derivative basis matrices |
+| **User Guide** | [Troubleshooting & FAQ](troubleshooting.md) | Direct fixes for installation, FFI layout, checkpoints, `fp16`/`autocast`, `validate_weights`, MPS, JAX, and `arc_length` |
+| **API Reference** | [API Overview](api/index.md) | NumPy-style parameter/return/raises documentation paired with live `mkdocstrings` signatures |
+| **Benchmarks** | [Benchmarks](benchmarks.md) | Measured RTX 4090 CUDA + macOS Apple M1 Pro CPU/MPS/JAX results and 4 robotics path-planning workloads |
+| **AI Reference** | [`llms.txt`](llms.txt) | Compact `v0.3.4` signatures, shape/dtype contracts, gotchas, and runnable recipes |

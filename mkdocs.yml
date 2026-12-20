@@ -1,17 +1,68 @@
 site_name: rtgeomdl
-site_description: Real-time pure Rust NURBS math kernel and rational fitting library with Python bindings
+site_description: Pure-Rust NURBS evaluation, rational fitting, and differentiable geometry engine for Python, PyTorch, and JAX
+site_url: https://kye9216789.github.io/rtgeomdl/
 repo_url: https://github.com/kye9216789/rtgeomdl
 repo_name: kye9216789/rtgeomdl
 
 theme:
   name: material
   features:
+    - navigation.tabs
     - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
     - content.code.copy
 
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - toc:
+      permalink: true
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [python]
+          options:
+            allow_inspection: false
+            docstring_style: numpy
+            show_signature_annotations: true
+            separate_signature: true
+
 nav:
-  - Home: index.md
-  - Differentiable NURBS (PyTorch & JAX): differentiable.md
-  - Migrating from geomdl: migration-geomdl.md
-  - Upgrading from SciPy: migration-scipy.md
-  - Showcases & Mesh Adapters: showcases.md
+  - Getting Started: index.md
+  - User Guide:
+      - Core Concepts & Contracts: concepts.md
+      - Differentiable NURBS: differentiable.md
+      - Showcases & Mesh Adapters: showcases.md
+      - Migrating from geomdl: migration-geomdl.md
+      - Upgrading from SciPy: migration-scipy.md
+      - Troubleshooting & FAQ: troubleshooting.md
+  - API Reference:
+      - Overview: api/index.md
+      - Core Engine (rtgeomdl): api/core.md
+      - PyTorch Bridge (rtgeomdl.torch): api/torch.md
+      - JAX Bridge (rtgeomdl.jax): api/jax.md
+      - SciPy Interop & Mesh Adapters: api/interop.md
+      - geomdl Compatibility (rtgeomdl.compat): api/compat.md
+  - Benchmarks: benchmarks.md

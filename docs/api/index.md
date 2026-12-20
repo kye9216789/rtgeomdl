@@ -1,0 +1,26 @@
+# API Reference (`v0.3.4`)
+
+This reference documents every public Python module in `rtgeomdl`. Signatures and type annotations are extracted directly from `python/rtgeomdl/_core.pyi` and `python/rtgeomdl/*.py` via `mkdocstrings[python]` (`allow_inspection: false`), paired with NumPy-style parameter, return, exception, and example sections.
+
+For the pure-Rust crate API, see [docs.rs/rtgeomdl-core](https://docs.rs/rtgeomdl-core). For a compact machine-readable index, see [`llms.txt`](../llms.txt).
+
+---
+
+## Modules
+
+| Module | Summary | Install Command |
+| :--- | :--- | :--- |
+| [Core Engine (`rtgeomdl`)](core.md) | `NurbsCurve`, `NurbsSurface`, `TriangleMesh`, fitting/projection result types, analytic VJP/JVP kernels, LSQ plans, and exceptions | `pip install rtgeomdl` |
+| [PyTorch Bridge (`rtgeomdl.torch`)](torch.md) | Tier 1 GPU/MPS layers (`NurbsCurveLayer`, `NurbsSurfaceLayer`, `basis_matrix_torch_csr`) and Tier 2 dynamic eval, projection, and LSQ autograd ops | `pip install "rtgeomdl[torch]"` |
+| [JAX Bridge (`rtgeomdl.jax`)](jax.md) | Tier 1 pure-JAX evaluators (`make_curve_eval_fn`, `make_surface_eval_fn`, `basis_matrix_jax_bcoo`) and Tier 2 `pure_callback`/`custom_vjp` ops | `pip install "rtgeomdl[jax]"` *(Linux GPU: `jax-cuda12` / `jax-cuda13`)* |
+| [SciPy Interop & Mesh Adapters](interop.md) | Sparse CSR `basis_matrix` helpers, bidirectional `BSpline`/`NdBSpline` converters, and `to_trimesh` / `to_meshio` / `to_pyvista` | `pip install "rtgeomdl[scipy,mesh]"` *(+ `pyvista` separately)* |
+| [`geomdl` Compatibility (`rtgeomdl.compat`)](compat.md) | Drop-in `BSpline`, `NURBS`, `fitting`, `operations`, `knotvector`, `helpers`, and `exchange` JSON layer | `pip install rtgeomdl` |
+
+---
+
+## Global Contracts
+
+- **Python & Platforms (`v0.3.x`):** `requires-python = ">=3.12,<3.13"`; pre-built `cp312` wheels target Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
+- **NumPy FFI (`rtgeomdl`):** All NumPy array inputs must be C-contiguous `np.float64` (`np.ascontiguousarray(arr, dtype=np.float64)`). Preallocated `out=` buffers must be writeable, C-contiguous `np.float64`, with exact output shape.
+- **Tolerances:** Optional tolerance parameters (`tol=None`, `point_tol=None`, `corner_tol=None`) compute geometry-relative tolerances from the convex-hull AABB.
+- **Exceptions:** All domain errors inherit from `rtgeomdl.NurbsError`, which subclasses `ValueError` (`DomainError`, `SingularSystemError`, `ConvergenceError`, `UnsupportedRationalError`).

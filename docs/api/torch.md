@@ -1,0 +1,190 @@
+# PyTorch Bridge (`rtgeomdl.torch`)
+
+Install with `pip install "rtgeomdl[torch]"` (`torch >= 2.2`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams and end-to-end training guides.
+
+---
+
+## Summary
+
+### Tier 1 — Fixed-Parameter Accelerator Layers (1st & 2nd-Order AD)
+
+| Symbol | Description |
+| :--- | :--- |
+| `NurbsCurveLayer` | `nn.Module` evaluating batched curves and derivatives `0..deriv_order` on CPU, CUDA, and Apple MPS (`block_basis="auto" | True | False`, `persistent=False`). |
+| `NurbsSurfaceLayer` | `nn.Module` evaluating batched grid (`grid=True`) or scattered (`grid=False`) tensor-product surfaces on CPU, CUDA, and Apple MPS. |
+| `basis_matrix_torch_csr` | Sparse CSR B-spline basis tensor for CPU and CUDA eager execution. |
+
+### Tier 2 — Dynamic Evaluation, Projection & Linear LSQ (1st-Order AD Only)
+
+| Symbol | Description |
+| :--- | :--- |
+| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
+| `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
+| `project_curve_distance`, `project_surface_distance` | Envelope-theorem point-to-NURBS distance for a single unbatched curve or surface. |
+| `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)`. |
+| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots. |
+| `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Differentiable linear B-spline LSQ reusing a prebuilt `CurveLsqDiffPlan` / `SurfaceLsqDiffPlan`. |
+
+---
+
+## Tier 1: Accelerator-Native Layers
+
+### `NurbsCurveLayer`
+
+::: rtgeomdl.torch.NurbsCurveLayer
+    options:
+      members:
+        - __init__
+        - forward
+
+Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_order` at fixed parameters `params`.
+
+**Parameters**
+
+- `knots : array_like of float64, shape (M + degree + 1,)` — Non-decreasing knot vector.
+- `degree : int` — Curve degree $p \ge 1$.
+- `params : array_like of float64, shape (N,)` — Fixed evaluation parameters inside the active domain.
+- `deriv_order : int, default 0` — Highest derivative order $K \ge 0$ to compute.
+- `dtype : torch.dtype, default torch.float64` — Initial buffer dtype (`float16`/`bfloat16` store buffers at `float32` accumulation precision).
+- `device : torch.device or str, optional` — Target device. If `None`, resolves PyTorch's active default device.
+- `validate_weights : bool, default False` — If `True`, checks `w > 0` and finiteness via `torch.aminmax` in eager mode only.
+- `out_dtype : torch.dtype, optional` — Cast forward output to this floating-point dtype (e.g., `torch.float32` for high-order `float16` derivatives).
+- `block_basis : {'auto', True, False}, default 'auto'` — Kernel dispatch override (`v0.3.4`).
+
+**Forward Inputs & Returns**
+
+- `ctrlpts : Tensor, shape (..., M, D)` — Control points with arbitrary leading batch dimensions.
+- `weights : Tensor, shape (..., M), optional` — Broadcastable strictly positive rational weights.
+- **Returns:** `Tensor` of shape `(..., N, D)` when `deriv_order == 0`, or `(..., N, deriv_order + 1, D)` when `deriv_order > 0`.
+
+**Raises**
+
+- `ValueError` — If `block_basis` is not `"auto"`, `True`, or `False` (integers `0`/`1` are rejected); or if `validate_weights=True` detects `w <= 0`, `NaN`, or `Inf`.
+- `TypeError` — If `out_dtype` is not a real floating-point `torch.dtype`, or if `float64` is requested on Apple MPS.
+- `RuntimeError` — If `validate_weights=True` is invoked inside `torch.cuda.graph` capture, `torch.compile`, or `torch.func` (`vmap`/`jvp`).
+
+**Notes**
+
+- **`block_basis="auto"` thresholds (`v0.3.4`):** Uses packed 2D GEMM if `M <= 256` and `N * (K + 1) * M <= 1_048_576` in `float32` accumulation, or `M <= 128` and `N * (K + 1) * M <= 262_144` in `float64`; otherwise uses single-`torch.bmm` permuted block-banded SpMM (for sorted and unsorted `params`). Calling `.float()` / `.double()` re-plans `"auto"` layers automatically.
+- **Checkpoints (`persistent=False`):** `layer.state_dict()` is `{}`. Save `(knots, degree, params, deriv_order)` separately. Load `<= v0.3.2` checkpoints with `strict=False`.
+- **Autocast (`v0.3.4`):** Forward and backward contractions disable ambient `torch.amp.autocast` internally across CPU, CUDA, and MPS.
+
+**Examples**
+
+```python
+>>> import numpy as np, torch
+>>> from rtgeomdl.torch import NurbsCurveLayer
+>>> knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+>>> layer = NurbsCurveLayer(knots, degree=2, params=np.linspace(0.0, 1.0, 16), deriv_order=1)
+>>> ctrl = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float64, requires_grad=True)
+>>> w = torch.tensor([1.0, np.sqrt(0.5), 1.0], dtype=torch.float64, requires_grad=True)
+>>> ders = layer(ctrl, w)
+>>> tuple(ders.shape)
+(16, 2, 2)
+```
+
+### `NurbsSurfaceLayer`
+
+::: rtgeomdl.torch.NurbsSurfaceLayer
+    options:
+      members:
+        - __init__
+        - forward
+
+Evaluate batched tensor-product B-spline or rational NURBS surfaces at fixed `(us, vs)` parameters.
+
+**Parameters**
+
+- `knots_u, knots_v : array_like of float64` — Non-decreasing knot vectors of length `Nu + degree_u + 1` and `Nv + degree_v + 1`.
+- `degree_u, degree_v : int` — Surface degrees $\ge 1$.
+- `us, vs : array_like of float64` — Evaluation parameters. When `grid=False`, `len(us)` must equal `len(vs)`.
+- `grid : bool, default True` — If `True`, evaluates the Cartesian grid `(len(us), len(vs))`; if `False`, evaluates scattered pairs `(us[i], vs[i])`.
+- `dtype, device, validate_weights, out_dtype, block_basis` — Identical contracts to `NurbsCurveLayer` (`block_basis` applies to `grid=True`).
+
+**Forward Inputs & Returns**
+
+- `ctrlpts : Tensor, shape (..., Nu, Nv, D)`
+- `weights : Tensor, shape (..., Nu, Nv), optional`
+- **Returns:** `Tensor` of shape `(..., len(us), len(vs), D)` if `grid=True`, else `(..., len(us), D)`.
+
+### `basis_matrix_torch_csr`
+
+::: rtgeomdl.torch.basis_matrix_torch_csr
+
+Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
+
+**Raises**
+
+- `NotImplementedError` — On Apple MPS (`device="mps"` or active MPS default device).
+- `RuntimeError` — During `torch.cuda.graph` stream capture.
+
+---
+
+## Tier 2: Dynamic Evaluation, Projection & Linear LSQ
+
+All Tier 2 PyTorch functions bridge to Rust `float64` VJP kernels and support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
+
+### Dynamic Evaluation
+
+::: rtgeomdl.torch.eval_curve
+::: rtgeomdl.torch.eval_curve_ders
+::: rtgeomdl.torch.eval_surface
+::: rtgeomdl.torch.eval_surface_grid
+
+Evaluate curves or surfaces with differentiable evaluation parameters `(u, v)`, control points, and optional weights.
+
+**Parameters & Returns**
+
+- `u` / `v` / `us` / `vs : Tensor, shape (N,)` — Evaluation parameters (differentiable).
+- `ctrlpts : Tensor, shape (*batch, M, D)` or `(*batch, Nu, Nv, D)` — Supports arbitrary leading batch dims, including empty batches `B=0`.
+- `weights : Tensor, optional` — Shared `(M,)` and broadcast singleton `(1, M)` weights use one packed Rust FFI call. Heterogeneous per-batch weights `(B, M)` (`B > 1`) iterate in a Python loop (`2.0×–2.75×` overhead).
+- **Returns:** `Tensor` with matching leading `*batch` dimensions.
+
+**Raises**
+
+- `NotImplementedError` — When backward runs with `create_graph=True`.
+
+### Projection Distance & Full KKT-IFT Projection
+
+::: rtgeomdl.torch.project_curve_distance
+::: rtgeomdl.torch.project_surface_distance
+::: rtgeomdl.torch.project_curve
+::: rtgeomdl.torch.project_surface
+
+Project target points `(N_targets, D)` onto a **single unbatched** curve `(M, D)` or surface `(Nu, Nv, D)`.
+
+**Returns**
+
+- `project_curve_distance`, `project_surface_distance` — `Tensor` of shape `(N_targets,)` containing distances (or squared distances when `squared=True`).
+- `project_curve` — 3-tuple `(params, points, distances)` of shapes `((N,), (N, D), (N,))`.
+- `project_surface` — 4-tuple `(params_u, params_v, points, distances)` of shapes `((N,), (N,), (N, D), (N,))`.
+
+**Raises**
+
+- `NotImplementedError` — When backward runs with `create_graph=True`.
+
+### Differentiable Linear Least-Squares Fitting
+
+::: rtgeomdl.torch.fit_curve_lsq
+::: rtgeomdl.torch.fit_curve_lsq_with_plan
+::: rtgeomdl.torch.fit_surface_lsq
+::: rtgeomdl.torch.fit_surface_lsq_with_plan
+
+Fit control points to data points with exact analytic backpropagation through the banded linear solve.
+
+**Parameters**
+
+- `points : Tensor, shape (N, D)` / `grid : Tensor, shape (Nu_pts, Nv_pts, D)` — Unbatched target points.
+- `method : {'chord', 'centripetal', 'uniform'}, default 'chord'` — Parameterization method when `params` is `None`.
+- `pin_endpoints : bool, default True` — Pin boundary control points to boundary data points.
+- `smoothing_lambda : float, default 0.0` — Second-derivative fairness regularization weight.
+
+**Returns**
+
+- `fit_curve_lsq` — 3-tuple **`(ctrlpts, knots, params)`** where `ctrlpts` is a `Tensor` and `knots`, `params` are `np.ndarray` (`knots` before `params`).
+- `fit_surface_lsq` — 5-tuple **`(ctrlpts, knots_u, knots_v, params_u, params_v)`**.
+- `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` — `ctrlpts` `Tensor` differentiated linearly at the plan's fixed `(params, knots)`.
+
+**Notes**
+
+- `fit_curve_lsq` and `fit_surface_lsq` propagate the full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda`.
