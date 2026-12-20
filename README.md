@@ -12,7 +12,7 @@
 
 <p>
   <img alt="Rust 1.86+" src="https://img.shields.io/badge/rust-1.86%2B-111827?style=flat-square&labelColor=1f2937">
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-111827?style=flat-square&labelColor=1f2937">
+  <img alt="Python 3.12 (Linux / macOS)" src="https://img.shields.io/badge/python-3.12%20(Linux%20%7C%20macOS)-111827?style=flat-square&labelColor=1f2937">
   <img alt="forbid(unsafe_code)" src="https://img.shields.io/badge/core-forbid(unsafe__code)-111827?style=flat-square&labelColor=1f2937">
   <img alt="Linear Algebra: faer" src="https://img.shields.io/badge/linalg-faer%20(pure%20rust)-111827?style=flat-square&labelColor=1f2937">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-111827?style=flat-square&labelColor=1f2937">

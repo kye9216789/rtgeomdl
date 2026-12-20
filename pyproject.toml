@@ -7,7 +7,7 @@ name = "rtgeomdl"
 dynamic = ["version"]
 description = "Real-time pure Rust NURBS evaluation and rational fitting library with Python bindings. Inspired by geomdl; this is an independent Rust reimplementation and is not affiliated with or endorsed by the original geomdl authors."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12,<3.13"
 license = { text = "MIT" }
 keywords = ["nurbs", "bspline", "geometry", "cad", "fitting", "rust"]
 classifiers = [
@@ -17,11 +17,7 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
@@ -51,10 +47,10 @@ jax = [
     "jax>=0.4.25",
 ]
 jax-cuda12 = [
-    "jax[cuda12]>=0.4.25",
+    "jax[cuda12]>=0.4.25; sys_platform == 'linux'",
 ]
 jax-cuda13 = [
-    "jax[cuda13]>=0.8.0",
+    "jax[cuda13]>=0.8.0; sys_platform == 'linux'",
 ]
 dev = [
     "geomdl>=5.3",

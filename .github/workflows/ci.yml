@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,8 +24,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Cargo check abi3-py310
-        run: cargo check -p rtgeomdl-py --features pyo3/extension-module,pyo3/abi3-py310
+      - name: Cargo check extension-module
+        run: cargo check -p rtgeomdl-py --features pyo3/extension-module
       - name: Cargo doc
         env:
           RUSTDOCFLAGS: -D warnings
@@ -55,8 +55,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.10", "3.12", "3.13", "3.14"]
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -66,33 +66,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
       - name: Sync environment
-        run: uv sync --no-install-project --extra dev
+        run: uv sync --locked --no-install-project --extra dev
       - name: Build release extension
         run: uv run --no-sync maturin develop --release
       - name: Run pytest
         run: uv run --no-sync pytest -v
-
-  python-free-threaded:
-    name: Free-threaded Python 3.14t (ubuntu-latest)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.90.0
-      - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.14t"
-          enable-cache: true
-      - name: Create venv and install minimal test deps
-        run: |
-          uv venv --clear --python 3.14t
-          uv pip install numpy pytest "maturin>=1.7,<2.0"
-      - name: Build release extension
-        run: uv run --no-sync maturin develop --release
-      - name: Verify GIL stays disabled and run concurrency/ergonomics tests
-        run: |
-          uv run --no-sync python -c "import sys, rtgeomdl; assert not sys._is_gil_enabled(), 'GIL was re-enabled on import'"
-          uv run --no-sync pytest -v tests/test_ergonomics_and_packaging.py
 
   python-ml:
     name: Differentiable Bridges (PyTorch + JAX, Python 3.12, ubuntu-latest)

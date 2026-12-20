@@ -740,3 +740,34 @@ def test_jax_tier2_batched_eval_check_grads() -> None:
         atol=1e-5,
         rtol=1e-4,
     )
+
+
+def test_jax_out_dtype_high_order_float16_curve_and_surface() -> None:
+    rng = np.random.default_rng(131)
+    for dom_max in (1.0, 8.0):
+        knots = np.pad(np.linspace(0.0, dom_max, 48 - 7 + 1), 7, "edge")
+        params = np.linspace(0.0, dom_max, 64)
+        cp16 = jnp.asarray(rng.standard_normal((2, 48, 3)), dtype=jnp.float16)
+        fn_f32 = jax.jit(rtj.make_curve_eval_fn(knots, 7, params, deriv_order=4, out_dtype=jnp.float32))
+        out = fn_f32(cp16)
+        assert out.dtype == jnp.float32
+        assert bool(jnp.all(jnp.isfinite(out)))
+        snap_w = 1e-18 if dom_max == 1.0 else 1e-12
+        grad_p = jax.grad(lambda p: jnp.mean(fn_f32(p)[..., 0, :] ** 2) + snap_w * jnp.mean(fn_f32(p)[..., 4, :] ** 2))(cp16)
+        assert grad_p.dtype == jnp.float16 and bool(jnp.all(jnp.isfinite(grad_p)))
+
+    ku = rt.generate_uniform_knots(2, 5)
+    kv = rt.generate_uniform_knots(2, 6)
+    sfn = jax.jit(
+        rtj.make_surface_eval_fn(
+            ku, kv, 2, 2, np.linspace(0.0, 1.0, 8), np.linspace(0.0, 1.0, 8), out_dtype=jnp.float32
+        )
+    )
+    scp16 = jnp.asarray(rng.standard_normal((5, 6, 3)), dtype=jnp.float16)
+    sout = sfn(scp16)
+    assert sout.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(sout)))
+
+    with pytest.raises(TypeError, match="out_dtype"):
+        rtj.make_curve_eval_fn(ku, 2, np.linspace(0.0, 1.0, 4), out_dtype=jnp.int32)
+    with pytest.raises(TypeError, match="out_dtype"):
+        rtj.make_surface_eval_fn(ku, kv, 2, 2, np.linspace(0.0, 1.0, 4), np.linspace(0.0, 1.0, 4), out_dtype=jnp.int32)

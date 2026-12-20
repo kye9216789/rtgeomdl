@@ -84,6 +84,15 @@ def _accum_jax_dtype(dtype: Any) -> Any:
     return dtype
 
 
+def _validate_out_dtype_jax(out_dtype: Any) -> Any:
+    if out_dtype is None:
+        return None
+    dt = jnp.dtype(out_dtype)
+    if not jnp.issubdtype(dt, jnp.floating):
+        raise TypeError(f"expected floating-point dtype for out_dtype, got {out_dtype!r}")
+    return dt
+
+
 def _ensure_float_array(arr: jax.Array, dtype: Any) -> jax.Array:
     if jnp.issubdtype(arr.dtype, jnp.floating):
         return arr
@@ -288,7 +297,9 @@ def make_curve_eval_fn(
     params: npt.ArrayLike,
     *,
     deriv_order: int = 0,
+    out_dtype: Any = None,
 ) -> Callable[..., jax.Array]:
+    validated_out = _validate_out_dtype_jax(out_dtype)
     col_idx_np, basis_np, n_ctrl = _extract_banded_basis(knots, int(degree), params, int(deriv_order))
     col_idx = jnp.asarray(col_idx_np, dtype=jnp.int32)
     basis_f64 = basis_np
@@ -317,10 +328,11 @@ def make_curve_eval_fn(
                 f"expected ctrlpts.shape[-2] == {n_ctrl}, got shape {ctrlpts.shape}"
             )
         work_dtype = _promote_jax_dtype(ctrlpts, weights)
-        acc_dtype = _accum_jax_dtype(work_dtype)
+        ret_dtype = work_dtype if validated_out is None else validated_out
+        acc_dtype = jnp.result_type(_accum_jax_dtype(work_dtype), _accum_jax_dtype(ret_dtype))
         ctrl_w = ctrlpts.astype(acc_dtype)
         if weights is None:
-            return _contract(ctrl_w).astype(work_dtype)
+            return _contract(ctrl_w).astype(ret_dtype)
 
         if weights.ndim < 1 or weights.shape[-1] != n_ctrl:
             raise ValueError(
@@ -335,12 +347,12 @@ def make_curve_eval_fn(
                 if k_order == 0
                 else (*ctrl_b.shape[:-2], 0, k_order + 1, ctrl_b.shape[-1])
             )
-            return jnp.empty(shape, dtype=work_dtype)
+            return jnp.empty(shape, dtype=ret_dtype)
         homog = jnp.concatenate([ctrl_b * w_b, w_b], axis=-1)
         out_h = _contract(homog)
         if k_order == 0:
-            return (out_h[..., :-1] / out_h[..., -1:]).astype(work_dtype)
-        return _leibniz_derivs_jax(out_h[..., :-1], out_h[..., -1], k_order).astype(work_dtype)
+            return (out_h[..., :-1] / out_h[..., -1:]).astype(ret_dtype)
+        return _leibniz_derivs_jax(out_h[..., :-1], out_h[..., -1], k_order).astype(ret_dtype)
 
     return eval_fn
 
@@ -354,7 +366,9 @@ def make_surface_eval_fn(
     vs: npt.ArrayLike,
     *,
     grid: bool = True,
+    out_dtype: Any = None,
 ) -> Callable[..., jax.Array]:
+    validated_out = _validate_out_dtype_jax(out_dtype)
     u_idx_np, u_vals_np, nu = _extract_banded_basis(knots_u, int(degree_u), us, 0)
     v_idx_np, v_vals_np, nv = _extract_banded_basis(knots_v, int(degree_v), vs, 0)
     if not grid and u_idx_np.shape[0] != v_idx_np.shape[0]:
@@ -410,10 +424,11 @@ def make_surface_eval_fn(
                 f"expected ctrlpts.shape[-3:-1] == ({nu}, {nv}), got shape {ctrlpts.shape}"
             )
         work_dtype = _promote_jax_dtype(ctrlpts, weights)
-        acc_dtype = _accum_jax_dtype(work_dtype)
+        ret_dtype = work_dtype if validated_out is None else validated_out
+        acc_dtype = jnp.result_type(_accum_jax_dtype(work_dtype), _accum_jax_dtype(ret_dtype))
         ctrl_w = ctrlpts.astype(acc_dtype)
         if weights is None:
-            return _contract(ctrl_w).astype(work_dtype)
+            return _contract(ctrl_w).astype(ret_dtype)
         if weights.ndim < 2 or weights.shape[-2] != nu or weights.shape[-1] != nv:
             raise ValueError(
                 f"expected weights.shape[-2:] == ({nu}, {nv}), got shape {weights.shape}"
@@ -425,10 +440,10 @@ def make_surface_eval_fn(
             batch_shape = ctrl_b.shape[:-3]
             dim = ctrl_b.shape[-1]
             out_shape = (*batch_shape, mu, mv, dim) if is_grid else (*batch_shape, mu, dim)
-            return jnp.empty(out_shape, dtype=work_dtype)
+            return jnp.empty(out_shape, dtype=ret_dtype)
         homog = jnp.concatenate([ctrl_b * w_b, w_b], axis=-1)
         out_h = _contract(homog)
-        return (out_h[..., :-1] / out_h[..., -1:]).astype(work_dtype)
+        return (out_h[..., :-1] / out_h[..., -1:]).astype(ret_dtype)
 
     return eval_fn
 
