@@ -70,7 +70,7 @@ fn is_interior_c_minus_1_knot(
     while left_span > degree && knots[left_span] == u {
         left_span -= 1;
     }
-    right_span - left_span >= degree + 1
+    right_span - left_span > degree
 }
 
 #[allow(clippy::too_many_arguments)]
