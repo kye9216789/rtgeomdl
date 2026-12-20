@@ -2,6 +2,23 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.3.1] - 2026-12-21
+
+### Added
+- **Exact Implicit VJP through Auto-Parameterization, Knots & Fairness (`RTGEOMDL-118`):** Added dual-number Cox-de Boor knot tangents (`ders_basis_funs_knot_tangent`), `ThinQrPlan::solve_normal_multi`, and `CurveLsqDiffPlan::vjp_full` / `SurfaceLsqDiffPlan::vjp_full`, wired into `rtgeomdl.torch` and `rtgeomdl.jax` `fit_curve_lsq` / `fit_surface_lsq` so default chord/centripetal auto-parameterization and smoothing pass exact `gradcheck` / `check_grads`.
+- **Native Batched Tier 2 Evaluation (`RTGEOMDL-123`):** Added arbitrary leading batch dimension `(*batch, ...)` support across `eval_curve`, `eval_curve_ders`, `eval_surface`, and `eval_surface_grid` in both `rtgeomdl.torch` and `rtgeomdl.jax` with single-sync packed dispatch (`12.96×` faster on Apple Silicon MPS at `B=16`).
+- **Tier 1 `out_dtype`, `validate_weights` & Linux CUDA JAX Extras (`RTGEOMDL-120`, `124`, `125`, `131`):** Added `out_dtype` on `NurbsCurveLayer`, `NurbsSurfaceLayer`, `make_curve_eval_fn`, and `make_surface_eval_fn` (preserving finite `float32` outputs for high-order `float16` derivatives such as `deg=7, deriv_order=4`), opt-in `validate_weights=True` strict positivity checks on PyTorch Tier 1 layers, and `jax-cuda12` / `jax-cuda13` optional extras in `pyproject.toml`.
+
+### Changed
+- **Tier 1 Packed 2D GEMM & Zero-Activation-Memory Block-Banded Contraction (`RTGEOMDL-119`, `130`):**
+  - Reordered `dense_basis` to `(N, K+1, M)` with packed 2D `torch.mm` contraction in `NurbsCurveLayer` and `NurbsSurfaceLayer` (`3.4–8.3×` CPU, `1.5–2.0×` MPS, `1.5–3.8×` CUDA Graph speedup).
+  - Replaced `field[..., idx, :]` gather materialization for large control counts (`M > 128`) with reciprocal zero-activation-memory block-banded `mm`/`addmm_` and chunked linear `autograd.Function` pairs across curves and grid/scattered surfaces, reducing RTX 4090 peak VRAM below dense `B @ P` (`1.4–1.6×` lower VRAM than banded `einsum`) while accelerating CUDA Graph execution and preserving `gradgradcheck`, `torch.func.vmap`, `torch.compile(fullgraph=True)`, and MPS determinism.
+  - Stored constant Tier 1 basis buffers at accumulation precision (`float32`/`float64`) across `__init__` and `_apply`, eliminating per-step CPU-to-GPU uploads and enabling `torch.cuda.graph` capture for `float16`/`bfloat16` layers.
+- **Reproducible Tooling & Active Support Matrix (`RTGEOMDL-128`, `129`):** Pinned Rust toolchain to `1.90.0` (`rust-toolchain.toml` + CI/Release workflows), regenerated `uv.lock` with `uv sync --locked` CI enforcement, ignored local MkDocs `site/` in `.gitignore`, and streamlined active development/CI/release targets to Linux and macOS on Python 3.12.
+
+### Fixed
+- Fixed `clippy::int_plus_one` in `diff/project.rs` (`0a7cff4`), positional `arc_length(1e-10)` → `tol=1e-10` in `examples/cnc_toolpath_feedrate.py` and two sibling tests (`RTGEOMDL-116`), rustdoc comment false positives in `public_api_snapshot.rs` (`RTGEOMDL-117`), `device=None` default-device resolution under `torch.set_default_device("mps")` (`RTGEOMDL-121`), explicit `NotImplementedError` on `create_graph=True` across all 10 Tier 2 PyTorch ops (`RTGEOMDL-122`), and CUDA Graph capture guard in `basis_matrix_torch_csr` (`RTGEOMDL-126`).
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
