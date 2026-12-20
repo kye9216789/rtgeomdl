@@ -34,6 +34,33 @@ enum CurveLsqSolver {
     },
 }
 
+/// Pre-factorized differentiable linear B-spline curve least-squares plan.
+///
+/// Stores a reusable banded LU, banded Cholesky, or thin-QR factorization for
+/// fixed `(params, knots)` so forward [`CurveLsqDiffPlan::solve`] and reverse
+/// [`CurveLsqDiffPlan::vjp`] calls propagate exact sensitivities `dP/dQ`
+/// without re-factorizing.
+///
+/// ```rust
+/// use rtgeomdl_core::{CurveLsqDiffPlan, NurbsError, ParamMethod};
+///
+/// fn main() -> Result<(), NurbsError> {
+///     let mut pts = Vec::with_capacity(20);
+///     for i in 0..10 {
+///         let t = i as f64 / 9.0;
+///         pts.push(t);
+///         pts.push((3.0 * t).sin());
+///     }
+///     let (plan, curve) = CurveLsqDiffPlan::from_points(
+///         &pts, 2, 3, 6, ParamMethod::ChordLength, None, true, 1e-3, None, None,
+///     )?;
+///     let cp = plan.solve(&pts, 2)?;
+///     assert_eq!(cp.len(), curve.ctrlpts().len());
+///     let grad_q = plan.vjp(&vec![1.0; cp.len()], 2)?;
+///     assert_eq!(grad_q.len(), pts.len());
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct CurveLsqDiffPlan {
     degree: usize,
@@ -47,6 +74,10 @@ pub struct CurveLsqDiffPlan {
     solver: CurveLsqSolver,
 }
 
+/// Pre-factorized differentiable separable B-spline surface least-squares plan.
+///
+/// Combines independent U and V [`CurveLsqDiffPlan`] factorizations for fast
+/// forward [`SurfaceLsqDiffPlan::solve`] and reverse [`SurfaceLsqDiffPlan::vjp`].
 #[derive(Debug, Clone)]
 pub struct SurfaceLsqDiffPlan {
     plan_u: CurveLsqDiffPlan,
@@ -276,6 +307,7 @@ fn transpose_uv(buf: &[f64], nu: usize, nv: usize, dim: usize) -> Vec<f64> {
 }
 
 impl CurveLsqDiffPlan {
+    /// Pre-factorize a differentiable linear B-spline curve LSQ system for fixed `(params, knots)`.
     pub fn new(
         params: &[f64],
         knots: &[f64],
@@ -440,6 +472,7 @@ impl CurveLsqDiffPlan {
         })
     }
 
+    /// Parameterize `points`, build a reusable [`CurveLsqDiffPlan`], and return `(plan, fitted_curve)`.
     #[allow(clippy::too_many_arguments)]
     pub fn from_points(
         points: &[f64],
@@ -655,6 +688,7 @@ impl CurveLsqDiffPlan {
         }
     }
 
+    /// Solve for flat row-major control points (`num_ctrlpts() * dim`) from `points`.
     pub fn solve(&self, points: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
         let norm = normalize_data(points, dim)?;
         let expected =
@@ -671,6 +705,7 @@ impl CurveLsqDiffPlan {
         Ok(ctrlpts)
     }
 
+    /// Propagate upstream control-point cotangents `grad_ctrlpts` back to `grad_points`.
     pub fn vjp(&self, grad_ctrlpts: &[f64], n_rhs: usize) -> Result<Vec<f64>, NurbsError> {
         if n_rhs == 0 {
             return Err(NurbsError::InvalidDimension { dim: 0 });
@@ -797,6 +832,7 @@ impl CurveLsqDiffPlan {
 }
 
 impl SurfaceLsqDiffPlan {
+    /// Pre-factorize separable U and V differentiable B-spline surface LSQ plans.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         params_u: &[f64],
@@ -831,6 +867,7 @@ impl SurfaceLsqDiffPlan {
         Ok(Self { plan_u, plan_v })
     }
 
+    /// Parameterize `grid`, build a reusable [`SurfaceLsqDiffPlan`], and return `(plan, fitted_surface)`.
     #[allow(clippy::too_many_arguments)]
     pub fn from_grid(
         grid: &[f64],
@@ -1010,6 +1047,7 @@ impl SurfaceLsqDiffPlan {
         self.plan_u.smoothing_lambda()
     }
 
+    /// Solve for flat row-major control net (`num_ctrlpts_u() * num_ctrlpts_v() * dim`) from `grid`.
     pub fn solve(&self, grid: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
         if dim == 0 {
             return Err(NurbsError::InvalidDimension { dim });
@@ -1036,6 +1074,7 @@ impl SurfaceLsqDiffPlan {
         Ok(ctrlpts)
     }
 
+    /// Propagate upstream control-net cotangents `grad_ctrlpts` back to `grad_grid`.
     pub fn vjp(&self, grad_ctrlpts: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
         if dim == 0 {
             return Err(NurbsError::InvalidDimension { dim });

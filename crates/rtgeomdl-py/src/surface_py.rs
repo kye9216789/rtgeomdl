@@ -20,6 +20,7 @@ use rtgeomdl_core::{
     NurbsSurface as CoreNurbsSurface, SurfaceProjectionOptions as CoreSurfaceProjectionOptions,
 };
 
+/// Immutable tensor-product B-spline or rational NURBS surface backed by ``rtgeomdl-core``.
 #[pyclass(name = "NurbsSurface", module = "rtgeomdl._core", frozen)]
 pub struct PyNurbsSurface {
     inner: CoreNurbsSurface,
@@ -209,11 +210,13 @@ impl PyNurbsSurface {
             .transpose()
     }
 
+    /// Evaluate the surface at scalar ``(u, v)`` -> shape ``(dim,)``.
     fn eval<'py>(&self, py: Python<'py>, u: f64, v: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let pt = self.inner.eval(u, v).map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, pt))
     }
 
+    /// Evaluate the surface at scattered pairs ``(us[i], vs[i])`` -> shape ``(M, dim)``.
     #[pyo3(signature = (us, vs, out = None))]
     fn eval_batch<'py>(
         &self,
@@ -242,6 +245,7 @@ impl PyNurbsSurface {
         vec_to_pyarray2(py, n_samples, dim, flat)
     }
 
+    /// Evaluate the surface on the separable tensor grid ``us x vs`` -> shape ``(Mu, Mv, dim)``.
     #[pyo3(signature = (us, vs, out = None))]
     fn eval_grid<'py>(
         &self,
@@ -378,6 +382,7 @@ impl PyNurbsSurface {
         Ok(PyAabb::from_core(aabb))
     }
 
+    /// Project a single point ``target`` onto this surface via top-K AABB + safeguarded Newton.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (target, init_uv = None, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span_u = 0, samples_per_span_v = 0, top_k = 4))]
     fn project_point(
@@ -415,6 +420,7 @@ impl PyNurbsSurface {
         PySurfaceProjectionResult::from_core(py, res)
     }
 
+    /// Project a batch of points ``(N, dim)`` onto this surface in parallel.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (targets, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span_u = 0, samples_per_span_v = 0, top_k = 4))]
     fn project_points_batch(
@@ -788,6 +794,7 @@ impl PyNurbsSurface {
         Ok(csr_to_py_tuple(py, csr))
     }
 
+    /// Tessellate this untrimmed surface on a uniform ``nu x nv`` parameter grid.
     #[pyo3(signature = (nu = 16, nv = 16))]
     fn tessellate_uniform(&self, py: Python<'_>, nu: usize, nv: usize) -> PyResult<PyTriangleMesh> {
         let mesh = py
@@ -796,6 +803,7 @@ impl PyNurbsSurface {
         PyTriangleMesh::from_core(py, mesh)
     }
 
+    /// Tessellate this untrimmed surface adaptively without T-junction cracks.
     #[pyo3(signature = (chord_tol = 1e-2, max_depth = 6))]
     fn tessellate_adaptive(
         &self,

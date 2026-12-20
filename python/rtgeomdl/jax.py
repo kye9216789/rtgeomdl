@@ -1,3 +1,24 @@
+"""Differentiable NURBS evaluation, projection, and fitting operators for JAX.
+
+Install with ``pip install "rtgeomdl[jax]"`` (requires ``jax >= 0.4.25``).
+
+The bridge is split into two tiers:
+
+- **Tier 1 (pure JAX, zero host callbacks, ``jax.jit`` / ``jax.vmap`` / 2nd-order AD):**
+  :func:`make_curve_eval_fn`, :func:`make_surface_eval_fn`, and
+  :func:`basis_matrix_jax_bcoo`.
+- **Tier 2 (``jax.pure_callback`` + ``jax.custom_vjp``, ``jax.jit`` & ``jax.vmap``
+  compatible via CPU host callbacks, 1st-order AD):** :func:`eval_curve`,
+  :func:`eval_curve_ders`, :func:`eval_surface`, :func:`eval_surface_grid`,
+  :func:`project_curve_distance`, :func:`project_surface_distance`,
+  :func:`project_curve`, :func:`project_surface`, :func:`fit_curve_lsq`,
+  :func:`fit_curve_lsq_with_plan`, :func:`fit_surface_lsq`, and
+  :func:`fit_surface_lsq_with_plan`.
+
+Supports both ``x32`` (default JAX ``float32``) and ``x64``
+(``jax.config.update("jax_enable_x64", True)``) modes.
+"""
+
 from __future__ import annotations
 
 import inspect
@@ -140,6 +161,26 @@ def basis_matrix_jax_bcoo(
     order: int = 0,
     dtype: Any = None,
 ) -> jsparse.BCOO:
+    """Build a JAX sparse BCOO B-spline basis (or derivative) matrix (Tier 1).
+
+    Parameters
+    ----------
+    knots : array_like of float, shape (n_ctrl + degree + 1,)
+        Non-decreasing knot vector.
+    degree : int
+        Polynomial degree :math:`p \\ge 1`.
+    params : array_like of float, shape (M,)
+        Parameter values within ``[knots[degree], knots[n_ctrl]]``.
+    order : int, default=0
+        Derivative order :math:`k \\ge 0`.
+    dtype : jax.typing.DTypeLike, optional
+        Output floating dtype (defaults to JAX default float dtype).
+
+    Returns
+    -------
+    jax.experimental.sparse.BCOO
+        Sparse BCOO matrix of shape ``(M, n_ctrl)``.
+    """
     kv = _as_f64_1d(knots)
     u = _as_f64_1d(params)
     data, indices, indptr, shape = basis_matrix_csr(kv, int(degree), u, int(order))
@@ -262,6 +303,32 @@ def make_curve_eval_fn(
     *,
     deriv_order: int = 0,
 ) -> Callable[..., jax.Array]:
+    """Create a pure-JAX differentiable fixed-parameter curve evaluator (Tier 1).
+
+    Precomputes exact B-spline basis tables at ``params`` and returns a pure JAX
+    callable ``eval_fn(ctrlpts, weights=None)`` compatible with ``jax.jit``,
+    ``jax.vmap``, ``jax.lax.scan``, ``jax.remat``, and higher-order AD
+    (``jax.hessian``), including rational derivatives for ``deriv_order > degree``.
+
+    Parameters
+    ----------
+    knots : array_like of float, shape (n_ctrl + degree + 1,)
+        Non-decreasing knot vector.
+    degree : int
+        Polynomial degree :math:`p \\ge 1`.
+    params : array_like of float, shape (M,)
+        Fixed evaluation parameters within the curve domain.
+    deriv_order : int, default=0
+        Maximum derivative order :math:`K \\ge 0`.
+
+    Returns
+    -------
+    Callable[[jax.Array, jax.Array | None], jax.Array]
+        Evaluator accepting ``ctrlpts`` of shape ``(..., n_ctrl, dim)`` and
+        optional ``weights`` of shape ``(..., n_ctrl)``, returning shape
+        ``(..., M, dim)`` when ``deriv_order == 0`` or
+        ``(..., M, deriv_order + 1, dim)`` when ``deriv_order > 0``.
+    """
     col_idx_np, basis_np, n_ctrl = _extract_banded_basis(knots, int(degree), params, int(deriv_order))
     col_idx = jnp.asarray(col_idx_np, dtype=jnp.int32)
     basis_f64 = basis_np
@@ -328,6 +395,37 @@ def make_surface_eval_fn(
     *,
     grid: bool = True,
 ) -> Callable[..., jax.Array]:
+    """Create a pure-JAX differentiable fixed-parameter surface evaluator (Tier 1).
+
+    Returns a pure JAX callable ``eval_fn(ctrlpts, weights=None)`` compatible
+    with ``jax.jit``, ``jax.vmap``, ``jax.lax.scan``, and higher-order AD.
+
+    Parameters
+    ----------
+    knots_u : array_like of float
+        Non-decreasing U-direction knot vector.
+    knots_v : array_like of float
+        Non-decreasing V-direction knot vector.
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    us : array_like of float, shape (Mu,) or (M,)
+        Fixed U evaluation parameters.
+    vs : array_like of float, shape (Mv,) or (M,)
+        Fixed V evaluation parameters (must match ``len(us)`` when ``grid=False``).
+    grid : bool, default=True
+        If ``True``, evaluate the outer grid ``us x vs``; otherwise evaluate
+        paired scattered coordinates ``(us[i], vs[i])``.
+
+    Returns
+    -------
+    Callable[[jax.Array, jax.Array | None], jax.Array]
+        Evaluator accepting ``ctrlpts`` of shape ``(..., nu, nv, dim)`` and
+        optional ``weights`` of shape ``(..., nu, nv)``, returning
+        ``(..., Mu, Mv, dim)`` when ``grid=True`` or ``(..., M, dim)`` when
+        ``grid=False``.
+    """
     u_idx_np, u_vals_np, nu = _extract_banded_basis(knots_u, int(degree_u), us, 0)
     v_idx_np, v_vals_np, nv = _extract_banded_basis(knots_v, int(degree_v), vs, 0)
     if not grid and u_idx_np.shape[0] != v_idx_np.shape[0]:
@@ -413,6 +511,30 @@ def eval_curve(
     degree: int,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    """Evaluate a NURBS curve at differentiable parameters ``u`` (Tier 2).
+
+    Uses ``jax.pure_callback`` + ``jax.custom_vjp`` backed by
+    ``rtgeomdl.curve_eval_vjp`` (works inside ``jax.jit`` and ``jax.vmap`` via
+    CPU host callbacks).
+
+    Parameters
+    ----------
+    u : jax.Array, shape (M,)
+        Parameter values within the curve domain.
+    ctrlpts : jax.Array, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    weights : jax.Array, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    jax.Array, shape (M, dim)
+        Evaluated curve points :math:`C(u_i)`.
+    """
     _require_ndim(u, 1, "u")
     _require_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
@@ -527,6 +649,31 @@ def eval_curve_ders(
     order: int = 1,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    """Evaluate curve derivatives up to ``order`` at differentiable ``u`` (Tier 2).
+
+    Supports arbitrary orders :math:`K \\ge 0`, including ``order > degree`` on
+    rational curves via the exact reverse Leibniz quotient recurrence.
+
+    Parameters
+    ----------
+    u : jax.Array, shape (M,)
+        Parameter values within the curve domain.
+    ctrlpts : jax.Array, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    order : int, default=1
+        Maximum derivative order :math:`K \\ge 0`.
+    weights : jax.Array, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    jax.Array, shape (M, order + 1, dim)
+        Evaluated derivatives :math:`[C(u_i), C'(u_i), \\dots, C^{(K)}(u_i)]`.
+    """
     _require_ndim(u, 1, "u")
     _require_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
@@ -648,6 +795,32 @@ def eval_surface(
     degree_v: int,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    """Evaluate a NURBS surface at differentiable scattered ``(u, v)`` pairs (Tier 2).
+
+    Parameters
+    ----------
+    u : jax.Array, shape (M,)
+        U-direction parameter values.
+    v : jax.Array, shape (M,)
+        V-direction parameter values (same length as ``u``).
+    ctrlpts : jax.Array, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : jax.Array, shape (nu, nv), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    jax.Array, shape (M, dim)
+        Evaluated surface points :math:`S(u_i, v_i)`.
+    """
     _require_ndim(u, 1, "u")
     _require_ndim(v, 1, "v")
     _require_ndim(ctrlpts, 3, "ctrlpts")
@@ -786,6 +959,32 @@ def eval_surface_grid(
     degree_v: int,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    """Evaluate a NURBS surface on a differentiable tensor grid ``us x vs`` (Tier 2).
+
+    Parameters
+    ----------
+    us : jax.Array, shape (Mu,)
+        U-direction grid coordinates.
+    vs : jax.Array, shape (Mv,)
+        V-direction grid coordinates.
+    ctrlpts : jax.Array, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : jax.Array, shape (nu, nv), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    jax.Array, shape (Mu, Mv, dim)
+        Evaluated surface grid :math:`S(u_i, v_j)`.
+    """
     _require_ndim(us, 1, "us")
     _require_ndim(vs, 1, "vs")
     _require_ndim(ctrlpts, 3, "ctrlpts")
@@ -927,6 +1126,40 @@ def project_curve_distance(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> jax.Array:
+    """Compute differentiable closest-point distances from ``targets`` to a curve (Tier 2).
+
+    Backpropagates via the Envelope / Danskin theorem without an IFT linear solve.
+    When ``squared=False`` and :math:`d \\le 10^{-14} \\cdot \\text{scale}`, returns the
+    Clarke zero subgradient (``0.0``).
+
+    Parameters
+    ----------
+    targets : jax.Array, shape (N, dim)
+        Query points to project onto the curve.
+    ctrlpts : jax.Array, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    weights : jax.Array, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+    squared : bool, default=False
+        If ``True``, return squared Euclidean distances :math:`d^2` (smooth at :math:`d = 0`).
+    init_u : array_like of float, shape (N,), optional
+        Optional initial parameter guesses for Newton projection.
+    point_tol : float, optional
+        Spatial convergence tolerance (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance.
+    max_iter : int, default=64
+        Maximum Newton iterations.
+
+    Returns
+    -------
+    jax.Array, shape (N,)
+        Closest Euclidean (or squared) distances.
+    """
     _require_ndim(targets, 2, "targets")
     _require_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
@@ -1087,6 +1320,41 @@ def project_surface_distance(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> jax.Array:
+    """Compute differentiable closest-point distances from ``targets`` to a surface (Tier 2).
+
+    Backpropagates via the Envelope / Danskin theorem with Clarke zero subgradient
+    handling when ``squared=False`` and :math:`d \\le 10^{-14} \\cdot \\text{scale}`.
+
+    Parameters
+    ----------
+    targets : jax.Array, shape (N, dim)
+        Query points.
+    ctrlpts : jax.Array, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : jax.Array, shape (nu, nv), optional
+        Strictly positive rational weights.
+    squared : bool, default=False
+        If ``True``, return squared Euclidean distances :math:`d^2`.
+    point_tol : float, optional
+        Spatial convergence tolerance (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance.
+    max_iter : int, default=64
+        Maximum Newton iterations.
+
+    Returns
+    -------
+    jax.Array, shape (N,)
+        Closest Euclidean (or squared) distances to the surface.
+    """
     _require_ndim(targets, 2, "targets")
     _require_ndim(ctrlpts, 3, "ctrlpts")
     if weights is not None:
@@ -1265,6 +1533,36 @@ def project_curve(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Project ``targets`` onto a NURBS curve with full KKT-IFT gradients (Tier 2).
+
+    Parameters
+    ----------
+    targets : jax.Array, shape (N, dim)
+        Query points.
+    ctrlpts : jax.Array, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    weights : jax.Array, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+    squared_dist : bool, default=False
+        If ``True``, the third output contains squared distances.
+    init_u : array_like of float, shape (N,), optional
+        Optional initial parameter guesses.
+    point_tol : float, optional
+        Spatial convergence tolerance (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance.
+    max_iter : int, default=64
+        Maximum Newton iterations.
+
+    Returns
+    -------
+    tuple[jax.Array, jax.Array, jax.Array]
+        ``(u_star, foot_points, dists)`` with shapes ``(N,)``, ``(N, dim)``, and ``(N,)``.
+    """
     _require_ndim(targets, 2, "targets")
     _require_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
@@ -1450,6 +1748,39 @@ def project_surface(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Project ``targets`` onto a NURBS surface with full KKT-IFT gradients (Tier 2).
+
+    Parameters
+    ----------
+    targets : jax.Array, shape (N, dim)
+        Query points.
+    ctrlpts : jax.Array, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : jax.Array, shape (nu, nv), optional
+        Strictly positive rational weights.
+    squared_dist : bool, default=False
+        If ``True``, the fourth output contains squared distances.
+    point_tol : float, optional
+        Spatial convergence tolerance (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance.
+    max_iter : int, default=64
+        Maximum Newton iterations.
+
+    Returns
+    -------
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+        ``(u_star, v_star, foot_points, dists)`` with shapes ``(N,)``, ``(N,)``,
+        ``(N, dim)``, and ``(N,)``.
+    """
     _require_ndim(targets, 2, "targets")
     _require_ndim(ctrlpts, 3, "ctrlpts")
     if weights is not None:
@@ -1653,6 +1984,20 @@ def project_surface(
 
 
 def fit_curve_lsq_with_plan(points: jax.Array, plan: CurveLsqDiffPlan) -> jax.Array:
+    """Solve a differentiable linear B-spline curve LSQ fit using a prebuilt plan (Tier 2).
+
+    Parameters
+    ----------
+    points : jax.Array, shape (num_points, dim)
+        Target data points to fit.
+    plan : rtgeomdl.CurveLsqDiffPlan
+        Pre-factorized differentiable LSQ plan matching ``points.shape[0]``.
+
+    Returns
+    -------
+    jax.Array, shape (plan.num_ctrlpts, dim)
+        Fitted control points differentiable with respect to ``points``.
+    """
     _require_ndim(points, 2, "points")
     m, dim = points.shape
     n_ctrl = plan.num_ctrlpts
@@ -1683,6 +2028,20 @@ def fit_curve_lsq_with_plan(points: jax.Array, plan: CurveLsqDiffPlan) -> jax.Ar
 
 
 def fit_surface_lsq_with_plan(grid: jax.Array, plan: SurfaceLsqDiffPlan) -> jax.Array:
+    """Solve a differentiable linear B-spline surface LSQ fit using a prebuilt plan (Tier 2).
+
+    Parameters
+    ----------
+    grid : jax.Array, shape (num_points_u, num_points_v, dim)
+        Target 2D grid of data points.
+    plan : rtgeomdl.SurfaceLsqDiffPlan
+        Pre-factorized differentiable surface LSQ plan.
+
+    Returns
+    -------
+    jax.Array, shape (plan.num_ctrlpts_u, plan.num_ctrlpts_v, dim)
+        Fitted control net differentiable with respect to ``grid``.
+    """
     _require_ndim(grid, 3, "grid")
     nu_pts, nv_pts, dim = grid.shape
     nu_c, nv_c = plan.num_ctrlpts_u, plan.num_ctrlpts_v
@@ -1724,6 +2083,38 @@ def fit_curve_lsq(
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Fit a differentiable linear B-spline curve to ``points`` (Tier 2).
+
+    Backpropagates exact sensitivities ``d(ctrlpts)/d(points)`` while treating
+    ``knots`` and ``params`` as detached (zero-gradient) outputs.
+
+    Parameters
+    ----------
+    points : jax.Array, shape (M, dim)
+        Ordered sample points to fit.
+    degree : int
+        Target B-spline degree :math:`p \\ge 1`.
+    num_ctrlpts : int
+        Number of fitted control points (:math:`p < n \\le M`).
+    method : {"chord", "centripetal", "uniform"}, default="chord"
+        Parameterization strategy when ``params is None``.
+    params : array_like of float, shape (M,), optional
+        Custom data parameters.
+    knots : array_like of float, optional
+        Custom knot vector.
+    point_weights : array_like of float, shape (M,), optional
+        Optional positive per-point least-squares weights.
+    pin_endpoints : bool, default=True
+        If ``True``, pin endpoints exactly with endpoint cross-coupling in VJP.
+    smoothing_lambda : float, default=0.0
+        Second-difference fairness regularization weight :math:`\\lambda \\ge 0`.
+
+    Returns
+    -------
+    tuple[jax.Array, jax.Array, jax.Array]
+        ``(ctrlpts, knots, params)`` as JAX arrays (``knots`` and ``params``
+        are detached in the backward pass).
+    """
     _require_ndim(points, 2, "points")
     deg = int(degree)
     n_ctrl = int(num_ctrlpts)
@@ -1841,6 +2232,41 @@ def fit_surface_lsq(
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fit a differentiable separable B-spline surface to a 2D point ``grid`` (Tier 2).
+
+    Parameters
+    ----------
+    grid : jax.Array, shape (Mu, Mv, dim)
+        Target 2D grid of sample points.
+    degree_u : int
+        Surface degree along U.
+    degree_v : int
+        Surface degree along V.
+    num_ctrlpts_u : int
+        Number of control points along U.
+    num_ctrlpts_v : int
+        Number of control points along V.
+    method : {"chord", "centripetal", "uniform"}, default="chord"
+        Grid parameterization method when ``params_u`` / ``params_v`` are omitted.
+    params_u : array_like of float, optional
+        Custom U parameters.
+    params_v : array_like of float, optional
+        Custom V parameters.
+    knots_u : array_like of float, optional
+        Custom U knot vector.
+    knots_v : array_like of float, optional
+        Custom V knot vector.
+    pin_endpoints : bool, default=True
+        If ``True``, pin boundary control curves exactly.
+    smoothing_lambda : float, default=0.0
+        Second-difference fairness regularization weight :math:`\\lambda \\ge 0`.
+
+    Returns
+    -------
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+        ``(ctrlpts, knots_u, knots_v, params_u, params_v)`` as JAX arrays
+        (knot and parameter arrays are detached in the backward pass).
+    """
     _require_ndim(grid, 3, "grid")
     pu = int(degree_u)
     pv = int(degree_v)

@@ -487,6 +487,11 @@ fn scaled_cos_dot(a: &[f64], b: &[f64], a_norm: f64, b_norm: f64) -> f64 {
     acc
 }
 
+/// Compute Envelope-theorem VJP gradients of closest-point distances to a [`NurbsCurve`].
+///
+/// `params` contains the optimal foot-point parameters `u*` for each query in `targets`.
+/// When `squared` is `false` and `d <= 1e-14 * scale`, returns the Clarke zero subgradient
+/// (`0.0`) so gradients remain finite everywhere.
 pub fn project_curve_distance_vjp(
     curve: &NurbsCurve,
     targets: &[f64],
@@ -675,6 +680,9 @@ pub fn project_curve_distance_vjp(
     })
 }
 
+/// Compute Envelope-theorem VJP gradients of closest-point distances to a [`NurbsSurface`].
+///
+/// `params_u` and `params_v` hold optimal surface foot-point parameters `(u*, v*)`.
 pub fn project_surface_distance_vjp(
     surface: &NurbsSurface,
     targets: &[f64],
@@ -921,6 +929,11 @@ pub fn project_surface_distance_vjp(
     })
 }
 
+/// Compute full KKT Implicit Function Theorem VJP gradients for curve projection.
+///
+/// Accepts optional upstream cotangents for `u*` (`grad_u`), foot points `C(u*)`
+/// (`grad_points`), and distances (`grad_dist`). Active boundaries, interior C0 kinks,
+/// C-1 jumps, and singular/focal Hessians are handled cleanly with zero `NaN` propagation.
 pub fn project_curve_vjp(
     curve: &NurbsCurve,
     targets: &[f64],
@@ -1234,6 +1247,10 @@ pub fn project_curve_vjp(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Compute full 4-state KKT Implicit Function Theorem VJP gradients for surface projection.
+///
+/// Handles interior points, U/V boundary edges, corners, interior kinks, C-1 jumps,
+/// and singular reduced Hessians with guaranteed zero-`NaN` output.
 pub fn project_surface_vjp(
     surface: &NurbsSurface,
     targets: &[f64],

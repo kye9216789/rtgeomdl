@@ -12,6 +12,10 @@ use crate::query::Aabb;
 
 pub(super) const STACK_DEGREE_LIMIT: usize = 16;
 
+/// Immutable tensor-product B-spline or rational NURBS surface.
+///
+/// Control points are stored in contiguous row-major order `(u, v, coord)` of
+/// length `num_ctrlpts_u * num_ctrlpts_v * dim`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NurbsSurface {
     degree_u: usize,
@@ -102,16 +106,24 @@ pub struct BatchSurfaceProjection {
     pub dim: usize,
 }
 
+/// Untrimmed triangle mesh produced by [`NurbsSurface::tessellate_uniform`] or
+/// [`NurbsSurface::tessellate_adaptive`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriangleMesh {
+    /// Flat 3D vertex coordinates of length `num_vertices * dim`.
     pub vertices: Vec<f64>,
+    /// Flat unit surface normals of length `num_vertices * 3`.
     pub normals: Vec<f64>,
+    /// Flat `(u, v)` surface parameters of length `num_vertices * 2`.
     pub uvs: Vec<f64>,
+    /// Flat counter-clockwise triangle vertex indices of length `num_faces * 3`.
     pub faces: Vec<u32>,
+    /// Spatial dimension of each vertex.
     pub dim: usize,
 }
 
 impl NurbsSurface {
+    /// Construct and validate a tensor-product NURBS surface from flat row-major buffers.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         degree_u: usize,

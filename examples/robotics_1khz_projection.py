@@ -1,3 +1,10 @@
+"""Real-time 1 kHz robotics trajectory tracking and obstacle clearance showcase.
+
+Interpolates a 3D cubic B-spline end-effector trajectory, constructs a revolved
+rational NURBS obstacle surface, and benchmarks parallel batch closest-point
+projection onto both geometries within a 1 ms control loop budget.
+"""
+
 from __future__ import annotations
 
 import math
@@ -9,6 +16,22 @@ import rtgeomdl as rg
 
 
 def run_robotics_1khz_demo(*, n_curve_queries: int = 64, n_surf_queries: int = 32) -> dict[str, float]:
+    """Run batch curve-tracking and surface-obstacle projection queries.
+
+    Parameters
+    ----------
+    n_curve_queries : int, default=64
+        Number of 3D end-effector query positions projected onto the trajectory curve.
+    n_surf_queries : int, default=32
+        Number of trajectory sample positions projected onto the revolved obstacle surface.
+
+    Returns
+    -------
+    dict[str, float]
+        Latency and accuracy metrics: ``curve_proj_ms``, ``surface_proj_ms``,
+        ``curve_converged_ratio``, ``surface_converged_ratio``,
+        ``min_obstacle_clearance``, and ``max_tracking_error``.
+    """
     t_ctrl = np.linspace(0.0, 1.0, 14, dtype=np.float64)
     traj_pts = np.ascontiguousarray(
         np.column_stack(
@@ -67,6 +90,7 @@ def run_robotics_1khz_demo(*, n_curve_queries: int = 64, n_surf_queries: int = 3
 
 
 def main() -> None:
+    """Run the 1 kHz robotics projection showcase and print timing metrics."""
     metrics = run_robotics_1khz_demo()
     for key, value in metrics.items():
         print(f"{key}: {value:.6f}")

@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -34,3 +36,24 @@ def test_robotics_1khz_projection_showcase():
     assert metrics["surface_converged_ratio"] == 1.0
     assert metrics["max_tracking_error"] < 0.02
     assert metrics["min_obstacle_clearance"] > 0.0
+
+
+def test_diff_trajectory_opt_numpy_showcase():
+    mod = _load_example("diff_trajectory_opt_numpy.py")
+    metrics = mod.optimize_obstacle_avoidance_trajectory()
+    assert metrics["converged"] is True
+    assert metrics["final_loss"] < 0.25 * metrics["initial_loss"]
+    assert metrics["final_clearance"] > metrics["initial_clearance"] + 0.4
+    assert metrics["final_clearance"] >= 0.70
+    assert metrics["endpoint_error"] < 1e-12
+    assert metrics["arc_length"] > 4.0
+
+
+def test_diff_curve_fitting_torch_showcase():
+    pytest.importorskip("torch")
+    mod = _load_example("diff_curve_fitting_torch.py")
+    metrics = mod.fit_rational_shape_torch(steps=100)
+    assert metrics["finite_grads"] is True
+    assert metrics["final_loss"] < 0.1 * metrics["initial_loss"]
+    assert metrics["final_rms_proj_dist"] < 0.05
+    assert metrics["min_weight"] > 0.1

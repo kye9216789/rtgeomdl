@@ -22,6 +22,7 @@ use rtgeomdl_core::{
 
 type ResampledArc<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
 
+/// Immutable B-spline or rational NURBS curve backed by ``rtgeomdl-core``.
 #[pyclass(name = "NurbsCurve", module = "rtgeomdl._core", frozen)]
 pub struct PyNurbsCurve {
     inner: CoreNurbsCurve,
@@ -155,11 +156,13 @@ impl PyNurbsCurve {
         self.inner.weights().map(|w| PyArray1::from_slice(py, w))
     }
 
+    /// Evaluate the curve at scalar parameter ``u`` -> shape ``(dim,)``.
     fn eval<'py>(&self, py: Python<'py>, u: f64) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let pt = self.inner.eval(u).map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, pt))
     }
 
+    /// Evaluate the curve at 1D C-contiguous ``float64`` parameters ``u`` (optional ``out=`` buffer).
     #[pyo3(signature = (u, out = None))]
     fn eval_batch<'py>(
         &self,
@@ -200,6 +203,7 @@ impl PyNurbsCurve {
         vec_to_pyarray2(py, n_samples, dim, flat)
     }
 
+    /// Evaluate derivatives ``0..=order`` at ``u`` -> shape ``(order + 1, dim)``.
     #[pyo3(signature = (u, order, side = "right"))]
     fn eval_ders<'py>(
         &self,
@@ -213,6 +217,7 @@ impl PyNurbsCurve {
         vec_to_pyarray2(py, order + 1, self.inner.dim(), flat)
     }
 
+    /// Evaluate derivatives ``0..=order`` at batch ``u`` -> shape ``(M, order + 1, dim)``.
     #[pyo3(signature = (u, order, side = "right", out = None))]
     fn eval_ders_batch<'py>(
         &self,
@@ -398,6 +403,7 @@ impl PyNurbsCurve {
         Ok(PyArray1::from_vec(py, values))
     }
 
+    /// Compute adaptive Gauss-Kronrod arc length over ``[u0, u1]`` (pass ``tol`` as keyword arg).
     #[pyo3(signature = (u0 = None, u1 = None, tol = None))]
     fn arc_length(
         &self,
@@ -451,6 +457,7 @@ impl PyNurbsCurve {
         Ok(PyArray1::from_vec(py, params))
     }
 
+    /// Return ``(params, points)`` resampled at constant arc length.
     #[pyo3(signature = (num_samples, tol = None))]
     fn resample_arc_length<'py>(
         &self,
@@ -615,6 +622,7 @@ impl PyNurbsCurve {
         PyAabb::from_core(self.inner.hull_aabb())
     }
 
+    /// Project a single point ``target`` onto this curve via AABB + safeguarded Newton.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (target, init_u = None, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
     fn project_point(
@@ -643,6 +651,7 @@ impl PyNurbsCurve {
         )
     }
 
+    /// Project a batch of points ``(N, dim)`` onto this curve in parallel.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (targets, init_u = None, point_tol = None, cosine_tol = 1e-12, max_iter = 64, samples_per_span = 0, top_k = 4, periodic = None))]
     fn project_points_batch(

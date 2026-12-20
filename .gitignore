@@ -17,6 +17,7 @@ python/rtgeomdl/_core*.so
 python/rtgeomdl/_core*.pyd
 
 # Generated docs & charts (explicitly allow tracked Markdown docs)
+site/
 *.svg
 *.md
 !README.md

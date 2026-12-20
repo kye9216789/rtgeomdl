@@ -1,3 +1,10 @@
+"""Lazy-import mesh adapters for ``trimesh``, ``pyvista``, and ``meshio``.
+
+Each adapter accepts either a pre-tessellated :class:`rtgeomdl.TriangleMesh` or
+a :class:`rtgeomdl.NurbsSurface` directly (performing uniform tessellation by
+default, or chord-adaptive tessellation when ``chord_tol`` is provided).
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -34,6 +41,38 @@ def to_trimesh(
     max_depth: int = 6,
     process: bool = False,
 ) -> Any:
+    """Convert a ``TriangleMesh`` or ``NurbsSurface`` to a ``trimesh.Trimesh``.
+
+    Requires ``trimesh`` (included in ``pip install "rtgeomdl[mesh]"``).
+
+    Parameters
+    ----------
+    mesh_or_surface : TriangleMesh or NurbsSurface
+        Tessellated mesh or surface to tessellate on demand.
+    nu : int, default=16
+        U-grid vertex count for uniform tessellation when ``chord_tol is None``.
+    nv : int, default=16
+        V-grid vertex count for uniform tessellation when ``chord_tol is None``.
+    chord_tol : float, optional
+        If provided for a ``NurbsSurface``, uses ``tessellate_adaptive`` with
+        this chord tolerance instead of uniform tessellation.
+    max_depth : int, default=6
+        Maximum quadtree subdivision depth for adaptive tessellation.
+    process : bool, default=False
+        Passed to ``trimesh.Trimesh(..., process=process)``.
+
+    Returns
+    -------
+    trimesh.Trimesh
+        Triangle mesh populated with vertices, faces, and vertex normals.
+
+    Raises
+    ------
+    ImportError
+        If ``trimesh`` is not installed.
+    TypeError
+        If ``mesh_or_surface`` is neither ``TriangleMesh`` nor ``NurbsSurface``.
+    """
     try:
         import trimesh
     except ImportError as exc:
@@ -55,6 +94,36 @@ def to_pyvista(
     chord_tol: float | None = None,
     max_depth: int = 6,
 ) -> Any:
+    """Convert a ``TriangleMesh`` or ``NurbsSurface`` to a ``pyvista.PolyData``.
+
+    Requires ``pyvista`` installed separately (``pip install pyvista``; not
+    included in the ``rtgeomdl[mesh]`` extra).
+
+    Parameters
+    ----------
+    mesh_or_surface : TriangleMesh or NurbsSurface
+        Tessellated mesh or surface to tessellate on demand.
+    nu : int, default=16
+        U-grid vertex count for uniform tessellation when ``chord_tol is None``.
+    nv : int, default=16
+        V-grid vertex count for uniform tessellation when ``chord_tol is None``.
+    chord_tol : float, optional
+        Chord tolerance for adaptive tessellation when given a ``NurbsSurface``.
+    max_depth : int, default=6
+        Maximum subdivision depth for adaptive tessellation.
+
+    Returns
+    -------
+    pyvista.PolyData
+        Surface mesh with ``Normals`` and ``UV`` point-data arrays attached.
+
+    Raises
+    ------
+    ImportError
+        If ``pyvista`` is not installed.
+    TypeError
+        If ``mesh_or_surface`` is neither ``TriangleMesh`` nor ``NurbsSurface``.
+    """
     try:
         import pyvista as pv
     except ImportError as exc:
@@ -81,6 +150,35 @@ def to_meshio(
     chord_tol: float | None = None,
     max_depth: int = 6,
 ) -> Any:
+    """Convert a ``TriangleMesh`` or ``NurbsSurface`` to a ``meshio.Mesh``.
+
+    Requires ``meshio`` (included in ``pip install "rtgeomdl[mesh]"``).
+
+    Parameters
+    ----------
+    mesh_or_surface : TriangleMesh or NurbsSurface
+        Tessellated mesh or surface to tessellate on demand.
+    nu : int, default=16
+        U-grid vertex count for uniform tessellation when ``chord_tol is None``.
+    nv : int, default=16
+        V-grid vertex count for uniform tessellation when ``chord_tol is None``.
+    chord_tol : float, optional
+        Chord tolerance for adaptive tessellation when given a ``NurbsSurface``.
+    max_depth : int, default=6
+        Maximum subdivision depth for adaptive tessellation.
+
+    Returns
+    -------
+    meshio.Mesh
+        Triangle cell mesh with ``normals`` and ``uv`` point data.
+
+    Raises
+    ------
+    ImportError
+        If ``meshio`` is not installed.
+    TypeError
+        If ``mesh_or_surface`` is neither ``TriangleMesh`` nor ``NurbsSurface``.
+    """
     try:
         import meshio
     except ImportError as exc:

@@ -429,6 +429,23 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
     }
 }
 
+/// Compute reverse-mode (VJP) sensitivities of curve evaluation at `params`.
+///
+/// Propagates upstream cotangents `grad_out` (flat row-major, length `params.len() * curve.dim()`)
+/// back to parameter gradients `grad_u`, control-point gradients `grad_ctrlpts`,
+/// and optional rational weight gradients `grad_weights`.
+///
+/// ```rust
+/// use rtgeomdl_core::{curve_eval_vjp, generate_uniform, NurbsCurve, NurbsError};
+///
+/// fn main() -> Result<(), NurbsError> {
+///     let knots = generate_uniform(2, 3)?;
+///     let curve = NurbsCurve::from_points(2, &[[0.0, 0.0], [1.0, 2.0], [2.0, 0.0]], knots, None)?;
+///     let vjp = curve_eval_vjp(&curve, &[0.5], &[0.0, 1.0])?;
+///     assert!((vjp.grad_u[0]).abs() < 1e-12);
+///     Ok(())
+/// }
+/// ```
 pub fn curve_eval_vjp(
     curve: &NurbsCurve,
     params: &[f64],
@@ -515,6 +532,9 @@ pub fn curve_eval_vjp(
     })
 }
 
+/// Compute forward-mode (JVP) directional derivatives of curve evaluation at `params`.
+///
+/// Returns flat row-major output tangents of length `params.len() * curve.dim()`.
 pub fn curve_eval_jvp(
     curve: &NurbsCurve,
     params: &[f64],
@@ -679,6 +699,11 @@ pub fn curve_eval_jvp(
     Ok(out)
 }
 
+/// Compute reverse-mode (VJP) sensitivities of curve derivatives `0..=order` at `params`.
+///
+/// Supports arbitrary derivative orders `order >= 0`, including `order > curve.degree()`
+/// on rational curves via the exact reverse Leibniz quotient recurrence.
+/// `grad_out` has flat layout `[m][k][d]` with length `params.len() * (order + 1) * curve.dim()`.
 pub fn curve_eval_ders_vjp(
     curve: &NurbsCurve,
     params: &[f64],
@@ -951,6 +976,9 @@ pub fn curve_eval_ders_vjp(
     })
 }
 
+/// Compute forward-mode (JVP) directional derivatives of curve derivatives `0..=order`.
+///
+/// Returns flat layout `[m][k][d]` of length `params.len() * (order + 1) * curve.dim()`.
 pub fn curve_eval_ders_jvp(
     curve: &NurbsCurve,
     params: &[f64],

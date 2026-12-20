@@ -46,6 +46,11 @@ fn compute_curve_fingerprint(
     h
 }
 
+/// Immutable B-spline or rational NURBS curve stored in contiguous row-major `f64` layout.
+///
+/// Control points are stored flat with length `num_ctrlpts * dim`. Rational
+/// curves carry an optional vector of strictly positive finite weights of
+/// length `num_ctrlpts`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NurbsCurve {
     degree: usize,
@@ -66,6 +71,10 @@ pub(crate) struct CurveDersScratch {
 }
 
 impl NurbsCurve {
+    /// Construct and validate a NURBS curve from a flat row-major control-point buffer.
+    ///
+    /// Returns [`NurbsError`] if dimensions, degree, knot vector length/monotonicity,
+    /// or rational weight positivity invariants are violated.
     pub fn new(
         degree: usize,
         dim: usize,
@@ -126,6 +135,7 @@ impl NurbsCurve {
         })
     }
 
+    /// Convenience constructor accepting fixed-dimension point slices `&[[f64; D]]`.
     pub fn from_points<const D: usize>(
         degree: usize,
         points: &[[f64; D]],
@@ -175,26 +185,31 @@ impl NurbsCurve {
         count
     }
 
+    /// Active parameter domain `(knots[degree], knots[num_ctrlpts])`.
     #[inline]
     pub fn domain(&self) -> (f64, f64) {
         (self.knots[self.degree], self.knots[self.num_ctrlpts()])
     }
 
+    /// Flat row-major control points slice of length `num_ctrlpts() * dim()`.
     #[inline]
     pub fn ctrlpts(&self) -> &[f64] {
         &self.ctrlpts
     }
 
+    /// Non-decreasing knot vector slice of length `num_ctrlpts() + degree() + 1`.
     #[inline]
     pub fn knots(&self) -> &[f64] {
         &self.knots
     }
 
+    /// Build a span-local Bernstein [`PreparedCurve`] cache for repeated evaluation.
     #[inline]
     pub fn prepare(&self, max_order: usize) -> Option<PreparedCurve> {
         PreparedCurve::try_build(self, max_order)
     }
 
+    /// Optional strictly positive rational weights slice of length `num_ctrlpts()`.
     #[inline]
     pub fn weights(&self) -> Option<&[f64]> {
         self.weights.as_deref()

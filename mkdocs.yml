@@ -58,3 +58,10 @@ nav:
       - Upgrading from SciPy: migration-scipy.md
       - Showcases & Mesh Adapters: showcases.md
       - Troubleshooting & FAQ: troubleshooting.md
+  - API Reference:
+      - Overview: api/index.md
+      - Core Engine (rtgeomdl): api/core.md
+      - PyTorch Bridge (rtgeomdl.torch): api/torch.md
+      - JAX Bridge (rtgeomdl.jax): api/jax.md
+      - SciPy Interop & Mesh Adapters: api/interop.md
+      - geomdl Compatibility (rtgeomdl.compat): api/compat.md

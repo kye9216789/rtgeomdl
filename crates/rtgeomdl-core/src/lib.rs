@@ -1,3 +1,59 @@
+//! Pure-Rust NURBS curve and tensor-product surface math kernel.
+//!
+//! `rtgeomdl-core` enforces `#![forbid(unsafe_code)]`, has zero external
+//! BLAS/LAPACK dependencies, and exposes a flat curated API at the crate root
+//! organized around four core verbs:
+//!
+//! 1. **Evaluate** — [`NurbsCurve`], [`NurbsSurface`], [`PreparedCurve`],
+//!    arbitrary-order rational derivatives, curvature, arc-length integration,
+//!    sparse CSR basis matrices ([`basis_matrix_csr`], [`CsrMatrix`]), and
+//!    untrimmed surface tessellation ([`TriangleMesh`]).
+//! 2. **Project** — Convex-hull [`Aabb`] pruning + safeguarded Newton point
+//!    projection ([`project_point`], [`project_points_batch`],
+//!    [`NurbsSurface::project_point`]).
+//! 3. **Fit** — Global/local B-spline interpolation and approximation
+//!    ([`interpolate_curve`], [`approximate_curve`], [`interpolate_surface`],
+//!    [`approximate_surface`]) plus joint nonlinear rational NURBS fitting
+//!    ([`fit_rational_curve`], [`fit_conic_arc`]).
+//! 4. **Differentiate** — Analytic reverse-mode (VJP) and forward-mode (JVP)
+//!    sensitivities for evaluation and derivatives ([`curve_eval_vjp`],
+//!    [`curve_eval_ders_vjp`], [`surface_eval_grid_vjp`]), Envelope-theorem and
+//!    4-state KKT-IFT projection gradients ([`project_curve_distance_vjp`],
+//!    [`project_curve_vjp`], [`project_surface_vjp`]), and pre-factorized
+//!    differentiable linear LSQ plans ([`CurveLsqDiffPlan`],
+//!    [`SurfaceLsqDiffPlan`]).
+//!
+//! ## Cargo Features
+//!
+//! - `parallel` *(enabled by default)*: Enables Rayon multi-threading and
+//!   `faer/rayon`. Disable with `--no-default-features` for single-threaded,
+//!   `wasm32`, or embedded targets.
+//!
+//! ## Quickstart
+//!
+//! ```rust
+//! use std::f64::consts::FRAC_1_SQRT_2;
+//! use rtgeomdl_core::{curve_eval_vjp, NurbsCurve, NurbsError};
+//!
+//! fn main() -> Result<(), NurbsError> {
+//!     let curve = NurbsCurve::from_points(
+//!         2,
+//!         &[[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+//!         vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+//!         Some(vec![1.0, FRAC_1_SQRT_2, 1.0]),
+//!     )?;
+//!
+//!     let mid = curve.eval(0.5)?;
+//!     let radius = (mid[0] * mid[0] + mid[1] * mid[1]).sqrt();
+//!     assert!((radius - 1.0).abs() < 1e-12);
+//!
+//!     let vjp = curve_eval_vjp(&curve, &[0.5], &[1.0, 0.0])?;
+//!     assert_eq!(vjp.grad_ctrlpts.len(), 6);
+//!     assert!(vjp.grad_weights.is_some());
+//!     Ok(())
+//! }
+//! ```
+
 #![forbid(unsafe_code)]
 
 pub(crate) mod basis;

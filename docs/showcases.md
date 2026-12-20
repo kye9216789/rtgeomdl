@@ -34,7 +34,28 @@ uv run --no-sync python examples/robotics_1khz_projection.py
 
 ---
 
-## 3. Untrimmed Surface Tessellation & Thin Mesh Adapters
+## 3. Framework-Free Differentiable Trajectory Optimization (`examples/diff_trajectory_opt_numpy.py`)
+
+Optimizes the interior control points of a pinned 2D cubic B-spline trajectory around circular obstacles using `scipy.optimize.minimize(..., method="L-BFGS-B")` driven exclusively by `rtgeomdl`'s pure-Rust analytic VJP kernels (`project_curve_distance_vjp` + `curve_eval_ders_vjp`) — with **zero PyTorch or JAX dependencies**:
+
+```bash
+uv run --no-sync python examples/diff_trajectory_opt_numpy.py
+```
+
+---
+
+## 4. PyTorch Hybrid Tier 1 + Tier 2 Shape Fitting (`examples/diff_curve_fitting_torch.py`)
+
+Combines `fit_curve_lsq_with_plan` (Tier 2 differentiable linear LSQ), `NurbsCurveLayer(..., deriv_order=2)` (Tier 1 GPU/MPS-native evaluation & fairness penalty), and `project_curve_distance(..., squared=True)` (Tier 2 Envelope-theorem projection loss) in a single end-to-end PyTorch optimization loop using `F.softplus(raw_weights) + 0.1` positive-weight parameterization:
+
+```bash
+pip install "rtgeomdl[torch]"
+uv run --no-sync python examples/diff_curve_fitting_torch.py
+```
+
+---
+
+## 5. Untrimmed Surface Tessellation & Thin Mesh Adapters
 
 `pip install "rtgeomdl[mesh]"` installs `trimesh` and `meshio`. `pyvista` is **not** included in the `[mesh]` extra; install it separately with `pip install pyvista` if you use `rg.to_pyvista`.
 

@@ -1,3 +1,5 @@
+"""Type stubs for the compiled Rust extension module ``rtgeomdl._core``."""
+
 from collections.abc import Sequence
 from typing import Any, Literal, Optional
 import numpy as np
@@ -13,11 +15,20 @@ _RationalStrategyLiteral = Literal["auto", "varpro", "full_lm"]
 _ReparamModeLiteral = Literal["none", "alternating", "tdm_sdm", "schur_odr"]
 _SweepFrameModeLiteral = Literal["rmf", "rotation_minimizing", "frenet"]
 
-class NurbsError(ValueError): ...
-class DomainError(NurbsError): ...
-class SingularSystemError(NurbsError): ...
-class ConvergenceError(NurbsError): ...
-class UnsupportedRationalError(NurbsError): ...
+class NurbsError(ValueError):
+    """Base exception for structural, numerical, or validation errors in ``rtgeomdl``."""
+
+class DomainError(NurbsError):
+    """Raised when a parameter or arc-length query lies outside the valid domain."""
+
+class SingularSystemError(NurbsError):
+    """Raised when a fitting linear system is singular or violates Schoenberg-Whitney."""
+
+class ConvergenceError(NurbsError):
+    """Raised when an iterative solver or degree-reduction pass fails to converge."""
+
+class UnsupportedRationalError(NurbsError):
+    """Raised when a polynomial-only operation is invoked on a rational NURBS."""
 
 def find_span(
     n: int,
@@ -219,6 +230,22 @@ class Aabb:
     def intersects(self, other: Aabb) -> bool: ...
 
 class ProjectionResult:
+    """Closest-point projection result for a single query onto a ``NurbsCurve``.
+
+    Attributes
+    ----------
+    u : float
+        Optimal parameter in ``curve.domain``.
+    point : numpy.ndarray, shape (dim,)
+        Read-only foot point ``C(u)`` on the curve.
+    distance : float
+        Euclidean distance ``||C(u) - target||_2``.
+    iterations : int
+        Number of safeguarded Newton iterations performed.
+    converged : bool
+        ``True`` if stopping tolerances were met.
+    """
+
     @property
     def u(self) -> float: ...
 
@@ -235,6 +262,8 @@ class ProjectionResult:
     def converged(self) -> bool: ...
 
 class BatchProjection:
+    """Read-only batch closest-point projection results onto a ``NurbsCurve``."""
+
     @property
     def params(self) -> npt.NDArray[np.float64]: ...
 
@@ -255,6 +284,22 @@ class BatchProjection:
 def hull_aabb(curve: NurbsCurve) -> Aabb: ...
 
 class FitResult:
+    """Result container returned by curve approximation and rational fitting routines.
+
+    Attributes
+    ----------
+    curve : NurbsCurve
+        Fitted B-spline or rational NURBS curve.
+    max_error : float
+        Maximum pointwise Euclidean fitting error.
+    rms_error : float
+        Root-mean-square fitting error across input samples.
+    iterations : int
+        Number of nonlinear or reparameterization iterations executed.
+    converged : bool
+        ``True`` if the optimizer met its convergence criteria.
+    """
+
     @property
     def curve(self) -> NurbsCurve: ...
 
@@ -533,6 +578,23 @@ def fit_conic_arc(
 ) -> ConicFitResult: ...
 
 class NurbsCurve:
+    """Immutable B-spline or rational NURBS curve backed by ``rtgeomdl-core``.
+
+    All NumPy inputs must be C-contiguous ``float64`` arrays. Manipulation
+    methods return new ``NurbsCurve`` instances.
+
+    Parameters
+    ----------
+    degree : int
+        Polynomial degree :math:`1 \\le p < n`.
+    ctrlpts : numpy.ndarray, shape (n_ctrl, dim)
+        C-contiguous ``float64`` control points.
+    knots : numpy.ndarray, shape (n_ctrl + degree + 1,)
+        Non-decreasing C-contiguous ``float64`` knot vector.
+    weights : numpy.ndarray, shape (n_ctrl,), optional
+        Strictly positive finite rational weights (``None`` for non-rational).
+    """
+
     def __init__(
         self,
         degree: int,
@@ -572,13 +634,28 @@ class NurbsCurve:
     @property
     def weights(self) -> Optional[npt.NDArray[np.float64]]: ...
 
-    def eval(self, u: float) -> npt.NDArray[np.float64]: ...
+    def eval(self, u: float) -> npt.NDArray[np.float64]:
+        """Evaluate the curve at scalar parameter ``u`` -> shape ``(dim,)``."""
 
     def eval_batch(
         self,
         u: npt.NDArray[np.float64],
         out: Optional[npt.NDArray[np.float64]] = None,
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Evaluate the curve at 1D C-contiguous ``float64`` parameters ``u``.
+
+        Parameters
+        ----------
+        u : numpy.ndarray, shape (M,)
+            Parameter values within ``self.domain``.
+        out : numpy.ndarray, shape (M, dim), optional
+            Preallocated writeable C-contiguous ``float64`` output buffer.
+
+        Returns
+        -------
+        numpy.ndarray, shape (M, dim)
+            Evaluated points (returns ``out`` when provided).
+        """
 
     def basis_matrix_csr(
         self,
@@ -590,14 +667,16 @@ class NurbsCurve:
         npt.NDArray[np.int64],
         npt.NDArray[np.int64],
         tuple[int, int],
-    ]: ...
+    ]:
+        """Return raw CSR tuple ``(data, indices, indptr, shape)`` for curve basis."""
 
     def eval_ders(
         self,
         u: float,
         order: int,
         side: _SideLiteral = "right",
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Evaluate derivatives ``0..=order`` at ``u`` -> shape ``(order + 1, dim)``."""
 
     def eval_ders_batch(
         self,
@@ -605,7 +684,8 @@ class NurbsCurve:
         order: int,
         side: _SideLiteral = "right",
         out: Optional[npt.NDArray[np.float64]] = None,
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Evaluate derivatives ``0..=order`` at batch ``u`` -> shape ``(M, order + 1, dim)``."""
 
     def eval_ders_via_cpts(
         self,
@@ -664,25 +744,40 @@ class NurbsCurve:
         u0: Optional[float] = None,
         u1: Optional[float] = None,
         tol: Optional[float] = None,
-    ) -> float: ...
+    ) -> float:
+        """Compute adaptive Gauss-Kronrod arc length over ``[u0, u1]``.
+
+        Parameters
+        ----------
+        u0 : float, optional
+            Start parameter (defaults to ``self.domain[0]``).
+        u1 : float, optional
+            End parameter (defaults to ``self.domain[1]``).
+        tol : float, optional
+            Absolute integration tolerance (``None`` uses scale-relative default).
+            Pass by keyword (``arc_length(tol=1e-10)``).
+        """
 
     def param_at_length(
         self,
         target_length: float,
         tol: Optional[float] = None,
-    ) -> float: ...
+    ) -> float:
+        """Find parameter ``u`` whose arc length from ``domain[0]`` equals ``target_length``."""
 
     def arc_length_params(
         self,
         num_samples: int,
         tol: Optional[float] = None,
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Compute ``num_samples`` parameters spaced uniformly in arc length."""
 
     def resample_arc_length(
         self,
         num_samples: int,
         tol: Optional[float] = None,
-    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Return ``(params, points)`` resampled at constant arc length."""
 
     def is_periodic(self, tol: float = 1e-12) -> bool: ...
 
@@ -750,7 +845,8 @@ class NurbsCurve:
         samples_per_span: int = 0,
         top_k: int = 4,
         periodic: Optional[bool] = None,
-    ) -> ProjectionResult: ...
+    ) -> ProjectionResult:
+        """Project a single point ``target`` onto this curve via AABB + Newton."""
 
     def project_points_batch(
         self,
@@ -762,7 +858,8 @@ class NurbsCurve:
         samples_per_span: int = 0,
         top_k: int = 4,
         periodic: Optional[bool] = None,
-    ) -> BatchProjection: ...
+    ) -> BatchProjection:
+        """Project a batch of points ``(N, dim)`` onto this curve in parallel."""
 
 class PowerBasisSegment:
     def __init__(
@@ -911,6 +1008,24 @@ class BatchSurfaceProjection:
     def __len__(self) -> int: ...
 
 class TriangleMesh:
+    """Untrimmed triangle mesh produced by ``NurbsSurface.tessellate_*``.
+
+    Attributes
+    ----------
+    vertices : numpy.ndarray, shape (V, 3)
+        3D vertex positions (``float64``).
+    normals : numpy.ndarray, shape (V, 3)
+        Unit surface normals per vertex (``float64``).
+    uvs : numpy.ndarray, shape (V, 2)
+        Surface ``(u, v)`` coordinates per vertex (``float64``).
+    faces : numpy.ndarray, shape (F, 3)
+        Counter-clockwise triangle vertex indices (``uint32``).
+    num_vertices : int
+        Total number of vertices ``V``.
+    num_faces : int
+        Total number of triangles ``F``.
+    """
+
     @property
     def vertices(self) -> npt.NDArray[np.float64]: ...
 
@@ -932,6 +1047,24 @@ class TriangleMesh:
     def __repr__(self) -> str: ...
 
 class NurbsSurface:
+    """Immutable tensor-product B-spline or rational NURBS surface.
+
+    Parameters
+    ----------
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    ctrlpts : numpy.ndarray, shape (nu, nv, dim)
+        C-contiguous ``float64`` control net.
+    knots_u : numpy.ndarray, shape (nu + degree_u + 1,)
+        Non-decreasing U-direction knot vector.
+    knots_v : numpy.ndarray, shape (nv + degree_v + 1,)
+        Non-decreasing V-direction knot vector.
+    weights : numpy.ndarray, shape (nu, nv), optional
+        Strictly positive finite rational weights (``None`` for non-rational).
+    """
+
     def __init__(
         self,
         degree_u: int,
@@ -988,33 +1121,38 @@ class NurbsSurface:
     @property
     def weights(self) -> Optional[npt.NDArray[np.float64]]: ...
 
-    def eval(self, u: float, v: float) -> npt.NDArray[np.float64]: ...
+    def eval(self, u: float, v: float) -> npt.NDArray[np.float64]:
+        """Evaluate the surface at scalar ``(u, v)`` -> shape ``(dim,)``."""
 
     def eval_batch(
         self,
         us: npt.NDArray[np.float64],
         vs: npt.NDArray[np.float64],
         out: Optional[npt.NDArray[np.float64]] = None,
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Evaluate the surface at scattered pairs ``(us[i], vs[i])`` -> shape ``(M, dim)``."""
 
     def eval_grid(
         self,
         us: npt.NDArray[np.float64],
         vs: npt.NDArray[np.float64],
         out: Optional[npt.NDArray[np.float64]] = None,
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Evaluate the surface on the separable tensor grid ``us x vs`` -> shape ``(Mu, Mv, dim)``."""
 
     def tessellate_uniform(
         self,
         nu: int = 16,
         nv: int = 16,
-    ) -> TriangleMesh: ...
+    ) -> TriangleMesh:
+        """Tessellate this untrimmed surface on a uniform ``nu x nv`` parameter grid."""
 
     def tessellate_adaptive(
         self,
         chord_tol: float = 1e-2,
         max_depth: int = 6,
-    ) -> TriangleMesh: ...
+    ) -> TriangleMesh:
+        """Tessellate this untrimmed surface adaptively without T-junction cracks."""
 
     def eval_ders(
         self,
@@ -1023,14 +1161,16 @@ class NurbsSurface:
         order: int,
         side_u: _SideLiteral = "right",
         side_v: _SideLiteral = "right",
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Evaluate surface partial derivatives ``k + l <= order`` -> shape ``(order + 1, order + 1, dim)``."""
 
     def eval_ders_batch(
         self,
         us: npt.NDArray[np.float64],
         vs: npt.NDArray[np.float64],
         order: int,
-    ) -> npt.NDArray[np.float64]: ...
+    ) -> npt.NDArray[np.float64]:
+        """Evaluate surface partial derivatives at scattered ``(us, vs)`` -> shape ``(M, order + 1, order + 1, dim)``."""
 
     def eval_ders_via_cpts(
         self,
@@ -1076,7 +1216,8 @@ class NurbsSurface:
         samples_per_span_u: int = 0,
         samples_per_span_v: int = 0,
         top_k: int = 4,
-    ) -> SurfaceProjectionResult: ...
+    ) -> SurfaceProjectionResult:
+        """Project a single point ``target`` onto this surface via top-K AABB + Newton."""
 
     def project_points_batch(
         self,
@@ -1087,7 +1228,8 @@ class NurbsSurface:
         samples_per_span_u: int = 0,
         samples_per_span_v: int = 0,
         top_k: int = 4,
-    ) -> BatchSurfaceProjection: ...
+    ) -> BatchSurfaceProjection:
+        """Project a batch of points ``(N, dim)`` onto this surface in parallel."""
 
     def is_periodic_u(self, tol: float = 1e-12) -> bool: ...
 
@@ -1426,6 +1568,18 @@ def bend_surface(
 ) -> NurbsSurface: ...
 
 class CurveEvalVjp:
+    """Reverse-mode (VJP) gradients of curve evaluation or derivatives.
+
+    Attributes
+    ----------
+    grad_u : numpy.ndarray, shape (M,)
+        Gradient with respect to evaluation parameters ``params``.
+    grad_ctrlpts : numpy.ndarray, shape (n_ctrl, dim)
+        Gradient with respect to control points.
+    grad_weights : numpy.ndarray or None, shape (n_ctrl,)
+        Gradient with respect to rational weights, or ``None`` if non-rational.
+    """
+
     @property
     def grad_u(self) -> npt.NDArray[np.float64]: ...
     @property
@@ -1434,6 +1588,20 @@ class CurveEvalVjp:
     def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
 
 class SurfaceEvalVjp:
+    """Reverse-mode (VJP) gradients of surface evaluation, grid evaluation, or 1st derivatives.
+
+    Attributes
+    ----------
+    grad_u : numpy.ndarray, shape (M,) or (Mu,)
+        Gradient with respect to U parameters.
+    grad_v : numpy.ndarray, shape (M,) or (Mv,)
+        Gradient with respect to V parameters.
+    grad_ctrlpts : numpy.ndarray, shape (nu, nv, dim)
+        Gradient with respect to the surface control net.
+    grad_weights : numpy.ndarray or None, shape (nu, nv)
+        Gradient with respect to rational weights, or ``None`` if non-rational.
+    """
+
     @property
     def grad_u(self) -> npt.NDArray[np.float64]: ...
     @property
@@ -1444,6 +1612,18 @@ class SurfaceEvalVjp:
     def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
 
 class CurveProjectDistanceVjp:
+    """Envelope-theorem VJP gradients for curve closest-point distance.
+
+    Attributes
+    ----------
+    grad_targets : numpy.ndarray, shape (N, dim)
+        Gradient with respect to query target points.
+    grad_ctrlpts : numpy.ndarray, shape (n_ctrl, dim)
+        Gradient with respect to curve control points.
+    grad_weights : numpy.ndarray or None, shape (n_ctrl,)
+        Gradient with respect to rational weights, or ``None`` if non-rational.
+    """
+
     @property
     def grad_targets(self) -> npt.NDArray[np.float64]: ...
     @property
@@ -1452,6 +1632,18 @@ class CurveProjectDistanceVjp:
     def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
 
 class SurfaceProjectDistanceVjp:
+    """Envelope-theorem VJP gradients for surface closest-point distance.
+
+    Attributes
+    ----------
+    grad_targets : numpy.ndarray, shape (N, dim)
+        Gradient with respect to query target points.
+    grad_ctrlpts : numpy.ndarray, shape (nu, nv, dim)
+        Gradient with respect to the surface control net.
+    grad_weights : numpy.ndarray or None, shape (nu, nv)
+        Gradient with respect to rational weights, or ``None`` if non-rational.
+    """
+
     @property
     def grad_targets(self) -> npt.NDArray[np.float64]: ...
     @property
@@ -1460,6 +1652,22 @@ class SurfaceProjectDistanceVjp:
     def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
 
 class CurveProjectVjp:
+    """KKT Implicit Function Theorem VJP gradients for curve projection.
+
+    Attributes
+    ----------
+    grad_targets : numpy.ndarray, shape (N, dim)
+        Gradient with respect to query target points.
+    grad_ctrlpts : numpy.ndarray, shape (n_ctrl, dim)
+        Gradient with respect to curve control points.
+    grad_weights : numpy.ndarray or None, shape (n_ctrl,)
+        Gradient with respect to rational weights, or ``None`` if non-rational.
+    clamped : numpy.ndarray of bool, shape (N,)
+        ``True`` where parameter sensitivity was clamped at an endpoint or :math:`C^0` kink.
+    singular : numpy.ndarray of bool, shape (N,)
+        ``True`` where the reduced projection Hessian was singular/indefinite and masked.
+    """
+
     @property
     def grad_targets(self) -> npt.NDArray[np.float64]: ...
     @property
@@ -1472,6 +1680,24 @@ class CurveProjectVjp:
     def singular(self) -> npt.NDArray[np.bool_]: ...
 
 class SurfaceProjectVjp:
+    """4-state KKT Implicit Function Theorem VJP gradients for surface projection.
+
+    Attributes
+    ----------
+    grad_targets : numpy.ndarray, shape (N, dim)
+        Gradient with respect to query target points.
+    grad_ctrlpts : numpy.ndarray, shape (nu, nv, dim)
+        Gradient with respect to the surface control net.
+    grad_weights : numpy.ndarray or None, shape (nu, nv)
+        Gradient with respect to rational weights, or ``None`` if non-rational.
+    clamped_u : numpy.ndarray of bool, shape (N,)
+        ``True`` where U parameter sensitivity was clamped at a boundary or kink.
+    clamped_v : numpy.ndarray of bool, shape (N,)
+        ``True`` where V parameter sensitivity was clamped at a boundary or kink.
+    singular : numpy.ndarray of bool, shape (N,)
+        ``True`` where the reduced surface Hessian was singular/indefinite and masked.
+    """
+
     @property
     def grad_targets(self) -> npt.NDArray[np.float64]: ...
     @property
@@ -1486,6 +1712,13 @@ class SurfaceProjectVjp:
     def singular(self) -> npt.NDArray[np.bool_]: ...
 
 class CurveLsqDiffPlan:
+    """Pre-factorized differentiable linear B-spline curve least-squares solver.
+
+    Stores a banded LU, banded Cholesky, or thin-QR factorization for fixed
+    ``(params, knots)`` so forward :meth:`solve` and reverse :meth:`vjp` calls
+    can be repeated without re-factorizing.
+    """
+
     def __init__(
         self,
         params: npt.NDArray[np.float64],
@@ -1507,7 +1740,8 @@ class CurveLsqDiffPlan:
         smoothing_lambda: float = 0.0,
         custom_params: Optional[npt.NDArray[np.float64]] = None,
         custom_knots: Optional[npt.NDArray[np.float64]] = None,
-    ) -> tuple[CurveLsqDiffPlan, NurbsCurve]: ...
+    ) -> tuple[CurveLsqDiffPlan, NurbsCurve]:
+        """Build a reusable ``CurveLsqDiffPlan`` and initial fitted ``NurbsCurve`` from ``points``."""
     @property
     def degree(self) -> int: ...
     @property
@@ -1522,10 +1756,18 @@ class CurveLsqDiffPlan:
     def params(self) -> npt.NDArray[np.float64]: ...
     @property
     def knots(self) -> npt.NDArray[np.float64]: ...
-    def solve(self, points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
-    def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+    def solve(self, points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Solve for fitted control points ``(num_ctrlpts, dim)`` given ``points (num_points, dim)``."""
+    def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Propagate cotangents ``grad_ctrlpts (num_ctrlpts, dim)`` back to ``grad_points (num_points, dim)``."""
 
 class SurfaceLsqDiffPlan:
+    """Pre-factorized differentiable separable B-spline surface least-squares solver.
+
+    Reuses separable U and V banded factorizations across repeated :meth:`solve`
+    and :meth:`vjp` calls.
+    """
+
     def __init__(
         self,
         params_u: npt.NDArray[np.float64],
@@ -1553,7 +1795,8 @@ class SurfaceLsqDiffPlan:
         custom_params_v: Optional[npt.NDArray[np.float64]] = None,
         custom_knots_u: Optional[npt.NDArray[np.float64]] = None,
         custom_knots_v: Optional[npt.NDArray[np.float64]] = None,
-    ) -> tuple[SurfaceLsqDiffPlan, NurbsSurface]: ...
+    ) -> tuple[SurfaceLsqDiffPlan, NurbsSurface]:
+        """Build a reusable ``SurfaceLsqDiffPlan`` and initial fitted ``NurbsSurface`` from ``grid``."""
     @property
     def degree_u(self) -> int: ...
     @property
@@ -1578,14 +1821,32 @@ class SurfaceLsqDiffPlan:
     def pin_endpoints(self) -> bool: ...
     @property
     def smoothing_lambda(self) -> float: ...
-    def solve(self, grid: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
-    def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+    def solve(self, grid: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Solve for fitted control net ``(nu, nv, dim)`` given ``grid (num_points_u, num_points_v, dim)``."""
+    def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Propagate cotangents ``grad_ctrlpts (nu, nv, dim)`` back to ``grad_grid``."""
 
 def curve_eval_vjp(
     curve: NurbsCurve,
     params: npt.NDArray[np.float64],
     grad_out: npt.NDArray[np.float64],
-) -> CurveEvalVjp: ...
+) -> CurveEvalVjp:
+    """Compute reverse-mode (VJP) sensitivities of ``curve.eval_batch(params)``.
+
+    Parameters
+    ----------
+    curve : NurbsCurve
+        Curve at which to differentiate.
+    params : numpy.ndarray, shape (M,)
+        C-contiguous ``float64`` evaluation parameters.
+    grad_out : numpy.ndarray, shape (M, dim)
+        Upstream cotangent with respect to evaluated curve points.
+
+    Returns
+    -------
+    CurveEvalVjp
+        Gradients ``grad_u``, ``grad_ctrlpts``, and optional ``grad_weights``.
+    """
 
 def curve_eval_jvp(
     curve: NurbsCurve,
@@ -1593,14 +1854,36 @@ def curve_eval_jvp(
     tan_u: Optional[npt.NDArray[np.float64]] = None,
     tan_ctrlpts: Optional[npt.NDArray[np.float64]] = None,
     tan_weights: Optional[npt.NDArray[np.float64]] = None,
-) -> npt.NDArray[np.float64]: ...
+) -> npt.NDArray[np.float64]:
+    """Compute forward-mode (JVP) directional derivatives of ``curve.eval_batch(params)`` -> shape ``(M, dim)``."""
 
 def curve_eval_ders_vjp(
     curve: NurbsCurve,
     params: npt.NDArray[np.float64],
     order: int,
     grad_out: npt.NDArray[np.float64],
-) -> CurveEvalVjp: ...
+) -> CurveEvalVjp:
+    """Compute reverse-mode (VJP) sensitivities of ``curve.eval_ders_batch(params, order)``.
+
+    Supports arbitrary derivative orders :math:`K \\ge 0`, including ``order > degree``
+    on rational curves via exact reverse Leibniz differentiation.
+
+    Parameters
+    ----------
+    curve : NurbsCurve
+        Curve at which to differentiate.
+    params : numpy.ndarray, shape (M,)
+        C-contiguous ``float64`` evaluation parameters.
+    order : int
+        Maximum derivative order :math:`K \\ge 0`.
+    grad_out : numpy.ndarray, shape (M, order + 1, dim)
+        Upstream cotangent matching ``eval_ders_batch`` output shape.
+
+    Returns
+    -------
+    CurveEvalVjp
+        Gradients ``grad_u``, ``grad_ctrlpts``, and optional ``grad_weights``.
+    """
 
 def curve_eval_ders_jvp(
     curve: NurbsCurve,
@@ -1609,14 +1892,16 @@ def curve_eval_ders_jvp(
     tan_u: Optional[npt.NDArray[np.float64]] = None,
     tan_ctrlpts: Optional[npt.NDArray[np.float64]] = None,
     tan_weights: Optional[npt.NDArray[np.float64]] = None,
-) -> npt.NDArray[np.float64]: ...
+) -> npt.NDArray[np.float64]:
+    """Compute forward-mode (JVP) directional derivatives of ``curve.eval_ders_batch(params, order)`` -> shape ``(M, order + 1, dim)``."""
 
 def surface_eval_vjp(
     surface: NurbsSurface,
     us: npt.NDArray[np.float64],
     vs: npt.NDArray[np.float64],
     grad_out: npt.NDArray[np.float64],
-) -> SurfaceEvalVjp: ...
+) -> SurfaceEvalVjp:
+    """Compute reverse-mode (VJP) sensitivities of scattered ``surface.eval_batch(us, vs)``."""
 
 def surface_eval_jvp(
     surface: NurbsSurface,
@@ -1626,14 +1911,16 @@ def surface_eval_jvp(
     tan_v: Optional[npt.NDArray[np.float64]] = None,
     tan_ctrlpts: Optional[npt.NDArray[np.float64]] = None,
     tan_weights: Optional[npt.NDArray[np.float64]] = None,
-) -> npt.NDArray[np.float64]: ...
+) -> npt.NDArray[np.float64]:
+    """Compute forward-mode (JVP) directional derivatives of scattered ``surface.eval_batch(us, vs)`` -> shape ``(M, dim)``."""
 
 def surface_eval_grid_vjp(
     surface: NurbsSurface,
     us: npt.NDArray[np.float64],
     vs: npt.NDArray[np.float64],
     grad_out: npt.NDArray[np.float64],
-) -> SurfaceEvalVjp: ...
+) -> SurfaceEvalVjp:
+    """Compute reverse-mode (VJP) sensitivities of ``surface.eval_grid(us, vs)`` using reverse M2 sum-factorization."""
 
 def surface_eval_ders1_vjp(
     surface: NurbsSurface,
@@ -1642,7 +1929,8 @@ def surface_eval_ders1_vjp(
     grad_s: npt.NDArray[np.float64],
     grad_su: npt.NDArray[np.float64],
     grad_sv: npt.NDArray[np.float64],
-) -> SurfaceEvalVjp: ...
+) -> SurfaceEvalVjp:
+    """Compute reverse-mode (VJP) sensitivities of ``(S, dS/du, dS/dv)`` at scattered ``(us, vs)``."""
 
 def project_curve_distance_vjp(
     curve: NurbsCurve,
@@ -1650,7 +1938,27 @@ def project_curve_distance_vjp(
     params: npt.NDArray[np.float64],
     grad_dist: npt.NDArray[np.float64],
     squared: bool = False,
-) -> CurveProjectDistanceVjp: ...
+) -> CurveProjectDistanceVjp:
+    """Compute Envelope-theorem VJP gradients of closest-point distances to ``curve``.
+
+    Parameters
+    ----------
+    curve : NurbsCurve
+        Curve onto which ``targets`` were projected.
+    targets : numpy.ndarray, shape (N, dim)
+        Query points.
+    params : numpy.ndarray, shape (N,)
+        Optimal foot-point parameters ``u*`` (e.g. from ``curve.project_points_batch(targets).params``).
+    grad_dist : numpy.ndarray, shape (N,)
+        Upstream cotangent with respect to distances (or squared distances).
+    squared : bool, default=False
+        Set ``True`` if ``grad_dist`` is with respect to squared distances :math:`d^2`.
+
+    Returns
+    -------
+    CurveProjectDistanceVjp
+        Gradients ``grad_targets``, ``grad_ctrlpts``, and optional ``grad_weights``.
+    """
 
 def project_surface_distance_vjp(
     surface: NurbsSurface,
@@ -1659,7 +1967,8 @@ def project_surface_distance_vjp(
     params_v: npt.NDArray[np.float64],
     grad_dist: npt.NDArray[np.float64],
     squared: bool = False,
-) -> SurfaceProjectDistanceVjp: ...
+) -> SurfaceProjectDistanceVjp:
+    """Compute Envelope-theorem VJP gradients of closest-point distances to ``surface``."""
 
 def project_curve_vjp(
     curve: NurbsCurve,
@@ -1669,7 +1978,8 @@ def project_curve_vjp(
     grad_points: Optional[npt.NDArray[np.float64]] = None,
     grad_dist: Optional[npt.NDArray[np.float64]] = None,
     squared_dist: bool = False,
-) -> CurveProjectVjp: ...
+) -> CurveProjectVjp:
+    """Compute full KKT-IFT VJP gradients of curve projection outputs ``(u*, C(u*), dist)``."""
 
 def project_surface_vjp(
     surface: NurbsSurface,
@@ -1681,4 +1991,5 @@ def project_surface_vjp(
     grad_points: Optional[npt.NDArray[np.float64]] = None,
     grad_dist: Optional[npt.NDArray[np.float64]] = None,
     squared_dist: bool = False,
-) -> SurfaceProjectVjp: ...
+) -> SurfaceProjectVjp:
+    """Compute full 4-state KKT-IFT VJP gradients of surface projection outputs ``(u*, v*, S(u*, v*), dist)``."""

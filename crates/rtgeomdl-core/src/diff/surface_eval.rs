@@ -658,6 +658,7 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
     }
 }
 
+/// Compute reverse-mode (VJP) sensitivities of scattered surface evaluation at `(us[i], vs[i])`.
 pub fn surface_eval_vjp(
     surface: &NurbsSurface,
     us: &[f64],
@@ -766,6 +767,7 @@ pub fn surface_eval_vjp(
     })
 }
 
+/// Compute forward-mode (JVP) directional derivatives of scattered surface evaluation.
 pub fn surface_eval_jvp(
     surface: &NurbsSurface,
     us: &[f64],
@@ -1043,6 +1045,9 @@ pub fn surface_eval_jvp(
     Ok(out)
 }
 
+/// Compute reverse-mode (VJP) sensitivities of tensor-grid surface evaluation `us x vs`.
+///
+/// Uses reverse M2 sum-factorization so work scales separably in `us.len()` and `vs.len()`.
 pub fn surface_eval_grid_vjp(
     surface: &NurbsSurface,
     us: &[f64],
@@ -1395,6 +1400,7 @@ pub fn surface_eval_grid_vjp(
     })
 }
 
+/// Compute reverse-mode (VJP) sensitivities of `(S, dS/du, dS/dv)` at scattered `(us, vs)`.
 pub fn surface_eval_ders1_vjp(
     surface: &NurbsSurface,
     us: &[f64],

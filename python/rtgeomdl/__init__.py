@@ -1,3 +1,21 @@
+"""Real-time, differentiable pure-Rust NURBS math kernel with Python bindings.
+
+``rtgeomdl`` exposes a zero-copy NumPy (C-contiguous ``float64``) interface over
+``rtgeomdl-core`` (``#![forbid(unsafe_code)]``) organized around four core verbs:
+
+- **Evaluate**: ``NurbsCurve``, ``NurbsSurface``, exact arbitrary-order rational
+  derivatives, curvature, arc-length resampling, sparse CSR basis matrices
+  (``basis_matrix``, ``surface_basis_matrices``), and untrimmed ``TriangleMesh``
+  tessellation.
+- **Project**: Convex-hull AABB pruning + safeguarded Newton point projection
+  (``project_point``, ``project_points_batch``).
+- **Fit**: Global/local B-spline interpolation and approximation plus joint
+  nonlinear rational NURBS fitting (``fit_rational_curve``, ``fit_conic_arc``).
+- **Differentiate**: Analytic VJP/JVP kernels (``curve_eval_vjp``,
+  ``project_curve_distance_vjp``, ``CurveLsqDiffPlan``, ``SurfaceLsqDiffPlan``)
+  and optional autograd bridges in :mod:`rtgeomdl.torch` and :mod:`rtgeomdl.jax`.
+"""
+
 from rtgeomdl._core import (
     Aabb,
     BatchProjection,

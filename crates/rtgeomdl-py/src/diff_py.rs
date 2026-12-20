@@ -26,6 +26,7 @@ use rtgeomdl_core::{
     SurfaceLsqDiffPlan as CoreSurfaceLsqDiffPlan, SurfaceProjectVjp as CoreSurfaceProjectVjp,
 };
 
+/// Reverse-mode (VJP) gradients of curve evaluation or derivatives.
 #[pyclass(name = "CurveEvalVjp", module = "rtgeomdl._core", frozen)]
 pub struct PyCurveEvalVjp {
     grad_u: Py<PyArray1<f64>>,
@@ -72,6 +73,7 @@ impl PyCurveEvalVjp {
     }
 }
 
+/// Reverse-mode (VJP) gradients of surface evaluation, grid evaluation, or 1st derivatives.
 #[pyclass(name = "SurfaceEvalVjp", module = "rtgeomdl._core", frozen)]
 pub struct PySurfaceEvalVjp {
     grad_u: Py<PyArray1<f64>>,
@@ -128,6 +130,7 @@ impl PySurfaceEvalVjp {
     }
 }
 
+/// Envelope-theorem VJP gradients for curve closest-point distance.
 #[pyclass(name = "CurveProjectDistanceVjp", module = "rtgeomdl._core", frozen)]
 pub struct PyCurveProjectDistanceVjp {
     grad_targets: Py<PyArray2<f64>>,
@@ -175,6 +178,7 @@ impl PyCurveProjectDistanceVjp {
     }
 }
 
+/// Envelope-theorem VJP gradients for surface closest-point distance.
 #[pyclass(name = "SurfaceProjectDistanceVjp", module = "rtgeomdl._core", frozen)]
 pub struct PySurfaceProjectDistanceVjp {
     grad_targets: Py<PyArray2<f64>>,
@@ -224,6 +228,7 @@ impl PySurfaceProjectDistanceVjp {
     }
 }
 
+/// KKT Implicit Function Theorem VJP gradients for curve projection.
 #[pyclass(name = "CurveProjectVjp", module = "rtgeomdl._core", frozen)]
 pub struct PyCurveProjectVjp {
     grad_targets: Py<PyArray2<f64>>,
@@ -287,6 +292,7 @@ impl PyCurveProjectVjp {
     }
 }
 
+/// 4-state KKT Implicit Function Theorem VJP gradients for surface projection.
 #[pyclass(name = "SurfaceProjectVjp", module = "rtgeomdl._core", frozen)]
 pub struct PySurfaceProjectVjp {
     grad_targets: Py<PyArray2<f64>>,
@@ -360,6 +366,7 @@ impl PySurfaceProjectVjp {
     }
 }
 
+/// Pre-factorized differentiable linear B-spline curve least-squares solver.
 #[pyclass(name = "CurveLsqDiffPlan", module = "rtgeomdl._core", frozen)]
 pub struct PyCurveLsqDiffPlan {
     inner: CoreCurveLsqDiffPlan,
@@ -399,6 +406,7 @@ impl PyCurveLsqDiffPlan {
         Ok(Self { inner })
     }
 
+    /// Build a reusable ``CurveLsqDiffPlan`` and initial fitted ``NurbsCurve`` from ``points``.
     #[staticmethod]
     #[pyo3(signature = (points, degree, num_ctrlpts, method = "chord", point_weights = None, pin_endpoints = true, smoothing_lambda = 0.0, custom_params = None, custom_knots = None))]
     #[allow(clippy::too_many_arguments)]
@@ -474,6 +482,7 @@ impl PyCurveLsqDiffPlan {
         PyArray1::from_slice(py, self.inner.knots())
     }
 
+    /// Solve for fitted control points ``(num_ctrlpts, dim)`` given ``points (num_points, dim)``.
     fn solve<'py>(
         &self,
         py: Python<'py>,
@@ -494,6 +503,7 @@ impl PyCurveLsqDiffPlan {
         vec_to_pyarray2(py, self.inner.num_ctrlpts(), dim, flat)
     }
 
+    /// Propagate cotangents ``grad_ctrlpts (num_ctrlpts, dim)`` back to ``grad_points (num_points, dim)``.
     fn vjp<'py>(
         &self,
         py: Python<'py>,
@@ -515,6 +525,7 @@ impl PyCurveLsqDiffPlan {
     }
 }
 
+/// Pre-factorized differentiable separable B-spline surface least-squares solver.
 #[pyclass(name = "SurfaceLsqDiffPlan", module = "rtgeomdl._core", frozen)]
 pub struct PySurfaceLsqDiffPlan {
     inner: CoreSurfaceLsqDiffPlan,
@@ -561,6 +572,7 @@ impl PySurfaceLsqDiffPlan {
         Ok(Self { inner })
     }
 
+    /// Build a reusable ``SurfaceLsqDiffPlan`` and initial fitted ``NurbsSurface`` from ``grid``.
     #[staticmethod]
     #[pyo3(signature = (grid, degree_u, degree_v, num_ctrlpts_u, num_ctrlpts_v, method = "chord", pin_endpoints = true, smoothing_lambda = 0.0, custom_params_u = None, custom_params_v = None, custom_knots_u = None, custom_knots_v = None))]
     #[allow(clippy::too_many_arguments)]
@@ -671,6 +683,7 @@ impl PySurfaceLsqDiffPlan {
         self.inner.smoothing_lambda()
     }
 
+    /// Solve for fitted control net ``(nu, nv, dim)`` given ``grid (num_points_u, num_points_v, dim)``.
     fn solve<'py>(
         &self,
         py: Python<'py>,
@@ -696,6 +709,7 @@ impl PySurfaceLsqDiffPlan {
         )
     }
 
+    /// Propagate cotangents ``grad_ctrlpts (nu, nv, dim)`` back to ``grad_grid``.
     fn vjp<'py>(
         &self,
         py: Python<'py>,
@@ -742,6 +756,7 @@ fn check_shape_3d(shape: &[usize], a: usize, b: usize, c: usize, name: &str) -> 
     Ok(())
 }
 
+/// Compute reverse-mode (VJP) sensitivities of ``curve.eval_batch(params)``.
 #[pyfunction]
 fn curve_eval_vjp(
     py: Python<'_>,
@@ -759,6 +774,7 @@ fn curve_eval_vjp(
     PyCurveEvalVjp::from_core(py, res, core.num_ctrlpts(), core.dim())
 }
 
+/// Compute forward-mode (JVP) directional derivatives of ``curve.eval_batch(params)``.
 #[pyfunction]
 #[pyo3(signature = (curve, params, tan_u = None, tan_ctrlpts = None, tan_weights = None))]
 fn curve_eval_jvp<'py>(
@@ -783,6 +799,7 @@ fn curve_eval_jvp<'py>(
     vec_to_pyarray2(py, p_slice.len(), core.dim(), flat)
 }
 
+/// Compute reverse-mode (VJP) sensitivities of ``curve.eval_ders_batch(params, order)``.
 #[pyfunction]
 fn curve_eval_ders_vjp(
     py: Python<'_>,
@@ -804,6 +821,7 @@ fn curve_eval_ders_vjp(
     PyCurveEvalVjp::from_core(py, res, core.num_ctrlpts(), core.dim())
 }
 
+/// Compute forward-mode (JVP) directional derivatives of ``curve.eval_ders_batch(params, order)``.
 #[pyfunction]
 #[pyo3(signature = (curve, params, order, tan_u = None, tan_ctrlpts = None, tan_weights = None))]
 fn curve_eval_ders_jvp<'py>(
@@ -832,6 +850,7 @@ fn curve_eval_ders_jvp<'py>(
     vec_to_pyarray3(py, (p_slice.len(), order_p1, core.dim()), flat)
 }
 
+/// Compute reverse-mode (VJP) sensitivities of scattered ``surface.eval_batch(us, vs)``.
 #[pyfunction]
 fn surface_eval_vjp(
     py: Python<'_>,
@@ -857,6 +876,7 @@ fn surface_eval_vjp(
     )
 }
 
+/// Compute forward-mode (JVP) directional derivatives of scattered ``surface.eval_batch(us, vs)``.
 #[pyfunction]
 #[pyo3(signature = (surface, us, vs, tan_u = None, tan_v = None, tan_ctrlpts = None, tan_weights = None))]
 #[allow(clippy::too_many_arguments)]
@@ -904,6 +924,7 @@ fn surface_eval_jvp<'py>(
     vec_to_pyarray2(py, u_slice.len(), core.dim(), flat)
 }
 
+/// Compute reverse-mode (VJP) sensitivities of ``surface.eval_grid(us, vs)``.
 #[pyfunction]
 fn surface_eval_grid_vjp(
     py: Python<'_>,
@@ -935,6 +956,7 @@ fn surface_eval_grid_vjp(
     )
 }
 
+/// Compute reverse-mode (VJP) sensitivities of ``(S, dS/du, dS/dv)`` at scattered ``(us, vs)``.
 #[pyfunction]
 fn surface_eval_ders1_vjp(
     py: Python<'_>,
@@ -968,6 +990,7 @@ fn surface_eval_ders1_vjp(
     )
 }
 
+/// Compute Envelope-theorem VJP gradients of closest-point distances to ``curve``.
 #[pyfunction]
 #[pyo3(signature = (curve, targets, params, grad_dist, squared = false))]
 fn project_curve_distance_vjp(
@@ -989,6 +1012,7 @@ fn project_curve_distance_vjp(
     PyCurveProjectDistanceVjp::from_core(py, res, p_slice.len(), core.num_ctrlpts(), core.dim())
 }
 
+/// Compute Envelope-theorem VJP gradients of closest-point distances to ``surface``.
 #[pyfunction]
 #[pyo3(signature = (surface, targets, params_u, params_v, grad_dist, squared = false))]
 fn project_surface_distance_vjp(
@@ -1021,6 +1045,7 @@ fn project_surface_distance_vjp(
     )
 }
 
+/// Compute full KKT-IFT VJP gradients of curve projection outputs ``(u*, C(u*), dist)``.
 #[pyfunction]
 #[pyo3(signature = (curve, targets, params, grad_u = None, grad_points = None, grad_dist = None, squared_dist = false))]
 #[allow(clippy::too_many_arguments)]
@@ -1060,6 +1085,7 @@ fn project_curve_vjp(
     PyCurveProjectVjp::from_core(py, res, p_slice.len(), core.num_ctrlpts(), core.dim())
 }
 
+/// Compute full 4-state KKT-IFT VJP gradients of surface projection outputs ``(u*, v*, S(u*, v*), dist)``.
 #[pyfunction]
 #[pyo3(signature = (surface, targets, params_u, params_v, grad_u = None, grad_v = None, grad_points = None, grad_dist = None, squared_dist = false))]
 #[allow(clippy::too_many_arguments)]

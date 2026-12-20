@@ -30,11 +30,36 @@ pub(crate) fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrMatrix) -> PyCsrTupl
     )
 }
 
-create_exception!(rtgeomdl._core, NurbsError, PyValueError);
-create_exception!(rtgeomdl._core, DomainError, NurbsError);
-create_exception!(rtgeomdl._core, SingularSystemError, NurbsError);
-create_exception!(rtgeomdl._core, ConvergenceError, NurbsError);
-create_exception!(rtgeomdl._core, UnsupportedRationalError, NurbsError);
+create_exception!(
+    rtgeomdl._core,
+    NurbsError,
+    PyValueError,
+    "Base exception for structural, numerical, or validation errors in rtgeomdl."
+);
+create_exception!(
+    rtgeomdl._core,
+    DomainError,
+    NurbsError,
+    "Raised when a parameter or arc-length query lies outside the valid domain."
+);
+create_exception!(
+    rtgeomdl._core,
+    SingularSystemError,
+    NurbsError,
+    "Raised when a fitting linear system is singular or violates Schoenberg-Whitney."
+);
+create_exception!(
+    rtgeomdl._core,
+    ConvergenceError,
+    NurbsError,
+    "Raised when an iterative solver or degree-reduction pass fails to converge."
+);
+create_exception!(
+    rtgeomdl._core,
+    UnsupportedRationalError,
+    NurbsError,
+    "Raised when a polynomial-only operation is invoked on a rational NURBS."
+);
 
 pub(crate) fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();

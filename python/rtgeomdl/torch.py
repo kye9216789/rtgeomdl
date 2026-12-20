@@ -1,3 +1,23 @@
+"""Differentiable NURBS layers and autograd operators for PyTorch.
+
+Install with ``pip install "rtgeomdl[torch]"`` (requires ``torch >= 2.2``).
+
+The bridge is split into two tiers:
+
+- **Tier 1 (GPU/MPS-native ``nn.Module`` layers, 1st- & 2nd-order AD):**
+  :class:`NurbsCurveLayer`, :class:`NurbsSurfaceLayer`, and
+  :func:`basis_matrix_torch_csr`. Supports ``torch.compile(fullgraph=True)``,
+  ``torch.func.vmap``, arbitrary leading batch dimensions, and
+  ``torch.amp.autocast``.
+- **Tier 2 (Dynamic-parameter, projection, and LSQ ``autograd.Function`` ops,
+  1st-order AD):** :func:`eval_curve`, :func:`eval_curve_ders`,
+  :func:`eval_surface`, :func:`eval_surface_grid`,
+  :func:`project_curve_distance`, :func:`project_surface_distance`,
+  :func:`project_curve`, :func:`project_surface`, :func:`fit_curve_lsq`,
+  :func:`fit_curve_lsq_with_plan`, :func:`fit_surface_lsq`, and
+  :func:`fit_surface_lsq_with_plan`.
+"""
+
 from __future__ import annotations
 
 import math
@@ -133,6 +153,34 @@ def basis_matrix_torch_csr(
     dtype: torch.dtype = torch.float64,
     device: torch.device | str | None = None,
 ) -> Tensor:
+    """Build a PyTorch sparse CSR B-spline basis (or derivative) matrix.
+
+    Parameters
+    ----------
+    knots : array_like of float, shape (n_ctrl + degree + 1,)
+        Non-decreasing knot vector.
+    degree : int
+        Polynomial degree :math:`p \\ge 1`.
+    params : array_like of float, shape (M,)
+        Parameter values within ``[knots[degree], knots[n_ctrl]]``.
+    order : int, default=0
+        Derivative order :math:`k \\ge 0`.
+    dtype : torch.dtype, default=torch.float64
+        Floating-point dtype of the sparse tensor values.
+    device : torch.device or str, optional
+        Target device (CPU or CUDA). Apple Silicon MPS is not supported.
+
+    Returns
+    -------
+    torch.Tensor
+        Sparse CSR tensor of shape ``(M, n_ctrl)``.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``device`` is Apple Silicon ``mps`` (use :class:`NurbsCurveLayer` or
+        :class:`NurbsSurfaceLayer` on MPS instead).
+    """
     if device is not None and torch.device(device).type == "mps":
         raise NotImplementedError(
             "PyTorch does not support sparse CSR tensors on MPS; use device='cpu' "
@@ -298,6 +346,30 @@ def _contract_axis_chunked(
 
 
 class NurbsCurveLayer(nn.Module):
+    """Differentiable fixed-parameter NURBS curve evaluation layer (Tier 1).
+
+    Precomputes exact B-spline basis tables at ``params`` and evaluates curves
+    and rational derivatives up to ``deriv_order`` (including ``deriv_order > degree``
+    via the Leibniz quotient recurrence) natively on CPU, CUDA, and Apple Silicon
+    MPS. Compatible with 1st- and 2nd-order autograd, ``torch.compile(fullgraph=True)``,
+    ``torch.func.vmap``, and ``torch.amp.autocast``.
+
+    Parameters
+    ----------
+    knots : array_like of float, shape (n_ctrl + degree + 1,)
+        Non-decreasing knot vector.
+    degree : int
+        Polynomial degree :math:`p \\ge 1`.
+    params : array_like of float, shape (M,)
+        Fixed evaluation parameters within the curve domain.
+    deriv_order : int, default=0
+        Maximum derivative order :math:`K \\ge 0` to evaluate.
+    dtype : torch.dtype, default=torch.float64
+        Buffer dtype for precomputed basis tensors.
+    device : torch.device or str, optional
+        Target device for precomputed basis buffers.
+    """
+
     col_indices: Tensor
     basis_vals: Tensor
     dense_basis: Tensor | None
@@ -394,6 +466,23 @@ class NurbsCurveLayer(nn.Module):
         return torch.einsum("mkj,...mjd->...mkd", basis, gathered)
 
     def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        """Evaluate the curve (and optional derivatives) at the precomputed parameters.
+
+        Parameters
+        ----------
+        ctrlpts : torch.Tensor, shape (..., n_ctrl, dim)
+            Control points with arbitrary leading batch dimensions.
+        weights : torch.Tensor, shape (..., n_ctrl), optional
+            Strictly positive rational weights broadcastable against ``ctrlpts``
+            batch dimensions. Pass ``None`` for non-rational B-spline evaluation.
+
+        Returns
+        -------
+        torch.Tensor
+            Evaluated points of shape ``(..., M, dim)`` when ``deriv_order == 0``,
+            or derivatives of shape ``(..., M, deriv_order + 1, dim)`` when
+            ``deriv_order > 0``.
+        """
         dev = ctrlpts.device
         if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -437,6 +526,35 @@ class NurbsCurveLayer(nn.Module):
 
 
 class NurbsSurfaceLayer(nn.Module):
+    """Differentiable fixed-parameter tensor-product NURBS surface layer (Tier 1).
+
+    Evaluates a tensor-product NURBS surface on either a separable ``(Mu, Mv)``
+    grid (``grid=True``) or ``M`` scattered ``(u_i, v_i)`` pairs (``grid=False``)
+    natively on CPU, CUDA, and Apple Silicon MPS with 1st- and 2nd-order autograd.
+
+    Parameters
+    ----------
+    knots_u : array_like of float, shape (nu + degree_u + 1,)
+        Non-decreasing U-direction knot vector.
+    knots_v : array_like of float, shape (nv + degree_v + 1,)
+        Non-decreasing V-direction knot vector.
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    us : array_like of float, shape (Mu,) or (M,)
+        Fixed U evaluation parameters.
+    vs : array_like of float, shape (Mv,) or (M,)
+        Fixed V evaluation parameters (must match ``len(us)`` when ``grid=False``).
+    grid : bool, default=True
+        If ``True``, evaluate on the outer product grid ``us x vs``; otherwise
+        evaluate at paired coordinates ``(us[i], vs[i])``.
+    dtype : torch.dtype, default=torch.float64
+        Buffer dtype for precomputed basis tensors.
+    device : torch.device or str, optional
+        Target device for precomputed basis buffers.
+    """
+
     u_indices: Tensor
     u_vals: Tensor
     v_indices: Tensor
@@ -606,6 +724,22 @@ class NurbsSurfaceLayer(nn.Module):
         return torch.einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
 
     def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+        """Evaluate the NURBS surface at the precomputed ``(us, vs)`` coordinates.
+
+        Parameters
+        ----------
+        ctrlpts : torch.Tensor, shape (..., nu, nv, dim)
+            Control net with arbitrary leading batch dimensions.
+        weights : torch.Tensor, shape (..., nu, nv), optional
+            Strictly positive rational weights broadcastable against ``ctrlpts``
+            batch dimensions. Pass ``None`` for non-rational evaluation.
+
+        Returns
+        -------
+        torch.Tensor
+            Surface points of shape ``(..., Mu, Mv, dim)`` when ``grid=True``,
+            or ``(..., M, dim)`` when ``grid=False``.
+        """
         dev = ctrlpts.device
         if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -1138,6 +1272,29 @@ def eval_curve(
     degree: int,
     weights: Tensor | None = None,
 ) -> Tensor:
+    """Evaluate a NURBS curve at differentiable parameters ``u`` (Tier 2).
+
+    Backpropagates exact analytic 1st-order gradients with respect to ``u``,
+    ``ctrlpts``, and optional ``weights`` via ``rtgeomdl.curve_eval_vjp``.
+
+    Parameters
+    ----------
+    u : torch.Tensor, shape (M,)
+        Parameter values within the curve domain.
+    ctrlpts : torch.Tensor, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float, shape (n_ctrl + degree + 1,)
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    weights : torch.Tensor, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    torch.Tensor, shape (M, dim)
+        Evaluated curve points :math:`C(u_i)`.
+    """
     return _EvalCurveFn.apply(u, ctrlpts, weights, _as_f64_1d(knots), int(degree))
 
 
@@ -1149,6 +1306,31 @@ def eval_curve_ders(
     order: int = 1,
     weights: Tensor | None = None,
 ) -> Tensor:
+    """Evaluate curve derivatives up to ``order`` at differentiable ``u`` (Tier 2).
+
+    Supports arbitrary derivative orders :math:`K \\ge 0`, including ``order > degree``
+    on rational curves via the exact reverse Leibniz quotient recurrence.
+
+    Parameters
+    ----------
+    u : torch.Tensor, shape (M,)
+        Parameter values within the curve domain.
+    ctrlpts : torch.Tensor, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float, shape (n_ctrl + degree + 1,)
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    order : int, default=1
+        Maximum derivative order :math:`K \\ge 0`.
+    weights : torch.Tensor, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    torch.Tensor, shape (M, order + 1, dim)
+        Evaluated derivatives :math:`[C(u_i), C'(u_i), \\dots, C^{(K)}(u_i)]`.
+    """
     return _EvalCurveDersFn.apply(
         u, ctrlpts, weights, _as_f64_1d(knots), int(degree), int(order)
     )
@@ -1164,6 +1346,32 @@ def eval_surface(
     degree_v: int,
     weights: Tensor | None = None,
 ) -> Tensor:
+    """Evaluate a NURBS surface at differentiable scattered ``(u, v)`` pairs (Tier 2).
+
+    Parameters
+    ----------
+    u : torch.Tensor, shape (M,)
+        U-direction parameter values.
+    v : torch.Tensor, shape (M,)
+        V-direction parameter values (same length as ``u``).
+    ctrlpts : torch.Tensor, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : torch.Tensor, shape (nu, nv), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    torch.Tensor, shape (M, dim)
+        Evaluated surface points :math:`S(u_i, v_i)`.
+    """
     return _EvalSurfaceFn.apply(
         u,
         v,
@@ -1186,6 +1394,36 @@ def eval_surface_grid(
     degree_v: int,
     weights: Tensor | None = None,
 ) -> Tensor:
+    """Evaluate a NURBS surface on a differentiable tensor grid ``us x vs`` (Tier 2).
+
+    Uses reverse M2 sum-factorization in ``rtgeomdl.surface_eval_grid_vjp`` for
+    efficient backpropagation with respect to ``us``, ``vs``, ``ctrlpts``, and
+    optional ``weights``.
+
+    Parameters
+    ----------
+    us : torch.Tensor, shape (Mu,)
+        U-direction grid coordinates.
+    vs : torch.Tensor, shape (Mv,)
+        V-direction grid coordinates.
+    ctrlpts : torch.Tensor, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : torch.Tensor, shape (nu, nv), optional
+        Strictly positive rational weights.
+
+    Returns
+    -------
+    torch.Tensor, shape (Mu, Mv, dim)
+        Evaluated surface grid :math:`S(u_i, v_j)`.
+    """
     return _EvalSurfaceGridFn.apply(
         us,
         vs,
@@ -1211,6 +1449,40 @@ def project_curve_distance(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> Tensor:
+    """Compute differentiable closest-point distances from ``targets`` to a curve (Tier 2).
+
+    Backpropagates via the Envelope / Danskin theorem without solving an IFT
+    linear system. When ``squared=False`` and :math:`d \\le 10^{-14} \\cdot \\text{scale}`,
+    returns the Clarke zero subgradient (``0.0``) for guaranteed zero-``NaN`` safety.
+
+    Parameters
+    ----------
+    targets : torch.Tensor, shape (N, dim)
+        Query points to project onto the curve.
+    ctrlpts : torch.Tensor, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    weights : torch.Tensor, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+    squared : bool, default=False
+        If ``True``, return squared Euclidean distances :math:`d^2` (smooth at :math:`d = 0`).
+    init_u : array_like of float, shape (N,), optional
+        Optional initial parameter guesses for Newton projection.
+    point_tol : float, optional
+        Convergence tolerance in spatial units (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance for Newton stopping.
+    max_iter : int, default=64
+        Maximum safeguarded Newton iterations.
+
+    Returns
+    -------
+    torch.Tensor, shape (N,)
+        Closest Euclidean (or squared) distances to the curve.
+    """
     init_np = _as_f64_1d(init_u) if init_u is not None else None
     p_tol = None if point_tol is None else float(point_tol)
     return _ProjectCurveDistanceFn.apply(
@@ -1241,6 +1513,41 @@ def project_surface_distance(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> Tensor:
+    """Compute differentiable closest-point distances from ``targets`` to a surface (Tier 2).
+
+    Backpropagates via the Envelope / Danskin theorem with Clarke zero subgradient
+    handling at :math:`d \\le 10^{-14} \\cdot \\text{scale}` when ``squared=False``.
+
+    Parameters
+    ----------
+    targets : torch.Tensor, shape (N, dim)
+        Query points to project onto the surface.
+    ctrlpts : torch.Tensor, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : torch.Tensor, shape (nu, nv), optional
+        Strictly positive rational weights.
+    squared : bool, default=False
+        If ``True``, return squared Euclidean distances :math:`d^2`.
+    point_tol : float, optional
+        Spatial convergence tolerance (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance.
+    max_iter : int, default=64
+        Maximum safeguarded Newton iterations.
+
+    Returns
+    -------
+    torch.Tensor, shape (N,)
+        Closest Euclidean (or squared) distances to the surface.
+    """
     p_tol = None if point_tol is None else float(point_tol)
     return _ProjectSurfaceDistanceFn.apply(
         targets,
@@ -1270,6 +1577,41 @@ def project_curve(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    """Project ``targets`` onto a NURBS curve with full KKT-IFT gradients (Tier 2).
+
+    Differentiates optimal parameters ``u_star``, foot points ``C(u_star)``, and
+    distances jointly via the 4-state KKT Implicit Function Theorem, clamping
+    sensitivities at active boundaries, interior :math:`C^0` kinks, and focal-point
+    singularities for zero-``NaN`` optimization.
+
+    Parameters
+    ----------
+    targets : torch.Tensor, shape (N, dim)
+        Query points.
+    ctrlpts : torch.Tensor, shape (n_ctrl, dim)
+        Curve control points.
+    knots : array_like of float
+        Non-decreasing knot vector (treated as fixed).
+    degree : int
+        Curve degree :math:`p \\ge 1`.
+    weights : torch.Tensor, shape (n_ctrl,), optional
+        Strictly positive rational weights.
+    squared_dist : bool, default=False
+        If ``True``, the third returned tensor contains squared distances.
+    init_u : array_like of float, shape (N,), optional
+        Optional initial parameter guesses.
+    point_tol : float, optional
+        Spatial convergence tolerance (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance.
+    max_iter : int, default=64
+        Maximum Newton iterations.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ``(u_star, foot_points, dists)`` with shapes ``(N,)``, ``(N, dim)``, and ``(N,)``.
+    """
     init_np = _as_f64_1d(init_u) if init_u is not None else None
     p_tol = None if point_tol is None else float(point_tol)
     return _ProjectCurveFn.apply(
@@ -1300,6 +1642,43 @@ def project_surface(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Project ``targets`` onto a NURBS surface with full KKT-IFT gradients (Tier 2).
+
+    Differentiates ``(u_star, v_star)``, foot points ``S(u_star, v_star)``, and
+    distances via the 4-state surface KKT Implicit Function Theorem (interior,
+    U/V boundary edges, corners, interior kinks, and focal-point singular masking).
+
+    Parameters
+    ----------
+    targets : torch.Tensor, shape (N, dim)
+        Query points.
+    ctrlpts : torch.Tensor, shape (nu, nv, dim)
+        Surface control net.
+    knots_u : array_like of float
+        U-direction knot vector (treated as fixed).
+    knots_v : array_like of float
+        V-direction knot vector (treated as fixed).
+    degree_u : int
+        Polynomial degree along U.
+    degree_v : int
+        Polynomial degree along V.
+    weights : torch.Tensor, shape (nu, nv), optional
+        Strictly positive rational weights.
+    squared_dist : bool, default=False
+        If ``True``, the fourth returned tensor contains squared distances.
+    point_tol : float, optional
+        Spatial convergence tolerance (``None`` uses scale-relative default).
+    cosine_tol : float, default=1e-12
+        Orthogonality cosine tolerance.
+    max_iter : int, default=64
+        Maximum Newton iterations.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ``(u_star, v_star, foot_points, dists)`` with shapes ``(N,)``, ``(N,)``,
+        ``(N, dim)``, and ``(N,)``.
+    """
     p_tol = None if point_tol is None else float(point_tol)
     return _ProjectSurfaceFn.apply(
         targets,
@@ -1317,10 +1696,44 @@ def project_surface(
 
 
 def fit_curve_lsq_with_plan(points: Tensor, plan: CurveLsqDiffPlan) -> Tensor:
+    """Solve a differentiable linear B-spline curve LSQ fit using a prebuilt plan (Tier 2).
+
+    Reuses the banded LU / Cholesky / thin-QR factorization stored in ``plan``
+    across both forward and backward passes.
+
+    Parameters
+    ----------
+    points : torch.Tensor, shape (num_points, dim)
+        Target data points to fit.
+    plan : rtgeomdl.CurveLsqDiffPlan
+        Pre-factorized differentiable LSQ plan matching ``points.shape[0]``.
+
+    Returns
+    -------
+    torch.Tensor, shape (plan.num_ctrlpts, dim)
+        Fitted control points differentiable with respect to ``points``.
+    """
     return _FitCurveLsqPlanFn.apply(points, plan, None)
 
 
 def fit_surface_lsq_with_plan(grid: Tensor, plan: SurfaceLsqDiffPlan) -> Tensor:
+    """Solve a differentiable linear B-spline surface LSQ fit using a prebuilt plan (Tier 2).
+
+    Reuses separable U and V factorizations stored in ``plan`` across forward
+    and backward passes.
+
+    Parameters
+    ----------
+    grid : torch.Tensor, shape (num_points_u, num_points_v, dim)
+        Target 2D grid of data points.
+    plan : rtgeomdl.SurfaceLsqDiffPlan
+        Pre-factorized differentiable surface LSQ plan.
+
+    Returns
+    -------
+    torch.Tensor, shape (plan.num_ctrlpts_u, plan.num_ctrlpts_v, dim)
+        Fitted control net differentiable with respect to ``grid``.
+    """
     return _FitSurfaceLsqPlanFn.apply(grid, plan, None)
 
 
@@ -1336,6 +1749,41 @@ def fit_curve_lsq(
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
 ) -> tuple[Tensor, np.ndarray, np.ndarray]:
+    """Fit a differentiable linear B-spline curve to ``points`` (Tier 2).
+
+    Builds a :class:`rtgeomdl.CurveLsqDiffPlan` on the fly and backpropagates
+    exact sensitivities ``d(ctrlpts)/d(points)`` while treating ``knots`` and
+    ``params`` as detached metadata.
+
+    Parameters
+    ----------
+    points : torch.Tensor, shape (M, dim)
+        Ordered sample points to fit.
+    degree : int
+        Target B-spline degree :math:`p \\ge 1`.
+    num_ctrlpts : int
+        Number of fitted control points (:math:`p < n \\le M`).
+    method : {"chord", "centripetal", "uniform"}, default="chord"
+        Parameterization strategy when ``params is None``.
+    params : array_like of float, shape (M,), optional
+        Custom data parameters.
+    knots : array_like of float, optional
+        Custom knot vector.
+    point_weights : array_like of float, shape (M,), optional
+        Optional positive per-point least-squares weights.
+    pin_endpoints : bool, default=True
+        If ``True``, pin ``P_0 = Q_0`` and ``P_{n-1} = Q_{M-1}`` with exact
+        endpoint cross-coupling in the adjoint.
+    smoothing_lambda : float, default=0.0
+        Second-difference fairness regularization weight :math:`\\lambda \\ge 0`.
+
+    Returns
+    -------
+    tuple[torch.Tensor, numpy.ndarray, numpy.ndarray]
+        ``(ctrlpts, knots, params)`` where ``ctrlpts`` is a differentiable
+        ``Tensor`` of shape ``(num_ctrlpts, dim)`` and ``knots`` / ``params``
+        are detached ``float64`` NumPy arrays.
+    """
     pts_np = _to_f64_numpy(points)
     pw_np = _as_f64_1d(point_weights) if point_weights is not None else None
     p_np = _as_f64_1d(params) if params is not None else None
@@ -1372,6 +1820,42 @@ def fit_surface_lsq(
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
 ) -> tuple[Tensor, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit a differentiable separable B-spline surface to a 2D point ``grid`` (Tier 2).
+
+    Parameters
+    ----------
+    grid : torch.Tensor, shape (Mu, Mv, dim)
+        Target 2D grid of sample points.
+    degree_u : int
+        Surface degree along U.
+    degree_v : int
+        Surface degree along V.
+    num_ctrlpts_u : int
+        Number of control points along U.
+    num_ctrlpts_v : int
+        Number of control points along V.
+    method : {"chord", "centripetal", "uniform"}, default="chord"
+        Grid parameterization method when ``params_u`` / ``params_v`` are omitted.
+    params_u : array_like of float, optional
+        Custom U parameters.
+    params_v : array_like of float, optional
+        Custom V parameters.
+    knots_u : array_like of float, optional
+        Custom U knot vector.
+    knots_v : array_like of float, optional
+        Custom V knot vector.
+    pin_endpoints : bool, default=True
+        If ``True``, pin boundary control curves exactly.
+    smoothing_lambda : float, default=0.0
+        Second-difference fairness regularization weight :math:`\\lambda \\ge 0`.
+
+    Returns
+    -------
+    tuple[torch.Tensor, numpy.ndarray, numpy.ndarray, numpy.ndarray, numpy.ndarray]
+        ``(ctrlpts, knots_u, knots_v, params_u, params_v)`` where ``ctrlpts``
+        has shape ``(num_ctrlpts_u, num_ctrlpts_v, dim)`` and knot/parameter
+        outputs are detached ``float64`` NumPy arrays.
+    """
     grid_np = _to_f64_numpy(grid)
     pu_np = _as_f64_1d(params_u) if params_u is not None else None
     pv_np = _as_f64_1d(params_v) if params_v is not None else None

@@ -19,44 +19,72 @@ pub use surface_eval::{
     surface_eval_ders1_vjp, surface_eval_grid_vjp, surface_eval_jvp, surface_eval_vjp,
 };
 
+/// Reverse-mode (VJP) gradients returned by [`curve_eval_vjp`] and [`curve_eval_ders_vjp`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurveEvalVjp {
+    /// Gradient with respect to evaluation parameters `params` (length `M`).
     pub grad_u: Vec<f64>,
+    /// Flat row-major gradient with respect to control points (length `num_ctrlpts * dim`).
     pub grad_ctrlpts: Vec<f64>,
+    /// Gradient with respect to rational weights (length `num_ctrlpts`), or `None` if non-rational.
     pub grad_weights: Option<Vec<f64>>,
 }
 
+/// Reverse-mode (VJP) gradients returned by [`surface_eval_vjp`], [`surface_eval_grid_vjp`],
+/// and [`surface_eval_ders1_vjp`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceEvalVjp {
+    /// Gradient with respect to U parameters (`M` for scattered, `Mu` for grid).
     pub grad_u: Vec<f64>,
+    /// Gradient with respect to V parameters (`M` for scattered, `Mv` for grid).
     pub grad_v: Vec<f64>,
+    /// Flat row-major gradient with respect to the control net (`nu * nv * dim`).
     pub grad_ctrlpts: Vec<f64>,
+    /// Gradient with respect to rational weights (`nu * nv`), or `None` if non-rational.
     pub grad_weights: Option<Vec<f64>>,
 }
 
+/// Envelope-theorem VJP gradients returned by [`project_curve_distance_vjp`] and
+/// [`project_surface_distance_vjp`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectDistanceVjp {
+    /// Flat row-major gradient with respect to target points (`N * dim`).
     pub grad_targets: Vec<f64>,
+    /// Flat row-major gradient with respect to control points / control net.
     pub grad_ctrlpts: Vec<f64>,
+    /// Gradient with respect to rational weights, or `None` if non-rational.
     pub grad_weights: Option<Vec<f64>>,
 }
 
+/// KKT Implicit Function Theorem VJP gradients returned by [`project_curve_vjp`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurveProjectVjp {
+    /// Flat row-major gradient with respect to target points (`N * dim`).
     pub grad_targets: Vec<f64>,
+    /// Flat row-major gradient with respect to curve control points (`num_ctrlpts * dim`).
     pub grad_ctrlpts: Vec<f64>,
+    /// Gradient with respect to rational weights (`num_ctrlpts`), or `None` if non-rational.
     pub grad_weights: Option<Vec<f64>>,
+    /// Per-query mask indicating parameter clamping at domain endpoints or interior C0 kinks.
     pub clamped: Vec<bool>,
+    /// Per-query mask indicating focal-point / medial-axis Hessian singularity masking.
     pub singular: Vec<bool>,
 }
 
+/// 4-state KKT Implicit Function Theorem VJP gradients returned by [`project_surface_vjp`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceProjectVjp {
+    /// Flat row-major gradient with respect to target points (`N * dim`).
     pub grad_targets: Vec<f64>,
+    /// Flat row-major gradient with respect to the surface control net (`nu * nv * dim`).
     pub grad_ctrlpts: Vec<f64>,
+    /// Gradient with respect to rational weights (`nu * nv`), or `None` if non-rational.
     pub grad_weights: Option<Vec<f64>>,
+    /// Per-query mask indicating U-direction boundary or kink clamping.
     pub clamped_u: Vec<bool>,
+    /// Per-query mask indicating V-direction boundary or kink clamping.
     pub clamped_v: Vec<bool>,
+    /// Per-query mask indicating reduced Hessian singularity masking.
     pub singular: Vec<bool>,
 }
 
