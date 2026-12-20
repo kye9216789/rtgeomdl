@@ -138,7 +138,7 @@ g_x, g_p, g_w = jax.jit(
 
 ## Pure-Rust Core API (`rtgeomdl_core`)
 
-All analytic kernels are also directly available from Rust without Python, PyTorch, or JAX:
+All analytic kernels are gated behind the Cargo `diff` feature (`default = ["parallel", "diff"]`), so they are enabled by default in `rtgeomdl-core` and can be omitted in minimal Rust builds with `default-features = false` (or `default-features = false, features = ["parallel"]`):
 
 - **Evaluation & Derivatives:** `curve_eval_vjp`, `curve_eval_jvp`, `curve_eval_ders_vjp`, `curve_eval_ders_jvp`, `surface_eval_vjp`, `surface_eval_jvp`, `surface_eval_grid_vjp`, `surface_eval_ders1_vjp`
 - **Projection:** `project_curve_distance_vjp`, `project_curve_vjp`, `project_surface_distance_vjp`, `project_surface_vjp`

@@ -265,7 +265,7 @@ flowchart LR
 
 | Path | Role |
 | :--- | :--- |
-| [`crates/rtgeomdl-core`](https://github.com/kye9216789/rtgeomdl/tree/main/crates/rtgeomdl-core) | Standalone pure-Rust NURBS math and fitting engine (no Python dependency, `#![forbid(unsafe_code)]`). |
+| [`crates/rtgeomdl-core`](https://github.com/kye9216789/rtgeomdl/tree/main/crates/rtgeomdl-core) | Standalone pure-Rust NURBS math and fitting engine (no Python dependency, `#![forbid(unsafe_code)]`, optional `parallel` and `diff` Cargo features). |
 | [`crates/rtgeomdl-py`](https://github.com/kye9216789/rtgeomdl/tree/main/crates/rtgeomdl-py) | `PyO3` + `rust-numpy` extension module (`rtgeomdl._core`) built with `maturin`. |
 | [`python/rtgeomdl`](https://github.com/kye9216789/rtgeomdl/tree/main/python/rtgeomdl) | Python wrapper, type stubs (`.pyi`), and `rtgeomdl.compat` `geomdl` migration layer. |
 | [`tests/`](https://github.com/kye9216789/rtgeomdl/tree/main/tests) | Numerical verification suite validated against `geomdl` and `scipy.interpolate` (`atol=1e-9`). |
