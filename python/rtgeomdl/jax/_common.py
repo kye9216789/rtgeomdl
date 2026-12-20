@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import inspect
+from typing import Any, Callable
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import sparse as jsparse
+import numpy as np
+import numpy.typing as npt
+
+from rtgeomdl._core import NurbsCurve, NurbsSurface, basis_matrix_csr
+from rtgeomdl._diff_common import (
+    extract_banded_basis as _extract_banded_basis_np,
+    snap_params_to_domain as _snap_params_to_domain_np,
+    validate_empty_curve_batch as _validate_empty_curve_batch,
+    validate_empty_surface_batch as _validate_empty_surface_batch,
+)
+
+
+_HAS_VMAP_METHOD = "vmap_method" in inspect.signature(jax.pure_callback).parameters
+
+
+def _pure_callback(callback: Callable[..., Any], result_shape_dtypes: Any, *args: Any) -> Any:
+    if _HAS_VMAP_METHOD:
+        return jax.pure_callback(callback, result_shape_dtypes, *args, vmap_method="sequential")
+    return jax.pure_callback(callback, result_shape_dtypes, *args)
+
+
+def _as_f64_1d(values: npt.ArrayLike) -> np.ndarray:
+    return np.ascontiguousarray(np.asarray(values, dtype=np.float64)).reshape(-1)
+
+
+def _host_f64(arr: Any) -> np.ndarray:
+    return np.ascontiguousarray(np.asarray(arr, dtype=np.float64))
+
+
+def _cast_out(arr: np.ndarray, dtype: Any) -> np.ndarray:
+    return np.ascontiguousarray(arr, dtype=dtype)
+
+
+def _pack_f64(arr: np.ndarray) -> np.ndarray:
+    arr64 = np.ascontiguousarray(arr, dtype=np.float64)
+    return np.ascontiguousarray(arr64.view(np.uint32).reshape(*arr64.shape, 2))
+
+
+def _unpack_f64(packed: Any) -> np.ndarray:
+    u32 = np.ascontiguousarray(np.asarray(packed, dtype=np.uint32))
+    return np.ascontiguousarray(u32.view(np.float64).reshape(u32.shape[:-1]))
+
+
+def _promote_jax_dtype(*arrays: jax.Array | None) -> Any:
+    dtypes = []
+    for arr in arrays:
+        if arr is None:
+            continue
+        if jnp.issubdtype(arr.dtype, jnp.complexfloating) or arr.dtype == jnp.bool_:
+            raise TypeError(f"expected real numeric array dtype, got {arr.dtype}")
+        dtypes.append(arr.dtype)
+    dtype = jnp.result_type(*dtypes)
+    if not jnp.issubdtype(dtype, jnp.floating):
+        return jnp.dtype(jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
+    return dtype
+
+
+def _accum_jax_dtype(dtype: Any) -> Any:
+    if dtype in (jnp.float16, jnp.bfloat16):
+        return jnp.float32
+    return dtype
+
+
+def _validate_out_dtype_jax(out_dtype: Any) -> Any:
+    if out_dtype is None:
+        return None
+    dt = jnp.dtype(out_dtype)
+    if not jnp.issubdtype(dt, jnp.floating):
+        raise TypeError(f"expected floating-point dtype for out_dtype, got {out_dtype!r}")
+    return dt
+
+
+def _ensure_float_array(arr: jax.Array, dtype: Any) -> jax.Array:
+    if jnp.issubdtype(arr.dtype, jnp.floating):
+        return arr
+    return arr.astype(dtype)
+
+
+def _require_min_ndim(arr: jax.Array, min_ndim: int, name: str) -> None:
+    if arr.ndim < min_ndim:
+        raise ValueError(f"expected `{name}` with ndim >= {min_ndim}, got shape {arr.shape}")
+
+
+def _broadcast_np_batch(
+    p_shape: tuple[int, ...], w_shape: tuple[int, ...] | None, ctrl_nd: int
+) -> tuple[tuple[int, ...], bool]:
+    p_batch = p_shape[:-ctrl_nd]
+    if w_shape is None:
+        return p_batch, True
+    w_batch = w_shape[: -(ctrl_nd - 1)]
+    return np.broadcast_shapes(p_batch, w_batch), all(d == 1 for d in w_batch)
+
+
+def _require_ndim(arr: jax.Array, expected: int, name: str) -> None:
+    if arr.ndim != expected:
+        raise ValueError(f"expected `{name}` with ndim={expected}, got shape {arr.shape}")
+
+
+def _extract_banded_basis(
+    knots: npt.ArrayLike,
+    degree: int,
+    params: npt.ArrayLike,
+    deriv_order: int = 0,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    return _extract_banded_basis_np(_as_f64_1d(knots), degree, _as_f64_1d(params), deriv_order)
+
+
+def basis_matrix_jax_bcoo(
+    knots: npt.ArrayLike,
+    degree: int,
+    params: npt.ArrayLike,
+    *,
+    order: int = 0,
+    dtype: Any = None,
+) -> jsparse.BCOO:
+    kv = _as_f64_1d(knots)
+    u = _as_f64_1d(params)
+    data, indices, indptr, shape = basis_matrix_csr(kv, int(degree), u, int(order))
+    counts = np.diff(indptr)
+    rows = np.repeat(np.arange(shape[0], dtype=np.int32), counts)
+    cols = np.asarray(indices, dtype=np.int32)
+    coords = jnp.asarray(np.stack([rows, cols], axis=-1), dtype=jnp.int32)
+    vals = jnp.asarray(data, dtype=dtype if dtype is not None else jnp.result_type(1.0))
+    return jsparse.BCOO((vals, coords), shape=shape)
+
+
+def _dtype_eps_f64(dtype: Any) -> float | None:
+    dt = jnp.dtype(dtype)
+    if dt == jnp.float64:
+        return None
+    if dt == jnp.bfloat16:
+        return float(2.0**-7)
+    if jnp.issubdtype(dt, jnp.floating):
+        return float(jnp.finfo(dt).eps)
+    return None
+
+
+def _snap_params_to_domain(
+    u_f64: np.ndarray, knots_np: np.ndarray, degree: int, src_dtype: Any
+) -> np.ndarray:
+    return _snap_params_to_domain_np(u_f64, knots_np, degree, _dtype_eps_f64(src_dtype))
+
+
+def _check_empty_curve_jax(
+    u: jax.Array,
+    n_ctrl: int,
+    dim: int,
+    weights: jax.Array | None,
+    w_shape: tuple[int, ...] | None,
+    shared_w: bool,
+    knots_np: np.ndarray,
+    deg: int,
+    order: int | None = None,
+) -> None:
+    if order is not None and order < 0:
+        raise ValueError(f"order must be non-negative, got {order}")
+    w_struct = None if w_shape is None else np.ones((w_shape[-1],), dtype=np.float64)
+    NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_struct)
+    w_val = weights if (weights is not None and shared_w) else None
+    u_traced = isinstance(u, jax.core.Tracer)
+    w_traced = w_val is not None and isinstance(w_val, jax.core.Tracer)
+    if not u_traced and not w_traced:
+        u_s = _snap_params_to_domain(_host_f64(u), knots_np, deg, u.dtype)
+        w_np = None if w_val is None else _host_f64(w_val)
+        _validate_empty_curve_batch(u_s, n_ctrl, dim, w_np, True, knots_np, deg, order)
+        return
+    u_dtype = u.dtype
+    if w_val is None:
+
+        def _cb_u(u_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_dtype)
+            _validate_empty_curve_batch(u_s, n_ctrl, dim, None, True, knots_np, deg, order)
+
+        jax.debug.callback(_cb_u, jax.lax.stop_gradient(u))
+    else:
+
+        def _cb_uw(u_h: Any, w_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_dtype)
+            _validate_empty_curve_batch(
+                u_s, n_ctrl, dim, _host_f64(w_h), True, knots_np, deg, order
+            )
+
+        jax.debug.callback(_cb_uw, jax.lax.stop_gradient(u), jax.lax.stop_gradient(w_val))
+
+
+def _check_empty_surface_jax(
+    u: jax.Array,
+    v: jax.Array,
+    nu: int,
+    nv: int,
+    dim: int,
+    weights: jax.Array | None,
+    w_shape: tuple[int, ...] | None,
+    shared_w: bool,
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    pu: int,
+    pv: int,
+    is_grid: bool,
+) -> None:
+    if not is_grid and u.shape[0] != v.shape[0]:
+        raise ValueError(f"expected len(u) == len(v), got {u.shape[0]} vs {v.shape[0]}")
+    w_struct = None if w_shape is None else np.ones((w_shape[-2], w_shape[-1]), dtype=np.float64)
+    NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_struct)
+    w_val = weights if (weights is not None and shared_w) else None
+    u_traced = isinstance(u, jax.core.Tracer)
+    v_traced = isinstance(v, jax.core.Tracer)
+    w_traced = w_val is not None and isinstance(w_val, jax.core.Tracer)
+    if not u_traced and not v_traced and not w_traced:
+        u_s = _snap_params_to_domain(_host_f64(u), ku_np, pu, u.dtype)
+        v_s = _snap_params_to_domain(_host_f64(v), kv_np, pv, v.dtype)
+        w_np = None if w_val is None else _host_f64(w_val)
+        _validate_empty_surface_batch(
+            u_s, v_s, nu, nv, dim, w_np, True, ku_np, kv_np, pu, pv, is_grid
+        )
+        return
+    u_dtype = u.dtype
+    v_dtype = v.dtype
+    if w_val is None:
+
+        def _cb_uv(u_h: Any, v_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_dtype)
+            _validate_empty_surface_batch(
+                u_s, v_s, nu, nv, dim, None, True, ku_np, kv_np, pu, pv, is_grid
+            )
+
+        jax.debug.callback(_cb_uv, jax.lax.stop_gradient(u), jax.lax.stop_gradient(v))
+    else:
+
+        def _cb_uvw(u_h: Any, v_h: Any, w_h: Any) -> None:
+            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_dtype)
+            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_dtype)
+            _validate_empty_surface_batch(
+                u_s, v_s, nu, nv, dim, _host_f64(w_h), True, ku_np, kv_np, pu, pv, is_grid
+            )
+
+        jax.debug.callback(
+            _cb_uvw,
+            jax.lax.stop_gradient(u),
+            jax.lax.stop_gradient(v),
+            jax.lax.stop_gradient(w_val),
+        )
