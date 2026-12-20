@@ -34,6 +34,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
+          rust-toolchain: "1.90.0"
           args: --release --out dist -i python3.10 --features pyo3/extension-module,pyo3/abi3-py310
           sccache: "true"
           manylinux: ${{ matrix.manylinux }}
@@ -41,6 +42,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
+          rust-toolchain: "1.90.0"
           args: --release --out dist -i python3.14t
           sccache: "true"
           manylinux: ${{ matrix.manylinux }}
@@ -64,6 +66,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
+          rust-toolchain: "1.90.0"
           args: --release --out dist -i python3.10 --features pyo3/extension-module,pyo3/abi3-py310
           sccache: "true"
       - uses: actions/upload-artifact@v4
@@ -87,6 +90,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
+          rust-toolchain: "1.90.0"
           args: --release --out dist --features pyo3/extension-module,pyo3/abi3-py310
           sccache: "true"
       - uses: actions/upload-artifact@v4
@@ -102,6 +106,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
+          rust-toolchain: "1.90.0"
           args: --out dist
       - uses: actions/upload-artifact@v4
         with:
@@ -134,7 +139,7 @@ jobs:
     environment: crates-io
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.90.0
       - name: Publish rtgeomdl-core
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
