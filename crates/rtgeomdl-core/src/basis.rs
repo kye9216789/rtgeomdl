@@ -341,12 +341,14 @@ fn ders_basis_funs_direct(
     }
 }
 
+#[cfg(feature = "diff")]
 #[derive(Clone, Copy)]
 struct Dual {
     val: f64,
     tan: f64,
 }
 
+#[cfg(feature = "diff")]
 impl Dual {
     #[inline]
     fn new(val: f64, tan: f64) -> Self {
@@ -398,11 +400,13 @@ impl Dual {
     }
 }
 
+#[cfg(feature = "diff")]
 #[inline]
 fn dual_knot_at(knots: &[f64], idx: usize, tangent_idx: usize) -> Dual {
     Dual::new(knots[idx], if idx == tangent_idx { 1.0 } else { 0.0 })
 }
 
+#[cfg(feature = "diff")]
 #[inline]
 fn dual_knot_ratios(u: Dual, k_left: Dual, k_right: Dual) -> (Dual, Dual) {
     let d = k_right.sub(k_left);
@@ -412,6 +416,7 @@ fn dual_knot_ratios(u: Dual, k_left: Dual, k_right: Dual) -> (Dual, Dual) {
     (k_right.sub(u).div(d), u.sub(k_left).div(d))
 }
 
+#[cfg(feature = "diff")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ders_basis_funs_knot_tangent(
     span: usize,

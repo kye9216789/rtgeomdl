@@ -5,6 +5,7 @@ pub(crate) mod bezier;
 pub(crate) mod conics;
 pub(crate) mod curve;
 pub(crate) mod curve_ops;
+#[cfg(feature = "diff")]
 pub(crate) mod diff;
 pub(crate) mod error;
 pub(crate) mod exchange;
@@ -38,6 +39,7 @@ pub use conics::{
 };
 pub use curve::{NurbsCurve, PreparedCurve};
 pub use curve_ops::make_compatible;
+#[cfg(feature = "diff")]
 pub use diff::{
     curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_jvp, curve_eval_vjp,
     project_curve_distance_vjp, project_curve_vjp, project_surface_distance_vjp,

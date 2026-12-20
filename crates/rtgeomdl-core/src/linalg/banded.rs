@@ -456,6 +456,7 @@ impl BandedLu {
         Ok(x)
     }
 
+    #[cfg(feature = "diff")]
     pub fn solve_transpose_multi(
         &self,
         rhs: &[f64],

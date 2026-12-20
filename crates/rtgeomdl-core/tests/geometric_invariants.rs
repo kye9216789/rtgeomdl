@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
 use rtgeomdl_core::{
-    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_jvp, curve_eval_vjp, fit_rational_curve,
-    generate_uniform, project_curve_distance_vjp, project_curve_vjp, project_surface_distance_vjp,
+    fit_rational_curve, generate_uniform, NurbsCurve, NurbsSurface, ProjectionOptions,
+    RationalFitOptions, SurfaceProjectionOptions,
+};
+#[cfg(feature = "diff")]
+use rtgeomdl_core::{
+    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_jvp, curve_eval_vjp,
+    project_curve_distance_vjp, project_curve_vjp, project_surface_distance_vjp,
     project_surface_vjp, surface_eval_ders1_vjp, surface_eval_grid_vjp, surface_eval_jvp,
-    surface_eval_vjp, CurveLsqDiffPlan, NurbsCurve, NurbsSurface, ParamMethod, ProjectionOptions,
-    RationalFitOptions, SurfaceLsqDiffPlan, SurfaceProjectionOptions,
+    surface_eval_vjp, CurveLsqDiffPlan, ParamMethod, SurfaceLsqDiffPlan,
 };
 
 struct Rng(u64);
@@ -476,6 +480,7 @@ fn test_zero_panic_adversarial_fuzz_torture() {
     }
 }
 
+#[cfg(feature = "diff")]
 #[test]
 fn test_adversarial_diff_zero_panic() {
     let mut rng = Rng::new(0xD1FF_F022_1234_5678);
@@ -751,18 +756,22 @@ fn test_extreme_numerical_stability_core_regressions() {
         )
         .expect("scaled curve");
         let mid = crv.eval(0.5).expect("eval");
-        let tgt = [mid[0], mid[1] + 0.2 * sc];
-        let pv = project_curve_vjp(
-            &crv,
-            &tgt,
-            &[0.5],
-            Some(&[1.0]),
-            Some(&[0.0, 1.0]),
-            Some(&[1.0]),
-            false,
-        )
-        .expect("project_curve_vjp");
-        assert!(!pv.singular[0] && pv.grad_targets.iter().all(|v| v.is_finite()));
+        assert!(mid.iter().all(|v| v.is_finite()));
+        #[cfg(feature = "diff")]
+        {
+            let tgt = [mid[0], mid[1] + 0.2 * sc];
+            let pv = project_curve_vjp(
+                &crv,
+                &tgt,
+                &[0.5],
+                Some(&[1.0]),
+                Some(&[0.0, 1.0]),
+                Some(&[1.0]),
+                false,
+            )
+            .expect("project_curve_vjp");
+            assert!(!pv.singular[0] && pv.grad_targets.iter().all(|v| v.is_finite()));
+        }
 
         let srf = NurbsSurface::new(
             1,
@@ -780,36 +789,42 @@ fn test_extreme_numerical_stability_core_regressions() {
             .project_point(&[0.37 * sc, 0.63 * sc, 0.25 * sc], None)
             .expect("project surface");
         assert!(sp.converged && sp.distance.is_finite() && (sp.u - 0.37).abs() < 1e-10);
-        let sv = project_surface_vjp(
-            &srf,
-            &[0.5 * sc, 0.5 * sc, 0.3 * sc],
-            &[0.5],
-            &[0.5],
-            Some(&[1.0]),
-            Some(&[1.0]),
-            None,
-            Some(&[1.0]),
-            false,
-        )
-        .expect("project_surface_vjp");
-        assert!(!sv.singular[0] && sv.grad_targets.iter().all(|v| v.is_finite()));
+        #[cfg(feature = "diff")]
+        {
+            let sv = project_surface_vjp(
+                &srf,
+                &[0.5 * sc, 0.5 * sc, 0.3 * sc],
+                &[0.5],
+                &[0.5],
+                Some(&[1.0]),
+                Some(&[1.0]),
+                None,
+                Some(&[1.0]),
+                false,
+            )
+            .expect("project_surface_vjp");
+            assert!(!sv.singular[0] && sv.grad_targets.iter().all(|v| v.is_finite()));
+        }
     }
 
-    let pu = sample_domain(0.0, 1.0, 10);
-    let pv = sample_domain(0.0, 1.0, 9);
-    let ku = generate_uniform(3, 5).expect("ku");
-    let kv = generate_uniform(2, 4).expect("kv");
-    let splan = SurfaceLsqDiffPlan::new(&pu, &pv, &ku, &kv, 3, 2, 5, 4, false, 1e12)
-        .expect("surface lsq plan lam=1e12");
-    let mut rng = Rng::new(42);
-    let dg: Vec<f64> = (0..10 * 9 * 3).map(|_| rng.f64_range(-1.0, 1.0)).collect();
-    let gg: Vec<f64> = (0..5 * 4 * 3).map(|_| rng.f64_range(-1.0, 1.0)).collect();
-    let sol = splan.solve(&dg, 3).expect("solve");
-    let adj = splan.vjp(&gg, 3).expect("vjp");
-    let lhs: f64 = sol.iter().zip(gg.iter()).map(|(&a, &b)| a * b).sum();
-    let rhs: f64 = dg.iter().zip(adj.iter()).map(|(&a, &b)| a * b).sum();
-    assert!(
-        (lhs - rhs).abs() / lhs.abs().max(rhs.abs()).max(1.0) < 1e-9,
-        "SurfaceLsqDiffPlan lam=1e12 adjoint mismatch: lhs={lhs} rhs={rhs}"
-    );
+    #[cfg(feature = "diff")]
+    {
+        let pu = sample_domain(0.0, 1.0, 10);
+        let pv = sample_domain(0.0, 1.0, 9);
+        let ku = generate_uniform(3, 5).expect("ku");
+        let kv = generate_uniform(2, 4).expect("kv");
+        let splan = SurfaceLsqDiffPlan::new(&pu, &pv, &ku, &kv, 3, 2, 5, 4, false, 1e12)
+            .expect("surface lsq plan lam=1e12");
+        let mut rng = Rng::new(42);
+        let dg: Vec<f64> = (0..10 * 9 * 3).map(|_| rng.f64_range(-1.0, 1.0)).collect();
+        let gg: Vec<f64> = (0..5 * 4 * 3).map(|_| rng.f64_range(-1.0, 1.0)).collect();
+        let sol = splan.solve(&dg, 3).expect("solve");
+        let adj = splan.vjp(&gg, 3).expect("vjp");
+        let lhs: f64 = sol.iter().zip(gg.iter()).map(|(&a, &b)| a * b).sum();
+        let rhs: f64 = dg.iter().zip(adj.iter()).map(|(&a, &b)| a * b).sum();
+        assert!(
+            (lhs - rhs).abs() / lhs.abs().max(rhs.abs()).max(1.0) < 1e-9,
+            "SurfaceLsqDiffPlan lam=1e12 adjoint mismatch: lhs={lhs} rhs={rhs}"
+        );
+    }
 }

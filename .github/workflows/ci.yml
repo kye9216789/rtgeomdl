@@ -32,8 +32,14 @@ jobs:
         run: cargo doc --no-deps -p rtgeomdl-core
       - name: Cargo clippy (no-default-features)
         run: cargo clippy -p rtgeomdl-core --no-default-features --all-targets -- -D warnings
+      - name: Cargo clippy (diff only)
+        run: cargo clippy -p rtgeomdl-core --no-default-features --features diff --all-targets -- -D warnings
+      - name: Cargo clippy (parallel only)
+        run: cargo clippy -p rtgeomdl-core --no-default-features --features parallel --all-targets -- -D warnings
       - name: Cargo test (no-default-features)
         run: cargo test -p rtgeomdl-core --no-default-features
+      - name: Cargo test (diff only)
+        run: cargo test -p rtgeomdl-core --no-default-features --features diff
       - name: Cargo test
         run: cargo test -p rtgeomdl-core
 

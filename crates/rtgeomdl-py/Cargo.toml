@@ -13,6 +13,6 @@ name = "_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-rtgeomdl-core = { path = "../rtgeomdl-core" }
+rtgeomdl-core = { path = "../rtgeomdl-core", features = ["diff"] }
 pyo3.workspace = true
 numpy.workspace = true

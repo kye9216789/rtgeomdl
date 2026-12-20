@@ -104,6 +104,7 @@ where
     f(in1, in2, out)
 }
 
+#[cfg(feature = "diff")]
 #[inline]
 pub fn try_map_range_chunks<R, E, F>(
     len: usize,

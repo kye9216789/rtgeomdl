@@ -6,6 +6,7 @@ use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
 use faer::linalg::evd::{self_adjoint_evd, self_adjoint_evd_scratch, ComputeEigenvectors};
+#[cfg(feature = "diff")]
 use faer::linalg::householder::{
     apply_block_householder_sequence_on_the_left_in_place_scratch,
     apply_block_householder_sequence_on_the_left_in_place_with_conj,
@@ -13,7 +14,9 @@ use faer::linalg::householder::{
 use faer::linalg::lu::partial_pivoting::{factor as plu_factor, solve as plu_solve};
 use faer::linalg::qr::no_pivoting::{factor as qr_factor, solve as qr_solve};
 use faer::linalg::svd::{svd as faer_svd, svd_scratch, ComputeSvdVectors};
-use faer::{Conj, Mat, Par, Spec};
+#[cfg(feature = "diff")]
+use faer::Conj;
+use faer::{Mat, Par, Spec};
 
 #[inline]
 fn to_faer_par(par: LinalgPar) -> Result<Par, NurbsError> {
@@ -487,6 +490,7 @@ impl DenseQrNormal {
     }
 }
 
+#[cfg(feature = "diff")]
 #[derive(Debug, Clone)]
 pub(crate) struct ThinQrPlan {
     m: usize,
@@ -495,6 +499,7 @@ pub(crate) struct ThinQrPlan {
     r_upper: Vec<f64>,
 }
 
+#[cfg(feature = "diff")]
 impl ThinQrPlan {
     pub(crate) fn factor(
         a_row_major: &[f64],

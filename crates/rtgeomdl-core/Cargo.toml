@@ -11,8 +11,9 @@ categories.workspace = true
 readme = "../../README.md"
 
 [features]
-default = ["parallel"]
+default = ["parallel", "diff"]
 parallel = ["dep:rayon", "faer/rayon"]
+diff = []
 
 [dependencies]
 faer.workspace = true
