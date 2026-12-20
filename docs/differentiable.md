@@ -5,11 +5,13 @@
 ## Installation
 
 ```bash
-pip install "rtgeomdl[torch]"   # PyTorch >= 2.2
-pip install "rtgeomdl[jax]"     # JAX >= 0.4.25
+pip install "rtgeomdl[torch]"        # PyTorch >= 2.2
+pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU)
+pip install "rtgeomdl[jax-cuda12]"   # JAX on Linux NVIDIA CUDA 12
+pip install "rtgeomdl[jax-cuda13]"   # JAX on Linux NVIDIA CUDA 13
 ```
 
-Neither `torch` nor `jax` is a hard dependency of `rtgeomdl`. Core users pay zero import or wheel overhead.
+Neither `torch` nor `jax` is a hard dependency of `rtgeomdl`. Core users pay zero import or wheel overhead. On Linux CUDA hosts, `rtgeomdl[jax]` installs CPU-only `jaxlib`; use `rtgeomdl[jax-cuda12]` or `rtgeomdl[jax-cuda13]` to enable NVIDIA GPU execution.
 
 ---
 
@@ -22,7 +24,13 @@ Differentiable NURBS workloads split naturally into two execution tiers:
 | **Tier 1** *(Fixed-parameter layers)* | **PyTorch:** `NurbsCurveLayer`, `NurbsSurfaceLayer`, `basis_matrix_torch_csr`<br>**JAX:** `make_curve_eval_fn`, `make_surface_eval_fn`, `basis_matrix_jax_bcoo` | Control points `P`, rational weights `w` | **Native CPU, CUDA, Apple Silicon MPS**; full `jax.jit` & `jax.vmap` (zero host callbacks) | **1st & 2nd order** (`gradgradcheck`, `jax.hessian`) | Neural shape decoders, PINNs, inverse design, batched GPU training loops |
 | **Tier 2** *(Dynamic-parameter, projection & LSQ ops)* | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `project_curve_distance`, `project_surface_distance`, `project_curve`, `project_surface`, `fit_curve_lsq*`, `fit_surface_lsq*` | Evaluation params `(u, v)`, control points `P`, weights `w`, target points `x`, fitting points `Q` | **PyTorch:** CPU / GPU tensors (bridges to Rust `f64` VJP on host)<br>**JAX:** `jax.pure_callback` (`vmap_method="sequential"`) + `jax.custom_vjp` (works inside `jax.jit` and `jax.vmap` via **CPU host** callbacks; not accelerator-native) | **1st order** | Dynamic parameter optimization, point-to-NURBS distance losses, differentiable CAD fitting layers |
 
-Tier 1 precomputes exact banded B-spline basis tables of fixed width $p + 1$ per evaluation point using `rtgeomdl.basis_matrix_csr`, then evaluates curves and tensor-product surfaces purely via native tensor gather-contract (`einsum`) and the exact rational Leibniz quotient recurrence (supporting `deriv_order > degree` on rational curves). Because it avoids sparse-CSR backend restrictions, Tier 1 runs identically on CPU, CUDA, and Apple Silicon MPS.
+Tier 1 precomputes exact banded B-spline basis tables of fixed width $p + 1$ per evaluation point using `rtgeomdl.basis_matrix_csr`, then evaluates curves and tensor-product surfaces purely via native packed 2D GEMM (for small/medium control counts) or banded gather-contract (`einsum`) and the exact rational Leibniz quotient recurrence (supporting `deriv_order > degree` on rational curves). Because it avoids sparse-CSR backend restrictions, Tier 1 runs identically on CPU, CUDA (including `torch.cuda.graph` capture), and Apple Silicon MPS.
+
+> **Backend, Precision & Weight Notes**
+> - **Sparse CSR (`basis_matrix_torch_csr`):** PyTorch does not support sparse CSR on Apple MPS (`NotImplementedError` is raised even when `device=None` under `torch.set_default_device("mps")`), and PyTorch's CUDA sparse CSR backward triggers host synchronization incompatible with `torch.cuda.graph` capture. Use `NurbsCurveLayer` / `NurbsSurfaceLayer` for MPS and CUDA Graphs.
+> - **Rational weights (`w > 0`):** NURBS weights must be strictly positive (e.g., `F.softplus(raw_w) + 1e-4`). Tier 1 layers omit per-step host checks by default to preserve `torch.compile(fullgraph=True)`, `torch.func.vmap`, and CUDA Graph compatibility; pass `validate_weights=True` to `NurbsCurveLayer` / `NurbsSurfaceLayer` to eagerly reject non-positive or non-finite weights with `ValueError`.
+> - **`float16` with `deriv_order >= 2`:** Although Tier 1 accumulates internally in `float32`, true $k$-th spline derivatives scale as $O(p^k / h^k)$ and can exceed IEEE-754 `float16`'s maximum finite value (`65,504`) in outputs or gradients when parameters are allocated directly in `float16`. Use `bfloat16` (exponent range `3.4e38`) or `torch.amp.autocast` with `float32` master parameters.
+> - **Tier 2 higher-order AD & batching:** Tier 2 PyTorch ops support 1st-order autograd only and raise `NotImplementedError` immediately when `create_graph=True` is requested (directing callers to Tier 1). Tier 2 `eval_curve`, `eval_curve_ders`, `eval_surface`, and `eval_surface_grid` accept arbitrary leading batch dimensions `(*batch, ...)` in both `rtgeomdl.torch` and `rtgeomdl.jax` with a single host transfer.
 
 ---
 
@@ -121,8 +129,9 @@ g_x, g_p, g_w = jax.jit(
      - **Degree-2 interior $C^1$ knots:** The second derivative $C''$ (or $S_{uu}, S_{vv}$) has a genuine jump discontinuity across simple interior knots of quadratic splines, so the IFT parameter gradient $\partial u^*/\partial x$ is one-sided (`Side::Right`) there while the Envelope distance gradient remains $C^1$-smooth.
      - **Focal points & medial axis:** When the reduced Hessian becomes singular or indefinite (e.g., center of curvature of a circular arc where $H = \|C'\|^2 + \langle C - x, C'' \rangle \le 0$, or a target equidistant from two lobes on the medial axis), the IFT parameter sensitivity is explicitly zeroed and flagged in the `singular` mask so downstream optimizers never receive `NaN`/`Inf`.
 4. **Differentiable Linear LSQ (`fit_*_lsq*`):**
-   - Backpropagates exact analytic sensitivities $\partial P / \partial Q$ through the banded LU (`m == n`, $\lambda = 0$) or banded Cholesky (`m > n` or $\lambda > 0$, both unpinned and endpoint-pinned with exact endpoint cross-coupling) solves.
-   - Data parameterization (`params`) and knot vectors (`knots`) are **detached** (treated as fixed during the backward pass).
+   - Backpropagates exact analytic sensitivities $\partial P / \partial Q$ through the banded LU (`m == n`, $\lambda = 0$), banded Cholesky, or stacked thin-QR solves (both unpinned and endpoint-pinned with exact endpoint cross-coupling).
+   - `fit_curve_lsq` and `fit_surface_lsq` include the **full exact implicit derivative** through data-dependent chord/centripetal parameterization (`parameterize_points` / `parameterize_grid`), auto-generated knot vectors (`average_knots` / `approx_knots`), and the fairing energy matrix (`smoothing_lambda > 0`), matching central finite differences (`torch.autograd.gradcheck` and `jax.test_util.check_grads`).
+   - `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` differentiate linearly at the pre-built plan's fixed `(params, knots)`.
 
 ---
 

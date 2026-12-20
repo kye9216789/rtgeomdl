@@ -445,27 +445,38 @@ def test_jax_edge_cases_float32_empty_batch_singular_and_auto_lsq() -> None:
     assert ctrl_auto.shape == (6, 2)
     assert kv_auto.shape == (10,)
     assert pv_auto.shape == (12,)
-    gq_auto = jax.jit(jax.grad(lambda q_: jnp.sum(rtj.fit_curve_lsq(q_, 3, 6)[0] ** 2)))(pts_auto)
-    gq_fixed = jax.jit(
-        jax.grad(
-            lambda q_: jnp.sum(
-                rtj.fit_curve_lsq(
-                    q_, 3, 6, params=np.asarray(pv_auto), knots=np.asarray(kv_auto)
-                )[0]
-                ** 2
-            )
-        )
-    )(pts_auto)
-    np.testing.assert_allclose(np.asarray(gq_auto), np.asarray(gq_fixed), atol=1e-12, rtol=1e-12)
+    check_grads(
+        lambda q_: rtj.fit_curve_lsq(q_, 3, 6)[0],
+        (pts_auto,),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+    check_grads(
+        lambda q_: rtj.fit_curve_lsq(q_, 3, 6, method="centripetal", smoothing_lambda=0.03),
+        (pts_auto,),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
 
     u = np.linspace(0.0, 1.0, 6, dtype=np.float64)
     v = np.linspace(0.0, 1.0, 5, dtype=np.float64)
     uu, vv = np.meshgrid(u, v, indexing="ij")
     grid_auto = jnp.array(np.stack([uu, vv, np.sin(uu) * np.cos(vv)], axis=-1), dtype=jnp.float64)
-    gs_auto = jax.jit(
-        jax.grad(lambda g_: jnp.sum(rtj.fit_surface_lsq(g_, 2, 2, 4, 4)[0] ** 2))
-    )(grid_auto)
-    assert gs_auto.shape == (6, 5, 3) and bool(jnp.all(jnp.isfinite(gs_auto)))
+    check_grads(
+        lambda g_: rtj.fit_surface_lsq(g_, 2, 2, 4, 4, smoothing_lambda=0.02),
+        (grid_auto,),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
 
     ku, kv, pu, pv, s_ctrl, s_w = _surface_fixture(True)
     assert s_w is not None
@@ -676,3 +687,56 @@ def test_jax_tier1_broadcast_subnormal_and_disjoint_weights() -> None:
     np.testing.assert_allclose(np.asarray(ym), np.array([[1.0, 2.0]]), atol=1e-13)
     gm_p, gm_w = jax.grad(lambda c, w: jnp.sum(fn_m(c, w)), argnums=(0, 1))(cpm, wm)
     assert bool(jnp.all(jnp.isfinite(gm_p))) and bool(jnp.all(jnp.isfinite(gm_w)))
+
+
+def test_jax_tier2_batched_eval_check_grads() -> None:
+    knots, deg, cp_np, w_np = _curve_fixture(True)
+    assert w_np is not None
+    u = jnp.array([0.15, 0.5, 0.82], dtype=jnp.float64)
+    cp_b = jnp.asarray(np.stack([cp_np, cp_np * 1.15 + 0.1], axis=0), dtype=jnp.float64)
+    w_s = jnp.asarray(w_np, dtype=jnp.float64)
+    w_b = jnp.asarray(np.stack([w_np, w_np * 0.8 + 0.2], axis=0), dtype=jnp.float64)
+
+    check_grads(
+        lambda u_, p_, w_: rtj.eval_curve(u_, p_, knots, deg, w_),
+        (u, cp_b, w_s),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    check_grads(
+        lambda u_, p_, w_: rtj.eval_curve_ders(u_, p_, knots, deg, 2, w_),
+        (u, cp_b, w_b),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+    ku, kv, pu, pv, scp_np, sw_np = _surface_fixture(True)
+    assert sw_np is not None
+    us = jnp.array([0.2, 0.7], dtype=jnp.float64)
+    vs = jnp.array([0.3, 0.8], dtype=jnp.float64)
+    scp_b = jnp.asarray(np.stack([scp_np, scp_np * 1.1 + 0.05], axis=0), dtype=jnp.float64)
+    sw_b = jnp.asarray(np.stack([sw_np, sw_np * 0.9 + 0.1], axis=0), dtype=jnp.float64)
+    check_grads(
+        lambda u_, v_, p_, w_: rtj.eval_surface(u_, v_, p_, ku, kv, pu, pv, w_),
+        (us, vs, scp_b, sw_b),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    check_grads(
+        lambda u_, v_, p_, w_: rtj.eval_surface_grid(u_, v_, p_, ku, kv, pu, pv, w_),
+        (us, vs, scp_b, jnp.asarray(sw_np, dtype=jnp.float64)),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )

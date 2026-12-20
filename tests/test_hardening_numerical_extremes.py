@@ -34,7 +34,7 @@ def test_extreme_scale_and_translation_invariance_sweep(scale: float, offset_mag
     radii = np.linalg.norm(ev - offset, axis=1)
     np.testing.assert_allclose(radii, scale, rtol=1e-9, atol=1e-12 * max(scale, offset_mag))
 
-    arc_len = circle.arc_length(1e-10)
+    arc_len = circle.arc_length(tol=1e-10)
     expected_len = 0.75 * math.pi * scale
     assert abs(arc_len - expected_len) <= 1e-8 * expected_len + 1e-14 * offset_mag
 

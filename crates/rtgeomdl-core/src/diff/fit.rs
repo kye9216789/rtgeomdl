@@ -1,5 +1,8 @@
 use super::{checked_product_2, checked_product_3, validate_finite_slice};
-use crate::basis::{basis_funs_unchecked, find_span_from_hint};
+use crate::basis::{
+    basis_funs_unchecked, ders_basis_funs_knot_tangent, ders_basis_funs_with_scratch,
+    find_span_from_hint, DersBasisScratch,
+};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::fitting::normalize_data;
@@ -9,8 +12,10 @@ use crate::linalg::{
     normal_equations_banded, BandedCholesky, BandedLu, LinalgPar, SymBandedMatrix, ThinQrPlan,
 };
 use crate::param::{
-    parameterize_grid, parameterize_points, validate_params_nondecreasing, ParamMethod,
+    dist, half_dist, parameterize_grid, parameterize_points, validate_params_nondecreasing,
+    ParamMethod,
 };
+use crate::quad::gauss_legendre_half_rule;
 use crate::surface::NurbsSurface;
 
 #[derive(Debug, Clone)]
@@ -51,6 +56,12 @@ pub struct CurveLsqDiffPlan {
 pub struct SurfaceLsqDiffPlan {
     plan_u: CurveLsqDiffPlan,
     plan_v: CurveLsqDiffPlan,
+}
+
+pub(crate) struct RawVjpSensitivities {
+    pub(crate) grad_points: Vec<f64>,
+    pub(crate) grad_params: Vec<f64>,
+    pub(crate) grad_knots: Vec<f64>,
 }
 
 #[inline]
@@ -273,6 +284,321 @@ fn transpose_uv(buf: &[f64], nu: usize, nv: usize, dim: usize) -> Vec<f64> {
         }
     }
     out
+}
+
+fn pullback_auto_knots(
+    degree: usize,
+    num_ctrlpts: usize,
+    num_points: usize,
+    grad_knots: &[f64],
+    grad_params: &mut [f64],
+) {
+    let n = num_ctrlpts - 1;
+    if num_points == num_ctrlpts {
+        let inv_p = 1.0 / degree as f64;
+        for j in 1..=(n - degree) {
+            let share = grad_knots[degree + j] * inv_p;
+            if share != 0.0 {
+                for slot in grad_params[j..(j + degree)].iter_mut() {
+                    *slot += share;
+                }
+            }
+        }
+    } else {
+        let num_spans = n - degree + 1;
+        let d = num_points as f64 / num_spans as f64;
+        for j in 1..=(n - degree) {
+            let g = grad_knots[degree + j];
+            if g != 0.0 {
+                let jd = (j as f64) * d;
+                let i = jd.floor() as usize;
+                let alpha = jd - i as f64;
+                grad_params[i - 1] += (1.0 - alpha) * g;
+                grad_params[i] += alpha * g;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pullback_param_polyline(
+    pts: &[f64],
+    base_pt: usize,
+    step_pts: usize,
+    count: usize,
+    dim: usize,
+    method: ParamMethod,
+    grad_u: &[f64],
+    scale_factor: f64,
+    grad_pts: &mut [f64],
+) -> bool {
+    if method == ParamMethod::Uniform || count < 3 || scale_factor == 0.0 {
+        return false;
+    }
+    let gamma = match method {
+        ParamMethod::ChordLength => 1.0,
+        ParamMethod::Centripetal => 0.5,
+        ParamMethod::Uniform => return false,
+    };
+    let n_seg = count - 1;
+    let mut ells = Vec::with_capacity(n_seg);
+    let mut steps = Vec::with_capacity(n_seg);
+    let mut use_half = false;
+    for j in 0..n_seg {
+        let a_off = (base_pt + j * step_pts) * dim;
+        let b_off = (base_pt + (j + 1) * step_pts) * dim;
+        let ell = dist(&pts[a_off..a_off + dim], &pts[b_off..b_off + dim]);
+        if !ell.is_finite() {
+            use_half = true;
+            break;
+        }
+        ells.push(ell);
+        steps.push(if method == ParamMethod::ChordLength {
+            ell
+        } else {
+            ell.sqrt()
+        });
+    }
+    if use_half {
+        ells.clear();
+        steps.clear();
+        for j in 0..n_seg {
+            let a_off = (base_pt + j * step_pts) * dim;
+            let b_off = (base_pt + (j + 1) * step_pts) * dim;
+            let ell = half_dist(&pts[a_off..a_off + dim], &pts[b_off..b_off + dim]);
+            ells.push(ell);
+            steps.push(if method == ParamMethod::ChordLength {
+                ell
+            } else {
+                ell.sqrt()
+            });
+        }
+    }
+    let mut max_c = 0.0_f64;
+    for &c in &steps {
+        if !c.is_finite() {
+            return false;
+        }
+        if c > max_c {
+            max_c = c;
+        }
+    }
+    if max_c == 0.0 {
+        return false;
+    }
+    let mut total = 0.0_f64;
+    for c in &mut steps {
+        *c /= max_c;
+        total += *c;
+    }
+    if total == 0.0 || !total.is_finite() {
+        return false;
+    }
+
+    let mut s_all = 0.0_f64;
+    let mut acc = 0.0_f64;
+    for k in 1..(count - 1) {
+        acc += steps[k - 1];
+        let uk = acc / total;
+        s_all += grad_u[k] * uk;
+    }
+
+    let inv_total = scale_factor / total;
+    let half_scale = if use_half { 0.25 } else { 1.0 };
+    let mut suffix = 0.0_f64;
+    for j in (0..n_seg).rev() {
+        if j + 1 < count - 1 {
+            suffix += grad_u[j + 1];
+        }
+        let ell = ells[j];
+        if ell == 0.0 || !ell.is_finite() {
+            continue;
+        }
+        let grad_d_hat = (suffix - s_all) * inv_total;
+        if grad_d_hat == 0.0 {
+            continue;
+        }
+        let inv_ell = 1.0 / ell;
+        let coeff = (grad_d_hat * half_scale * gamma * steps[j] * inv_ell) * inv_ell;
+        let a_off = (base_pt + j * step_pts) * dim;
+        let b_off = (base_pt + (j + 1) * step_pts) * dim;
+        for c in 0..dim {
+            let delta = coeff * (pts[b_off + c] - pts[a_off + c]);
+            grad_pts[b_off + c] += delta;
+            grad_pts[a_off + c] -= delta;
+        }
+    }
+    true
+}
+
+fn count_nondegenerate_grid_lines(
+    pts: &[f64],
+    nu: usize,
+    nv: usize,
+    dim: usize,
+    along_u: bool,
+) -> usize {
+    let mut count = 0usize;
+    if along_u {
+        for l in 0..nv {
+            let mut nonzero = false;
+            for k in 0..(nu - 1) {
+                let a = (k * nv + l) * dim;
+                let b = ((k + 1) * nv + l) * dim;
+                let d = dist(&pts[a..a + dim], &pts[b..b + dim]);
+                if d > 0.0 {
+                    nonzero = true;
+                    break;
+                }
+            }
+            if nonzero {
+                count += 1;
+            }
+        }
+    } else {
+        for k in 0..nu {
+            let mut nonzero = false;
+            for l in 0..(nv - 1) {
+                let a = (k * nv + l) * dim;
+                let b = (k * nv + l + 1) * dim;
+                let d = dist(&pts[a..a + dim], &pts[b..b + dim]);
+                if d > 0.0 {
+                    nonzero = true;
+                    break;
+                }
+            }
+            if nonzero {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[inline]
+fn eval_comb(weights: &[f64], rows: &[f64], first_row: usize, n_rhs: usize, out: &mut [f64]) {
+    out.fill(0.0);
+    for (a, &wa) in weights.iter().enumerate() {
+        if wa != 0.0 {
+            let src = &rows[(first_row + a) * n_rhs..(first_row + a + 1) * n_rhs];
+            for (dst, &sv) in out.iter_mut().zip(src.iter()) {
+                *dst += wa * sv;
+            }
+        }
+    }
+}
+
+#[inline]
+fn slice_dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_fairness_knot_vjp(
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+    lam: f64,
+    p_sol: &[f64],
+    z_sol: &[f64],
+    n_rhs: usize,
+    grad_knots: &mut [f64],
+) -> Result<(), NurbsError> {
+    if lam == 0.0 || degree <= 1 || num_ctrlpts <= degree + 1 {
+        return Ok(());
+    }
+    let req_order = degree - 1;
+    let sub_panels = req_order.div_ceil(16);
+    let gl_order = req_order.min(16);
+    let half_rule = gauss_legendre_half_rule(gl_order)?;
+    let p1 = degree + 1;
+    let d2_off = 2 * p1;
+    let mut ders_v = vec![0.0_f64; 3 * p1];
+    let mut ders_t = vec![0.0_f64; 3 * p1];
+    let mut c_p2 = vec![0.0_f64; n_rhs];
+    let mut c_z2 = vec![0.0_f64; n_rhs];
+    let mut dc_p2 = vec![0.0_f64; n_rhs];
+    let mut dc_z2 = vec![0.0_f64; n_rhs];
+    let inv_sub = 1.0 / sub_panels as f64;
+    let r_min_all = degree + 1;
+    let r_max_all = num_ctrlpts - 1;
+
+    for span in degree..num_ctrlpts {
+        let a = knots[span];
+        let b = knots[span + 1];
+        if b <= a {
+            continue;
+        }
+        let r_lo = (span + 1 - degree).max(r_min_all);
+        let r_hi = (span + degree).min(r_max_all);
+        if r_lo > r_hi {
+            continue;
+        }
+        let first = span - degree;
+        let span_len = b - a;
+
+        for panel in 0..sub_panels {
+            let p_a_frac = panel as f64 * inv_sub;
+            let p_b_frac = if panel + 1 == sub_panels {
+                1.0
+            } else {
+                (panel + 1) as f64 * inv_sub
+            };
+            let half_frac = 0.5 * (p_b_frac - p_a_frac);
+            let mid_frac = 0.5 * (p_a_frac + p_b_frac);
+
+            for &(xi, wi) in half_rule {
+                let beta = half_frac * wi;
+                let w_quad = beta * span_len;
+                let alphas: [f64; 2] = if xi == 0.0 {
+                    [mid_frac, -1.0]
+                } else {
+                    [mid_frac - half_frac * xi, mid_frac + half_frac * xi]
+                };
+                let n_nodes = if xi == 0.0 { 1 } else { 2 };
+                for &alpha in &alphas[..n_nodes] {
+                    let t_q = a + alpha * span_len;
+                    for (r, gk_slot) in grad_knots.iter_mut().enumerate().take(r_hi + 1).skip(r_lo) {
+                        let du_tan = if r == span {
+                            1.0 - alpha
+                        } else if r == span + 1 {
+                            alpha
+                        } else {
+                            0.0
+                        };
+                        let dw_tan = if r == span {
+                            -beta
+                        } else if r == span + 1 {
+                            beta
+                        } else {
+                            0.0
+                        };
+                        ders_basis_funs_knot_tangent(
+                            span,
+                            t_q,
+                            du_tan,
+                            degree,
+                            2,
+                            knots,
+                            r,
+                            &mut ders_v,
+                            &mut ders_t,
+                        );
+                        let d2_v = &ders_v[d2_off..d2_off + p1];
+                        let d2_t = &ders_t[d2_off..d2_off + p1];
+                        eval_comb(d2_v, p_sol, first, n_rhs, &mut c_p2);
+                        eval_comb(d2_v, z_sol, first, n_rhs, &mut c_z2);
+                        eval_comb(d2_t, p_sol, first, n_rhs, &mut dc_p2);
+                        eval_comb(d2_t, z_sol, first, n_rhs, &mut dc_z2);
+                        let d_term = dw_tan * slice_dot(&c_z2, &c_p2)
+                            + w_quad * (slice_dot(&dc_z2, &c_p2) + slice_dot(&c_z2, &dc_p2));
+                        *gk_slot -= lam * d_term;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl CurveLsqDiffPlan {
@@ -794,6 +1120,393 @@ impl CurveLsqDiffPlan {
         validate_finite_slice(&out, "grad_points")?;
         Ok(out)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn vjp_raw_with_sensitivities(
+        &self,
+        points_norm: &[f64],
+        ctrlpts_norm: &[f64],
+        grad_ctrlpts: &[f64],
+        n_rhs: usize,
+        need_u: bool,
+        need_knots: bool,
+    ) -> Result<RawVjpSensitivities, NurbsError> {
+        let m = self.num_points;
+        let n_knots = self.knots.len();
+        if !need_u && !need_knots {
+            let gq = self.vjp(grad_ctrlpts, n_rhs)?;
+            return Ok(RawVjpSensitivities {
+                grad_points: gq,
+                grad_params: vec![0.0_f64; m],
+                grad_knots: vec![0.0_f64; n_knots],
+            });
+        }
+        if n_rhs == 0 {
+            return Err(NurbsError::InvalidDimension { dim: 0 });
+        }
+        let expected_p =
+            checked_product_2(self.num_ctrlpts, n_rhs, "LSQ VJP buffer size overflows usize")?;
+        if grad_ctrlpts.len() != expected_p || ctrlpts_norm.len() != expected_p {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: expected_p,
+                actual: grad_ctrlpts.len(),
+            });
+        }
+        let expected_q =
+            checked_product_2(m, n_rhs, "LSQ VJP points buffer size overflows usize")?;
+        if points_norm.len() != expected_q {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: expected_q,
+                actual: points_norm.len(),
+            });
+        }
+        validate_finite_slice(grad_ctrlpts, "grad_ctrlpts")?;
+
+        let mut grad_u = vec![0.0_f64; m];
+        let mut grad_knots = vec![0.0_f64; n_knots];
+        let p = self.degree;
+        let p1 = p + 1;
+        let n = self.num_ctrlpts - 1;
+        let r_min_all = p + 1;
+        let r_max_all = self.num_ctrlpts.saturating_sub(1);
+
+        if let CurveLsqSolver::DirectInterpolate(lu) = &self.solver {
+            let z_row = lu.solve_transpose_multi(grad_ctrlpts, n_rhs)?;
+            let mut ders1 = vec![0.0_f64; 2 * p1];
+            let mut scratch = DersBasisScratch::new(p);
+            let mut b_val = vec![0.0_f64; p1];
+            let mut b_tan = vec![0.0_f64; p1];
+            let mut c_tmp = vec![0.0_f64; n_rhs];
+            let mut hint = p;
+
+            for (k, &u_k) in self.params.iter().enumerate() {
+                let span = find_span_from_hint(n, p, u_k, &self.knots, hint);
+                hint = span;
+                let first = span - p;
+                let zk = &z_row[k * n_rhs..(k + 1) * n_rhs];
+
+                if need_u && k > 0 && k + 1 < m {
+                    ders_basis_funs_with_scratch(span, u_k, p, 1, &self.knots, &mut ders1, &mut scratch);
+                    eval_comb(&ders1[p1..2 * p1], ctrlpts_norm, first, n_rhs, &mut c_tmp);
+                    grad_u[k] -= slice_dot(zk, &c_tmp);
+                }
+
+                if need_knots && r_min_all <= r_max_all {
+                    let r_lo = (span + 1 - p).max(r_min_all);
+                    let r_hi = (span + p).min(r_max_all);
+                    for (r, gk_slot) in grad_knots.iter_mut().enumerate().take(r_hi + 1).skip(r_lo) {
+                        ders_basis_funs_knot_tangent(
+                            span,
+                            u_k,
+                            0.0,
+                            p,
+                            0,
+                            &self.knots,
+                            r,
+                            &mut b_val,
+                            &mut b_tan,
+                        );
+                        eval_comb(&b_tan, ctrlpts_norm, first, n_rhs, &mut c_tmp);
+                        *gk_slot -= slice_dot(zk, &c_tmp);
+                    }
+                }
+            }
+            validate_finite_slice(&z_row, "grad_points")?;
+            return Ok(RawVjpSensitivities {
+                grad_points: z_row,
+                grad_params: grad_u,
+                grad_knots,
+            });
+        }
+
+        let (grad_q, z_full_opt): (Vec<f64>, Option<Vec<f64>>) = match &self.solver {
+            CurveLsqSolver::DirectInterpolate(_) => unreachable!(),
+            CurveLsqSolver::UnpinnedCholesky(chol) => {
+                let z = chol.solve_multi(grad_ctrlpts, n_rhs)?;
+                let gq = multiply_wb_z(
+                    &self.params,
+                    self.point_weights.as_deref(),
+                    &z,
+                    n_rhs,
+                    &self.knots,
+                    self.degree,
+                    self.num_ctrlpts,
+                );
+                (gq, Some(z))
+            }
+            CurveLsqSolver::PinnedCholesky {
+                chol,
+                a_int_0,
+                a_int_last,
+            } => {
+                let last_pt = m - 1;
+                let last_cp = self.num_ctrlpts - 1;
+                let (mut grad_q, z_opt) = if let Some(ch) = chol {
+                    let n_int = self.num_ctrlpts - 2;
+                    let z_int = ch.solve_multi(&grad_ctrlpts[n_rhs..last_cp * n_rhs], n_rhs)?;
+                    let mut z_full = vec![0.0_f64; self.num_ctrlpts * n_rhs];
+                    z_full[n_rhs..last_cp * n_rhs].copy_from_slice(&z_int);
+                    let mut gq = multiply_wb_z(
+                        &self.params,
+                        self.point_weights.as_deref(),
+                        &z_full,
+                        n_rhs,
+                        &self.knots,
+                        self.degree,
+                        self.num_ctrlpts,
+                    );
+                    for r in 0..n_int {
+                        let a0 = a_int_0[r];
+                        let an = a_int_last[r];
+                        let zr = &z_int[r * n_rhs..(r + 1) * n_rhs];
+                        for c in 0..n_rhs {
+                            gq[c] -= a0 * zr[c];
+                            gq[last_pt * n_rhs + c] -= an * zr[c];
+                        }
+                    }
+                    (gq, Some(z_full))
+                } else {
+                    (vec![0.0_f64; m * n_rhs], None)
+                };
+                for c in 0..n_rhs {
+                    grad_q[c] += grad_ctrlpts[c];
+                    grad_q[last_pt * n_rhs + c] += grad_ctrlpts[last_cp * n_rhs + c];
+                }
+                (grad_q, z_opt)
+            }
+            CurveLsqSolver::UnpinnedQr { qr, .. } => {
+                let y = qr.apply_q_inv_rt(grad_ctrlpts, n_rhs)?;
+                let mut gq = vec![0.0_f64; m * n_rhs];
+                for k in 0..m {
+                    let sw = self.point_weights.as_deref().map_or(1.0, |ws| ws[k].sqrt());
+                    let src = &y[k * n_rhs..(k + 1) * n_rhs];
+                    let dst = &mut gq[k * n_rhs..(k + 1) * n_rhs];
+                    for (d_val, &y_val) in dst.iter_mut().zip(src.iter()) {
+                        *d_val = sw * y_val;
+                    }
+                }
+                let z = qr.solve_normal_multi(grad_ctrlpts, n_rhs)?;
+                (gq, Some(z))
+            }
+            CurveLsqSolver::PinnedQr {
+                qr,
+                total_rows,
+                col0,
+                col_last,
+            } => {
+                let last_pt = m - 1;
+                let last_cp = self.num_ctrlpts - 1;
+                let mut grad_q = vec![0.0_f64; m * n_rhs];
+                let z_opt = if let Some(qr_plan) = qr {
+                    let y = qr_plan.apply_q_inv_rt(&grad_ctrlpts[n_rhs..last_cp * n_rhs], n_rhs)?;
+                    for k in 0..m {
+                        let sw = self.point_weights.as_deref().map_or(1.0, |ws| ws[k].sqrt());
+                        let src = &y[k * n_rhs..(k + 1) * n_rhs];
+                        let dst = &mut grad_q[k * n_rhs..(k + 1) * n_rhs];
+                        for (d_val, &y_val) in dst.iter_mut().zip(src.iter()) {
+                            *d_val = sw * y_val;
+                        }
+                    }
+                    for r in 0..*total_rows {
+                        let c0 = col0[r];
+                        let cl = col_last[r];
+                        if c0 != 0.0 || cl != 0.0 {
+                            let y_row = &y[r * n_rhs..(r + 1) * n_rhs];
+                            for c in 0..n_rhs {
+                                grad_q[c] -= c0 * y_row[c];
+                                grad_q[last_pt * n_rhs + c] -= cl * y_row[c];
+                            }
+                        }
+                    }
+                    let z_int = qr_plan.solve_normal_multi(
+                        &grad_ctrlpts[n_rhs..last_cp * n_rhs],
+                        n_rhs,
+                    )?;
+                    let mut z_full = vec![0.0_f64; self.num_ctrlpts * n_rhs];
+                    z_full[n_rhs..last_cp * n_rhs].copy_from_slice(&z_int);
+                    Some(z_full)
+                } else {
+                    None
+                };
+                for c in 0..n_rhs {
+                    grad_q[c] += grad_ctrlpts[c];
+                    grad_q[last_pt * n_rhs + c] += grad_ctrlpts[last_cp * n_rhs + c];
+                }
+                (grad_q, z_opt)
+            }
+        };
+
+        if let Some(z_full) = z_full_opt {
+            let mut ders1 = vec![0.0_f64; 2 * p1];
+            let mut scratch = DersBasisScratch::new(p);
+            let mut b_val = vec![0.0_f64; p1];
+            let mut b_tan = vec![0.0_f64; p1];
+            let mut r_k = vec![0.0_f64; n_rhs];
+            let mut zeta_k = vec![0.0_f64; n_rhs];
+            let mut dc_p = vec![0.0_f64; n_rhs];
+            let mut dc_z = vec![0.0_f64; n_rhs];
+            let mut hint = p;
+
+            for (k, &u_k) in self.params.iter().enumerate() {
+                let w = self.point_weights.as_deref().map_or(1.0, |ws| ws[k]);
+                if w == 0.0 {
+                    continue;
+                }
+                let span = find_span_from_hint(n, p, u_k, &self.knots, hint);
+                hint = span;
+                let first = span - p;
+                ders_basis_funs_with_scratch(span, u_k, p, 1, &self.knots, &mut ders1, &mut scratch);
+                eval_comb(&ders1[..p1], ctrlpts_norm, first, n_rhs, &mut r_k);
+                let qk = &points_norm[k * n_rhs..(k + 1) * n_rhs];
+                for (rv, &qv) in r_k.iter_mut().zip(qk.iter()) {
+                    *rv -= qv;
+                }
+                eval_comb(&ders1[..p1], &z_full, first, n_rhs, &mut zeta_k);
+
+                if need_u && k > 0 && k + 1 < m {
+                    eval_comb(&ders1[p1..2 * p1], ctrlpts_norm, first, n_rhs, &mut dc_p);
+                    eval_comb(&ders1[p1..2 * p1], &z_full, first, n_rhs, &mut dc_z);
+                    grad_u[k] -= w * (slice_dot(&dc_z, &r_k) + slice_dot(&zeta_k, &dc_p));
+                }
+
+                if need_knots && r_min_all <= r_max_all {
+                    let r_lo = (span + 1 - p).max(r_min_all);
+                    let r_hi = (span + p).min(r_max_all);
+                    for (r, gk_slot) in grad_knots.iter_mut().enumerate().take(r_hi + 1).skip(r_lo) {
+                        ders_basis_funs_knot_tangent(
+                            span,
+                            u_k,
+                            0.0,
+                            p,
+                            0,
+                            &self.knots,
+                            r,
+                            &mut b_val,
+                            &mut b_tan,
+                        );
+                        eval_comb(&b_tan, ctrlpts_norm, first, n_rhs, &mut dc_p);
+                        eval_comb(&b_tan, &z_full, first, n_rhs, &mut dc_z);
+                        *gk_slot -= w * (slice_dot(&dc_z, &r_k) + slice_dot(&zeta_k, &dc_p));
+                    }
+                }
+            }
+
+            if need_knots && self.smoothing_lambda > 0.0 && p >= 2 {
+                accumulate_fairness_knot_vjp(
+                    &self.knots,
+                    p,
+                    self.num_ctrlpts,
+                    self.smoothing_lambda,
+                    ctrlpts_norm,
+                    &z_full,
+                    n_rhs,
+                    &mut grad_knots,
+                )?;
+            }
+        }
+
+        validate_finite_slice(&grad_q, "grad_points")?;
+        Ok(RawVjpSensitivities {
+            grad_points: grad_q,
+            grad_params: grad_u,
+            grad_knots,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vjp_full(
+        &self,
+        points: &[f64],
+        grad_ctrlpts: &[f64],
+        dim: usize,
+        param_method: ParamMethod,
+        custom_params: bool,
+        custom_knots: bool,
+        ext_grad_params: Option<&[f64]>,
+        ext_grad_knots: Option<&[f64]>,
+    ) -> Result<Vec<f64>, NurbsError> {
+        if param_method == ParamMethod::Uniform || custom_params {
+            return self.vjp(grad_ctrlpts, dim);
+        }
+        let norm = normalize_data(points, dim)?;
+        let expected_q =
+            checked_product_2(self.num_points, dim, "LSQ full VJP points size overflows usize")?;
+        if points.len() != expected_q {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: expected_q,
+                actual: points.len(),
+            });
+        }
+        let need_knots = !custom_knots;
+        let ctrlpts_norm = self.solve_raw(&norm.points, dim)?;
+        let RawVjpSensitivities {
+            grad_points: mut grad_q,
+            grad_params: mut grad_u,
+            mut grad_knots,
+        } = self.vjp_raw_with_sensitivities(
+            &norm.points,
+            &ctrlpts_norm,
+            grad_ctrlpts,
+            dim,
+            true,
+            need_knots,
+        )?;
+        let inv_scale = if norm.scale > 0.0 {
+            1.0 / norm.scale
+        } else {
+            0.0
+        };
+        if let Some(egk) = ext_grad_knots {
+            if egk.len() != self.knots.len() {
+                return Err(NurbsError::OutputBufferMismatch {
+                    expected: self.knots.len(),
+                    actual: egk.len(),
+                });
+            }
+            validate_finite_slice(egk, "grad_knots")?;
+            if need_knots && inv_scale > 0.0 {
+                for (dst, &src) in grad_knots.iter_mut().zip(egk.iter()) {
+                    *dst += src * inv_scale;
+                }
+            }
+        }
+        if need_knots {
+            pullback_auto_knots(
+                self.degree,
+                self.num_ctrlpts,
+                self.num_points,
+                &grad_knots,
+                &mut grad_u,
+            );
+        }
+        if let Some(egp) = ext_grad_params {
+            if egp.len() != self.num_points {
+                return Err(NurbsError::OutputBufferMismatch {
+                    expected: self.num_points,
+                    actual: egp.len(),
+                });
+            }
+            validate_finite_slice(egp, "grad_params")?;
+            if inv_scale > 0.0 {
+                for (dst, &src) in grad_u.iter_mut().zip(egp.iter()) {
+                    *dst += src * inv_scale;
+                }
+            }
+        }
+        pullback_param_polyline(
+            &norm.points,
+            0,
+            1,
+            self.num_points,
+            dim,
+            param_method,
+            &grad_u,
+            1.0,
+            &mut grad_q,
+        );
+        validate_finite_slice(&grad_q, "grad_points")?;
+        Ok(grad_q)
+    }
 }
 
 impl SurfaceLsqDiffPlan {
@@ -1057,5 +1770,208 @@ impl SurfaceLsqDiffPlan {
         let gr_t = self.plan_v.vjp(&gp_t, nu_ctrl * dim)?;
         let gr = transpose_uv(&gr_t, nv_pts, nu_ctrl, dim);
         self.plan_u.vjp(&gr, nv_pts * dim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vjp_full(
+        &self,
+        grid: &[f64],
+        grad_ctrlpts: &[f64],
+        dim: usize,
+        param_method: ParamMethod,
+        custom_params_u: bool,
+        custom_params_v: bool,
+        custom_knots_u: bool,
+        custom_knots_v: bool,
+        ext_grad_params_u: Option<&[f64]>,
+        ext_grad_params_v: Option<&[f64]>,
+        ext_grad_knots_u: Option<&[f64]>,
+        ext_grad_knots_v: Option<&[f64]>,
+    ) -> Result<Vec<f64>, NurbsError> {
+        let need_u = !custom_params_u && param_method != ParamMethod::Uniform;
+        let need_v = !custom_params_v && param_method != ParamMethod::Uniform;
+        if !need_u && !need_v {
+            return self.vjp(grad_ctrlpts, dim);
+        }
+        if dim == 0 {
+            return Err(NurbsError::InvalidDimension { dim });
+        }
+        let nu_pts = self.plan_u.num_points();
+        let nv_pts = self.plan_v.num_points();
+        let nu_ctrl = self.plan_u.num_ctrlpts();
+        let nv_ctrl = self.plan_v.num_ctrlpts();
+        let expected_g =
+            checked_product_3(nu_pts, nv_pts, dim, "surface LSQ full VJP grid size overflows usize")?;
+        if grid.len() != expected_g {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: expected_g,
+                actual: grid.len(),
+            });
+        }
+        let expected_p =
+            checked_product_3(nu_ctrl, nv_ctrl, dim, "surface LSQ full VJP size overflows usize")?;
+        if grad_ctrlpts.len() != expected_p {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: expected_p,
+                actual: grad_ctrlpts.len(),
+            });
+        }
+        validate_finite_slice(grad_ctrlpts, "grad_ctrlpts")?;
+
+        let need_ku = need_u && !custom_knots_u;
+        let need_kv = need_v && !custom_knots_v;
+        let norm = normalize_data(grid, dim)?;
+        let r_buf = self.plan_u.solve_raw(&norm.points, nv_pts * dim)?;
+        let r_t = transpose_uv(&r_buf, nu_ctrl, nv_pts, dim);
+        let p_t = self.plan_v.solve_raw(&r_t, nu_ctrl * dim)?;
+        let gp_t = transpose_uv(grad_ctrlpts, nu_ctrl, nv_ctrl, dim);
+
+        let RawVjpSensitivities {
+            grad_points: gr_t,
+            grad_params: mut grad_pv,
+            grad_knots: mut grad_kv,
+        } = self.plan_v.vjp_raw_with_sensitivities(
+            &r_t,
+            &p_t,
+            &gp_t,
+            nu_ctrl * dim,
+            need_v,
+            need_kv,
+        )?;
+        let gr = transpose_uv(&gr_t, nv_pts, nu_ctrl, dim);
+        let RawVjpSensitivities {
+            grad_points: mut grad_grid,
+            grad_params: mut grad_pu,
+            grad_knots: mut grad_ku,
+        } = self.plan_u.vjp_raw_with_sensitivities(
+            &norm.points,
+            &r_buf,
+            &gr,
+            nv_pts * dim,
+            need_u,
+            need_ku,
+        )?;
+
+        let inv_scale = if norm.scale > 0.0 {
+            1.0 / norm.scale
+        } else {
+            0.0
+        };
+        if let Some(egku) = ext_grad_knots_u {
+            if egku.len() != self.plan_u.knots().len() {
+                return Err(NurbsError::OutputBufferMismatch {
+                    expected: self.plan_u.knots().len(),
+                    actual: egku.len(),
+                });
+            }
+            validate_finite_slice(egku, "grad_knots_u")?;
+            if need_ku && inv_scale > 0.0 {
+                for (dst, &src) in grad_ku.iter_mut().zip(egku.iter()) {
+                    *dst += src * inv_scale;
+                }
+            }
+        }
+        if let Some(egkv) = ext_grad_knots_v {
+            if egkv.len() != self.plan_v.knots().len() {
+                return Err(NurbsError::OutputBufferMismatch {
+                    expected: self.plan_v.knots().len(),
+                    actual: egkv.len(),
+                });
+            }
+            validate_finite_slice(egkv, "grad_knots_v")?;
+            if need_kv && inv_scale > 0.0 {
+                for (dst, &src) in grad_kv.iter_mut().zip(egkv.iter()) {
+                    *dst += src * inv_scale;
+                }
+            }
+        }
+        if need_ku {
+            pullback_auto_knots(
+                self.plan_u.degree(),
+                nu_ctrl,
+                nu_pts,
+                &grad_ku,
+                &mut grad_pu,
+            );
+        }
+        if need_kv {
+            pullback_auto_knots(
+                self.plan_v.degree(),
+                nv_ctrl,
+                nv_pts,
+                &grad_kv,
+                &mut grad_pv,
+            );
+        }
+        if let Some(egpu) = ext_grad_params_u {
+            if egpu.len() != nu_pts {
+                return Err(NurbsError::OutputBufferMismatch {
+                    expected: nu_pts,
+                    actual: egpu.len(),
+                });
+            }
+            validate_finite_slice(egpu, "grad_params_u")?;
+            if need_u && inv_scale > 0.0 {
+                for (dst, &src) in grad_pu.iter_mut().zip(egpu.iter()) {
+                    *dst += src * inv_scale;
+                }
+            }
+        }
+        if let Some(egpv) = ext_grad_params_v {
+            if egpv.len() != nv_pts {
+                return Err(NurbsError::OutputBufferMismatch {
+                    expected: nv_pts,
+                    actual: egpv.len(),
+                });
+            }
+            validate_finite_slice(egpv, "grad_params_v")?;
+            if need_v && inv_scale > 0.0 {
+                for (dst, &src) in grad_pv.iter_mut().zip(egpv.iter()) {
+                    *dst += src * inv_scale;
+                }
+            }
+        }
+
+        if need_u {
+            let num_u = count_nondegenerate_grid_lines(&norm.points, nu_pts, nv_pts, dim, true);
+            if num_u > 0 {
+                let scale_u = 1.0 / num_u as f64;
+                for l in 0..nv_pts {
+                    pullback_param_polyline(
+                        &norm.points,
+                        l,
+                        nv_pts,
+                        nu_pts,
+                        dim,
+                        param_method,
+                        &grad_pu,
+                        scale_u,
+                        &mut grad_grid,
+                    );
+                }
+            }
+        }
+        if need_v {
+            let num_v = count_nondegenerate_grid_lines(&norm.points, nu_pts, nv_pts, dim, false);
+            if num_v > 0 {
+                let scale_v = 1.0 / num_v as f64;
+                for k in 0..nu_pts {
+                    pullback_param_polyline(
+                        &norm.points,
+                        k * nv_pts,
+                        1,
+                        nv_pts,
+                        dim,
+                        param_method,
+                        &grad_pv,
+                        scale_v,
+                        &mut grad_grid,
+                    );
+                }
+            }
+        }
+
+        validate_finite_slice(&grad_grid, "grad_grid")?;
+        Ok(grad_grid)
     }
 }

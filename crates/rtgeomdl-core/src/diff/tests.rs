@@ -2141,3 +2141,206 @@ fn test_f9_active_basis_weight_scaling_extreme_inactive_weights() {
         .unwrap();
     assert_eq!(sp.grad_targets, vec![0.0, 0.0, -1.0]);
 }
+
+#[test]
+fn test_lsq_vjp_full_matches_fd_all_modes_curve_and_surface() {
+    use crate::knot::generate_uniform;
+    use crate::param::ParamMethod;
+    let m = 12usize;
+    let dim = 3usize;
+    let mut pts = Vec::with_capacity(m * dim);
+    for i in 0..m {
+        let t = i as f64 / (m - 1) as f64;
+        pts.push(t + 0.07 * (3.0 * t).sin());
+        pts.push((t * std::f64::consts::PI).sin());
+        pts.push(0.2 * (t * std::f64::consts::PI).cos());
+    }
+    let eps = 1e-6;
+
+    let cases: &[(usize, usize, ParamMethod, bool, f64, bool, bool)] = &[
+        (3, 7, ParamMethod::ChordLength, true, 0.0, false, false),
+        (3, 7, ParamMethod::Centripetal, true, 0.0, false, false),
+        (3, 7, ParamMethod::ChordLength, false, 0.0, false, false),
+        (3, 7, ParamMethod::ChordLength, true, 0.05, false, false),
+        (3, 7, ParamMethod::Centripetal, false, 0.08, false, false),
+        (3, 12, ParamMethod::ChordLength, true, 0.0, false, false),
+        (3, 12, ParamMethod::Centripetal, false, 0.0, false, false),
+        (3, 7, ParamMethod::ChordLength, true, 1e9, false, false),
+        (3, 7, ParamMethod::ChordLength, false, 1e9, false, false),
+        (3, 7, ParamMethod::ChordLength, true, 0.02, true, false),
+        (3, 7, ParamMethod::ChordLength, true, 0.0, false, true),
+    ];
+
+    for &(deg, n_ctrl, method, pin, lam, use_weights, use_custom_knots) in cases {
+        let pw = use_weights.then(|| {
+            (0..m)
+                .map(|i| 0.5 + 1.5 * ((i as f64 + 1.0) * 0.43).sin().abs())
+                .collect::<Vec<_>>()
+        });
+        let fixed_knots = use_custom_knots.then(|| generate_uniform(deg, n_ctrl).unwrap());
+        let (plan, crv) = CurveLsqDiffPlan::from_points(
+            &pts,
+            dim,
+            deg,
+            n_ctrl,
+            method,
+            pw.as_deref(),
+            pin,
+            lam,
+            None,
+            fixed_knots.as_deref(),
+        )
+        .unwrap();
+        let gp: Vec<f64> = (0..n_ctrl * dim)
+            .map(|i| ((i as f64 + 1.0) * 0.61).sin())
+            .collect();
+        let g_params: Vec<f64> = (0..m).map(|i| 0.3 * ((i as f64 + 2.0) * 0.47).cos()).collect();
+        let g_knots: Vec<f64> = (0..plan.knots().len())
+            .map(|i| 0.4 * ((i as f64 + 3.0) * 0.53).sin())
+            .collect();
+        let analytic = plan
+            .vjp_full(
+                &pts,
+                &gp,
+                dim,
+                method,
+                false,
+                use_custom_knots,
+                Some(&g_params),
+                Some(&g_knots),
+            )
+            .unwrap();
+
+        let eval_loss = |q: &[f64]| -> f64 {
+            let (pl, c) = CurveLsqDiffPlan::from_points(
+                q,
+                dim,
+                deg,
+                n_ctrl,
+                method,
+                pw.as_deref(),
+                pin,
+                lam,
+                None,
+                fixed_knots.as_deref(),
+            )
+            .unwrap();
+            let mut val: f64 = c
+                .ctrlpts()
+                .iter()
+                .zip(gp.iter())
+                .map(|(&a, &b)| a * b)
+                .sum();
+            val += pl
+                .params()
+                .iter()
+                .zip(g_params.iter())
+                .map(|(&a, &b)| a * b)
+                .sum::<f64>();
+            val += pl
+                .knots()
+                .iter()
+                .zip(g_knots.iter())
+                .map(|(&a, &b)| a * b)
+                .sum::<f64>();
+            val
+        };
+
+        let _ = crv;
+        for idx in 0..pts.len() {
+            let mut qp = pts.clone();
+            let mut qm = pts.clone();
+            qp[idx] += eps;
+            qm[idx] -= eps;
+            let fd = (eval_loss(&qp) - eval_loss(&qm)) / (2.0 * eps);
+            let err = (analytic[idx] - fd).abs();
+            let scale = fd.abs().max(analytic[idx].abs()).max(1.0);
+            assert!(
+                err <= 5e-5 * scale,
+                "curve vjp_full mismatch case=(n_ctrl={n_ctrl}, method={method:?}, pin={pin}, lam={lam}, w={use_weights}, ck={use_custom_knots}) idx={idx}: analytic={} fd={} err={err}",
+                analytic[idx],
+                fd
+            );
+        }
+    }
+
+    let nu_pts = 6usize;
+    let nv_pts = 5usize;
+    let mut grid = Vec::with_capacity(nu_pts * nv_pts * dim);
+    for i in 0..nu_pts {
+        let u = i as f64 / (nu_pts - 1) as f64;
+        for j in 0..nv_pts {
+            let v = j as f64 / (nv_pts - 1) as f64;
+            grid.push(u + 0.08 * (2.5 * u + v).sin());
+            grid.push(v + 0.06 * (u - 2.0 * v).cos());
+            grid.push(0.4 * (std::f64::consts::PI * u).sin() * (std::f64::consts::PI * v).cos());
+        }
+    }
+
+    for &(method, pin, lam, nu_c, nv_c) in &[
+        (ParamMethod::ChordLength, true, 0.0, 4usize, 4usize),
+        (ParamMethod::Centripetal, false, 0.03, 4usize, 4usize),
+        (ParamMethod::ChordLength, true, 0.0, 6usize, 5usize),
+    ] {
+        let (splan, _surf) = SurfaceLsqDiffPlan::from_grid(
+            &grid, nu_pts, nv_pts, dim, 2, 2, nu_c, nv_c, method, pin, lam, None, None, None, None,
+        )
+        .unwrap();
+        let gp: Vec<f64> = (0..nu_c * nv_c * dim)
+            .map(|i| ((i as f64 + 1.0) * 0.57).sin())
+            .collect();
+        let gpu: Vec<f64> = (0..nu_pts).map(|i| 0.2 * ((i as f64 + 1.0) * 0.31).cos()).collect();
+        let gpv: Vec<f64> = (0..nv_pts).map(|i| 0.2 * ((i as f64 + 2.0) * 0.41).sin()).collect();
+        let gku: Vec<f64> = (0..splan.knots_u().len())
+            .map(|i| 0.3 * ((i as f64 + 1.0) * 0.67).sin())
+            .collect();
+        let gkv: Vec<f64> = (0..splan.knots_v().len())
+            .map(|i| 0.3 * ((i as f64 + 2.0) * 0.73).cos())
+            .collect();
+        let analytic = splan
+            .vjp_full(
+                &grid,
+                &gp,
+                dim,
+                method,
+                false,
+                false,
+                false,
+                false,
+                Some(&gpu),
+                Some(&gpv),
+                Some(&gku),
+                Some(&gkv),
+            )
+            .unwrap();
+
+        let eval_loss = |g: &[f64]| -> f64 {
+            let (pl, s) = SurfaceLsqDiffPlan::from_grid(
+                g, nu_pts, nv_pts, dim, 2, 2, nu_c, nv_c, method, pin, lam, None, None, None, None,
+            )
+            .unwrap();
+            let mut val: f64 = s.ctrlpts().iter().zip(gp.iter()).map(|(&a, &b)| a * b).sum();
+            val += pl.params_u().iter().zip(gpu.iter()).map(|(&a, &b)| a * b).sum::<f64>();
+            val += pl.params_v().iter().zip(gpv.iter()).map(|(&a, &b)| a * b).sum::<f64>();
+            val += pl.knots_u().iter().zip(gku.iter()).map(|(&a, &b)| a * b).sum::<f64>();
+            val += pl.knots_v().iter().zip(gkv.iter()).map(|(&a, &b)| a * b).sum::<f64>();
+            val
+        };
+
+        for idx in (0..grid.len()).step_by(3) {
+            let mut gp_grid = grid.clone();
+            let mut gm_grid = grid.clone();
+            gp_grid[idx] += eps;
+            gm_grid[idx] -= eps;
+            let fd = (eval_loss(&gp_grid) - eval_loss(&gm_grid)) / (2.0 * eps);
+            let err = (analytic[idx] - fd).abs();
+            let scale = fd.abs().max(analytic[idx].abs()).max(1.0);
+            assert!(
+                err <= 5e-5 * scale,
+                "surface vjp_full mismatch ({method:?}, pin={pin}, lam={lam}) idx={idx}: analytic={} fd={} err={err}",
+                analytic[idx],
+                fd
+            );
+        }
+    }
+}

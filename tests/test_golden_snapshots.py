@@ -21,7 +21,7 @@ def _compute_golden_metrics() -> dict[str, Any]:
         0.0,
         math.pi * 0.75,
     )
-    circle_len = float(circle.arc_length(1e-12))
+    circle_len = float(circle.arc_length(tol=1e-12))
     circle_kappa = float(circle.curvature(0.5))
 
     cp3 = np.array(

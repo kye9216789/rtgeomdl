@@ -31,8 +31,8 @@ def schedule_cnc_toolpath(
     )
     curve = fit.curve
 
-    total_length = curve.arc_length(1e-10)
-    params, points = curve.resample_arc_length(num_samples, 1e-9)
+    total_length = curve.arc_length(tol=1e-10)
+    params, points = curve.resample_arc_length(num_samples, tol=1e-9)
     curvatures = curve.curvature_batch(params)
 
     ds = total_length / (num_samples - 1)

@@ -513,6 +513,58 @@ impl PyCurveLsqDiffPlan {
             .map_err(to_py_err)?;
         vec_to_pyarray2(py, self.inner.num_points(), dim, flat)
     }
+
+    #[pyo3(signature = (points, grad_ctrlpts, method = "chord", custom_params = false, custom_knots = false, grad_params = None, grad_knots = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn _vjp_full<'py>(
+        &self,
+        py: Python<'py>,
+        points: PyReadonlyArray2<'_, f64>,
+        grad_ctrlpts: PyReadonlyArray2<'_, f64>,
+        method: &str,
+        custom_params: bool,
+        custom_knots: bool,
+        grad_params: Option<PyReadonlyArray1<'_, f64>>,
+        grad_knots: Option<PyReadonlyArray1<'_, f64>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let p_shape = points.shape();
+        let g_shape = grad_ctrlpts.shape();
+        let (m, dim) = (p_shape[0], p_shape[1]);
+        if m != self.inner.num_points() {
+            return Err(PyValueError::new_err(format!(
+                "points must have {} rows, got {m}",
+                self.inner.num_points()
+            )));
+        }
+        if g_shape[0] != self.inner.num_ctrlpts() || g_shape[1] != dim {
+            return Err(PyValueError::new_err(format!(
+                "grad_ctrlpts must have shape ({}, {dim}), got ({}, {})",
+                self.inner.num_ctrlpts(),
+                g_shape[0],
+                g_shape[1]
+            )));
+        }
+        let pts_slice = as_c_slice_2d(&points, "points")?;
+        let gp_slice = as_c_slice_2d(&grad_ctrlpts, "grad_ctrlpts")?;
+        let ep_slice = opt_c_slice_1d(grad_params.as_ref(), "grad_params")?;
+        let ek_slice = opt_c_slice_1d(grad_knots.as_ref(), "grad_knots")?;
+        let param_method = parse_param_method(method)?;
+        let flat = py
+            .detach(|| {
+                self.inner.vjp_full(
+                    pts_slice,
+                    gp_slice,
+                    dim,
+                    param_method,
+                    custom_params,
+                    custom_knots,
+                    ep_slice,
+                    ek_slice,
+                )
+            })
+            .map_err(to_py_err)?;
+        vec_to_pyarray2(py, self.inner.num_points(), dim, flat)
+    }
 }
 
 #[pyclass(name = "SurfaceLsqDiffPlan", module = "rtgeomdl._core", frozen)]
@@ -713,6 +765,78 @@ impl PySurfaceLsqDiffPlan {
         let gp_slice = as_c_slice_3d(&grad_ctrlpts, "grad_ctrlpts")?;
         let flat = py
             .detach(|| self.inner.vjp(gp_slice, dim))
+            .map_err(to_py_err)?;
+        vec_to_pyarray3(
+            py,
+            (self.inner.num_points_u(), self.inner.num_points_v(), dim),
+            flat,
+        )
+    }
+
+    #[pyo3(signature = (grid, grad_ctrlpts, method = "chord", custom_params_u = false, custom_params_v = false, custom_knots_u = false, custom_knots_v = false, grad_params_u = None, grad_params_v = None, grad_knots_u = None, grad_knots_v = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn _vjp_full<'py>(
+        &self,
+        py: Python<'py>,
+        grid: PyReadonlyArray3<'_, f64>,
+        grad_ctrlpts: PyReadonlyArray3<'_, f64>,
+        method: &str,
+        custom_params_u: bool,
+        custom_params_v: bool,
+        custom_knots_u: bool,
+        custom_knots_v: bool,
+        grad_params_u: Option<PyReadonlyArray1<'_, f64>>,
+        grad_params_v: Option<PyReadonlyArray1<'_, f64>>,
+        grad_knots_u: Option<PyReadonlyArray1<'_, f64>>,
+        grad_knots_v: Option<PyReadonlyArray1<'_, f64>>,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let g_shape = grid.shape();
+        let gp_shape = grad_ctrlpts.shape();
+        let (nu, nv, dim) = (g_shape[0], g_shape[1], g_shape[2]);
+        if nu != self.inner.num_points_u() || nv != self.inner.num_points_v() {
+            return Err(PyValueError::new_err(format!(
+                "grid must have shape ({}, {}, dim), got ({nu}, {nv}, {dim})",
+                self.inner.num_points_u(),
+                self.inner.num_points_v()
+            )));
+        }
+        if gp_shape[0] != self.inner.num_ctrlpts_u()
+            || gp_shape[1] != self.inner.num_ctrlpts_v()
+            || gp_shape[2] != dim
+        {
+            return Err(PyValueError::new_err(format!(
+                "grad_ctrlpts must have shape ({}, {}, {dim}), got ({}, {}, {})",
+                self.inner.num_ctrlpts_u(),
+                self.inner.num_ctrlpts_v(),
+                gp_shape[0],
+                gp_shape[1],
+                gp_shape[2]
+            )));
+        }
+        let grid_slice = as_c_slice_3d(&grid, "grid")?;
+        let gp_slice = as_c_slice_3d(&grad_ctrlpts, "grad_ctrlpts")?;
+        let epu = opt_c_slice_1d(grad_params_u.as_ref(), "grad_params_u")?;
+        let epv = opt_c_slice_1d(grad_params_v.as_ref(), "grad_params_v")?;
+        let eku = opt_c_slice_1d(grad_knots_u.as_ref(), "grad_knots_u")?;
+        let ekv = opt_c_slice_1d(grad_knots_v.as_ref(), "grad_knots_v")?;
+        let param_method = parse_param_method(method)?;
+        let flat = py
+            .detach(|| {
+                self.inner.vjp_full(
+                    grid_slice,
+                    gp_slice,
+                    dim,
+                    param_method,
+                    custom_params_u,
+                    custom_params_v,
+                    custom_knots_u,
+                    custom_knots_v,
+                    epu,
+                    epv,
+                    eku,
+                    ekv,
+                )
+            })
             .map_err(to_py_err)?;
         vec_to_pyarray3(
             py,

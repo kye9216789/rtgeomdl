@@ -341,6 +341,186 @@ fn ders_basis_funs_direct(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Dual {
+    val: f64,
+    tan: f64,
+}
+
+impl Dual {
+    #[inline]
+    fn new(val: f64, tan: f64) -> Self {
+        Self { val, tan }
+    }
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            val: self.val + rhs.val,
+            tan: self.tan + rhs.tan,
+        }
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            val: self.val - rhs.val,
+            tan: self.tan - rhs.tan,
+        }
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            val: self.val * rhs.val,
+            tan: self.tan * rhs.val + self.val * rhs.tan,
+        }
+    }
+
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        if rhs.val == 0.0 {
+            return Self { val: 0.0, tan: 0.0 };
+        }
+        let q = self.val / rhs.val;
+        Self {
+            val: q,
+            tan: (self.tan - q * rhs.tan) / rhs.val,
+        }
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self {
+            val: -self.val,
+            tan: -self.tan,
+        }
+    }
+}
+
+#[inline]
+fn dual_knot_at(knots: &[f64], idx: usize, tangent_idx: usize) -> Dual {
+    Dual::new(knots[idx], if idx == tangent_idx { 1.0 } else { 0.0 })
+}
+
+#[inline]
+fn dual_knot_ratios(u: Dual, k_left: Dual, k_right: Dual) -> (Dual, Dual) {
+    let d = k_right.sub(k_left);
+    if d.val == 0.0 {
+        return (Dual::new(0.0, 0.0), Dual::new(0.0, 0.0));
+    }
+    (k_right.sub(u).div(d), u.sub(k_left).div(d))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ders_basis_funs_knot_tangent(
+    span: usize,
+    u: f64,
+    du_tangent: f64,
+    degree: usize,
+    order: usize,
+    knots: &[f64],
+    knot_idx: usize,
+    ders_val: &mut [f64],
+    ders_tan: &mut [f64],
+) {
+    let stride = degree + 1;
+    let du = order.min(degree);
+    if order > degree {
+        ders_val[(du + 1) * stride..].fill(0.0);
+        ders_tan[(du + 1) * stride..].fill(0.0);
+    }
+
+    let u_d = Dual::new(u, du_tangent);
+    let mut ndu = vec![Dual::new(0.0, 0.0); stride * stride];
+    ndu[0] = Dual::new(1.0, 0.0);
+    for j in 1..=degree {
+        let mut saved = Dual::new(0.0, 0.0);
+        for r in 0..j {
+            let k_left = dual_knot_at(knots, span + r + 1 - j, knot_idx);
+            let k_right = dual_knot_at(knots, span + r + 1, knot_idx);
+            let (wr, wl) = dual_knot_ratios(u_d, k_left, k_right);
+            let old = ndu[r * stride + (j - 1)];
+            ndu[r * stride + j] = saved.add(old.mul(wr));
+            saved = old.mul(wl);
+        }
+        ndu[j * stride + j] = saved;
+    }
+
+    for j in 0..=degree {
+        let v = ndu[j * stride + degree];
+        ders_val[j] = v.val;
+        ders_tan[j] = v.tan;
+    }
+    if du == 0 {
+        return;
+    }
+
+    let mut a = vec![Dual::new(0.0, 0.0); 2 * stride];
+    for r in 0..=degree {
+        let mut s1 = 0usize;
+        let mut s2 = 1usize;
+        a[0] = Dual::new(1.0, 0.0);
+
+        for k in 1..=du {
+            let mut d = Dual::new(0.0, 0.0);
+            let rk = r as isize - k as isize;
+            let pk = degree as isize - k as isize;
+            let pk_u = pk as usize;
+            let span_deg = pk_u + 1;
+
+            if r >= k {
+                let rk_u = rk as usize;
+                let k_left = dual_knot_at(knots, span + rk_u + 1 - span_deg, knot_idx);
+                let k_right = dual_knot_at(knots, span + rk_u + 1, knot_idx);
+                let val = a[s1 * stride].div(k_right.sub(k_left));
+                a[s2 * stride] = val;
+                d = val.mul(ndu[rk_u * stride + pk_u]);
+            }
+
+            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+            let j2 = if (r as isize - 1) <= pk {
+                k - 1
+            } else {
+                degree - r
+            };
+
+            for j in j1..=j2 {
+                let idx = (rk + j as isize) as usize;
+                let k_left = dual_knot_at(knots, span + idx + 1 - span_deg, knot_idx);
+                let k_right = dual_knot_at(knots, span + idx + 1, knot_idx);
+                let diff = a[s1 * stride + j].sub(a[s1 * stride + j - 1]);
+                let val = diff.div(k_right.sub(k_left));
+                a[s2 * stride + j] = val;
+                d = d.add(val.mul(ndu[idx * stride + pk_u]));
+            }
+
+            if r <= pk_u {
+                let k_left = dual_knot_at(knots, span + r + 1 - span_deg, knot_idx);
+                let k_right = dual_knot_at(knots, span + r + 1, knot_idx);
+                let val = a[s1 * stride + k - 1].neg().div(k_right.sub(k_left));
+                a[s2 * stride + k] = val;
+                d = d.add(val.mul(ndu[r * stride + pk_u]));
+            }
+
+            ders_val[k * stride + r] = d.val;
+            ders_tan[k * stride + r] = d.tan;
+            std::mem::swap(&mut s1, &mut s2);
+        }
+    }
+
+    let mut r_fac = degree as f64;
+    for k in 1..=du {
+        let row_v = &mut ders_val[k * stride..(k + 1) * stride];
+        let row_t = &mut ders_tan[k * stride..(k + 1) * stride];
+        for (v, t) in row_v.iter_mut().zip(row_t.iter_mut()) {
+            *v *= r_fac;
+            *t *= r_fac;
+        }
+        r_fac *= (degree - k) as f64;
+    }
+}
+
 #[inline(always)]
 pub(crate) fn basis_funs_deg3_with_recip(
     span: usize,

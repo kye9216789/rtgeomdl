@@ -318,6 +318,45 @@ pub fn solve_dense_qr_lstsq(
     Ok(out)
 }
 
+fn solve_rtr_multi(
+    r_upper: &[f64],
+    n: usize,
+    rhs_row_major: &[f64],
+    num_rhs: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    if rhs_row_major.len() != n * num_rhs {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: n * num_rhs,
+            actual: rhs_row_major.len(),
+        });
+    }
+    if n == 0 || num_rhs == 0 {
+        return Ok(Vec::new());
+    }
+    let mut x = rhs_row_major.to_vec();
+    for i in 0..n {
+        let diag = r_upper[i * n + i];
+        for c in 0..num_rhs {
+            let mut acc = x[i * num_rhs + c];
+            for k in 0..i {
+                acc -= r_upper[k * n + i] * x[k * num_rhs + c];
+            }
+            x[i * num_rhs + c] = acc / diag;
+        }
+    }
+    for i in (0..n).rev() {
+        let diag = r_upper[i * n + i];
+        for c in 0..num_rhs {
+            let mut acc = x[i * num_rhs + c];
+            for k in (i + 1)..n {
+                acc -= r_upper[i * n + k] * x[k * num_rhs + c];
+            }
+            x[i * num_rhs + c] = acc / diag;
+        }
+    }
+    Ok(x)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DenseQrNormal {
     n: usize,
@@ -444,38 +483,7 @@ impl DenseQrNormal {
         rhs_row_major: &[f64],
         num_rhs: usize,
     ) -> Result<Vec<f64>, NurbsError> {
-        if rhs_row_major.len() != self.n * num_rhs {
-            return Err(NurbsError::OutputBufferMismatch {
-                expected: self.n * num_rhs,
-                actual: rhs_row_major.len(),
-            });
-        }
-        if self.n == 0 || num_rhs == 0 {
-            return Ok(Vec::new());
-        }
-        let n = self.n;
-        let mut x = rhs_row_major.to_vec();
-        for i in 0..n {
-            let diag = self.r_upper[i * n + i];
-            for c in 0..num_rhs {
-                let mut acc = x[i * num_rhs + c];
-                for k in 0..i {
-                    acc -= self.r_upper[k * n + i] * x[k * num_rhs + c];
-                }
-                x[i * num_rhs + c] = acc / diag;
-            }
-        }
-        for i in (0..n).rev() {
-            let diag = self.r_upper[i * n + i];
-            for c in 0..num_rhs {
-                let mut acc = x[i * num_rhs + c];
-                for k in (i + 1)..n {
-                    acc -= self.r_upper[i * n + k] * x[k * num_rhs + c];
-                }
-                x[i * num_rhs + c] = acc / diag;
-            }
-        }
-        Ok(x)
+        solve_rtr_multi(&self.r_upper, self.n, rhs_row_major, num_rhs)
     }
 }
 
@@ -637,6 +645,14 @@ impl ThinQrPlan {
             }
         }
         Ok(y)
+    }
+
+    pub(crate) fn solve_normal_multi(
+        &self,
+        rhs_row_major: &[f64],
+        num_rhs: usize,
+    ) -> Result<Vec<f64>, NurbsError> {
+        solve_rtr_multi(&self.r_upper, self.n, rhs_row_major, num_rhs)
     }
 
     pub(crate) fn apply_q_inv_rt(

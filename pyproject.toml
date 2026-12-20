@@ -50,6 +50,12 @@ torch = [
 jax = [
     "jax>=0.4.25",
 ]
+jax-cuda12 = [
+    "jax[cuda12]>=0.4.25",
+]
+jax-cuda13 = [
+    "jax[cuda13]>=0.8.0",
+]
 dev = [
     "geomdl>=5.3",
     "maturin>=1.7,<2.0",

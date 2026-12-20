@@ -124,6 +124,42 @@ def _extract_banded_basis(
     return col_indices, basis_vals, n_ctrl
 
 
+def _resolve_device(device: torch.device | str | None) -> torch.device:
+    if device is not None:
+        return torch.device(device)
+    if hasattr(torch, "get_default_device"):
+        return torch.get_default_device()
+    return torch.empty(0).device
+
+
+def _reject_higher_order_autograd(op_name: str, alternative: str | None = None) -> None:
+    if torch.is_grad_enabled():
+        msg = (
+            f"rtgeomdl.torch.{op_name} is a Tier 2 host-bridged op and supports 1st-order "
+            "autograd only (create_graph=True is not supported)"
+        )
+        if alternative is not None:
+            msg += f"; use {alternative} for higher-order differentiation"
+        raise NotImplementedError(msg)
+
+
+def _reduce_broadcast_grad(grad: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray:
+    if grad.shape == target_shape:
+        return grad
+    ndim_diff = grad.ndim - len(target_shape)
+    axes: list[int] = list(range(ndim_diff))
+    for i, dim_size in enumerate(target_shape):
+        if dim_size == 1 and grad.shape[ndim_diff + i] != 1:
+            axes.append(ndim_diff + i)
+    out = grad.sum(axis=tuple(axes), keepdims=True) if axes else grad
+    return np.ascontiguousarray(out.reshape(target_shape), dtype=np.float64)
+
+
+def _validate_positive_weights_torch(weights: Tensor) -> None:
+    if not bool(torch.all(torch.isfinite(weights) & (weights > 0)).item()):
+        raise ValueError("rational weights must be strictly positive and finite")
+
+
 def basis_matrix_torch_csr(
     knots: npt.ArrayLike,
     degree: int,
@@ -133,10 +169,20 @@ def basis_matrix_torch_csr(
     dtype: torch.dtype = torch.float64,
     device: torch.device | str | None = None,
 ) -> Tensor:
-    if device is not None and torch.device(device).type == "mps":
+    eff_dev = _resolve_device(device)
+    if eff_dev.type == "mps":
         raise NotImplementedError(
             "PyTorch does not support sparse CSR tensors on MPS; use device='cpu' "
             "or dense NurbsCurveLayer/NurbsSurfaceLayer on MPS"
+        )
+    if (
+        eff_dev.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        raise RuntimeError(
+            "PyTorch CUDA sparse CSR tensors do not support CUDA Graph stream capture; "
+            "use dense NurbsCurveLayer/NurbsSurfaceLayer instead"
         )
     kv = _as_f64_1d(knots)
     u = _as_f64_1d(params)
@@ -145,7 +191,7 @@ def basis_matrix_torch_csr(
     col = torch.from_numpy(np.ascontiguousarray(indices, dtype=np.int64))
     val = torch.from_numpy(np.ascontiguousarray(data, dtype=np.float64)).to(dtype=dtype)
     return torch.sparse_csr_tensor(
-        crow, col, val, size=shape, dtype=dtype, device=device, check_invariants=False
+        crow, col, val, size=shape, dtype=dtype, device=eff_dev, check_invariants=False
     )
 
 
@@ -200,10 +246,10 @@ def _build_dense_basis_chunk(
         dense = np.zeros((m, n_ctrl), dtype=np.float64)
         dense[rows, col_idx_np] = basis_np[:, 0, :]
         return dense
-    dense = np.zeros((k1, m, n_ctrl), dtype=np.float64)
+    dense = np.zeros((m, k1, n_ctrl), dtype=np.float64)
     for k in range(k1):
-        dense[k, rows, col_idx_np] = basis_np[:, k, :]
-    return np.ascontiguousarray(dense.reshape(k1 * m, n_ctrl))
+        dense[rows, k, col_idx_np] = basis_np[:, k, :]
+    return np.ascontiguousarray(dense.reshape(m * k1, n_ctrl))
 
 
 def _build_dense_basis(
@@ -311,28 +357,31 @@ class NurbsCurveLayer(nn.Module):
         deriv_order: int = 0,
         dtype: torch.dtype = torch.float64,
         device: torch.device | str | None = None,
+        validate_weights: bool = False,
     ) -> None:
         super().__init__()
+        eff_dev = _resolve_device(device)
         col_idx_np, basis_np, n_ctrl = _extract_banded_basis(knots, degree, params, deriv_order)
         self.degree = int(degree)
         self.deriv_order = int(deriv_order)
         self.num_ctrlpts = int(n_ctrl)
         self.num_samples = int(col_idx_np.shape[0])
+        self.validate_weights = bool(validate_weights)
         self._col_indices_np = col_idx_np
         self._basis_vals_f64 = basis_np
         self._dense_basis_f64 = _build_dense_basis(col_idx_np, basis_np, n_ctrl)
         self.register_buffer(
             "col_indices",
-            torch.from_numpy(col_idx_np).to(device=device),
+            torch.from_numpy(col_idx_np).to(device=eff_dev),
         )
         self.register_buffer(
             "basis_vals",
-            torch.from_numpy(basis_np).to(device=device, dtype=dtype),
+            torch.from_numpy(basis_np).to(device=eff_dev, dtype=dtype),
         )
         if self._dense_basis_f64 is not None:
             self.register_buffer(
                 "dense_basis",
-                torch.from_numpy(self._dense_basis_f64).to(device=device, dtype=dtype),
+                torch.from_numpy(self._dense_basis_f64).to(device=eff_dev, dtype=dtype),
             )
         else:
             self.register_buffer("dense_basis", None)
@@ -343,6 +392,18 @@ class NurbsCurveLayer(nn.Module):
         if self.dense_basis is not None and self._dense_basis_f64 is not None:
             _restore_buffer_from_f64(self.dense_basis, self._dense_basis_f64)
         return self
+
+    def _contract_dense(self, dense: Tensor, field: Tensor, n_samples: int) -> Tensor:
+        k1 = self.deriv_order + 1
+        if field.ndim == 2:
+            out = torch.mm(dense, field)
+            return out if self.deriv_order == 0 else out.unflatten(0, (n_samples, k1))
+        batch = field.shape[:-2]
+        dim = field.shape[-1]
+        out = torch.mm(field.transpose(-1, -2).reshape(-1, self.num_ctrlpts), dense.T)
+        if self.deriv_order == 0:
+            return out.reshape(*batch, dim, n_samples).movedim(-2, -1)
+        return out.reshape(*batch, dim, n_samples, k1).movedim(-3, -1)
 
     def _contract_field_chunked(self, field: Tensor) -> Tensor:
         dev = field.device
@@ -365,10 +426,7 @@ class NurbsCurveLayer(nn.Module):
                 self._col_indices_np[s:e], self._basis_vals_f64[s:e], n_ctrl
             )
             dense = torch.from_numpy(dense_np).to(dtype=acc_dtype).to(device=dev)
-            out = torch.matmul(dense, field)
-            if self.deriv_order > 0:
-                out = out.unflatten(-2, (k1, e - s)).transpose(-3, -2)
-            chunks.append(out)
+            chunks.append(self._contract_dense(dense, field, e - s))
         if len(chunks) == 1:
             return chunks[0]
         return torch.cat(chunks, dim=-2 if self.deriv_order == 0 else -3)
@@ -378,10 +436,7 @@ class NurbsCurveLayer(nn.Module):
         dev = field.device
         if self.dense_basis is not None and self._dense_basis_f64 is not None:
             dense = _select_basis_tensor(self.dense_basis, self._dense_basis_f64, dev, acc_dtype)
-            out = torch.matmul(dense, field)
-            if self.deriv_order == 0:
-                return out
-            return out.unflatten(-2, (self.deriv_order + 1, self.num_samples)).transpose(-3, -2)
+            return self._contract_dense(dense, field, self.num_samples)
 
         if _is_mps_deterministic(dev):
             return self._contract_field_chunked(field)
@@ -422,6 +477,8 @@ class NurbsCurveLayer(nn.Module):
             raise ValueError(
                 f"expected weights.shape[-1] == {self.num_ctrlpts}, got {weights.shape[-1]}"
             )
+        if self.validate_weights:
+            _validate_positive_weights_torch(weights)
         w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
         w_exp = _normalize_weights_torch(w_w, -1).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
@@ -456,8 +513,10 @@ class NurbsSurfaceLayer(nn.Module):
         grid: bool = True,
         dtype: torch.dtype = torch.float64,
         device: torch.device | str | None = None,
+        validate_weights: bool = False,
     ) -> None:
         super().__init__()
+        eff_dev = _resolve_device(device)
         u_idx_np, u_vals_np, nu = _extract_banded_basis(knots_u, degree_u, us, 0)
         v_idx_np, v_vals_np, nv = _extract_banded_basis(knots_v, degree_v, vs, 0)
         if not grid and u_idx_np.shape[0] != v_idx_np.shape[0]:
@@ -471,6 +530,7 @@ class NurbsSurfaceLayer(nn.Module):
         self.num_samples_u = int(u_idx_np.shape[0])
         self.num_samples_v = int(v_idx_np.shape[0])
         self.grid = bool(grid)
+        self.validate_weights = bool(validate_weights)
         self._u_indices_np = u_idx_np
         self._v_indices_np = v_idx_np
         self._u_vals_f64 = np.ascontiguousarray(u_vals_np[:, 0, :], dtype=np.float64)
@@ -482,24 +542,24 @@ class NurbsSurfaceLayer(nn.Module):
             v_dense_np = None
         self._u_dense_f64 = u_dense_np
         self._v_dense_f64 = v_dense_np
-        self.register_buffer("u_indices", torch.from_numpy(u_idx_np).to(device=device))
+        self.register_buffer("u_indices", torch.from_numpy(u_idx_np).to(device=eff_dev))
         self.register_buffer(
             "u_vals",
-            torch.from_numpy(self._u_vals_f64).to(device=device, dtype=dtype),
+            torch.from_numpy(self._u_vals_f64).to(device=eff_dev, dtype=dtype),
         )
-        self.register_buffer("v_indices", torch.from_numpy(v_idx_np).to(device=device))
+        self.register_buffer("v_indices", torch.from_numpy(v_idx_np).to(device=eff_dev))
         self.register_buffer(
             "v_vals",
-            torch.from_numpy(self._v_vals_f64).to(device=device, dtype=dtype),
+            torch.from_numpy(self._v_vals_f64).to(device=eff_dev, dtype=dtype),
         )
         if u_dense_np is not None and v_dense_np is not None:
             self.register_buffer(
                 "u_dense",
-                torch.from_numpy(u_dense_np).to(device=device, dtype=dtype),
+                torch.from_numpy(u_dense_np).to(device=eff_dev, dtype=dtype),
             )
             self.register_buffer(
                 "v_dense",
-                torch.from_numpy(v_dense_np).to(device=device, dtype=dtype),
+                torch.from_numpy(v_dense_np).to(device=eff_dev, dtype=dtype),
             )
         else:
             self.register_buffer("u_dense", None)
@@ -574,11 +634,29 @@ class NurbsSurfaceLayer(nn.Module):
             u_mat = _select_basis_tensor(self.u_dense, self._u_dense_f64, dev, dtype)
             v_mat = _select_basis_tensor(self.v_dense, self._v_dense_f64, dev, dtype)
             dim = field.shape[-1]
+            if field.ndim == 3:
+                if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
+                    tmp = torch.matmul(v_mat, field)
+                    return torch.matmul(u_mat, tmp.flatten(-2)).unflatten(-1, (self.num_samples_v, dim))
+                tmp = torch.matmul(u_mat, field.flatten(-2)).unflatten(-1, (self.num_ctrlpts_v, dim))
+                return torch.matmul(v_mat, tmp)
+            batch = field.shape[:-3]
+            n_batch = len(batch)
             if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
-                tmp = torch.matmul(v_mat, field)
-                return torch.matmul(u_mat, tmp.flatten(-2)).unflatten(-1, (self.num_samples_v, dim))
-            tmp = torch.matmul(u_mat, field.flatten(-2)).unflatten(-1, (self.num_ctrlpts_v, dim))
-            return torch.matmul(v_mat, tmp)
+                t1 = torch.mm(
+                    field.transpose(-2, -1).reshape(-1, self.num_ctrlpts_v), v_mat.T
+                ).reshape(*batch, self.num_ctrlpts_u, dim, self.num_samples_v)
+                t2 = torch.mm(
+                    t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T
+                ).reshape(*batch, dim, self.num_samples_v, self.num_samples_u)
+                return t2.permute(*range(n_batch), n_batch + 2, n_batch + 1, n_batch)
+            t1 = torch.mm(
+                field.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T
+            ).reshape(*batch, self.num_ctrlpts_v, dim, self.num_samples_u)
+            t2 = torch.mm(
+                t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_v), v_mat.T
+            ).reshape(*batch, dim, self.num_samples_u, self.num_samples_v)
+            return t2.movedim(-3, -1)
 
         if _is_mps_deterministic(dev):
             return (
@@ -635,6 +713,8 @@ class NurbsSurfaceLayer(nn.Module):
                 f"expected weights.shape[-2:] == ({self.num_ctrlpts_u}, {self.num_ctrlpts_v}), "
                 f"got ({weights.shape[-2]}, {weights.shape[-1]})"
             )
+        if self.validate_weights:
+            _validate_positive_weights_torch(weights)
         w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
         w_exp = _normalize_weights_torch(w_w, (-2, -1)).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 3)
@@ -642,6 +722,19 @@ class NurbsSurfaceLayer(nn.Module):
         out_h = self._contract_tensor(homog)
         res = out_h[..., :-1] / out_h[..., -1:]
         return res if res.dtype == work_dtype else res.to(dtype=work_dtype)
+
+
+def _broadcast_np_batch(
+    p_np: np.ndarray, w_np: np.ndarray | None, ctrl_nd: int
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...] | None, bool]:
+    p_batch = p_np.shape[:-ctrl_nd]
+    if w_np is None:
+        return p_batch, p_batch, None, True
+    w_nd = ctrl_nd - 1
+    w_batch = w_np.shape[:-w_nd]
+    batch = np.broadcast_shapes(p_batch, w_batch)
+    shared_w = len(w_batch) == 0
+    return batch, p_batch, w_batch, shared_w
 
 
 class _EvalCurveFn(torch.autograd.Function):
@@ -654,31 +747,120 @@ class _EvalCurveFn(torch.autograd.Function):
         knots_np: np.ndarray,
         degree: int,
     ) -> Tensor:
+        if ctrlpts.ndim < 2:
+            raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
+        if weights is not None and weights.ndim < 1:
+            raise ValueError(f"expected weights with ndim >= 1, got shape {tuple(weights.shape)}")
         _require_same_device(ctrlpts, ("u", u), ("weights", weights))
         out_dtype = _promote_dtypes(u, ctrlpts, weights)
         u_np = _snap_params_to_domain(_to_f64_numpy(u), knots_np, degree, u.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        curve = NurbsCurve(degree, p_np, knots_np, w_np)
-        out_np = curve.eval_batch(u_np)
-        ctx.curve = curve
+        batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 2)
+        n_ctrl, dim = p_np.shape[-2], p_np.shape[-1]
+
         ctx.u_np = u_np
         ctx.u_ref = u
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
+        ctx.batch = batch
+        ctx.p_shape = p_np.shape
+        ctx.w_shape = None if w_np is None else w_np.shape
+        ctx.shared_w = shared_w
+
+        if not batch:
+            curve = NurbsCurve(degree, p_np, knots_np, w_np)
+            out_np = curve.eval_batch(u_np)
+            ctx.curve = curve
+            ctx.curves = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        b_size = math.prod(batch)
+        p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
+        if shared_w:
+            p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
+            curve = NurbsCurve(degree, p_pack, knots_np, w_np)
+            raw = curve.eval_batch(u_np)
+            out_np = np.ascontiguousarray(
+                raw.reshape(u_np.shape[0], b_size, dim).transpose(1, 0, 2).reshape(*batch, u_np.shape[0], dim)
+            )
+            ctx.curve = curve
+            ctx.curves = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        assert w_np is not None
+        w_b = np.broadcast_to(w_np, (*batch, n_ctrl)).reshape(b_size, n_ctrl)
+        curves: list[NurbsCurve] = []
+        outs: list[np.ndarray] = []
+        for bi in range(b_size):
+            crv = NurbsCurve(
+                degree,
+                np.ascontiguousarray(p_b[bi]),
+                knots_np,
+                np.ascontiguousarray(w_b[bi]),
+            )
+            curves.append(crv)
+            outs.append(crv.eval_batch(u_np))
+        out_np = np.stack(outs, axis=0).reshape(*batch, u_np.shape[0], dim)
+        ctx.curve = None
+        ctx.curves = curves
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("eval_curve", "NurbsCurveLayer")
         g_np = _to_f64_numpy(grad_out)
-        vjp = curve_eval_vjp(ctx.curve, ctx.u_np, g_np)
-        grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
-        )
+        batch: tuple[int, ...] = ctx.batch
+        if not batch:
+            vjp = curve_eval_vjp(ctx.curve, ctx.u_np, g_np)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_p = (
+                _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
+            )
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_p, grad_w, None, None
+
+        b_size = math.prod(batch)
+        m = ctx.u_np.shape[0]
+        n_ctrl, dim = ctx.p_shape[-2], ctx.p_shape[-1]
+        g_b = g_np.reshape(b_size, m, dim)
+        if ctx.shared_w:
+            g_pack = np.ascontiguousarray(g_b.transpose(1, 0, 2).reshape(m, b_size * dim))
+            vjp = curve_eval_vjp(ctx.curve, ctx.u_np, g_pack)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_p = None
+            if ctx.needs_input_grad[1]:
+                gp_full = (
+                    vjp.grad_ctrlpts.reshape(n_ctrl, b_size, dim)
+                    .transpose(1, 0, 2)
+                    .reshape(*batch, n_ctrl, dim)
+                )
+                grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_p, grad_w, None, None
+
+        gu_acc = np.zeros_like(ctx.u_np)
+        gp_list: list[np.ndarray] = []
+        gw_list: list[np.ndarray] = []
+        for bi, crv in enumerate(ctx.curves):
+            vjp = curve_eval_vjp(crv, ctx.u_np, np.ascontiguousarray(g_b[bi]))
+            gu_acc += vjp.grad_u
+            gp_list.append(vjp.grad_ctrlpts)
+            assert vjp.grad_weights is not None
+            gw_list.append(vjp.grad_weights)
+        grad_u = _from_numpy_like(gu_acc, ctx.u_ref) if ctx.needs_input_grad[0] else None
+        grad_p = None
+        if ctx.needs_input_grad[1]:
+            gp_full = np.stack(gp_list, axis=0).reshape(*batch, n_ctrl, dim)
+            grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[2]:
+            gw_full = np.stack(gw_list, axis=0).reshape(*batch, n_ctrl)
+            grad_w = _from_numpy_like(_reduce_broadcast_grad(gw_full, ctx.w_shape), ctx.w_ref)
         return grad_u, grad_p, grad_w, None, None
 
 
@@ -693,32 +875,125 @@ class _EvalCurveDersFn(torch.autograd.Function):
         degree: int,
         order: int,
     ) -> Tensor:
+        if ctrlpts.ndim < 2:
+            raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
+        if weights is not None and weights.ndim < 1:
+            raise ValueError(f"expected weights with ndim >= 1, got shape {tuple(weights.shape)}")
         _require_same_device(ctrlpts, ("u", u), ("weights", weights))
         out_dtype = _promote_dtypes(u, ctrlpts, weights)
         u_np = _snap_params_to_domain(_to_f64_numpy(u), knots_np, degree, u.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        curve = NurbsCurve(degree, p_np, knots_np, w_np)
-        out_np = curve.eval_ders_batch(u_np, order)
-        ctx.curve = curve
+        batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 2)
+        n_ctrl, dim = p_np.shape[-2], p_np.shape[-1]
+        k1 = order + 1
+
         ctx.u_np = u_np
         ctx.order = order
         ctx.u_ref = u
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
+        ctx.batch = batch
+        ctx.p_shape = p_np.shape
+        ctx.w_shape = None if w_np is None else w_np.shape
+        ctx.shared_w = shared_w
+
+        if not batch:
+            curve = NurbsCurve(degree, p_np, knots_np, w_np)
+            out_np = curve.eval_ders_batch(u_np, order)
+            ctx.curve = curve
+            ctx.curves = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        b_size = math.prod(batch)
+        p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
+        if shared_w:
+            p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
+            curve = NurbsCurve(degree, p_pack, knots_np, w_np)
+            raw = curve.eval_ders_batch(u_np, order)
+            out_np = np.ascontiguousarray(
+                raw.reshape(u_np.shape[0], k1, b_size, dim)
+                .transpose(2, 0, 1, 3)
+                .reshape(*batch, u_np.shape[0], k1, dim)
+            )
+            ctx.curve = curve
+            ctx.curves = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        assert w_np is not None
+        w_b = np.broadcast_to(w_np, (*batch, n_ctrl)).reshape(b_size, n_ctrl)
+        curves: list[NurbsCurve] = []
+        outs: list[np.ndarray] = []
+        for bi in range(b_size):
+            crv = NurbsCurve(
+                degree,
+                np.ascontiguousarray(p_b[bi]),
+                knots_np,
+                np.ascontiguousarray(w_b[bi]),
+            )
+            curves.append(crv)
+            outs.append(crv.eval_ders_batch(u_np, order))
+        out_np = np.stack(outs, axis=0).reshape(*batch, u_np.shape[0], k1, dim)
+        ctx.curve = None
+        ctx.curves = curves
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("eval_curve_ders", "NurbsCurveLayer")
         g_np = _to_f64_numpy(grad_out)
-        vjp = curve_eval_ders_vjp(ctx.curve, ctx.u_np, ctx.order, g_np)
-        grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
-        )
+        batch: tuple[int, ...] = ctx.batch
+        if not batch:
+            vjp = curve_eval_ders_vjp(ctx.curve, ctx.u_np, ctx.order, g_np)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_p = (
+                _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
+            )
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_p, grad_w, None, None, None
+
+        b_size = math.prod(batch)
+        m = ctx.u_np.shape[0]
+        k1 = ctx.order + 1
+        n_ctrl, dim = ctx.p_shape[-2], ctx.p_shape[-1]
+        g_b = g_np.reshape(b_size, m, k1, dim)
+        if ctx.shared_w:
+            g_pack = np.ascontiguousarray(g_b.transpose(1, 2, 0, 3).reshape(m, k1, b_size * dim))
+            vjp = curve_eval_ders_vjp(ctx.curve, ctx.u_np, ctx.order, g_pack)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_p = None
+            if ctx.needs_input_grad[1]:
+                gp_full = (
+                    vjp.grad_ctrlpts.reshape(n_ctrl, b_size, dim)
+                    .transpose(1, 0, 2)
+                    .reshape(*batch, n_ctrl, dim)
+                )
+                grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_p, grad_w, None, None, None
+
+        gu_acc = np.zeros_like(ctx.u_np)
+        gp_list: list[np.ndarray] = []
+        gw_list: list[np.ndarray] = []
+        for bi, crv in enumerate(ctx.curves):
+            vjp = curve_eval_ders_vjp(crv, ctx.u_np, ctx.order, np.ascontiguousarray(g_b[bi]))
+            gu_acc += vjp.grad_u
+            gp_list.append(vjp.grad_ctrlpts)
+            assert vjp.grad_weights is not None
+            gw_list.append(vjp.grad_weights)
+        grad_u = _from_numpy_like(gu_acc, ctx.u_ref) if ctx.needs_input_grad[0] else None
+        grad_p = None
+        if ctx.needs_input_grad[1]:
+            gp_full = np.stack(gp_list, axis=0).reshape(*batch, n_ctrl, dim)
+            grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[2]:
+            gw_full = np.stack(gw_list, axis=0).reshape(*batch, n_ctrl)
+            grad_w = _from_numpy_like(_reduce_broadcast_grad(gw_full, ctx.w_shape), ctx.w_ref)
         return grad_u, grad_p, grad_w, None, None, None
 
 
@@ -735,35 +1010,132 @@ class _EvalSurfaceFn(torch.autograd.Function):
         degree_u: int,
         degree_v: int,
     ) -> Tensor:
+        if ctrlpts.ndim < 3:
+            raise ValueError(f"expected ctrlpts with ndim >= 3, got shape {tuple(ctrlpts.shape)}")
+        if weights is not None and weights.ndim < 2:
+            raise ValueError(f"expected weights with ndim >= 2, got shape {tuple(weights.shape)}")
         _require_same_device(ctrlpts, ("u", u), ("v", v), ("weights", weights))
         out_dtype = _promote_dtypes(u, v, ctrlpts, weights)
         u_np = _snap_params_to_domain(_to_f64_numpy(u), knots_u_np, degree_u, u.dtype)
         v_np = _snap_params_to_domain(_to_f64_numpy(v), knots_v_np, degree_v, v.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
-        out_np = surf.eval_batch(u_np, v_np)
-        ctx.surf = surf
+        batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 3)
+        nu, nv, dim = p_np.shape[-3], p_np.shape[-2], p_np.shape[-1]
+
         ctx.u_np = u_np
         ctx.v_np = v_np
         ctx.u_ref = u
         ctx.v_ref = v
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
+        ctx.batch = batch
+        ctx.p_shape = p_np.shape
+        ctx.w_shape = None if w_np is None else w_np.shape
+        ctx.shared_w = shared_w
+
+        if not batch:
+            surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
+            out_np = surf.eval_batch(u_np, v_np)
+            ctx.surf = surf
+            ctx.surfs = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        b_size = math.prod(batch)
+        p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
+        if shared_w:
+            p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
+            surf = NurbsSurface(degree_u, degree_v, p_pack, knots_u_np, knots_v_np, w_np)
+            raw = surf.eval_batch(u_np, v_np)
+            out_np = np.ascontiguousarray(
+                raw.reshape(u_np.shape[0], b_size, dim)
+                .transpose(1, 0, 2)
+                .reshape(*batch, u_np.shape[0], dim)
+            )
+            ctx.surf = surf
+            ctx.surfs = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        assert w_np is not None
+        w_b = np.broadcast_to(w_np, (*batch, nu, nv)).reshape(b_size, nu, nv)
+        surfs: list[NurbsSurface] = []
+        outs: list[np.ndarray] = []
+        for bi in range(b_size):
+            s = NurbsSurface(
+                degree_u,
+                degree_v,
+                np.ascontiguousarray(p_b[bi]),
+                knots_u_np,
+                knots_v_np,
+                np.ascontiguousarray(w_b[bi]),
+            )
+            surfs.append(s)
+            outs.append(s.eval_batch(u_np, v_np))
+        out_np = np.stack(outs, axis=0).reshape(*batch, u_np.shape[0], dim)
+        ctx.surf = None
+        ctx.surfs = surfs
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("eval_surface", "NurbsSurfaceLayer")
         g_np = _to_f64_numpy(grad_out)
-        vjp = surface_eval_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_np)
-        grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
-        grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[2] else None
-        )
+        batch: tuple[int, ...] = ctx.batch
+        if not batch:
+            vjp = surface_eval_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_np)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
+            grad_p = (
+                _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[2] else None
+            )
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_v, grad_p, grad_w, None, None, None, None
+
+        b_size = math.prod(batch)
+        m = ctx.u_np.shape[0]
+        nu, nv, dim = ctx.p_shape[-3], ctx.p_shape[-2], ctx.p_shape[-1]
+        g_b = g_np.reshape(b_size, m, dim)
+        if ctx.shared_w:
+            g_pack = np.ascontiguousarray(g_b.transpose(1, 0, 2).reshape(m, b_size * dim))
+            vjp = surface_eval_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_pack)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
+            grad_p = None
+            if ctx.needs_input_grad[2]:
+                gp_full = (
+                    vjp.grad_ctrlpts.reshape(nu, nv, b_size, dim)
+                    .transpose(2, 0, 1, 3)
+                    .reshape(*batch, nu, nv, dim)
+                )
+                grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_v, grad_p, grad_w, None, None, None, None
+
+        gu_acc = np.zeros_like(ctx.u_np)
+        gv_acc = np.zeros_like(ctx.v_np)
+        gp_list: list[np.ndarray] = []
+        gw_list: list[np.ndarray] = []
+        for bi, s in enumerate(ctx.surfs):
+            vjp = surface_eval_vjp(s, ctx.u_np, ctx.v_np, np.ascontiguousarray(g_b[bi]))
+            gu_acc += vjp.grad_u
+            gv_acc += vjp.grad_v
+            gp_list.append(vjp.grad_ctrlpts)
+            assert vjp.grad_weights is not None
+            gw_list.append(vjp.grad_weights)
+        grad_u = _from_numpy_like(gu_acc, ctx.u_ref) if ctx.needs_input_grad[0] else None
+        grad_v = _from_numpy_like(gv_acc, ctx.v_ref) if ctx.needs_input_grad[1] else None
+        grad_p = None
+        if ctx.needs_input_grad[2]:
+            gp_full = np.stack(gp_list, axis=0).reshape(*batch, nu, nv, dim)
+            grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[3]:
+            gw_full = np.stack(gw_list, axis=0).reshape(*batch, nu, nv)
+            grad_w = _from_numpy_like(_reduce_broadcast_grad(gw_full, ctx.w_shape), ctx.w_ref)
         return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
 
@@ -780,35 +1152,133 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
         degree_u: int,
         degree_v: int,
     ) -> Tensor:
+        if ctrlpts.ndim < 3:
+            raise ValueError(f"expected ctrlpts with ndim >= 3, got shape {tuple(ctrlpts.shape)}")
+        if weights is not None and weights.ndim < 2:
+            raise ValueError(f"expected weights with ndim >= 2, got shape {tuple(weights.shape)}")
         _require_same_device(ctrlpts, ("us", us), ("vs", vs), ("weights", weights))
         out_dtype = _promote_dtypes(us, vs, ctrlpts, weights)
         u_np = _snap_params_to_domain(_to_f64_numpy(us), knots_u_np, degree_u, us.dtype)
         v_np = _snap_params_to_domain(_to_f64_numpy(vs), knots_v_np, degree_v, vs.dtype)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
-        out_np = surf.eval_grid(u_np, v_np)
-        ctx.surf = surf
+        batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 3)
+        nu, nv, dim = p_np.shape[-3], p_np.shape[-2], p_np.shape[-1]
+        mu, mv = u_np.shape[0], v_np.shape[0]
+
         ctx.u_np = u_np
         ctx.v_np = v_np
         ctx.u_ref = us
         ctx.v_ref = vs
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
+        ctx.batch = batch
+        ctx.p_shape = p_np.shape
+        ctx.w_shape = None if w_np is None else w_np.shape
+        ctx.shared_w = shared_w
+
+        if not batch:
+            surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
+            out_np = surf.eval_grid(u_np, v_np)
+            ctx.surf = surf
+            ctx.surfs = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        b_size = math.prod(batch)
+        p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
+        if shared_w:
+            p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
+            surf = NurbsSurface(degree_u, degree_v, p_pack, knots_u_np, knots_v_np, w_np)
+            raw = surf.eval_grid(u_np, v_np)
+            out_np = np.ascontiguousarray(
+                raw.reshape(mu, mv, b_size, dim)
+                .transpose(2, 0, 1, 3)
+                .reshape(*batch, mu, mv, dim)
+            )
+            ctx.surf = surf
+            ctx.surfs = None
+            return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
+
+        assert w_np is not None
+        w_b = np.broadcast_to(w_np, (*batch, nu, nv)).reshape(b_size, nu, nv)
+        surfs: list[NurbsSurface] = []
+        outs: list[np.ndarray] = []
+        for bi in range(b_size):
+            s = NurbsSurface(
+                degree_u,
+                degree_v,
+                np.ascontiguousarray(p_b[bi]),
+                knots_u_np,
+                knots_v_np,
+                np.ascontiguousarray(w_b[bi]),
+            )
+            surfs.append(s)
+            outs.append(s.eval_grid(u_np, v_np))
+        out_np = np.stack(outs, axis=0).reshape(*batch, mu, mv, dim)
+        ctx.surf = None
+        ctx.surfs = surfs
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("eval_surface_grid", "NurbsSurfaceLayer")
         g_np = _to_f64_numpy(grad_out)
-        vjp = surface_eval_grid_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_np)
-        grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
-        grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[2] else None
-        )
+        batch: tuple[int, ...] = ctx.batch
+        if not batch:
+            vjp = surface_eval_grid_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_np)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
+            grad_p = (
+                _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[2] else None
+            )
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_v, grad_p, grad_w, None, None, None, None
+
+        b_size = math.prod(batch)
+        mu, mv = ctx.u_np.shape[0], ctx.v_np.shape[0]
+        nu, nv, dim = ctx.p_shape[-3], ctx.p_shape[-2], ctx.p_shape[-1]
+        g_b = g_np.reshape(b_size, mu, mv, dim)
+        if ctx.shared_w:
+            g_pack = np.ascontiguousarray(g_b.transpose(1, 2, 0, 3).reshape(mu, mv, b_size * dim))
+            vjp = surface_eval_grid_vjp(ctx.surf, ctx.u_np, ctx.v_np, g_pack)
+            grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
+            grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
+            grad_p = None
+            if ctx.needs_input_grad[2]:
+                gp_full = (
+                    vjp.grad_ctrlpts.reshape(nu, nv, b_size, dim)
+                    .transpose(2, 0, 1, 3)
+                    .reshape(*batch, nu, nv, dim)
+                )
+                grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
+            grad_w = None
+            if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
+                grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+            return grad_u, grad_v, grad_p, grad_w, None, None, None, None
+
+        gu_acc = np.zeros_like(ctx.u_np)
+        gv_acc = np.zeros_like(ctx.v_np)
+        gp_list: list[np.ndarray] = []
+        gw_list: list[np.ndarray] = []
+        for bi, s in enumerate(ctx.surfs):
+            vjp = surface_eval_grid_vjp(s, ctx.u_np, ctx.v_np, np.ascontiguousarray(g_b[bi]))
+            gu_acc += vjp.grad_u
+            gv_acc += vjp.grad_v
+            gp_list.append(vjp.grad_ctrlpts)
+            assert vjp.grad_weights is not None
+            gw_list.append(vjp.grad_weights)
+        grad_u = _from_numpy_like(gu_acc, ctx.u_ref) if ctx.needs_input_grad[0] else None
+        grad_v = _from_numpy_like(gv_acc, ctx.v_ref) if ctx.needs_input_grad[1] else None
+        grad_p = None
+        if ctx.needs_input_grad[2]:
+            gp_full = np.stack(gp_list, axis=0).reshape(*batch, nu, nv, dim)
+            grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[3]:
+            gw_full = np.stack(gw_list, axis=0).reshape(*batch, nu, nv)
+            grad_w = _from_numpy_like(_reduce_broadcast_grad(gw_full, ctx.w_shape), ctx.w_ref)
         return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
 
@@ -854,6 +1324,7 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_curve_distance")
         gd_np = _to_f64_numpy(grad_dist)
         vjp = project_curve_distance_vjp(
             ctx.curve, ctx.t_np, ctx.params_np, gd_np, squared=ctx.squared
@@ -912,6 +1383,7 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_surface_distance")
         gd_np = _to_f64_numpy(grad_dist)
         vjp = project_surface_distance_vjp(
             ctx.surf, ctx.t_np, ctx.pu_np, ctx.pv_np, gd_np, squared=ctx.squared
@@ -978,6 +1450,7 @@ class _ProjectCurveFn(torch.autograd.Function):
         grad_points: Tensor | None,
         grad_dist: Tensor | None,
     ) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_curve")
         if grad_u is None and grad_points is None and grad_dist is None:
             return (None,) * 10
         gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
@@ -1058,6 +1531,7 @@ class _ProjectSurfaceFn(torch.autograd.Function):
         grad_points: Tensor | None,
         grad_dist: Tensor | None,
     ) -> tuple[Tensor | None, ...]:
+        _reject_higher_order_autograd("project_surface")
         if grad_u is None and grad_v is None and grad_points is None and grad_dist is None:
             return (None,) * 11
         gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
@@ -1092,20 +1566,33 @@ class _FitCurveLsqPlanFn(torch.autograd.Function):
         points: Tensor,
         plan: CurveLsqDiffPlan,
         precomputed: np.ndarray | None,
+        auto_cfg: tuple[np.ndarray, str, bool, bool] | None,
     ) -> Tensor:
         out_dtype = _promote_dtypes(points)
         ctrl_np = precomputed if precomputed is not None else plan.solve(_to_f64_numpy(points))
         ctx.plan = plan
         ctx.ref = points
+        ctx.auto_cfg = auto_cfg
         return _from_numpy_device_dtype(ctrl_np, points.device, out_dtype)
 
     @staticmethod
-    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None]:
+    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None, None]:
+        _reject_higher_order_autograd("fit_curve_lsq")
         if not ctx.needs_input_grad[0]:
-            return None, None, None
+            return None, None, None, None
         gp_np = _to_f64_numpy(grad_ctrlpts)
-        gq_np = ctx.plan.vjp(gp_np)
-        return _from_numpy_like(gq_np, ctx.ref), None, None
+        if ctx.auto_cfg is None:
+            gq_np = ctx.plan.vjp(gp_np)
+        else:
+            pts_np, method, custom_params, custom_knots = ctx.auto_cfg
+            gq_np = ctx.plan._vjp_full(
+                pts_np,
+                gp_np,
+                method=method,
+                custom_params=custom_params,
+                custom_knots=custom_knots,
+            )
+        return _from_numpy_like(gq_np, ctx.ref), None, None, None
 
 
 class _FitSurfaceLsqPlanFn(torch.autograd.Function):
@@ -1115,20 +1602,35 @@ class _FitSurfaceLsqPlanFn(torch.autograd.Function):
         grid: Tensor,
         plan: SurfaceLsqDiffPlan,
         precomputed: np.ndarray | None,
+        auto_cfg: tuple[np.ndarray, str, bool, bool, bool, bool] | None,
     ) -> Tensor:
         out_dtype = _promote_dtypes(grid)
         ctrl_np = precomputed if precomputed is not None else plan.solve(_to_f64_numpy(grid))
         ctx.plan = plan
         ctx.ref = grid
+        ctx.auto_cfg = auto_cfg
         return _from_numpy_device_dtype(ctrl_np, grid.device, out_dtype)
 
     @staticmethod
-    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None]:
+    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None, None]:
+        _reject_higher_order_autograd("fit_surface_lsq")
         if not ctx.needs_input_grad[0]:
-            return None, None, None
+            return None, None, None, None
         gp_np = _to_f64_numpy(grad_ctrlpts)
-        gq_np = ctx.plan.vjp(gp_np)
-        return _from_numpy_like(gq_np, ctx.ref), None, None
+        if ctx.auto_cfg is None:
+            gq_np = ctx.plan.vjp(gp_np)
+        else:
+            grid_np, method, cpu, cpv, cku, ckv = ctx.auto_cfg
+            gq_np = ctx.plan._vjp_full(
+                grid_np,
+                gp_np,
+                method=method,
+                custom_params_u=cpu,
+                custom_params_v=cpv,
+                custom_knots_u=cku,
+                custom_knots_v=ckv,
+            )
+        return _from_numpy_like(gq_np, ctx.ref), None, None, None
 
 
 def eval_curve(
@@ -1317,11 +1819,11 @@ def project_surface(
 
 
 def fit_curve_lsq_with_plan(points: Tensor, plan: CurveLsqDiffPlan) -> Tensor:
-    return _FitCurveLsqPlanFn.apply(points, plan, None)
+    return _FitCurveLsqPlanFn.apply(points, plan, None, None)
 
 
 def fit_surface_lsq_with_plan(grid: Tensor, plan: SurfaceLsqDiffPlan) -> Tensor:
-    return _FitSurfaceLsqPlanFn.apply(grid, plan, None)
+    return _FitSurfaceLsqPlanFn.apply(grid, plan, None, None)
 
 
 def fit_curve_lsq(
@@ -1351,8 +1853,9 @@ def fit_curve_lsq(
         custom_params=p_np,
         custom_knots=k_np,
     )
+    auto_cfg = (pts_np, str(method), p_np is not None, k_np is not None)
     ctrlpts = _FitCurveLsqPlanFn.apply(
-        points, plan, np.ascontiguousarray(curve.ctrlpts, dtype=np.float64)
+        points, plan, np.ascontiguousarray(curve.ctrlpts, dtype=np.float64), auto_cfg
     )
     return ctrlpts, np.asarray(plan.knots, dtype=np.float64), np.asarray(plan.params, dtype=np.float64)
 
@@ -1391,8 +1894,16 @@ def fit_surface_lsq(
         custom_knots_u=ku_np,
         custom_knots_v=kv_np,
     )
+    auto_cfg = (
+        grid_np,
+        str(method),
+        pu_np is not None,
+        pv_np is not None,
+        ku_np is not None,
+        kv_np is not None,
+    )
     ctrlpts = _FitSurfaceLsqPlanFn.apply(
-        grid, plan, np.ascontiguousarray(surf.ctrlpts, dtype=np.float64)
+        grid, plan, np.ascontiguousarray(surf.ctrlpts, dtype=np.float64), auto_cfg
     )
     return (
         ctrlpts,

@@ -8,11 +8,116 @@ use rtgeomdl_core::{
     generate_uniform, make_nurbs_circle, NurbsCurve, NurbsError, NurbsSurface, ProjectionOptions,
 };
 
+fn strip_rust_comments_and_strings(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+
+    while i < n {
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            if i < n {
+                out.push(b'\n');
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(b' ');
+            continue;
+        }
+        let is_raw_start = (b[i] == b'r'
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')))
+            || (b[i] == b'b'
+                && i + 1 < n
+                && b[i + 1] == b'r'
+                && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')));
+        if is_raw_start {
+            let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
+            let mut hashes = 0usize;
+            while j < n && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && b[j] == b'"' {
+                j += 1;
+                while j < n {
+                    if b[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < n && b[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            j = k;
+                            break;
+                        }
+                    } else if b[j] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    j += 1;
+                }
+                out.push(b' ');
+                i = j;
+                continue;
+            }
+        }
+        if b[i] == b'"' {
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(n);
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(b' ');
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+
+    String::from_utf8(out).expect("valid utf-8 after stripping")
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 fn parse_curated_exports(lib_rs: &str) -> (Vec<String>, BTreeSet<String>) {
+    let cleaned = strip_rust_comments_and_strings(lib_rs);
     let mut pub_mods = Vec::new();
     let mut exports = BTreeSet::new();
 
-    for line in lib_rs.lines() {
+    for line in cleaned.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("pub mod ") {
             if let Some(name) = rest.strip_suffix(';') {
@@ -22,13 +127,18 @@ fn parse_curated_exports(lib_rs: &str) -> (Vec<String>, BTreeSet<String>) {
     }
 
     let mut idx = 0;
-    let bytes = lib_rs.as_bytes();
-    while let Some(rel) = lib_rs[idx..].find("pub use ") {
-        let start = idx + rel + "pub use ".len();
-        let Some(semi_rel) = lib_rs[start..].find(';') else {
+    let bytes = cleaned.as_bytes();
+    while let Some(rel) = cleaned[idx..].find("pub use ") {
+        let match_pos = idx + rel;
+        if match_pos > 0 && is_ident_byte(bytes[match_pos - 1]) {
+            idx = match_pos + "pub use ".len();
+            continue;
+        }
+        let start = match_pos + "pub use ".len();
+        let Some(semi_rel) = cleaned[start..].find(';') else {
             break;
         };
-        let stmt = lib_rs[start..start + semi_rel].trim();
+        let stmt = cleaned[start..start + semi_rel].trim();
         if let Some(open) = stmt.find('{') {
             if let Some(close) = stmt.rfind('}') {
                 for raw in stmt[open + 1..close].split(',') {
@@ -52,6 +162,30 @@ fn parse_curated_exports(lib_rs: &str) -> (Vec<String>, BTreeSet<String>) {
     }
 
     (pub_mods, exports)
+}
+
+#[test]
+fn test_parse_curated_exports_ignores_comments_and_strings() {
+    let sample = r###"
+//! Crate docs mentioning `pub use fake::DocItem;` and `pub mod fake_doc;`
+/// Docstring `pub use fake::Item2;`
+/* Block comment:
+   pub mod hidden_mod;
+   /* Nested comment: pub use fake::NestedItem; */
+*/
+pub const HINT: &str = "pub use fake::InString; pub mod str_mod;";
+pub const RAW: &str = r#"pub use fake::InRawString;"#;
+mod internal;
+pub use internal::{RealAlpha, RealBeta as RenamedBeta};
+pub use internal::RealGamma;
+"###;
+    let (pub_mods, exports) = parse_curated_exports(sample);
+    assert!(pub_mods.is_empty(), "unexpected pub_mods: {pub_mods:?}");
+    let expected: BTreeSet<String> = ["RealAlpha", "RenamedBeta", "RealGamma"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(exports, expected);
 }
 
 #[test]

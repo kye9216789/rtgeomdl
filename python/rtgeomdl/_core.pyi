@@ -1524,6 +1524,16 @@ class CurveLsqDiffPlan:
     def knots(self) -> npt.NDArray[np.float64]: ...
     def solve(self, points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
     def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+    def _vjp_full(
+        self,
+        points: npt.NDArray[np.float64],
+        grad_ctrlpts: npt.NDArray[np.float64],
+        method: _ParamMethodLiteral = "chord",
+        custom_params: bool = False,
+        custom_knots: bool = False,
+        grad_params: Optional[npt.NDArray[np.float64]] = None,
+        grad_knots: Optional[npt.NDArray[np.float64]] = None,
+    ) -> npt.NDArray[np.float64]: ...
 
 class SurfaceLsqDiffPlan:
     def __init__(
@@ -1580,6 +1590,20 @@ class SurfaceLsqDiffPlan:
     def smoothing_lambda(self) -> float: ...
     def solve(self, grid: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
     def vjp(self, grad_ctrlpts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+    def _vjp_full(
+        self,
+        grid: npt.NDArray[np.float64],
+        grad_ctrlpts: npt.NDArray[np.float64],
+        method: _ParamMethodLiteral = "chord",
+        custom_params_u: bool = False,
+        custom_params_v: bool = False,
+        custom_knots_u: bool = False,
+        custom_knots_v: bool = False,
+        grad_params_u: Optional[npt.NDArray[np.float64]] = None,
+        grad_params_v: Optional[npt.NDArray[np.float64]] = None,
+        grad_knots_u: Optional[npt.NDArray[np.float64]] = None,
+        grad_knots_v: Optional[npt.NDArray[np.float64]] = None,
+    ) -> npt.NDArray[np.float64]: ...
 
 def curve_eval_vjp(
     curve: NurbsCurve,
