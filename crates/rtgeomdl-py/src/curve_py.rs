@@ -1,8 +1,9 @@
 use std::sync::OnceLock;
 
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, as_c_slice_mut_2d, as_c_slice_mut_3d, csr_to_py_tuple,
-    opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3, PyCsrTuple,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_mut_2d, as_c_slice_mut_3d,
+    as_c_slice_mut_4d, csr_to_py_tuple, ensure_non_overlapping_out, opt_c_slice_1d, parse_side,
+    to_py_err, vec_to_pyarray2, vec_to_pyarray3, vec_to_pyarray4, PyCsrTuple,
 };
 use crate::query_py::{
     aabb_geom_scale, default_relative_tol, project_point as query_project_point,
@@ -10,12 +11,13 @@ use crate::query_py::{
     PyProjectionResult,
 };
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-    PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
+    eval_ders_curves_batch_into as core_eval_ders_curves_batch_into,
     make_compatible as core_make_compatible, NurbsCurve as CoreNurbsCurve,
     NurbsError as CoreNurbsError, PreparedCurve as CorePreparedCurve, Side,
 };
@@ -713,8 +715,182 @@ pub(crate) fn make_compatible(
     Ok(compat.into_iter().map(PyNurbsCurve::from_core).collect())
 }
 
+#[pyfunction]
+#[pyo3(signature = (knots, degree, ctrlpts_batch, params, order, weights = None, side = "right", out = None))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_ders_curves_batch<'py>(
+    py: Python<'py>,
+    knots: PyReadonlyArray1<'py, f64>,
+    degree: usize,
+    ctrlpts_batch: PyReadonlyArray3<'py, f64>,
+    params: PyReadonlyArray1<'py, f64>,
+    order: usize,
+    weights: Option<Bound<'py, PyAny>>,
+    side: &str,
+    out: Option<Bound<'py, PyArray4<f64>>>,
+) -> PyResult<Bound<'py, PyArray4<f64>>> {
+    let s = parse_side(side)?;
+    let knots_slice = as_c_slice_1d(&knots, "knots")?;
+    let cp_shape = ctrlpts_batch.shape();
+    let batch_size = cp_shape[0];
+    let num_ctrlpts = cp_shape[1];
+    let dim = cp_shape[2];
+    let cp_slice = as_c_slice_3d(&ctrlpts_batch, "ctrlpts_batch")?;
+    let params_slice = as_c_slice_1d(&params, "params")?;
+    let n_samples = params_slice.len();
+
+    enum WeightGuard<'py> {
+        OneD(PyReadonlyArray1<'py, f64>),
+        TwoD(PyReadonlyArray2<'py, f64>),
+    }
+
+    let w_guard: Option<WeightGuard<'py>> = match weights {
+        None => None,
+        Some(obj) => {
+            if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+                if arr1.shape()[0] != num_ctrlpts {
+                    return Err(to_py_err(CoreNurbsError::InvalidWeightsLength {
+                        expected: num_ctrlpts,
+                        actual: arr1.shape()[0],
+                    }));
+                }
+                Some(WeightGuard::OneD(arr1))
+            } else if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+                let ws = arr2.shape();
+                if ws[0] != batch_size || ws[1] != num_ctrlpts {
+                    return Err(PyValueError::new_err(format!(
+                        "weights must have shape ({num_ctrlpts},) or ({batch_size}, {num_ctrlpts}), got ({}, {})",
+                        ws[0], ws[1]
+                    )));
+                }
+                Some(WeightGuard::TwoD(arr2))
+            } else {
+                return Err(PyValueError::new_err(
+                    "weights must be a 1D (num_ctrlpts,) or 2D (batch_size, num_ctrlpts) C-contiguous float64 numpy.ndarray",
+                ));
+            }
+        }
+    };
+    let is_w_shared = matches!(w_guard, Some(WeightGuard::OneD(_)));
+    let w_slice: Option<&[f64]> = match &w_guard {
+        None => None,
+        Some(WeightGuard::OneD(a)) => Some(as_c_slice_1d(a, "weights")?),
+        Some(WeightGuard::TwoD(a)) => Some(as_c_slice_2d(a, "weights")?),
+    };
+
+    let order_plus_one = order.checked_add(1).ok_or_else(|| {
+        to_py_err(CoreNurbsError::InvalidRange {
+            reason: "derivative order overflows usize",
+        })
+    })?;
+    let total = batch_size
+        .checked_mul(n_samples)
+        .and_then(|v| v.checked_mul(order_plus_one))
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| {
+            to_py_err(CoreNurbsError::InvalidRange {
+                reason: "derivative batch output size overflows usize",
+            })
+        })?;
+
+    if let Some(out_arr) = out {
+        let expected_shape = [batch_size, n_samples, order_plus_one, dim];
+        if out_arr.shape() != expected_shape {
+            return Err(PyValueError::new_err(format!(
+                "out must have shape ({}, {}, {}, {}), got ({}, {}, {}, {})",
+                expected_shape[0],
+                expected_shape[1],
+                expected_shape[2],
+                expected_shape[3],
+                out_arr.shape()[0],
+                out_arr.shape()[1],
+                out_arr.shape()[2],
+                out_arr.shape()[3]
+            )));
+        }
+        if !out_arr.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "out must be a C-contiguous 4D float64 numpy.ndarray",
+            ));
+        }
+        let out_ptr = out_arr.data() as usize;
+        let mut inputs: Vec<(&[f64], &str)> = vec![
+            (knots_slice, "knots"),
+            (cp_slice, "ctrlpts_batch"),
+            (params_slice, "params"),
+        ];
+        if let Some(ws) = w_slice {
+            inputs.push((ws, "weights"));
+        }
+        ensure_non_overlapping_out(out_ptr, total, &inputs)?;
+        let mut rw = out_arr
+            .try_readwrite()
+            .map_err(|e| PyValueError::new_err(format!("out must be writeable: {e}")))?;
+        let out_slice = as_c_slice_mut_4d(&mut rw, expected_shape, "out")?;
+        py.detach(|| {
+            core_eval_ders_curves_batch_into(
+                knots_slice,
+                degree,
+                cp_slice,
+                batch_size,
+                num_ctrlpts,
+                dim,
+                w_slice,
+                params_slice,
+                order,
+                s,
+                out_slice,
+            )
+        })
+        .map_err(to_py_err)?;
+        drop(rw);
+        return Ok(out_arr);
+    }
+
+    let flat = py
+        .detach(|| {
+            let mut empty_check = Vec::<f64>::new();
+            core_eval_ders_curves_batch_into(
+                knots_slice,
+                degree,
+                &[],
+                0,
+                num_ctrlpts,
+                dim,
+                if is_w_shared { w_slice } else { None },
+                params_slice,
+                order,
+                s,
+                &mut empty_check,
+            )?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(total)
+                .map_err(|_| CoreNurbsError::InvalidRange {
+                    reason: "derivative batch output allocation exceeds available capacity",
+                })?;
+            buf.resize(total, 0.0_f64);
+            core_eval_ders_curves_batch_into(
+                knots_slice,
+                degree,
+                cp_slice,
+                batch_size,
+                num_ctrlpts,
+                dim,
+                w_slice,
+                params_slice,
+                order,
+                s,
+                &mut buf,
+            )?;
+            Ok::<Vec<f64>, CoreNurbsError>(buf)
+        })
+        .map_err(to_py_err)?;
+    vec_to_pyarray4(py, (batch_size, n_samples, order_plus_one, dim), flat)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNurbsCurve>()?;
     m.add_function(wrap_pyfunction!(make_compatible, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_ders_curves_batch, m)?)?;
     Ok(())
 }

@@ -37,7 +37,7 @@ pub use conics::{
     implicit_to_rational_conic, make_higher_order_circle, make_nurbs_circle, make_one_conic_arc,
     make_open_conic, rational_conic_to_implicit, ConicBezierArc, ConicType,
 };
-pub use curve::{NurbsCurve, PreparedCurve};
+pub use curve::{eval_ders_curves_batch, eval_ders_curves_batch_into, NurbsCurve, PreparedCurve};
 pub use curve_ops::make_compatible;
 #[cfg(feature = "diff")]
 pub use diff::{

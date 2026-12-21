@@ -8,7 +8,9 @@ use crate::error::NurbsError;
 use crate::homog::{
     geometric_weight_scale, lift_strided_scaled, pow2_max_scale, rat_deriv_quotient_1d_unchecked,
 };
-use crate::parallel::try_for_each_chunk_1;
+use crate::knot::validate_knot_vector;
+use crate::parallel::{try_for_each_chunk_1, try_for_each_indexed_chunk_mut};
+use crate::simd::contract_basis_ders_tile;
 
 const DERS_BASIS_OVERHEAD_WORK: usize = 24;
 
@@ -872,6 +874,699 @@ impl NurbsCurve {
     }
 }
 
+enum CurveBatchWeights<'a> {
+    None,
+    Shared(&'a [f64]),
+    PerCurve(&'a [f64]),
+}
+
+impl<'a> CurveBatchWeights<'a> {
+    #[inline]
+    fn for_curve(&self, curve_idx: usize, num_ctrlpts: usize) -> Option<&'a [f64]> {
+        match *self {
+            Self::None => None,
+            Self::Shared(w) => Some(w),
+            Self::PerCurve(w) => Some(&w[curve_idx * num_ctrlpts..(curve_idx + 1) * num_ctrlpts]),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+struct ValidatedCurveBatch<'a> {
+    u_min: f64,
+    u_max: f64,
+    curve_cp_len: usize,
+    sample_stride: usize,
+    curve_out_stride: usize,
+    w_layout: CurveBatchWeights<'a>,
+    max_abs_cp: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_curve_batch_inputs<'a>(
+    knots: &[f64],
+    degree: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    num_ctrlpts: usize,
+    dim: usize,
+    weights: Option<&'a [f64]>,
+    params: &[f64],
+    order: usize,
+) -> Result<ValidatedCurveBatch<'a>, NurbsError> {
+    if dim == 0 {
+        return Err(NurbsError::InvalidDimension { dim });
+    }
+    if num_ctrlpts == 0 {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    if order > MAX_DERIV_ORDER {
+        return Err(NurbsError::InvalidRange {
+            reason: "derivative order exceeds maximum supported order (1024)",
+        });
+    }
+    if num_ctrlpts
+        .checked_add(degree)
+        .and_then(|v| v.checked_add(1))
+        .is_none()
+    {
+        return Err(NurbsError::InvalidRange {
+            reason: "knot vector length overflows usize",
+        });
+    }
+    let domain = validate_knot_vector(knots, degree, num_ctrlpts, false, true)?;
+
+    let curve_cp_len = num_ctrlpts
+        .checked_mul(dim)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "control points size overflows usize",
+        })?;
+    let expected_cp_len =
+        batch_size
+            .checked_mul(curve_cp_len)
+            .ok_or(NurbsError::InvalidRange {
+                reason: "control points batch size overflows usize",
+            })?;
+    if ctrlpts_batch.len() != expected_cp_len {
+        return Err(NurbsError::ControlPointsShapeMismatch {
+            dim,
+            actual: ctrlpts_batch.len(),
+        });
+    }
+
+    let sample_stride = order
+        .checked_add(1)
+        .and_then(|rows| rows.checked_mul(dim))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "derivative order or output size overflows usize",
+        })?;
+    let curve_out_stride = params
+        .len()
+        .checked_mul(sample_stride)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "derivative batch output size overflows usize",
+        })?;
+    batch_size
+        .checked_mul(curve_out_stride)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "derivative batch output size overflows usize",
+        })?;
+
+    let w_layout = match weights {
+        None => CurveBatchWeights::None,
+        Some(w) => {
+            let layout = if w.len() == num_ctrlpts {
+                CurveBatchWeights::Shared(w)
+            } else if batch_size.checked_mul(num_ctrlpts) == Some(w.len()) {
+                CurveBatchWeights::PerCurve(w)
+            } else {
+                let expected = if batch_size == 0 {
+                    num_ctrlpts
+                } else {
+                    batch_size.saturating_mul(num_ctrlpts)
+                };
+                return Err(NurbsError::InvalidWeightsLength {
+                    expected,
+                    actual: w.len(),
+                });
+            };
+            for (index, &weight) in w.iter().enumerate() {
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(NurbsError::NonPositiveWeight { index, weight });
+                }
+            }
+            layout
+        }
+    };
+
+    let mut max_abs_cp = 0.0_f64;
+    for (index, &value) in ctrlpts_batch.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "ctrlpts",
+                index,
+                value,
+            });
+        }
+        let abs_v = value.abs();
+        if abs_v > max_abs_cp {
+            max_abs_cp = abs_v;
+        }
+    }
+
+    let (u_min, u_max) = domain;
+    for &u in params {
+        if !(u >= u_min && u <= u_max) {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u,
+                start: u_min,
+                end: u_max,
+            });
+        }
+    }
+
+    Ok(ValidatedCurveBatch {
+        u_min,
+        u_max,
+        curve_cp_len,
+        sample_stride,
+        curve_out_stride,
+        w_layout,
+        max_abs_cp,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_curve_tile_nonrat_safe(
+    spans: &[usize],
+    scales_h: &[f64],
+    endpoint_flags: &[u8],
+    ders_tile: &[f64],
+    ctrlpts: &[f64],
+    num_ctrlpts: usize,
+    degree: usize,
+    du: usize,
+    order: usize,
+    dim: usize,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    let basis_stride = degree + 1;
+    let ders_sample_stride = (du + 1) * basis_stride;
+    let sample_stride = (order + 1) * dim;
+    let last_cp = (num_ctrlpts - 1) * dim;
+
+    for i in 0..spans.len() {
+        let first_cp = spans[i] - degree;
+        let scale_h = scales_h[i];
+        let ders_sample = &ders_tile[i * ders_sample_stride..(i + 1) * ders_sample_stride];
+        let sample_out = &mut out[i * sample_stride..(i + 1) * sample_stride];
+        sample_out.fill(0.0);
+
+        let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, dim);
+        let cp0 = &ctrlpts[first_cp * dim..(first_cp + 1) * dim];
+        for k in 0..=du {
+            let row_out = &mut sample_out[k * dim..(k + 1) * dim];
+            let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+            for (j, &nd) in ders_row.iter().enumerate() {
+                if nd == 0.0 {
+                    continue;
+                }
+                let cp_off = (first_cp + j) * dim;
+                let cp = &ctrlpts[cp_off..cp_off + dim];
+                if shift_ok {
+                    for d in 0..dim {
+                        row_out[d] += nd * (cp[d] - cp0[d]);
+                    }
+                } else {
+                    for d in 0..dim {
+                        row_out[d] += nd * cp[d];
+                    }
+                }
+            }
+        }
+        if shift_ok {
+            for d in 0..dim {
+                sample_out[d] += cp0[d];
+            }
+        }
+        unscale_curve_ders(sample_out, dim, order, scale_h)?;
+        for (idx, slot) in sample_out.iter_mut().enumerate() {
+            let val = *slot;
+            if !val.is_finite() {
+                if idx >= dim && span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
+                    *slot = 0.0;
+                } else {
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "eval_ders_curves_batch",
+                        index: idx,
+                        value: val,
+                    });
+                }
+            }
+        }
+        match endpoint_flags[i] {
+            1 => sample_out[..dim].copy_from_slice(&ctrlpts[..dim]),
+            2 => sample_out[..dim].copy_from_slice(&ctrlpts[last_cp..last_cp + dim]),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_curve_tile_rational(
+    params_tile: &[f64],
+    spans: &[usize],
+    scales_h: &[f64],
+    endpoint_flags: &[u8],
+    ders_tile: &[f64],
+    ctrlpts: &[f64],
+    weights: &[f64],
+    num_ctrlpts: usize,
+    degree: usize,
+    du: usize,
+    order: usize,
+    dim: usize,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    let basis_stride = degree + 1;
+    let ders_sample_stride = (du + 1) * basis_stride;
+    let sample_stride = (order + 1) * dim;
+    let last_cp = (num_ctrlpts - 1) * dim;
+    let mut ad_buf = vec![0.0_f64; sample_stride];
+    let mut wd_buf = vec![0.0_f64; order + 1];
+
+    for i in 0..spans.len() {
+        let u = params_tile[i];
+        let first_cp = spans[i] - degree;
+        let scale_h = scales_h[i];
+        let ders_sample = &ders_tile[i * ders_sample_stride..(i + 1) * ders_sample_stride];
+        let sample_out = &mut out[i * sample_stride..(i + 1) * sample_stride];
+        let cp0 = &ctrlpts[first_cp * dim..(first_cp + 1) * dim];
+        let shift_ok = scale_h != 1.0 && span_shift_finite(ctrlpts, first_cp, basis_stride, dim);
+
+        let Some(scale) = active_weight_scale(&ders_sample[..basis_stride], weights, first_cp)
+        else {
+            return Err(NurbsError::ZeroRationalDenominator { u });
+        };
+        let inv_scale = 1.0 / scale;
+        let use_mul = inv_scale.is_finite();
+        ad_buf.fill(0.0);
+        wd_buf.fill(0.0);
+        let mut deriv_overflow = false;
+        let mut overflow_idx = 0usize;
+
+        for k in 0..=du {
+            let ad_row = &mut ad_buf[k * dim..(k + 1) * dim];
+            let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+            let mut w_k = 0.0;
+            for (j, &nd) in ders_row.iter().enumerate() {
+                if nd == 0.0 {
+                    continue;
+                }
+                let cp_idx = first_cp + j;
+                let wj = scale_w(weights[cp_idx], scale, inv_scale, use_mul);
+                let nw = nd * wj;
+                if !wj.is_finite() || !nw.is_finite() {
+                    deriv_overflow = true;
+                    overflow_idx = cp_idx;
+                    break;
+                }
+                w_k += nw;
+                let cp_off = cp_idx * dim;
+                let cp = &ctrlpts[cp_off..cp_off + dim];
+                if shift_ok {
+                    for d in 0..dim {
+                        ad_row[d] += nw * (cp[d] - cp0[d]);
+                    }
+                } else {
+                    for (acc, &coord) in ad_row.iter_mut().zip(cp.iter()) {
+                        *acc += nw * coord;
+                    }
+                }
+            }
+            if deriv_overflow {
+                break;
+            }
+            if !w_k.is_finite() || ad_row.iter().any(|v| !v.is_finite()) {
+                deriv_overflow = true;
+                overflow_idx = k * dim;
+                break;
+            }
+            wd_buf[k] = w_k;
+        }
+
+        if deriv_overflow {
+            let w0 = wd_buf[0];
+            if !w0.is_finite() || w0 == 0.0 {
+                return Err(NurbsError::ZeroRationalDenominator { u });
+            }
+            if span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
+                sample_out[..dim].copy_from_slice(cp0);
+                sample_out[dim..].fill(0.0);
+            } else {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "eval_ders_curves_batch",
+                    index: overflow_idx,
+                    value: f64::INFINITY,
+                });
+            }
+        } else {
+            rat_deriv_quotient_1d_unchecked(&ad_buf, &wd_buf, dim, order, u, sample_out)?;
+            if shift_ok {
+                for d in 0..dim {
+                    sample_out[d] += cp0[d];
+                }
+            }
+            if scale_h != 1.0 || scale != 1.0 {
+                for (idx, slot) in sample_out.iter_mut().enumerate() {
+                    let val = *slot;
+                    if !val.is_finite() {
+                        if idx >= dim && span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
+                            *slot = 0.0;
+                        } else {
+                            return Err(NurbsError::NonFiniteValue {
+                                context: "eval_ders_curves_batch",
+                                index: idx,
+                                value: val,
+                            });
+                        }
+                    }
+                }
+            }
+            unscale_curve_ders(sample_out, dim, order, scale_h)?;
+        }
+
+        match endpoint_flags[i] {
+            1 => sample_out[..dim].copy_from_slice(&ctrlpts[..dim]),
+            2 => sample_out[..dim].copy_from_slice(&ctrlpts[last_cp..last_cp + dim]),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_curve_tile(
+    params_tile: &[f64],
+    spans: &[usize],
+    scales_h: &[f64],
+    endpoint_flags: &[u8],
+    ders_tile: &[f64],
+    ctrlpts: &[f64],
+    weights: Option<&[f64]>,
+    num_ctrlpts: usize,
+    degree: usize,
+    du: usize,
+    order: usize,
+    dim: usize,
+    needs_safe_nonrat: bool,
+    has_clamped_endpoints: bool,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    if let Some(w) = weights {
+        return eval_curve_tile_rational(
+            params_tile,
+            spans,
+            scales_h,
+            endpoint_flags,
+            ders_tile,
+            ctrlpts,
+            w,
+            num_ctrlpts,
+            degree,
+            du,
+            order,
+            dim,
+            out,
+        );
+    }
+    if needs_safe_nonrat {
+        return eval_curve_tile_nonrat_safe(
+            spans,
+            scales_h,
+            endpoint_flags,
+            ders_tile,
+            ctrlpts,
+            num_ctrlpts,
+            degree,
+            du,
+            order,
+            dim,
+            out,
+        );
+    }
+    contract_basis_ders_tile(spans, ders_tile, ctrlpts, degree, du, order, dim, out);
+    if has_clamped_endpoints {
+        let sample_stride = (order + 1) * dim;
+        let last_cp = (num_ctrlpts - 1) * dim;
+        for (i, &flag) in endpoint_flags.iter().enumerate() {
+            if flag == 1 {
+                let off = i * sample_stride;
+                out[off..off + dim].copy_from_slice(&ctrlpts[..dim]);
+            } else if flag == 2 {
+                let off = i * sample_stride;
+                out[off..off + dim].copy_from_slice(&ctrlpts[last_cp..last_cp + dim]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_ders_curves_batch_into(
+    knots: &[f64],
+    degree: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    num_ctrlpts: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+    params: &[f64],
+    order: usize,
+    side: Side,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    let ValidatedCurveBatch {
+        u_min,
+        u_max,
+        curve_cp_len,
+        sample_stride,
+        curve_out_stride,
+        w_layout,
+        max_abs_cp,
+    } = validate_curve_batch_inputs(
+        knots,
+        degree,
+        ctrlpts_batch,
+        batch_size,
+        num_ctrlpts,
+        dim,
+        weights,
+        params,
+        order,
+    )?;
+    let expected_out_len = batch_size * curve_out_stride;
+    if out.len() != expected_out_len {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: expected_out_len,
+            actual: out.len(),
+        });
+    }
+    if batch_size == 0 || params.is_empty() {
+        return Ok(());
+    }
+
+    let n = num_ctrlpts - 1;
+    let du = order.min(degree);
+    let basis_stride = degree + 1;
+    let ders_sample_stride = (du + 1) * basis_stride;
+    let tile_cap = (262_144 / (8 * ders_sample_stride).max(1))
+        .clamp(1, 1024)
+        .min(params.len());
+    let clamped_start = knots[0] == u_min;
+    let clamped_end = knots[knots.len() - 1] == u_max;
+
+    let mut spans = vec![0usize; tile_cap];
+    let mut scales_h = vec![1.0_f64; tile_cap];
+    let mut endpoint_flags = vec![0u8; tile_cap];
+    let mut ders_tile = vec![0.0_f64; tile_cap * ders_sample_stride];
+    let mut basis_scratch = DersBasisScratch::new(degree);
+    let mut hint = degree;
+
+    let r = usize::from(w_layout.is_some());
+    let work_per_sample = (du + 1)
+        .saturating_mul(basis_stride)
+        .saturating_mul(dim.saturating_add(r))
+        .saturating_add(if r == 1 {
+            (order + 1).saturating_mul(order + 1).saturating_mul(dim)
+        } else {
+            0
+        })
+        .saturating_add(8);
+
+    let mut tile_start = 0usize;
+    while tile_start < params.len() {
+        let tile_end = (tile_start + tile_cap).min(params.len());
+        let tile_len = tile_end - tile_start;
+        let params_tile = &params[tile_start..tile_end];
+        let mut all_unit_scale = true;
+        let mut has_clamped_endpoints = false;
+        let mut max_abs_ders = 0.0_f64;
+
+        for (i, &u) in params_tile.iter().enumerate() {
+            let span = match side {
+                Side::Right => {
+                    let s = find_span_from_hint(n, degree, u, knots, hint);
+                    hint = s;
+                    s
+                }
+                Side::Left => find_span_side(n, degree, u, knots, Side::Left)?,
+            };
+            spans[i] = span;
+            let dst = &mut ders_tile[i * ders_sample_stride..(i + 1) * ders_sample_stride];
+            let sh = ders_basis_funs_rescaled_with_scratch(
+                span,
+                u,
+                degree,
+                du,
+                knots,
+                dst,
+                &mut basis_scratch,
+            );
+            scales_h[i] = sh;
+            if sh != 1.0 {
+                all_unit_scale = false;
+            }
+            for &val in dst.iter() {
+                let a = val.abs();
+                if a > max_abs_ders {
+                    max_abs_ders = a;
+                }
+            }
+            let flag = if clamped_start && u == u_min {
+                has_clamped_endpoints = true;
+                1
+            } else if clamped_end && u == u_max {
+                has_clamped_endpoints = true;
+                2
+            } else {
+                0
+            };
+            endpoint_flags[i] = flag;
+        }
+
+        let needs_safe_nonrat = !all_unit_scale || max_abs_cp > 1e150 || max_abs_ders > 1e150;
+        let spans_slice = &spans[..tile_len];
+        let scales_slice = &scales_h[..tile_len];
+        let flags_slice = &endpoint_flags[..tile_len];
+        let ders_slice = &ders_tile[..tile_len * ders_sample_stride];
+
+        if batch_size >= 2 {
+            let work_per_curve_tile = tile_len.saturating_mul(work_per_sample);
+            try_for_each_indexed_chunk_mut(
+                batch_size,
+                out,
+                curve_out_stride,
+                work_per_curve_tile,
+                |start_b, out_chunk| {
+                    let n_curves = out_chunk.len() / curve_out_stride;
+                    for local_b in 0..n_curves {
+                        let b = start_b + local_b;
+                        let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
+                        let w_b = w_layout.for_curve(b, num_ctrlpts);
+                        let tile_off = local_b * curve_out_stride + tile_start * sample_stride;
+                        let tile_out = &mut out_chunk[tile_off..tile_off + tile_len * sample_stride];
+                        eval_curve_tile(
+                            params_tile,
+                            spans_slice,
+                            scales_slice,
+                            flags_slice,
+                            ders_slice,
+                            cp_b,
+                            w_b,
+                            num_ctrlpts,
+                            degree,
+                            du,
+                            order,
+                            dim,
+                            needs_safe_nonrat,
+                            has_clamped_endpoints,
+                            tile_out,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+        } else {
+            let cp_0 = &ctrlpts_batch[..curve_cp_len];
+            let w_0 = w_layout.for_curve(0, num_ctrlpts);
+            let tile_out = &mut out[tile_start * sample_stride..tile_end * sample_stride];
+            try_for_each_indexed_chunk_mut(
+                tile_len,
+                tile_out,
+                sample_stride,
+                work_per_sample,
+                |start_i, out_sub| {
+                    let sub_len = out_sub.len() / sample_stride;
+                    let end_i = start_i + sub_len;
+                    eval_curve_tile(
+                        &params_tile[start_i..end_i],
+                        &spans_slice[start_i..end_i],
+                        &scales_slice[start_i..end_i],
+                        &flags_slice[start_i..end_i],
+                        &ders_slice[start_i * ders_sample_stride..end_i * ders_sample_stride],
+                        cp_0,
+                        w_0,
+                        num_ctrlpts,
+                        degree,
+                        du,
+                        order,
+                        dim,
+                        needs_safe_nonrat,
+                        has_clamped_endpoints,
+                        out_sub,
+                    )
+                },
+            )?;
+        }
+
+        tile_start = tile_end;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_ders_curves_batch(
+    knots: &[f64],
+    degree: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    num_ctrlpts: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+    params: &[f64],
+    order: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let validated = validate_curve_batch_inputs(
+        knots,
+        degree,
+        ctrlpts_batch,
+        batch_size,
+        num_ctrlpts,
+        dim,
+        weights,
+        params,
+        order,
+    )?;
+    let total = batch_size * validated.curve_out_stride;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "derivative batch output allocation exceeds available capacity",
+        })?;
+    out.resize(total, 0.0_f64);
+    eval_ders_curves_batch_into(
+        knots,
+        degree,
+        ctrlpts_batch,
+        batch_size,
+        num_ctrlpts,
+        dim,
+        weights,
+        params,
+        order,
+        Side::Right,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1692,164 @@ mod tests {
             const_extreme.eval_ders(0.5, 1).unwrap(),
             vec![1.0, 2.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn test_eval_ders_curves_batch_parity_and_edge_cases() {
+        let degree = 5usize;
+        let num_ctrlpts = 18usize;
+        let dim = 7usize;
+        let batch_size = 8usize;
+        let knots = crate::knot::generate_uniform(degree, num_ctrlpts).unwrap();
+
+        let mut ctrlpts_batch = Vec::with_capacity(batch_size * num_ctrlpts * dim);
+        let mut weights_batch = Vec::with_capacity(batch_size * num_ctrlpts);
+        for b in 0..batch_size {
+            for m in 0..num_ctrlpts {
+                for d in 0..dim {
+                    let phase = (b * 13 + m * 7 + d * 3) as f64 * 0.17;
+                    ctrlpts_batch.push(phase.sin() + 0.25 * (phase * 0.5).cos());
+                }
+                weights_batch.push(0.5 + 1.5 * (((b * 5 + m * 11) % 17) as f64 / 16.0));
+            }
+        }
+        let params: Vec<f64> = (0..65).map(|i| i as f64 / 64.0).collect();
+
+        for &order in &[0usize, 2, 4, 7] {
+            let out = eval_ders_curves_batch(
+                &knots,
+                degree,
+                &ctrlpts_batch,
+                batch_size,
+                num_ctrlpts,
+                dim,
+                None,
+                &params,
+                order,
+            )
+            .unwrap();
+            let stride = params.len() * (order + 1) * dim;
+            for b in 0..batch_size {
+                let cp = ctrlpts_batch[b * num_ctrlpts * dim..(b + 1) * num_ctrlpts * dim].to_vec();
+                let crv = NurbsCurve::new(degree, dim, cp, knots.clone(), None).unwrap();
+                let expected = crv.eval_ders_batch(&params, order).unwrap();
+                let actual = &out[b * stride..(b + 1) * stride];
+                let mut diff_sq = 0.0_f64;
+                let mut ref_sq = 0.0_f64;
+                for (&a, &e) in actual.iter().zip(expected.iter()) {
+                    diff_sq += (a - e) * (a - e);
+                    ref_sq += e * e;
+                }
+                let rel_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
+                assert!(
+                    rel_l2 < 1e-14,
+                    "non-rational order={order} b={b} rel_l2={rel_l2}"
+                );
+            }
+
+            let out_shared = eval_ders_curves_batch(
+                &knots,
+                degree,
+                &ctrlpts_batch,
+                batch_size,
+                num_ctrlpts,
+                dim,
+                Some(&weights_batch[..num_ctrlpts]),
+                &params,
+                order,
+            )
+            .unwrap();
+            for b in 0..batch_size {
+                let cp = ctrlpts_batch[b * num_ctrlpts * dim..(b + 1) * num_ctrlpts * dim].to_vec();
+                let crv = NurbsCurve::new(
+                    degree,
+                    dim,
+                    cp,
+                    knots.clone(),
+                    Some(weights_batch[..num_ctrlpts].to_vec()),
+                )
+                .unwrap();
+                let expected = crv.eval_ders_batch(&params, order).unwrap();
+                let actual = &out_shared[b * stride..(b + 1) * stride];
+                for (&a, &e) in actual.iter().zip(expected.iter()) {
+                    assert!(
+                        (a - e).abs() <= 1e-11 * e.abs().max(1.0),
+                        "shared rational order={order} b={b}: actual={a}, expected={e}"
+                    );
+                }
+            }
+
+            let out_batched = eval_ders_curves_batch(
+                &knots,
+                degree,
+                &ctrlpts_batch,
+                batch_size,
+                num_ctrlpts,
+                dim,
+                Some(&weights_batch),
+                &params,
+                order,
+            )
+            .unwrap();
+            for b in 0..batch_size {
+                let cp = ctrlpts_batch[b * num_ctrlpts * dim..(b + 1) * num_ctrlpts * dim].to_vec();
+                let w = weights_batch[b * num_ctrlpts..(b + 1) * num_ctrlpts].to_vec();
+                let crv = NurbsCurve::new(degree, dim, cp, knots.clone(), Some(w)).unwrap();
+                let expected = crv.eval_ders_batch(&params, order).unwrap();
+                let actual = &out_batched[b * stride..(b + 1) * stride];
+                for (&a, &e) in actual.iter().zip(expected.iter()) {
+                    assert!(
+                        (a - e).abs() <= 1e-11 * e.abs().max(1.0),
+                        "batched rational order={order} b={b}: actual={a}, expected={e}"
+                    );
+                }
+            }
+        }
+
+        let empty_b = eval_ders_curves_batch(&knots, degree, &[], 0, num_ctrlpts, dim, None, &params, 2).unwrap();
+        assert!(empty_b.is_empty());
+        assert!(matches!(
+            eval_ders_curves_batch(&knots, degree, &[], 0, num_ctrlpts, dim, None, &[-0.1], 2),
+            Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
+        assert!(matches!(
+            eval_ders_curves_batch(&knots, degree, &[], 0, num_ctrlpts, dim, None, &[f64::NAN], 2),
+            Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
+        let empty_n = eval_ders_curves_batch(
+            &knots,
+            degree,
+            &ctrlpts_batch,
+            batch_size,
+            num_ctrlpts,
+            dim,
+            None,
+            &[],
+            2,
+        )
+        .unwrap();
+        assert!(empty_n.is_empty());
+
+        let h = 1e-160_f64;
+        let extreme_knots = vec![0.0, 0.0, 0.0, 0.0, h, h, h, h];
+        let extreme_cp = vec![
+            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+            0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0,
+        ];
+        let extreme_out = eval_ders_curves_batch(
+            &extreme_knots,
+            3,
+            &extreme_cp,
+            2,
+            4,
+            2,
+            None,
+            &[0.5 * h],
+            2,
+        )
+        .unwrap();
+        assert_eq!(&extreme_out[..6], &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!((extreme_out[6] - 1.5).abs() < 1e-14);
+        assert!((extreme_out[8] - 3.0 / h).abs() / (3.0 / h) < 1e-14);
     }
 }

@@ -116,6 +116,17 @@ def make_compatible(
     knot_tol: float = 1e-12,
 ) -> list[NurbsCurve]: ...
 
+def eval_ders_curves_batch(
+    knots: npt.NDArray[np.float64],
+    degree: int,
+    ctrlpts_batch: npt.NDArray[np.float64],
+    params: npt.NDArray[np.float64],
+    order: int,
+    weights: Optional[npt.NDArray[np.float64]] = None,
+    side: _SideLiteral = "right",
+    out: Optional[npt.NDArray[np.float64]] = None,
+) -> npt.NDArray[np.float64]: ...
+
 def average_knots(
     degree: int,
     params: npt.NDArray[np.float64],

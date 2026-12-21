@@ -350,6 +350,7 @@
     "ders_basis_funs",
     "ders_one_basis_fun",
     "estimate_tangents",
+    "eval_ders_curves_batch",
     "find_span",
     "find_span_mult",
     "find_span_side",

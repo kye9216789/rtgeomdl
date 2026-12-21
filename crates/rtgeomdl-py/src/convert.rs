@@ -1,8 +1,8 @@
-use numpy::ndarray::{Array2, Array3, Dimension};
+use numpy::ndarray::{Array2, Array3, Array4, Dimension};
 use numpy::{
-    Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2, PyReadonlyArray3, PyReadwriteArray2, PyReadwriteArray3,
-    PyUntypedArrayMethods,
+    Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods,
+    PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadwriteArray2, PyReadwriteArray3,
+    PyReadwriteArray4, PyUntypedArrayMethods,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
@@ -178,6 +178,64 @@ pub(crate) fn as_c_slice_mut_3d<'a>(
 }
 
 #[inline]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn as_c_slice_mut_4d<'a>(
+    arr: &'a mut PyReadwriteArray4<'_, f64>,
+    expected_shape: [usize; 4],
+    name: &str,
+) -> PyResult<&'a mut [f64]> {
+    if arr.shape() != expected_shape {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape ({}, {}, {}, {}), got ({}, {}, {}, {})",
+            expected_shape[0],
+            expected_shape[1],
+            expected_shape[2],
+            expected_shape[3],
+            arr.shape()[0],
+            arr.shape()[1],
+            arr.shape()[2],
+            arr.shape()[3]
+        )));
+    }
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 4D float64 numpy.ndarray"
+        )));
+    }
+    arr.as_slice_mut().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 4D float64 numpy.ndarray"
+        ))
+    })
+}
+
+pub(crate) fn ensure_non_overlapping_out(
+    out_ptr: usize,
+    out_len: usize,
+    inputs: &[(&[f64], &str)],
+) -> PyResult<()> {
+    let out_bytes = out_len.saturating_mul(std::mem::size_of::<f64>());
+    if out_bytes == 0 {
+        return Ok(());
+    }
+    let out_end = out_ptr.saturating_add(out_bytes);
+    for &(slice, name) in inputs {
+        let in_bytes = slice.len().saturating_mul(std::mem::size_of::<f64>());
+        if in_bytes == 0 {
+            continue;
+        }
+        let in_ptr = slice.as_ptr() as usize;
+        let in_end = in_ptr.saturating_add(in_bytes);
+        if out_ptr < in_end && in_ptr < out_end {
+            return Err(PyValueError::new_err(format!(
+                "out buffer must not alias input array '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
 pub(crate) fn opt_c_slice_1d<'a>(
     arr: Option<&'a PyReadonlyArray1<'_, f64>>,
     name: &str,
@@ -218,6 +276,16 @@ pub(crate) fn vec_to_pyarray3<'py>(
     flat: Vec<f64>,
 ) -> PyResult<Bound<'py, PyArray3<f64>>> {
     let arr = Array3::from_shape_vec(shape, flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
+pub(crate) fn vec_to_pyarray4<'py>(
+    py: Python<'py>,
+    shape: (usize, usize, usize, usize),
+    flat: Vec<f64>,
+) -> PyResult<Bound<'py, PyArray4<f64>>> {
+    let arr = Array4::from_shape_vec(shape, flat)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
 }

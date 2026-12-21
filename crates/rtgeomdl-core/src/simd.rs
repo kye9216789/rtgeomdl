@@ -578,3 +578,98 @@ pub(crate) fn contract_grid_tile_cubic_rat_d3(
         out_block,
     })
 }
+
+struct ContractBasisDersTile<'a> {
+    spans: &'a [usize],
+    ders: &'a [f64],
+    ctrlpts: &'a [f64],
+    degree: usize,
+    du: usize,
+    order: usize,
+    dim: usize,
+    out: &'a mut [f64],
+}
+
+impl WithSimd for ContractBasisDersTile<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+        let p = self.degree;
+        let basis_stride = p + 1;
+        let du1 = self.du + 1;
+        let ders_sample_stride = du1 * basis_stride;
+        let dim = self.dim;
+        let sample_out_stride = (self.order + 1) * dim;
+        let zero_tail = self.order > self.du;
+        let tail_off = du1 * dim;
+
+        for (i, &span) in self.spans.iter().enumerate() {
+            let first_cp = span - p;
+            let ders_sample = &self.ders[i * ders_sample_stride..(i + 1) * ders_sample_stride];
+            let sample_out = &mut self.out[i * sample_out_stride..(i + 1) * sample_out_stride];
+
+            for k in 0..du1 {
+                let row_out = &mut sample_out[k * dim..(k + 1) * dim];
+                let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+                let (ov, ot) = S::as_mut_simd_f64s(row_out);
+                let mut initialized = false;
+                for (j, &nd) in ders_row.iter().enumerate() {
+                    if nd == 0.0 {
+                        continue;
+                    }
+                    let cp_off = (first_cp + j) * dim;
+                    let cp = &self.ctrlpts[cp_off..cp_off + dim];
+                    let (cv, ct) = S::as_simd_f64s(cp);
+                    let vnd = simd.splat_f64s(nd);
+                    if !initialized {
+                        for idx in 0..ov.len() {
+                            ov[idx] = simd.mul_f64s(vnd, cv[idx]);
+                        }
+                        for idx in 0..ot.len() {
+                            ot[idx] = nd * ct[idx];
+                        }
+                        initialized = true;
+                    } else {
+                        for idx in 0..ov.len() {
+                            ov[idx] = simd.mul_add_f64s(vnd, cv[idx], ov[idx]);
+                        }
+                        for idx in 0..ot.len() {
+                            ot[idx] = nd.mul_add(ct[idx], ot[idx]);
+                        }
+                    }
+                }
+                if !initialized {
+                    row_out.fill(0.0);
+                }
+            }
+            if zero_tail {
+                sample_out[tail_off..].fill(0.0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn contract_basis_ders_tile(
+    spans: &[usize],
+    ders: &[f64],
+    ctrlpts: &[f64],
+    degree: usize,
+    du: usize,
+    order: usize,
+    dim: usize,
+    out: &mut [f64],
+) {
+    Arch::new().dispatch(ContractBasisDersTile {
+        spans,
+        ders,
+        ctrlpts,
+        degree,
+        du,
+        order,
+        dim,
+        out,
+    });
+}

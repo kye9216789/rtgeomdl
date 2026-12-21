@@ -104,6 +104,37 @@ where
     f(in1, in2, out)
 }
 
+#[inline]
+pub fn try_for_each_indexed_chunk_mut<U, E, F>(
+    count: usize,
+    out: &mut [U],
+    out_stride: usize,
+    work_per_item: usize,
+    f: F,
+) -> Result<(), E>
+where
+    U: Send,
+    E: Send,
+    F: Fn(usize, &mut [U]) -> Result<(), E> + Sync,
+{
+    if count == 0 {
+        return Ok(());
+    }
+    #[cfg(feature = "parallel")]
+    if out_stride > 0 {
+        if let Some(chunk_size) = plan_parallel_chunk(count, work_per_item) {
+            let out_chunk_len = chunk_size * out_stride;
+            return out
+                .par_chunks_mut(out_chunk_len)
+                .enumerate()
+                .try_for_each(|(chunk_idx, out_chunk)| f(chunk_idx * chunk_size, out_chunk));
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = (out_stride, work_per_item);
+    f(0, out)
+}
+
 #[cfg(feature = "diff")]
 #[inline]
 pub fn try_map_range_chunks<R, E, F>(

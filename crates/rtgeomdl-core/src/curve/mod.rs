@@ -5,6 +5,7 @@ mod prepared;
 #[cfg(test)]
 mod tests;
 
+pub use ders::{eval_ders_curves_batch, eval_ders_curves_batch_into};
 pub use prepared::PreparedCurve;
 
 use crate::basis::DersBasisScratch;
