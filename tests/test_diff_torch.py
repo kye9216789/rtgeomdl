@@ -2249,3 +2249,229 @@ def test_torch_hodograph_matrix_parity_and_devices() -> None:
             rtt.hodograph_matrix(knots, deg, 2, dtype=torch.float64, device="mps")
         with pytest.raises(NotImplementedError, match="MPS"):
             rtt.hodograph_matrix_torch_csr(knots, deg, 2, dtype=torch.float32, device="mps")
+
+
+def test_triton_csr_transpose_builder_invariants() -> None:
+    from rtgeomdl.torch import _triton_kernels as tk
+
+    rng = np.random.default_rng(147)
+    for deg, n_ctrl, order, n_samp, permute, holes in (
+        (3, 12, 2, 1021, True, False),
+        (5, 32, 3, 257, False, False),
+        (2, 20, 0, 15, True, True),
+        (4, 10, 1, 0, False, False),
+    ):
+        kv = rt.generate_uniform_knots(deg, n_ctrl)
+        if n_samp == 0:
+            u = np.empty(0, dtype=np.float64)
+        elif holes:
+            u = np.linspace(0.0, 0.08, n_samp, dtype=np.float64)
+        else:
+            u = np.linspace(0.0, 1.0, n_samp, dtype=np.float64)
+        if permute and n_samp > 1:
+            u = rng.permutation(u)
+        layer = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=order, dtype=torch.float64, device="cpu")
+        col_i32, row_ptr, sample_idx, cp_basis = tk._build_triton_csr_np(
+            layer._col_indices_np, layer._basis_vals_f64, n_ctrl
+        )
+        assert col_i32.shape == (n_samp, deg + 1) and col_i32.dtype == np.int32
+        assert row_ptr.shape == (n_ctrl + 1,) and row_ptr[0] == 0 and row_ptr[-1] == n_samp * (deg + 1)
+        assert np.all(np.diff(row_ptr) >= 0)
+        assert sample_idx.shape == (n_samp * (deg + 1),)
+        assert cp_basis.shape == (n_samp * (deg + 1), order + 1)
+        if n_samp > 0:
+            g = rng.standard_normal((n_samp, order + 1, 3))
+            ref = np.zeros((n_ctrl, 3), dtype=np.float64)
+            for s in range(n_samp):
+                for j in range(deg + 1):
+                    c = int(col_i32[s, j])
+                    for k in range(order + 1):
+                        ref[c] += layer._basis_vals_f64[s, k, j] * g[s, k]
+            got = np.zeros((n_ctrl, 3), dtype=np.float64)
+            for m in range(n_ctrl):
+                for idx in range(int(row_ptr[m]), int(row_ptr[m + 1])):
+                    n = int(sample_idx[idx])
+                    for k in range(order + 1):
+                        got[m] += cp_basis[idx, k] * g[n, k]
+            np.testing.assert_allclose(got, ref, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_torch_triton_curve_layer_parity_autograd_compile_and_cudagraph() -> None:
+    from rtgeomdl.torch import _triton_kernels as tk
+
+    if not tk._HAS_TRITON:
+        pytest.skip("Triton not available")
+
+    rng = np.random.default_rng(1470)
+    prev_enabled = tk._TRITON_ENABLED
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for deg, n_ctrl, order, n_samp, permute, holes in (
+            (3, 18, 0, 128, False, False),
+            (5, 64, 3, 1021, True, False),
+            (5, 256, 2, 256, False, False),
+            (3, 24, 2, 16, True, True),
+            (3, 10, 1, 0, False, False),
+        ):
+            kv = rt.generate_uniform_knots(deg, n_ctrl)
+            if n_samp == 0:
+                u = np.empty(0, dtype=np.float64)
+            elif holes:
+                u = np.linspace(0.0, 0.08, n_samp, dtype=np.float64)
+            else:
+                u = np.linspace(0.0, 1.0, n_samp, dtype=np.float64)
+            if permute and n_samp > 1:
+                u = rng.permutation(u)
+
+            for dtype in (torch.float32, torch.float64):
+                rtol = 1e-5 if dtype == torch.float32 else 1e-11
+                for bb in ("auto", True, False):
+                    layer = rtt.NurbsCurveLayer(
+                        kv, deg, u, deriv_order=order, dtype=dtype, device="cuda", block_basis=bb
+                    )
+                    for shape in ((n_ctrl, 7), (4, n_ctrl, 7), (2, 3, n_ctrl, 70), (0, n_ctrl, 7), (2, n_ctrl, 0)):
+                        cp_base = torch.tensor(rng.standard_normal(shape), device="cuda", dtype=dtype)
+                        cp_t = cp_base.clone().requires_grad_(True)
+                        cp_p = cp_base.clone().requires_grad_(True)
+                        tk._TRITON_ENABLED = True
+                        yt = layer(cp_t)
+                        tk._TRITON_ENABLED = False
+                        yp = layer(cp_p)
+                        y_scale = max(1.0, float(yp.detach().abs().max())) if yp.numel() > 0 else 1.0
+                        torch.testing.assert_close(yt, yp, atol=rtol * y_scale, rtol=rtol)
+                        go = torch.tensor(rng.standard_normal(tuple(yt.shape)), device="cuda", dtype=dtype)
+                        tk._TRITON_ENABLED = True
+                        gt, = torch.autograd.grad(yt, cp_t, go)
+                        tk._TRITON_ENABLED = False
+                        gp, = torch.autograd.grad(yp, cp_p, go)
+                        g_scale = max(1.0, float(gp.detach().abs().max())) if gp.numel() > 0 else 1.0
+                        torch.testing.assert_close(gt, gp, atol=rtol * g_scale, rtol=rtol)
+
+        kv = rt.generate_uniform_knots(5, 20)
+        u_uns = rng.permutation(np.linspace(0.0, 1.0, 29, dtype=np.float64))
+        layer64 = rtt.NurbsCurveLayer(kv, 5, u_uns, deriv_order=3, dtype=torch.float64, device="cuda")
+        layer64_o2 = rtt.NurbsCurveLayer(kv, 5, u_uns, deriv_order=2, dtype=torch.float64, device="cuda")
+        cp_gc = torch.randn((3, 20, 4), device="cuda", dtype=torch.float64, requires_grad=True)
+        w_gc = (torch.rand((3, 20), device="cuda", dtype=torch.float64) + 0.5).requires_grad_(True)
+        tk._TRITON_ENABLED = True
+        assert torch.autograd.gradcheck(lambda x: layer64(x), (cp_gc,))
+        assert torch.autograd.gradgradcheck(lambda x: layer64_o2(x), (cp_gc,))
+        assert torch.autograd.gradgradcheck(lambda x: layer64(x), (cp_gc,), rtol=1e-4, atol=1e-3)
+        assert torch.autograd.gradcheck(lambda x, w: layer64_o2(x, w), (cp_gc, w_gc), rtol=1e-4, atol=1e-4)
+        assert torch.autograd.gradcheck(lambda x, w: layer64(x, w), (cp_gc, w_gc), rtol=1e-4, atol=1e-2)
+
+        go_hvp = torch.randn((3, 29, 4, 4), device="cuda", dtype=torch.float64, requires_grad=True)
+        v_hvp = torch.randn_like(cp_gc)
+        tk._TRITON_ENABLED = True
+        g1_t, = torch.autograd.grad(layer64(cp_gc), cp_gc, go_hvp, create_graph=True)
+        hvp_t, = torch.autograd.grad((g1_t * v_hvp).sum(), go_hvp)
+        tk._TRITON_ENABLED = False
+        g1_p, = torch.autograd.grad(layer64(cp_gc), cp_gc, go_hvp, create_graph=True)
+        hvp_p, = torch.autograd.grad((g1_p * v_hvp).sum(), go_hvp)
+        h_scale = max(1.0, float(hvp_p.abs().max()))
+        torch.testing.assert_close(hvp_t, hvp_p, atol=1e-11 * h_scale, rtol=1e-11)
+
+        tk._TRITON_ENABLED = True
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(True)
+        try:
+            cp_det = cp_gc.detach().clone().requires_grad_(True)
+            yd1 = layer64(cp_det)
+            gd1, = torch.autograd.grad(yd1, cp_det, go_hvp.detach())
+            yd2 = layer64(cp_det)
+            gd2, = torch.autograd.grad(yd2, cp_det, go_hvp.detach())
+            assert torch.equal(yd1, yd2)
+            assert torch.equal(gd1, gd2)
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
+
+        yv = torch.func.vmap(lambda x: layer64(x))(cp_gc.detach())
+        torch.testing.assert_close(yv, layer64(cp_gc.detach()), atol=1e-11 * h_scale, rtol=1e-11)
+
+        cp_strided = torch.randn((4, 7, 20), device="cuda", dtype=torch.float64).transpose(1, 2).requires_grad_(True)
+        cp_bcast = torch.randn((1, 20, 7), device="cuda", dtype=torch.float64).expand(4, 20, 7).clone().requires_grad_(True)
+        for cp_in in (cp_strided, cp_bcast):
+            cp_ref = cp_in.detach().clone().requires_grad_(True)
+            tk._TRITON_ENABLED = True
+            y_t = layer64(cp_in)
+            l_t = y_t[..., 0, :].square().sum() + 0.1 * y_t[..., 2, :].square().sum()
+            g_t, = torch.autograd.grad(l_t, cp_in)
+            tk._TRITON_ENABLED = False
+            y_p = layer64(cp_ref)
+            l_p = y_p[..., 0, :].square().sum() + 0.1 * y_p[..., 2, :].square().sum()
+            g_p, = torch.autograd.grad(l_p, cp_ref)
+            torch.testing.assert_close(y_t, y_p, atol=1e-11, rtol=1e-11)
+            torch.testing.assert_close(g_t, g_p, atol=1e-11, rtol=1e-11)
+
+        tk._TRITON_ENABLED = True
+        layer32 = rtt.NurbsCurveLayer(kv, 5, u_uns, deriv_order=3, dtype=torch.float32, device="cuda")
+        cp_cg_e = torch.randn((8, 20, 7), device="cuda", dtype=torch.float32, requires_grad=True)
+        go_cg = torch.randn((8, 29, 4, 7), device="cuda", dtype=torch.float32)
+        y_tmp = layer32(cp_cg_e)
+        g_eager = torch.autograd.grad(y_tmp, cp_cg_e, go_cg)[0].detach()
+        y_eager = y_tmp.detach()
+        del y_tmp
+        cp_cg = cp_cg_e.detach().clone().requires_grad_(True)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                yy = layer32(cp_cg)
+                torch.autograd.grad(yy, cp_cg, go_cg)
+                del yy
+        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.synchronize()
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            y_g = layer32(cp_cg)
+            g_g, = torch.autograd.grad(y_g, cp_cg, go_cg)
+        cg.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(y_g, y_eager)
+        assert torch.equal(g_g, g_eager)
+
+        for amp_dt in (torch.float16, torch.bfloat16):
+            cp_amp = cp_cg.detach().clone().requires_grad_(True)
+            with torch.amp.autocast("cuda", dtype=amp_dt):
+                y_amp = layer32(cp_amp)
+                l_amp = y_amp[..., 0, :].square().sum() + 0.1 * y_amp[..., 1, :].square().sum()
+                g_amp, = torch.autograd.grad(l_amp, cp_amp)
+            cp_fp32 = cp_cg.detach().clone().requires_grad_(True)
+            y_f32 = layer32(cp_fp32)
+            l_f32 = y_f32[..., 0, :].square().sum() + 0.1 * y_f32[..., 1, :].square().sum()
+            g_f32, = torch.autograd.grad(l_f32, cp_fp32)
+            assert y_amp.dtype == torch.float32 and g_amp.dtype == torch.float32
+            torch.testing.assert_close(y_amp, y_f32, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(g_amp, g_f32, atol=1e-3, rtol=1e-3)
+
+        @torch.compile(fullgraph=True)
+        def _compiled_curve(x: torch.Tensor) -> torch.Tensor:
+            y = layer32(x)
+            return y[..., 0, :].square().sum() + 0.1 * y[..., 2, :].square().sum()
+
+        cp_c = cp_cg.detach().clone().requires_grad_(True)
+        _compiled_curve(cp_c).backward()
+        cp_e = cp_cg.detach().clone().requires_grad_(True)
+        y_e = layer32(cp_e)
+        (y_e[..., 0, :].square().sum() + 0.1 * y_e[..., 2, :].square().sum()).backward()
+        torch.testing.assert_close(cp_c.grad, cp_e.grad, atol=1e-4, rtol=1e-4)
+
+        layer_inf = rtt.NurbsCurveLayer(kv, 5, u_uns, deriv_order=2, dtype=torch.float32, device="cpu")
+        with torch.inference_mode():
+            layer_inf.to("cuda")
+        cp_inf = torch.randn((2, 20, 3), device="cuda", dtype=torch.float32, requires_grad=True)
+        layer_inf(cp_inf).square().sum().backward()
+        assert cp_inf.grad is not None and torch.all(torch.isfinite(cp_inf.grad))
+        layer_inf.cpu()
+        assert len(layer_inf._triton_cache) == 0
+
+        kv_hi = rt.generate_uniform_knots(17, 22)
+        layer_hi = rtt.NurbsCurveLayer(kv_hi, 17, np.linspace(0.0, 1.0, 16), deriv_order=1, dtype=torch.float64, device="cuda")
+        cp_hi = torch.randn((2, 22, 3), device="cuda", dtype=torch.float64, requires_grad=True)
+        layer_hi(cp_hi).square().sum().backward()
+        assert cp_hi.grad is not None and torch.all(torch.isfinite(cp_hi.grad))
+    finally:
+        tk._TRITON_ENABLED = prev_enabled
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32

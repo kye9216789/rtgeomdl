@@ -1,0 +1,387 @@
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from rtgeomdl.torch._common import _autocast_disabled_active, _is_functorch_tensor
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+_TRITON_ENABLED: bool = _HAS_TRITON
+_TRITON_MAX_P1: int = 16
+_TRITON_MAX_K1: int = 8
+
+
+def _is_triton_available() -> bool:
+    return bool(_HAS_TRITON and _TRITON_ENABLED)
+
+
+def _triton_curve_eligible(
+    field: Tensor, n_ctrl: int, n_samples: int, k1: int, p1: int
+) -> bool:
+    if not (
+        _is_triton_available()
+        and field.device.type == "cuda"
+        and field.dtype in (torch.float32, torch.float64)
+        and not _is_functorch_tensor(field)
+        and n_ctrl > 0
+        and 1 <= p1 <= _TRITON_MAX_P1
+        and 1 <= k1 <= _TRITON_MAX_K1
+        and n_samples * p1 < (1 << 31)
+    ):
+        return False
+    bsz = math.prod(field.shape[:-2]) if field.ndim > 2 else 1
+    dim = field.shape[-1]
+    grid_n = (n_samples + 31) // 32
+    return bsz * max(n_ctrl, grid_n) < (1 << 31) and dim <= 65535 * 64
+
+
+def _build_triton_csr_np(
+    col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n_samples, k1, p1 = basis_np.shape
+    col_i32 = np.ascontiguousarray(col_idx_np, dtype=np.int32)
+    flat_cols = col_idx_np.reshape(-1)
+    counts = np.bincount(flat_cols, minlength=n_ctrl)
+    row_ptr = np.zeros(n_ctrl + 1, dtype=np.int32)
+    np.cumsum(counts, out=row_ptr[1:])
+    if flat_cols.size == 0:
+        sample_idx = np.empty(0, dtype=np.int32)
+        cp_basis = np.empty((0, k1), dtype=np.float64)
+    else:
+        order = np.argsort(flat_cols, kind="stable")
+        sample_idx = np.ascontiguousarray(order // p1, dtype=np.int32)
+        cp_basis = np.ascontiguousarray(
+            basis_np.transpose(0, 2, 1).reshape(n_samples * p1, k1)[order],
+            dtype=np.float64,
+        )
+    return col_i32, row_ptr, sample_idx, cp_basis
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _triton_curve_fwd_kernel(
+        cp_ptr,
+        col_ptr,
+        basis_ptr,
+        out_ptr,
+        grid_n,
+        n_samples,
+        dim,
+        s_cp_b,
+        s_cp_m,
+        s_cp_d,
+        s_out_b,
+        s_out_n,
+        s_out_k,
+        s_out_d,
+        K1: tl.constexpr,
+        P1: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_bn = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        pid_b = pid_bn // grid_n
+        pid_n = pid_bn % grid_n
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+        mask_n = offs_n < n_samples
+        mask_d = offs_d < dim
+        mask_nd = mask_n[:, None] & mask_d[None, :]
+
+        cp_base = cp_ptr + pid_b * s_cp_b
+        out_base = out_ptr + pid_b * s_out_b
+        s_out_k64 = tl.full((), 0, tl.int64) + s_out_k
+
+        for k in tl.static_range(K1):
+            acc = tl.zeros((BLOCK_N, BLOCK_D), dtype=cp_ptr.dtype.element_ty)
+            for j in tl.static_range(P1):
+                col = tl.load(col_ptr + offs_n * P1 + j, mask=mask_n, other=0).to(tl.int64)
+                w = tl.load(basis_ptr + (offs_n * K1 + k) * P1 + j, mask=mask_n, other=0.0)
+                cval = tl.load(
+                    cp_base + col[:, None] * s_cp_m + offs_d[None, :] * s_cp_d,
+                    mask=mask_nd,
+                    other=0.0,
+                )
+                acc += w[:, None] * cval
+            tl.store(
+                out_base + offs_n[:, None] * s_out_n + k * s_out_k64 + offs_d[None, :] * s_out_d,
+                acc,
+                mask=mask_nd,
+            )
+
+    @triton.jit
+    def _triton_curve_bwd_kernel(
+        go_ptr,
+        row_ptr,
+        sample_idx_ptr,
+        cp_basis_ptr,
+        gcp_ptr,
+        n_ctrl,
+        dim,
+        s_go_b,
+        s_go_n,
+        s_go_k,
+        s_go_d,
+        s_gcp_b,
+        s_gcp_m,
+        s_gcp_d,
+        K1: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_bm = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        pid_b = pid_bm // n_ctrl
+        pid_m = pid_bm % n_ctrl
+
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+        mask_d = offs_d < dim
+
+        start = tl.load(row_ptr + pid_m).to(tl.int64)
+        end = tl.load(row_ptr + pid_m + 1).to(tl.int64)
+
+        go_b_base = go_ptr + pid_b * s_go_b + offs_d[None, :] * s_go_d
+        s_go_k64 = tl.full((), 0, tl.int64) + s_go_k
+        acc = tl.zeros((BLOCK_S, BLOCK_D), dtype=go_ptr.dtype.element_ty)
+        offs_s_init = tl.arange(0, BLOCK_S).to(tl.int64)
+
+        s = start
+        while s < end:
+            offs_s = s + offs_s_init
+            mask_s = offs_s < end
+            mask_sd = mask_s[:, None] & mask_d[None, :]
+            n = tl.load(sample_idx_ptr + offs_s, mask=mask_s, other=0).to(tl.int64)
+            go_sn_base = go_b_base + n[:, None] * s_go_n
+            for k in tl.static_range(K1):
+                w = tl.load(cp_basis_ptr + offs_s * K1 + k, mask=mask_s, other=0.0)
+                g = tl.load(go_sn_base + k * s_go_k64, mask=mask_sd, other=0.0)
+                acc += w[:, None] * g
+            s += BLOCK_S
+
+        out_d = tl.sum(acc, axis=0)
+        tl.store(
+            gcp_ptr + pid_b * s_gcp_b + pid_m * s_gcp_m + offs_d * s_gcp_d,
+            out_d,
+            mask=mask_d,
+        )
+
+    @torch.library.custom_op("rtgeomdl::triton_curve_fwd", mutates_args=())
+    def _triton_curve_fwd_op(
+        cp: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> Tensor:
+        bsz, _, dim = cp.shape
+        n_samples = col_i32.shape[0]
+        out = cp.new_empty((bsz, n_samples, k1, dim))
+        if bsz == 0 or n_samples == 0 or dim == 0:
+            return out
+        block_n = 32
+        block_d = min(64, max(1, triton.next_power_of_2(dim)))
+        num_warps = 2 if block_d <= 16 else 4
+        grid_n = triton.cdiv(n_samples, block_n)
+        grid_d = triton.cdiv(dim, block_d)
+        with torch.cuda.device(cp.device):
+            _triton_curve_fwd_kernel[(bsz * grid_n, grid_d)](
+                cp,
+                col_i32,
+                basis,
+                out,
+                grid_n,
+                n_samples,
+                dim,
+                cp.stride(0),
+                cp.stride(1),
+                cp.stride(2),
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                out.stride(3),
+                K1=k1,
+                P1=p1,
+                BLOCK_N=block_n,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+        return out
+
+    @_triton_curve_fwd_op.register_fake
+    def _triton_curve_fwd_fake(
+        cp: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> Tensor:
+        return cp.new_empty((cp.shape[0], col_i32.shape[0], k1, cp.shape[2]))
+
+    @torch.library.custom_op("rtgeomdl::triton_curve_bwd", mutates_args=())
+    def _triton_curve_bwd_op(
+        go: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> Tensor:
+        bsz, n_samples, _, dim = go.shape
+        gcp = go.new_empty((bsz, n_ctrl, dim))
+        if bsz == 0 or dim == 0:
+            return gcp
+        if n_samples == 0:
+            gcp.zero_()
+            return gcp
+        block_d = min(64, max(1, triton.next_power_of_2(dim)))
+        block_s = 32
+        num_warps = 2 if block_d <= 16 else 4
+        grid_d = triton.cdiv(dim, block_d)
+        with torch.cuda.device(go.device):
+            _triton_curve_bwd_kernel[(bsz * n_ctrl, grid_d)](
+                go,
+                row_ptr,
+                sample_idx,
+                cp_basis,
+                gcp,
+                n_ctrl,
+                dim,
+                go.stride(0),
+                go.stride(1),
+                go.stride(2),
+                go.stride(3),
+                gcp.stride(0),
+                gcp.stride(1),
+                gcp.stride(2),
+                K1=k1,
+                BLOCK_S=block_s,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+        return gcp
+
+    @_triton_curve_bwd_op.register_fake
+    def _triton_curve_bwd_fake(
+        go: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> Tensor:
+        return go.new_empty((go.shape[0], n_ctrl, go.shape[3]))
+
+    def _setup_triton_curve_ctx(ctx: Any, inputs: tuple[Any, ...], output: Tensor) -> None:
+        _, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1 = inputs
+        ctx.save_for_backward(col_i32, basis, row_ptr, sample_idx, cp_basis)
+        ctx.n_ctrl = n_ctrl
+        ctx.k1 = k1
+        ctx.p1 = p1
+
+    def _triton_curve_fwd_autograd_bwd(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
+        col_i32, basis, row_ptr, sample_idx, cp_basis = ctx.saved_tensors
+        dev = grad_out.device
+        go = grad_out if grad_out.dtype == cp_basis.dtype else grad_out.to(dtype=cp_basis.dtype)
+        if _autocast_disabled_active(dev):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                gcp = _triton_curve_bwd_op(
+                    go, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
+                )
+        else:
+            gcp = _triton_curve_bwd_op(
+                go, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
+            )
+        return gcp, None, None, None, None, None, None, None, None
+
+    def _triton_curve_bwd_autograd_bwd(ctx: Any, grad_cp: Tensor) -> tuple[Tensor | None, ...]:
+        col_i32, basis, row_ptr, sample_idx, cp_basis = ctx.saved_tensors
+        dev = grad_cp.device
+        gcp = grad_cp if grad_cp.dtype == basis.dtype else grad_cp.to(dtype=basis.dtype)
+        if _autocast_disabled_active(dev):
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                go = _triton_curve_fwd_op(
+                    gcp, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
+                )
+        else:
+            go = _triton_curve_fwd_op(
+                gcp, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
+            )
+        return go, None, None, None, None, None, None, None, None
+
+    _triton_curve_fwd_op.register_autograd(
+        _triton_curve_fwd_autograd_bwd, setup_context=_setup_triton_curve_ctx
+    )
+    _triton_curve_bwd_op.register_autograd(
+        _triton_curve_bwd_autograd_bwd, setup_context=_setup_triton_curve_ctx
+    )
+
+
+def _contract_triton_1d(
+    field: Tensor,
+    col_i32: Tensor,
+    basis: Tensor,
+    row_ptr: Tensor,
+    sample_idx: Tensor,
+    cp_basis: Tensor,
+    n_ctrl: int,
+    n_samples: int,
+    k1: int,
+    p1: int,
+) -> Tensor:
+    batch = field.shape[:-2]
+    dim = field.shape[-1]
+    if not batch:
+        out_4d = _triton_curve_fwd_op(
+            field.unsqueeze(0), col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+        )
+        return out_4d.squeeze(0).squeeze(-2) if k1 == 1 else out_4d.squeeze(0)
+    if len(batch) == 1:
+        out_4d = _triton_curve_fwd_op(
+            field, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+        )
+        return out_4d.squeeze(-2) if k1 == 1 else out_4d
+    b_total = math.prod(batch)
+    out_4d = _triton_curve_fwd_op(
+        field.reshape(b_total, n_ctrl, dim),
+        col_i32,
+        basis,
+        row_ptr,
+        sample_idx,
+        cp_basis,
+        n_ctrl,
+        k1,
+        p1,
+    )
+    if k1 == 1:
+        return out_4d.view(*batch, n_samples, dim)
+    return out_4d.view(*batch, n_samples, k1, dim)

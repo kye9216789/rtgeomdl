@@ -41,6 +41,14 @@ from rtgeomdl.torch._kernels import (
     _restore_buffer_from_f64,
     _select_basis_tensor,
 )
+from rtgeomdl.torch._triton_kernels import (
+    _TRITON_MAX_K1,
+    _TRITON_MAX_P1,
+    _build_triton_csr_np,
+    _contract_triton_1d,
+    _is_triton_available,
+    _triton_curve_eligible,
+)
 
 
 class NurbsCurveLayer(nn.Module):
@@ -82,6 +90,10 @@ class NurbsCurveLayer(nn.Module):
         self.block_basis_mode = validated_block
         self._col_indices_np = col_idx_np
         self._basis_vals_f64 = basis_np
+        self._triton_csr_np: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._triton_cache: dict[
+            tuple[torch.device, torch.dtype], tuple[Tensor, Tensor, Tensor, Tensor, Tensor]
+        ] = {}
         self.register_buffer(
             "col_indices",
             torch.from_numpy(col_idx_np).to(device=eff_dev),
@@ -93,6 +105,61 @@ class NurbsCurveLayer(nn.Module):
             persistent=False,
         )
         self._install_basis_plan(eff_dev, buf_dtype)
+        self._maybe_prewarm_triton(self.basis_vals.device, buf_dtype)
+
+    def _can_build_triton_csr(self) -> bool:
+        p1 = self.degree + 1
+        k1 = self.deriv_order + 1
+        return (
+            _is_triton_available()
+            and self.num_ctrlpts > 0
+            and 1 <= p1 <= _TRITON_MAX_P1
+            and 1 <= k1 <= _TRITON_MAX_K1
+            and self.num_samples * p1 < (1 << 31)
+        )
+
+    def _ensure_triton_tensors(
+        self, dev: torch.device, acc_dtype: torch.dtype
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        key = (dev, acc_dtype)
+        cached = self._triton_cache.get(key)
+        if cached is not None:
+            return cached
+        if self._triton_csr_np is None:
+            self._triton_csr_np = _build_triton_csr_np(
+                self._col_indices_np, self._basis_vals_f64, self.num_ctrlpts
+            )
+        col_i32_np, row_ptr_np, sample_idx_np, cp_basis_f64 = self._triton_csr_np
+        with torch.inference_mode(False):
+            col_i32 = torch.from_numpy(col_i32_np).to(device=dev).contiguous().clone()
+            row_ptr = torch.from_numpy(row_ptr_np).to(device=dev).contiguous().clone()
+            sample_idx = torch.from_numpy(sample_idx_np).to(device=dev).contiguous().clone()
+            basis_t = (
+                torch.from_numpy(self._basis_vals_f64)
+                .to(dtype=acc_dtype)
+                .to(device=dev)
+                .contiguous()
+                .clone()
+            )
+            cp_basis = (
+                torch.from_numpy(cp_basis_f64)
+                .to(dtype=acc_dtype)
+                .to(device=dev)
+                .contiguous()
+                .clone()
+            )
+        entry = (col_i32, basis_t, row_ptr, sample_idx, cp_basis)
+        if dev.type != "meta":
+            self._triton_cache[key] = entry
+        return entry
+
+    def _maybe_prewarm_triton(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
+        if (
+            dev.type == "cuda"
+            and buf_dtype in (torch.float32, torch.float64)
+            and self._can_build_triton_csr()
+        ):
+            self._ensure_triton_tensors(dev, buf_dtype)
 
     def _install_basis_plan(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
         (
@@ -145,6 +212,7 @@ class NurbsCurveLayer(nn.Module):
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsCurveLayer:
         super()._apply(fn, recurse=recurse)
+        self._triton_cache.clear()
         self.basis_vals = _restore_buffer_from_f64(self.basis_vals, self._basis_vals_f64)
         dev = self.basis_vals.device
         new_plan_dtype = _accum_dtype(self.basis_vals.dtype)
@@ -155,11 +223,13 @@ class NurbsCurveLayer(nn.Module):
             and new_plan_dtype != self._plan_dtype
         ):
             self._install_basis_plan(dev, new_plan_dtype)
+            self._maybe_prewarm_triton(dev, new_plan_dtype)
             return self
         if self.dense_basis is not None and self._dense_basis_f64 is not None:
             self.dense_basis = _restore_buffer_from_f64(self.dense_basis, self._dense_basis_f64)
         if self.block_basis is not None and self._block_basis_f64 is not None:
             self.block_basis = _restore_buffer_from_f64(self.block_basis, self._block_basis_f64)
+        self._maybe_prewarm_triton(dev, new_plan_dtype)
         return self
 
     def _contract_field_chunked(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
@@ -192,6 +262,24 @@ class NurbsCurveLayer(nn.Module):
         acc_dtype = field.dtype
         dev = field.device
         k1 = self.deriv_order + 1
+        if _triton_curve_eligible(
+            field, self.num_ctrlpts, self.num_samples, k1, self.degree + 1
+        ) and (not torch.compiler.is_compiling() or (dev, acc_dtype) in self._triton_cache):
+            col_i32, basis_t, row_ptr, sample_idx, cp_basis = self._ensure_triton_tensors(
+                dev, acc_dtype
+            )
+            return _contract_triton_1d(
+                field,
+                col_i32,
+                basis_t,
+                row_ptr,
+                sample_idx,
+                cp_basis,
+                self.num_ctrlpts,
+                self.num_samples,
+                k1,
+                self.degree + 1,
+            )
         if self.dense_basis is not None and self._dense_basis_f64 is not None:
             dense = _select_basis_tensor(self.dense_basis, self._dense_basis_f64, dev, acc_dtype)
             return _contract_dense_1d(
