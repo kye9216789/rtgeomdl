@@ -1941,3 +1941,237 @@ def test_torch_tier2_batch_weight_shape_empty_and_order_validation():
     assert o1024.shape == (1, 1, 1025, 3)
     o1024.sum().backward()
     assert u1024.grad is not None and p1024.grad is not None
+
+
+def test_torch_batched_project_curve_and_surface_parity_gradcheck_and_empty() -> None:
+    rng = np.random.default_rng(146)
+    deg, n_ctrl, dim = 3, 6, 3
+    knots = rt.generate_uniform_knots(deg, n_ctrl)
+    base_cp = np.stack(
+        [
+            np.linspace(0.0, 2.0, n_ctrl),
+            np.sin(np.linspace(0.0, np.pi, n_ctrl)),
+            0.3 * np.cos(np.linspace(0.0, np.pi, n_ctrl)),
+        ],
+        axis=-1,
+    )
+    cp_b_np = base_cp[None, :, :] + 0.08 * rng.standard_normal((3, n_ctrl, dim))
+    w_b_np = np.exp(rng.uniform(-0.3, 0.3, (3, n_ctrl)))
+    t_b_np = np.stack(
+        [
+            np.linspace(0.2, 1.8, 4),
+            np.full(4, 0.9),
+            np.full(4, 0.5),
+        ],
+        axis=-1,
+    )[None, :, :] + 0.05 * rng.standard_normal((3, 4, dim))
+    init_u_b = np.broadcast_to(np.linspace(0.15, 0.85, 4), (3, 4)).copy()
+
+    t_shared_g = torch.tensor(t_b_np, dtype=torch.float64, requires_grad=True)
+    p_shared_g = torch.tensor(cp_b_np[0], dtype=torch.float64, requires_grad=True)
+    w_shared_g = torch.tensor(w_b_np[0], dtype=torch.float64, requires_grad=True)
+    d_sg = rtt.project_curve_distance(
+        t_shared_g, p_shared_g, knots, deg, weights=w_shared_g, squared=True, init_u=init_u_b
+    )
+    assert d_sg.shape == (3, 4)
+    d_sg.sum().backward()
+    for b in range(3):
+        tb = torch.tensor(t_b_np[b], dtype=torch.float64, requires_grad=True)
+        pb = torch.tensor(cp_b_np[0], dtype=torch.float64, requires_grad=True)
+        wb = torch.tensor(w_b_np[0], dtype=torch.float64, requires_grad=True)
+        db = rtt.project_curve_distance(
+            tb, pb, knots, deg, weights=wb, squared=True, init_u=init_u_b[b]
+        )
+        torch.testing.assert_close(d_sg[b], db, atol=1e-13, rtol=1e-13)
+        db.sum().backward()
+        assert t_shared_g.grad is not None and tb.grad is not None
+        torch.testing.assert_close(t_shared_g.grad[b], tb.grad, atol=1e-12, rtol=1e-12)
+
+    t_bc = torch.tensor(t_b_np[:2, None, :, :], dtype=torch.float64, requires_grad=True)
+    p_bc = torch.tensor(cp_b_np[None, :2, :, :], dtype=torch.float64, requires_grad=True)
+    w_bc = torch.tensor(w_b_np[None, :2, :], dtype=torch.float64, requires_grad=True)
+    init_bc = torch.tensor(init_u_b[:2, None, :], dtype=torch.float64)
+    assert torch.autograd.gradcheck(
+        lambda t_, p_, w_: rtt.project_curve_distance(
+            t_, p_, knots, deg, weights=w_, squared=True, init_u=init_bc
+        ),
+        (t_bc, p_bc, w_bc),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    assert torch.autograd.gradcheck(
+        lambda t_, p_, w_: rtt.project_curve(
+            t_, p_, knots, deg, weights=w_, squared_dist=False, init_u=init_bc
+        ),
+        (t_bc, p_bc, w_bc),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+    u_c, pts_c, dist_c = rtt.project_curve(t_bc, p_bc, knots, deg, weights=w_bc, squared_dist=True)
+    assert u_c.shape == (2, 2, 4) and pts_c.shape == (2, 2, 4, dim) and dist_c.shape == (2, 2, 4)
+    dist_c.sum().backward()
+    assert t_bc.grad is not None and p_bc.grad is not None and w_bc.grad is not None
+
+    pu, pv, nu, nv = 2, 2, 4, 4
+    ku = rt.generate_uniform_knots(pu, nu)
+    kv = rt.generate_uniform_knots(pv, nv)
+    gx, gy = np.meshgrid(np.linspace(0.0, 2.0, nu), np.linspace(0.0, 2.0, nv), indexing="ij")
+    gz = 0.25 * np.sin(gx) * np.cos(gy)
+    sbase = np.stack([gx, gy, gz], axis=-1)
+    scp_b_np = sbase[None, :, :, :] + 0.05 * rng.standard_normal((2, nu, nv, 3))
+    sw_b_np = np.exp(rng.uniform(-0.2, 0.2, (2, nu, nv)))
+    st_b_np = np.array(
+        [[[0.6, 0.7, 0.8], [1.3, 1.1, 0.7]], [[0.5, 1.4, 0.9], [1.4, 0.6, 0.8]]], dtype=np.float64
+    )
+
+    st_sg = torch.tensor(st_b_np, dtype=torch.float64, requires_grad=True)
+    sp_sg = torch.tensor(scp_b_np[0], dtype=torch.float64, requires_grad=True)
+    sw_sg = torch.tensor(sw_b_np[0], dtype=torch.float64, requires_grad=True)
+    sd_sg = rtt.project_surface_distance(st_sg, sp_sg, ku, kv, pu, pv, weights=sw_sg, squared=True)
+    assert sd_sg.shape == (2, 2)
+    sd_sg.sum().backward()
+    for b in range(2):
+        stb = torch.tensor(st_b_np[b], dtype=torch.float64, requires_grad=True)
+        spb = torch.tensor(scp_b_np[0], dtype=torch.float64, requires_grad=True)
+        swb = torch.tensor(sw_b_np[0], dtype=torch.float64, requires_grad=True)
+        sdb = rtt.project_surface_distance(stb, spb, ku, kv, pu, pv, weights=swb, squared=True)
+        torch.testing.assert_close(sd_sg[b], sdb, atol=1e-13, rtol=1e-13)
+        sdb.sum().backward()
+        assert st_sg.grad is not None and stb.grad is not None
+        torch.testing.assert_close(st_sg.grad[b], stb.grad, atol=1e-12, rtol=1e-12)
+
+    st_bc = torch.tensor(st_b_np[:, None, :, :], dtype=torch.float64, requires_grad=True)
+    sp_bc = torch.tensor(scp_b_np[None, :, :, :, :], dtype=torch.float64, requires_grad=True)
+    sw_bc = torch.tensor(sw_b_np[None, :, :, :], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda t_, p_, w_: rtt.project_surface_distance(
+            t_, p_, ku, kv, pu, pv, weights=w_, squared=True
+        ),
+        (st_bc, sp_bc, sw_bc),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    assert torch.autograd.gradcheck(
+        lambda t_, p_, w_: rtt.project_surface(
+            t_, p_, ku, kv, pu, pv, weights=w_, squared_dist=False
+        ),
+        (st_bc, sp_bc, sw_bc),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+    for b_shape in ((0,), (2, 0)):
+        t0 = torch.empty((*b_shape, 4, dim), dtype=torch.float64, requires_grad=True)
+        p1 = torch.tensor(cp_b_np[0], dtype=torch.float64, requires_grad=True)
+        w1 = torch.tensor(w_b_np[0], dtype=torch.float64, requires_grad=True)
+        d0 = rtt.project_curve_distance(t0, p1, knots, deg, weights=w1)
+        assert d0.shape == (*b_shape, 4)
+        d0.sum().backward()
+        assert t0.grad is not None and t0.grad.shape == t0.shape
+        assert p1.grad is not None and torch.all(p1.grad == 0.0)
+        assert w1.grad is not None and torch.all(w1.grad == 0.0)
+
+        st0 = torch.empty((*b_shape, 2, 3), dtype=torch.float64, requires_grad=True)
+        sp1 = torch.tensor(scp_b_np[0], dtype=torch.float64, requires_grad=True)
+        sw1 = torch.tensor(sw_b_np[0], dtype=torch.float64, requires_grad=True)
+        su0, sv0, spts0, sd0 = rtt.project_surface(st0, sp1, ku, kv, pu, pv, weights=sw1)
+        assert su0.shape == (*b_shape, 2) and sv0.shape == (*b_shape, 2)
+        assert spts0.shape == (*b_shape, 2, 3) and sd0.shape == (*b_shape, 2)
+        (su0.sum() + sd0.sum()).backward()
+        assert st0.grad is not None and sp1.grad is not None and sw1.grad is not None
+        assert torch.all(sp1.grad == 0.0) and torch.all(sw1.grad == 0.0)
+
+    tm0 = torch.empty((2, 0, dim), dtype=torch.float64, requires_grad=True)
+    pm0 = torch.tensor(cp_b_np[:2], dtype=torch.float64, requires_grad=True)
+    wm0 = torch.tensor(w_b_np[:2], dtype=torch.float64, requires_grad=True)
+    dm0 = rtt.project_curve_distance(tm0, pm0, knots, deg, weights=wm0)
+    assert dm0.shape == (2, 0)
+    dm0.sum().backward()
+    assert tm0.grad is not None and pm0.grad is not None and wm0.grad is not None
+    assert torch.all(pm0.grad == 0.0) and torch.all(wm0.grad == 0.0)
+
+    with pytest.raises(rt.NurbsError):
+        rtt.project_curve_distance(
+            torch.empty((0, 4, dim), dtype=torch.float64),
+            torch.full((1, n_ctrl, dim), float("nan"), dtype=torch.float64),
+            knots,
+            deg,
+        )
+    with pytest.raises(rt.NurbsError):
+        rtt.project_curve_distance(
+            torch.empty((0, 4, dim), dtype=torch.float64),
+            torch.ones((1, n_ctrl, dim), dtype=torch.float64),
+            knots,
+            deg,
+            weights=torch.full((1, n_ctrl), -1.0, dtype=torch.float64),
+        )
+    with pytest.raises(rt.NurbsError):
+        rtt.project_curve_distance(
+            torch.full((1, 4, dim), float("nan"), dtype=torch.float64),
+            torch.empty((0, n_ctrl, dim), dtype=torch.float64),
+            knots,
+            deg,
+        )
+    with pytest.raises(rt.NurbsError):
+        rtt.project_curve_distance(
+            torch.empty((0, 4, dim), dtype=torch.float64),
+            torch.ones((1, n_ctrl, dim), dtype=torch.float64),
+            knots,
+            deg,
+            init_u=np.array([[float("nan"), 0.2, 0.5, 0.8]]),
+        )
+    with pytest.raises(rt.DomainError):
+        rtt.project_curve_distance(
+            torch.empty((0, 4, dim), dtype=torch.float64),
+            torch.ones((1, n_ctrl, dim), dtype=torch.float64),
+            knots,
+            deg,
+            max_iter=0,
+        )
+    with pytest.raises(rt.NurbsError):
+        rtt.project_curve_distance(
+            torch.zeros((2, 4, dim), dtype=torch.float64),
+            torch.ones((2, n_ctrl, dim), dtype=torch.float64),
+            knots,
+            deg,
+            weights=torch.ones((2, 1), dtype=torch.float64),
+        )
+    with pytest.raises(ValueError):
+        rtt.project_curve_distance(
+            torch.zeros((2, 4, 2), dtype=torch.float64),
+            torch.ones((2, n_ctrl, 3), dtype=torch.float64),
+            knots,
+            deg,
+        )
+    with pytest.raises(rt.NurbsError):
+        rtt.project_surface_distance(
+            torch.empty((0, 2, 3), dtype=torch.float64),
+            torch.ones((1, nu, nv, 3), dtype=torch.float64),
+            ku,
+            kv,
+            pu,
+            pv,
+            weights=torch.full((1, nu, nv), -1.0, dtype=torch.float64),
+        )
+
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        dev = torch.device("mps")
+        tm = torch.tensor(t_b_np[:2], dtype=torch.float32, device=dev, requires_grad=True)
+        pm = torch.tensor(cp_b_np[:2], dtype=torch.float32, device=dev, requires_grad=True)
+        wm = torch.tensor(w_b_np[:2], dtype=torch.float32, device=dev, requires_grad=True)
+        dm = rtt.project_curve_distance(tm, pm, knots, deg, weights=wm, squared=True)
+        assert dm.device.type == "mps" and dm.dtype == torch.float32 and dm.shape == (2, 4)
+        dm.sum().backward()
+        assert tm.grad is not None and pm.grad is not None and wm.grad is not None
+        assert tm.grad.device.type == "mps" and torch.isfinite(tm.grad).all()
+        stm = torch.tensor(st_b_np, dtype=torch.float32, device=dev, requires_grad=True)
+        spm = torch.tensor(scp_b_np, dtype=torch.float32, device=dev, requires_grad=True)
+        sdm = rtt.project_surface_distance(stm, spm, ku, kv, pu, pv, squared=True)
+        assert sdm.device.type == "mps" and sdm.shape == (2, 2)
+        sdm.sum().backward()
+        assert stm.grad is not None and spm.grad is not None and torch.isfinite(spm.grad).all()

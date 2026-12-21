@@ -9,16 +9,18 @@ from torch import Tensor
 
 from rtgeomdl._core import (
     CurveLsqDiffPlan,
-    NurbsCurve,
-    NurbsSurface,
     SurfaceLsqDiffPlan,
-    project_curve_distance_vjp,
-    project_curve_vjp,
-    project_surface_distance_vjp,
-    project_surface_vjp,
+)
+from rtgeomdl._diff_common import (
+    broadcast_project_shapes as _broadcast_project_shapes,
+    host_project_curve_backward as _host_project_curve_backward,
+    host_project_curve_forward as _host_project_curve_forward,
+    host_project_surface_backward as _host_project_surface_backward,
+    host_project_surface_forward as _host_project_surface_forward,
 )
 from rtgeomdl.torch._common import (
     _as_f64_1d,
+    _as_f64_nd,
     _from_numpy_device_dtype,
     _from_numpy_like,
     _promote_dtypes,
@@ -45,24 +47,40 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
     ) -> Tensor:
         _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
         out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        batch, shared_geom = _broadcast_project_shapes(
+            tuple(targets.shape),
+            tuple(ctrlpts.shape),
+            None if weights is None else tuple(weights.shape),
+            2,
+            None if init_u_np is None else init_u_np.shape,
+        )
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        curve = NurbsCurve(degree, p_np, knots_np, w_np)
-        proj = curve.project_points_batch(
+        params_np, _, out_np, curves = _host_project_curve_forward(
             t_np,
-            init_u=init_u_np,
-            point_tol=point_tol,
-            cosine_tol=cosine_tol,
-            max_iter=max_iter,
+            p_np,
+            w_np,
+            knots_np,
+            degree,
+            squared,
+            init_u_np,
+            point_tol,
+            cosine_tol,
+            max_iter,
+            batch,
+            shared_geom,
         )
-        params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
-        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
-        out_np = dists_np * dists_np if squared else dists_np
-        ctx.curve = curve
+        ctx.curves = curves
         ctx.t_np = t_np
+        ctx.p_np = p_np
+        ctx.w_np = w_np
         ctx.params_np = params_np
+        ctx.knots_np = knots_np
+        ctx.degree = degree
         ctx.squared = squared
+        ctx.batch = batch
+        ctx.shared_geom = shared_geom
         ctx.t_ref = targets
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
@@ -72,16 +90,27 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
     def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("project_curve_distance")
         gd_np = _to_f64_numpy(grad_dist)
-        vjp = project_curve_distance_vjp(
-            ctx.curve, ctx.t_np, ctx.params_np, gd_np, squared=ctx.squared
+        gt_np, gp_np, gw_np = _host_project_curve_backward(
+            ctx.t_np,
+            ctx.p_np,
+            ctx.w_np,
+            ctx.params_np,
+            ctx.knots_np,
+            ctx.degree,
+            ctx.squared,
+            ctx.batch,
+            ctx.shared_geom,
+            ctx.curves,
+            grad_u=None,
+            grad_points=None,
+            grad_dist=gd_np,
+            distance_only=True,
         )
-        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
-        )
+        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = _from_numpy_like(gp_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None
 
 
@@ -103,25 +132,43 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
     ) -> Tensor:
         _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
         out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        batch, shared_geom = _broadcast_project_shapes(
+            tuple(targets.shape),
+            tuple(ctrlpts.shape),
+            None if weights is None else tuple(weights.shape),
+            3,
+        )
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
-        proj = surf.project_points_batch(
+        pu_np, pv_np, _, out_np, surfs = _host_project_surface_forward(
             t_np,
-            point_tol=point_tol,
-            cosine_tol=cosine_tol,
-            max_iter=max_iter,
+            p_np,
+            w_np,
+            knots_u_np,
+            knots_v_np,
+            degree_u,
+            degree_v,
+            squared,
+            point_tol,
+            cosine_tol,
+            max_iter,
+            batch,
+            shared_geom,
         )
-        pu_np = np.ascontiguousarray(proj.params_u, dtype=np.float64)
-        pv_np = np.ascontiguousarray(proj.params_v, dtype=np.float64)
-        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
-        out_np = dists_np * dists_np if squared else dists_np
-        ctx.surf = surf
+        ctx.surfs = surfs
         ctx.t_np = t_np
+        ctx.p_np = p_np
+        ctx.w_np = w_np
         ctx.pu_np = pu_np
         ctx.pv_np = pv_np
+        ctx.ku_np = knots_u_np
+        ctx.kv_np = knots_v_np
+        ctx.pu = degree_u
+        ctx.pv = degree_v
         ctx.squared = squared
+        ctx.batch = batch
+        ctx.shared_geom = shared_geom
         ctx.t_ref = targets
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
@@ -131,16 +178,31 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
     def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("project_surface_distance")
         gd_np = _to_f64_numpy(grad_dist)
-        vjp = project_surface_distance_vjp(
-            ctx.surf, ctx.t_np, ctx.pu_np, ctx.pv_np, gd_np, squared=ctx.squared
+        gt_np, gp_np, gw_np = _host_project_surface_backward(
+            ctx.t_np,
+            ctx.p_np,
+            ctx.w_np,
+            ctx.pu_np,
+            ctx.pv_np,
+            ctx.ku_np,
+            ctx.kv_np,
+            ctx.pu,
+            ctx.pv,
+            ctx.squared,
+            ctx.batch,
+            ctx.shared_geom,
+            ctx.surfs,
+            grad_u=None,
+            grad_v=None,
+            grad_points=None,
+            grad_dist=gd_np,
+            distance_only=True,
         )
-        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
-        )
+        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = _from_numpy_like(gp_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None, None
 
 
@@ -161,25 +223,40 @@ class _ProjectCurveFn(torch.autograd.Function):
     ) -> tuple[Tensor, Tensor, Tensor]:
         _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
         out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        batch, shared_geom = _broadcast_project_shapes(
+            tuple(targets.shape),
+            tuple(ctrlpts.shape),
+            None if weights is None else tuple(weights.shape),
+            2,
+            None if init_u_np is None else init_u_np.shape,
+        )
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        curve = NurbsCurve(degree, p_np, knots_np, w_np)
-        proj = curve.project_points_batch(
+        params_np, points_np, d_out_np, curves = _host_project_curve_forward(
             t_np,
-            init_u=init_u_np,
-            point_tol=point_tol,
-            cosine_tol=cosine_tol,
-            max_iter=max_iter,
+            p_np,
+            w_np,
+            knots_np,
+            degree,
+            squared_dist,
+            init_u_np,
+            point_tol,
+            cosine_tol,
+            max_iter,
+            batch,
+            shared_geom,
         )
-        params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
-        points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
-        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
-        d_out_np = dists_np * dists_np if squared_dist else dists_np
-        ctx.curve = curve
+        ctx.curves = curves
         ctx.t_np = t_np
+        ctx.p_np = p_np
+        ctx.w_np = w_np
         ctx.params_np = params_np
+        ctx.knots_np = knots_np
+        ctx.degree = degree
         ctx.squared_dist = squared_dist
+        ctx.batch = batch
+        ctx.shared_geom = shared_geom
         ctx.t_ref = targets
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
@@ -202,22 +279,27 @@ class _ProjectCurveFn(torch.autograd.Function):
         gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
         gp_np = _to_f64_numpy(grad_points) if grad_points is not None else None
         gd_np = _to_f64_numpy(grad_dist) if grad_dist is not None else None
-        vjp = project_curve_vjp(
-            ctx.curve,
+        gt_np, gctrl_np, gw_np = _host_project_curve_backward(
             ctx.t_np,
+            ctx.p_np,
+            ctx.w_np,
             ctx.params_np,
+            ctx.knots_np,
+            ctx.degree,
+            ctx.squared_dist,
+            ctx.batch,
+            ctx.shared_geom,
+            ctx.curves,
             grad_u=gu_np,
             grad_points=gp_np,
             grad_dist=gd_np,
-            squared_dist=ctx.squared_dist,
+            distance_only=False,
         )
-        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
-        )
+        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = _from_numpy_like(gctrl_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None
 
 
@@ -239,26 +321,43 @@ class _ProjectSurfaceFn(torch.autograd.Function):
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         _require_same_device(targets, ("ctrlpts", ctrlpts), ("weights", weights))
         out_dtype = _promote_dtypes(targets, ctrlpts, weights)
+        batch, shared_geom = _broadcast_project_shapes(
+            tuple(targets.shape),
+            tuple(ctrlpts.shape),
+            None if weights is None else tuple(weights.shape),
+            3,
+        )
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
-        surf = NurbsSurface(degree_u, degree_v, p_np, knots_u_np, knots_v_np, w_np)
-        proj = surf.project_points_batch(
+        pu_np, pv_np, points_np, d_out_np, surfs = _host_project_surface_forward(
             t_np,
-            point_tol=point_tol,
-            cosine_tol=cosine_tol,
-            max_iter=max_iter,
+            p_np,
+            w_np,
+            knots_u_np,
+            knots_v_np,
+            degree_u,
+            degree_v,
+            squared_dist,
+            point_tol,
+            cosine_tol,
+            max_iter,
+            batch,
+            shared_geom,
         )
-        pu_np = np.ascontiguousarray(proj.params_u, dtype=np.float64)
-        pv_np = np.ascontiguousarray(proj.params_v, dtype=np.float64)
-        points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
-        dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
-        d_out_np = dists_np * dists_np if squared_dist else dists_np
-        ctx.surf = surf
+        ctx.surfs = surfs
         ctx.t_np = t_np
+        ctx.p_np = p_np
+        ctx.w_np = w_np
         ctx.pu_np = pu_np
         ctx.pv_np = pv_np
+        ctx.ku_np = knots_u_np
+        ctx.kv_np = knots_v_np
+        ctx.pu = degree_u
+        ctx.pv = degree_v
         ctx.squared_dist = squared_dist
+        ctx.batch = batch
+        ctx.shared_geom = shared_geom
         ctx.t_ref = targets
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
@@ -284,24 +383,31 @@ class _ProjectSurfaceFn(torch.autograd.Function):
         gv_np = _to_f64_numpy(grad_v) if grad_v is not None else None
         gp_np = _to_f64_numpy(grad_points) if grad_points is not None else None
         gd_np = _to_f64_numpy(grad_dist) if grad_dist is not None else None
-        vjp = project_surface_vjp(
-            ctx.surf,
+        gt_np, gctrl_np, gw_np = _host_project_surface_backward(
             ctx.t_np,
+            ctx.p_np,
+            ctx.w_np,
             ctx.pu_np,
             ctx.pv_np,
+            ctx.ku_np,
+            ctx.kv_np,
+            ctx.pu,
+            ctx.pv,
+            ctx.squared_dist,
+            ctx.batch,
+            ctx.shared_geom,
+            ctx.surfs,
             grad_u=gu_np,
             grad_v=gv_np,
             grad_points=gp_np,
             grad_dist=gd_np,
-            squared_dist=ctx.squared_dist,
+            distance_only=False,
         )
-        grad_t = _from_numpy_like(vjp.grad_targets, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = (
-            _from_numpy_like(vjp.grad_ctrlpts, ctx.p_ref) if ctx.needs_input_grad[1] else None
-        )
+        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
+        grad_p = _from_numpy_like(gctrl_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
-            grad_w = _from_numpy_like(vjp.grad_weights, ctx.w_ref)
+        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None, None
 
 
@@ -392,7 +498,7 @@ def project_curve_distance(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> Tensor:
-    init_np = _as_f64_1d(init_u) if init_u is not None else None
+    init_np = _as_f64_nd(init_u, "init_u") if init_u is not None else None
     p_tol = None if point_tol is None else float(point_tol)
     return _ProjectCurveDistanceFn.apply(
         targets,
@@ -451,7 +557,7 @@ def project_curve(
     cosine_tol: float = 1e-12,
     max_iter: int = 64,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    init_np = _as_f64_1d(init_u) if init_u is not None else None
+    init_np = _as_f64_nd(init_u, "init_u") if init_u is not None else None
     p_tol = None if point_tol is None else float(point_tol)
     return _ProjectCurveFn.apply(
         targets,

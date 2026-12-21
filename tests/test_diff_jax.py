@@ -1089,3 +1089,152 @@ def test_jax_tier2_batch_weight_shape_empty_and_order_validation():
         rtj.eval_curve_ders(
             u, jnp.empty((0, n_ctrl, dim), dtype=jnp.float64), knots, deg, order=1025
         )
+
+
+def test_jax_batched_project_curve_and_surface_jit_vmap_check_grads_and_empty() -> None:
+    rng = np.random.default_rng(1460)
+    deg, n_ctrl, dim = 3, 6, 3
+    knots = rt.generate_uniform_knots(deg, n_ctrl)
+    base_cp = np.stack(
+        [
+            np.linspace(0.0, 2.0, n_ctrl),
+            np.sin(np.linspace(0.0, np.pi, n_ctrl)),
+            0.3 * np.cos(np.linspace(0.0, np.pi, n_ctrl)),
+        ],
+        axis=-1,
+    )
+    cp_b = jnp.asarray(base_cp[None, :, :] + 0.08 * rng.standard_normal((3, n_ctrl, dim)), dtype=jnp.float64)
+    w_b = jnp.asarray(np.exp(rng.uniform(-0.3, 0.3, (3, n_ctrl))), dtype=jnp.float64)
+    t_b = jnp.asarray(
+        np.stack(
+            [np.linspace(0.2, 1.8, 4), np.full(4, 0.9), np.full(4, 0.5)], axis=-1
+        )[None, :, :]
+        + 0.05 * rng.standard_normal((3, 4, dim)),
+        dtype=jnp.float64,
+    )
+    init_u_b = jnp.asarray(np.broadcast_to(np.linspace(0.15, 0.85, 4), (3, 4)), dtype=jnp.float64)
+
+    val_sg, grads_sg = jax.jit(
+        jax.value_and_grad(
+            lambda t_, p_, w_, u0_: jnp.sum(
+                rtj.project_curve_distance(t_, p_, knots, deg, weights=w_, squared=True, init_u=u0_)
+            ),
+            argnums=(0, 1, 2),
+        )
+    )(t_b, cp_b[0], w_b[0], init_u_b)
+    assert bool(jnp.isfinite(val_sg))
+    assert grads_sg[0].shape == t_b.shape and grads_sg[1].shape == cp_b[0].shape
+    for b in range(3):
+        ref_d = rtj.project_curve_distance(t_b[b], cp_b[0], knots, deg, weights=w_b[0], squared=True, init_u=init_u_b[b])
+        got_d = rtj.project_curve_distance(t_b, cp_b[0], knots, deg, weights=w_b[0], squared=True, init_u=init_u_b)[b]
+        np.testing.assert_allclose(np.asarray(got_d), np.asarray(ref_d), atol=1e-13, rtol=1e-13)
+
+    t_bc = t_b[:2, None, :, :]
+    p_bc = cp_b[None, :2, :, :]
+    w_bc = w_b[None, :2, :]
+    check_grads(
+        lambda t_, p_, w_: rtj.project_curve_distance(t_, p_, knots, deg, weights=w_, squared=True),
+        (t_bc, p_bc, w_bc),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    check_grads(
+        lambda t_, p_, w_: rtj.project_curve(t_, p_, knots, deg, weights=w_, squared_dist=False),
+        (t_bc, p_bc, w_bc),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+    vmap_d = jax.jit(
+        jax.vmap(lambda t_, p_, w_: rtj.project_curve_distance(t_, p_, knots, deg, weights=w_, squared=True))
+    )(t_b, cp_b, w_b)
+    direct_d = jax.jit(
+        lambda t_, p_, w_: rtj.project_curve_distance(t_, p_, knots, deg, weights=w_, squared=True)
+    )(t_b, cp_b, w_b)
+    np.testing.assert_allclose(np.asarray(vmap_d), np.asarray(direct_d), atol=1e-13, rtol=1e-13)
+
+    pu, pv, nu, nv = 2, 2, 4, 4
+    ku = rt.generate_uniform_knots(pu, nu)
+    kv = rt.generate_uniform_knots(pv, nv)
+    gx, gy = np.meshgrid(np.linspace(0.0, 2.0, nu), np.linspace(0.0, 2.0, nv), indexing="ij")
+    sbase = np.stack([gx, gy, 0.25 * np.sin(gx) * np.cos(gy)], axis=-1)
+    scp_b = jnp.asarray(sbase[None, :, :, :] + 0.05 * rng.standard_normal((2, nu, nv, 3)), dtype=jnp.float64)
+    sw_b = jnp.asarray(np.exp(rng.uniform(-0.2, 0.2, (2, nu, nv))), dtype=jnp.float64)
+    st_b = jnp.asarray(
+        [[[0.6, 0.7, 0.8], [1.3, 1.1, 0.7]], [[0.5, 1.4, 0.9], [1.4, 0.6, 0.8]]], dtype=jnp.float64
+    )
+    check_grads(
+        lambda t_, p_, w_: rtj.project_surface_distance(t_, p_, ku, kv, pu, pv, weights=w_, squared=True),
+        (st_b[:, None, :, :], scp_b[None, :, :, :, :], sw_b[None, :, :, :]),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    check_grads(
+        lambda t_, p_, w_: rtj.project_surface(t_, p_, ku, kv, pu, pv, weights=w_, squared_dist=False),
+        (st_b[:, None, :, :], scp_b[None, :, :, :, :], sw_b[None, :, :, :]),
+        order=1,
+        modes=["rev"],
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+    t0 = jnp.empty((0, 4, dim), dtype=jnp.float64)
+    gt0, gp0, gw0 = jax.jit(
+        jax.grad(
+            lambda t_, p_, w_: jnp.sum(rtj.project_curve_distance(t_, p_, knots, deg, weights=w_)),
+            argnums=(0, 1, 2),
+        )
+    )(t0, cp_b[0], w_b[0])
+    assert gt0.shape == t0.shape and bool(jnp.all(gp0 == 0.0)) and bool(jnp.all(gw0 == 0.0))
+
+    st0 = jnp.empty((2, 0, 2, 3), dtype=jnp.float64)
+    sgt0, sgp0, sgw0 = jax.jit(
+        jax.grad(
+            lambda t_, p_, w_: jnp.sum(rtj.project_surface(t_, p_, ku, kv, pu, pv, weights=w_)[3]),
+            argnums=(0, 1, 2),
+        )
+    )(st0, scp_b[0], sw_b[0])
+    assert sgt0.shape == st0.shape and bool(jnp.all(sgp0 == 0.0)) and bool(jnp.all(sgw0 == 0.0))
+
+    tm0 = jnp.empty((2, 0, dim), dtype=jnp.float64)
+    gtm0, gpm0, gwm0 = jax.jit(
+        jax.grad(
+            lambda t_, p_, w_: jnp.sum(rtj.project_curve_distance(t_, p_, knots, deg, weights=w_)),
+            argnums=(0, 1, 2),
+        )
+    )(tm0, cp_b[:2], w_b[:2])
+    assert gtm0.shape == tm0.shape and bool(jnp.all(gpm0 == 0.0)) and bool(jnp.all(gwm0 == 0.0))
+
+    with pytest.raises(Exception):
+        jax.jit(lambda t_, p_, w_: rtj.project_curve_distance(t_, p_, knots, deg, weights=w_))(
+            jnp.empty((0, 4, dim), dtype=jnp.float64),
+            jnp.ones((1, n_ctrl, dim), dtype=jnp.float64),
+            jnp.full((1, n_ctrl), -1.0, dtype=jnp.float64),
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda t_, p_: rtj.project_curve_distance(t_, p_, knots, deg))(
+            jnp.full((1, 4, dim), jnp.nan, dtype=jnp.float64),
+            jnp.empty((0, n_ctrl, dim), dtype=jnp.float64),
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda t_, p_, u0_: rtj.project_curve_distance(t_, p_, knots, deg, init_u=u0_))(
+            jnp.empty((0, 4, dim), dtype=jnp.float64),
+            jnp.ones((1, n_ctrl, dim), dtype=jnp.float64),
+            jnp.full((1, 4), jnp.nan, dtype=jnp.float64),
+        ).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda t_, p_, w_: rtj.project_surface_distance(t_, p_, ku, kv, pu, pv, weights=w_))(
+            jnp.empty((0, 2, 3), dtype=jnp.float64),
+            jnp.ones((1, nu, nv, 3), dtype=jnp.float64),
+            jnp.full((1, nu, nv), -1.0, dtype=jnp.float64),
+        ).block_until_ready()

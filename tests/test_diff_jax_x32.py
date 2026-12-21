@@ -108,7 +108,7 @@ def test_jax_x32_vmap_auto_lsq_and_ndim_checks() -> None:
 
     with pytest.raises(ValueError, match="ndim=1"):
         rtj.eval_curve(jnp.zeros((2, 1), dtype=jnp.float32), ctrl_b[0], knots_01, 2)
-    with pytest.raises(ValueError, match="ndim=2"):
+    with pytest.raises(ValueError, match="ndim >= 2"):
         rtj.project_curve_distance(jnp.zeros((2,), dtype=jnp.float32), ctrl_b[0], knots_01, 2)
     with pytest.raises(ValueError, match="ndim=2"):
         rtj.fit_curve_lsq(jnp.zeros((12,), dtype=jnp.float32), 3, 6)
@@ -197,3 +197,59 @@ def test_jax_x32_lax_scan_multistep_training() -> None:
     hist_np = np.asarray(hist)
     assert hist_np.dtype == np.float32 and np.all(np.isfinite(hist_np))
     assert hist_np[-1] < 0.08 * hist_np[0]
+
+
+def test_jax_x32_batched_projection_and_empty_batch() -> None:
+    assert not jax.config.jax_enable_x64
+    knots_01 = np.array([0.0, 0.0, 0.0, 0.1, 0.1, 0.1], dtype=np.float64)
+    ctrl_b = jnp.stack(
+        [
+            jnp.array([[0.0, 0.0], [0.5, 0.5], [1.0, 0.0]], dtype=jnp.float32),
+            jnp.array([[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]], dtype=jnp.float32),
+        ]
+    )
+    w_b = jnp.array([[1.0, 1.5, 1.0], [1.0, 0.8, 1.0]], dtype=jnp.float32)
+    x_b = jnp.array([[[2.0, 0.0], [0.5, 0.8]], [[2.0, 0.0], [0.5, 0.2]]], dtype=jnp.float32)
+
+    gt, gp, gw = jax.jit(
+        jax.grad(
+            lambda x_, p_, w_: jnp.sum(rtj.project_curve_distance(x_, p_, knots_01, 2, weights=w_)),
+            argnums=(0, 1, 2),
+        )
+    )(x_b, ctrl_b, w_b)
+    assert gt.shape == x_b.shape and gt.dtype == jnp.float32
+    assert gp.shape == ctrl_b.shape and gw.shape == w_b.shape
+    assert bool(jnp.all(jnp.isfinite(gt))) and bool(jnp.all(jnp.isfinite(gp)))
+    np.testing.assert_allclose(np.asarray(gt[0, 0]), np.array([1.0, 0.0], dtype=np.float32), atol=1e-5)
+
+    gu_t = jax.jit(
+        jax.grad(lambda x_: jnp.sum(rtj.project_curve(x_, ctrl_b, knots_01, 2, weights=w_b)[0]))
+    )(x_b)
+    np.testing.assert_allclose(np.asarray(gu_t[0, 0]), np.zeros(2, dtype=np.float32), atol=1e-6)
+
+    ku = np.array([0.0, 0.0, 0.1, 0.1], dtype=np.float64)
+    scp_b = jnp.stack(
+        [
+            jnp.array(
+                [[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+                dtype=jnp.float32,
+            ),
+            jnp.array(
+                [[[0.0, 0.0, 0.1], [0.0, 1.0, 0.1]], [[1.0, 0.0, 0.1], [1.0, 1.0, 0.1]]],
+                dtype=jnp.float32,
+            ),
+        ]
+    )
+    xs_b = jnp.array([[[2.0, 2.0, 0.0]], [[0.5, 0.5, 0.6]]], dtype=jnp.float32)
+    gs_t, gs_p = jax.jit(
+        jax.grad(
+            lambda x_, p_: jnp.sum(rtj.project_surface_distance(x_, p_, ku, ku, 1, 1)),
+            argnums=(0, 1),
+        )
+    )(xs_b, scp_b)
+    assert gs_t.shape == xs_b.shape and gs_p.shape == scp_b.shape
+    assert bool(jnp.all(jnp.isfinite(gs_t))) and bool(jnp.all(jnp.isfinite(gs_p)))
+
+    x0 = jnp.empty((0, 2, 2), dtype=jnp.float32)
+    d0 = jax.jit(lambda x_, p_: rtj.project_curve_distance(x_, p_, knots_01, 2))(x0, ctrl_b[0])
+    assert d0.shape == (0, 2) and d0.dtype == jnp.float32
