@@ -1,6 +1,6 @@
 use crate::convert::{
     as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, csr_to_py_tuple, parse_param_method, parse_side,
-    to_py_err, vec_to_pyarray2, PyCsrTuple,
+    to_py_err, vec_to_pyarray2, PyCsrTuple, StrictUsize,
 };
 use numpy::{
     PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
@@ -393,16 +393,16 @@ pub(crate) fn basis_matrix_csr<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (knots, degree, order = 1))]
+#[pyo3(signature = (knots, degree, order = StrictUsize(1)))]
 pub(crate) fn hodograph_matrix_csr<'py>(
     py: Python<'py>,
     knots: PyReadonlyArray1<'py, f64>,
-    degree: usize,
-    order: usize,
+    degree: StrictUsize,
+    order: StrictUsize,
 ) -> PyResult<PyCsrTuple<'py>> {
     let knots_slice = as_c_slice_1d(&knots, "knots")?;
     let csr = py
-        .detach(|| core_hodograph_matrix_csr(knots_slice, degree, order))
+        .detach(|| core_hodograph_matrix_csr(knots_slice, degree.0, order.0))
         .map_err(to_py_err)?;
     Ok(csr_to_py_tuple(py, csr))
 }

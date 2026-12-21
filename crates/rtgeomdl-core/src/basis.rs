@@ -1657,6 +1657,211 @@ pub fn basis_matrix_csr(
     })
 }
 
+#[derive(Clone, Copy)]
+struct ScaledF64 {
+    m: f64,
+    e: i32,
+}
+
+impl ScaledF64 {
+    const ZERO: Self = Self { m: 0.0, e: 0 };
+
+    #[inline]
+    fn from_f64(x: f64) -> Self {
+        if x == 0.0 || !x.is_finite() {
+            return Self { m: x, e: 0 };
+        }
+        let bits = x.to_bits();
+        let sign = bits & (1u64 << 63);
+        let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+        if raw_exp == 0 {
+            let scaled = x * f64::from_bits((1023u64 + 64) << 52);
+            let sb = scaled.to_bits();
+            let s_exp = ((sb >> 52) & 0x7ff) as i32;
+            let mant = f64::from_bits(sign | (1022u64 << 52) | (sb & 0x000f_ffff_ffff_ffff));
+            Self {
+                m: mant,
+                e: s_exp - 1022 - 64,
+            }
+        } else {
+            let mant = f64::from_bits(sign | (1022u64 << 52) | (bits & 0x000f_ffff_ffff_ffff));
+            Self {
+                m: mant,
+                e: raw_exp - 1022,
+            }
+        }
+    }
+
+    #[inline]
+    fn normalize(m: f64, e: i32) -> Self {
+        if m == 0.0 || !m.is_finite() {
+            return Self { m, e: 0 };
+        }
+        let s = Self::from_f64(m);
+        Self {
+            m: s.m,
+            e: e.saturating_add(s.e),
+        }
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        if rhs.m == 0.0 {
+            return self;
+        }
+        if self.m == 0.0 {
+            return Self {
+                m: -rhs.m,
+                e: rhs.e,
+            };
+        }
+        if self.e >= rhs.e {
+            let diff = self.e - rhs.e;
+            if diff > 56 {
+                return self;
+            }
+            let rhs_scaled = rhs.m * f64::from_bits(((1023 - diff) as u64) << 52);
+            Self::normalize(self.m - rhs_scaled, self.e)
+        } else {
+            let diff = rhs.e - self.e;
+            if diff > 56 {
+                return Self {
+                    m: -rhs.m,
+                    e: rhs.e,
+                };
+            }
+            let self_scaled = self.m * f64::from_bits(((1023 - diff) as u64) << 52);
+            Self::normalize(self_scaled - rhs.m, rhs.e)
+        }
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        if self.m == 0.0 || rhs.m == 0.0 {
+            return Self::ZERO;
+        }
+        Self::normalize(self.m * rhs.m, self.e.saturating_add(rhs.e))
+    }
+
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        if self.m == 0.0 {
+            return Self::ZERO;
+        }
+        Self::normalize(self.m / rhs.m, self.e.saturating_sub(rhs.e))
+    }
+
+    #[inline]
+    fn to_f64(self) -> f64 {
+        if self.m == 0.0 || !self.m.is_finite() {
+            return self.m;
+        }
+        if self.e > 1024 {
+            return if self.m.is_sign_negative() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        if self.e == 1024 {
+            return (self.m * 2.0) * f64::from_bits(2046u64 << 52);
+        }
+        if self.e < -1075 {
+            return 0.0;
+        }
+        if self.e >= -1022 {
+            self.m * f64::from_bits(((1023 + self.e) as u64) << 52)
+        } else {
+            let v = self.m * f64::from_bits(((1023 + self.e + 64) as u64) << 52);
+            v * f64::from_bits((1023u64 - 64) << 52)
+        }
+    }
+}
+
+fn hodograph_band_scaled(
+    knots: &[f64],
+    degree: usize,
+    order: usize,
+    ncols: usize,
+    live: &[Vec<bool>],
+) -> Result<Vec<f64>, NurbsError> {
+    let mut prev = Vec::new();
+    prev.try_reserve_exact(ncols)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "hodograph matrix allocation failed",
+        })?;
+    prev.resize(ncols, ScaledF64::from_f64(1.0));
+
+    for k in 1..=order {
+        let prev_width = k;
+        let cur_rows = ncols - k;
+        let cur_width = k + 1;
+        let cur_len = cur_rows
+            .checked_mul(cur_width)
+            .ok_or(NurbsError::InvalidRange {
+                reason: "hodograph matrix size overflows usize",
+            })?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(cur_len)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "hodograph matrix allocation failed",
+            })?;
+        next.resize(cur_len, ScaledF64::ZERO);
+
+        let tmp = (degree - k + 1) as f64;
+        let live_row = &live[k - 1];
+        for (i, &is_live) in live_row.iter().enumerate() {
+            if !is_live {
+                continue;
+            }
+            let u_lo = knots[i + k];
+            let u_hi = knots[i + degree + 1];
+            let d = u_hi - u_lo;
+            let alpha = if d.is_finite() {
+                ScaledF64::from_f64(tmp).div(ScaledF64::from_f64(d))
+            } else {
+                ScaledF64::from_f64(0.5 * tmp).div(ScaledF64::from_f64(0.5 * u_hi - 0.5 * u_lo))
+            };
+            let dst_off = i * cur_width;
+            let p_lo_off = i * prev_width;
+            let p_hi_off = (i + 1) * prev_width;
+            for c in 0..cur_width {
+                let next_coeff = if c == 0 {
+                    ScaledF64::ZERO
+                } else {
+                    prev[p_hi_off + c - 1]
+                };
+                let prev_coeff = if c == k {
+                    ScaledF64::ZERO
+                } else {
+                    prev[p_lo_off + c]
+                };
+                let diff = next_coeff.sub(prev_coeff);
+                next[dst_off + c] = alpha.mul(diff);
+            }
+        }
+        prev = next;
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(prev.len())
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "hodograph matrix allocation failed",
+        })?;
+    for (index, &s) in prev.iter().enumerate() {
+        let value = s.to_f64();
+        if !value.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "hodograph_matrix_csr",
+                index,
+                value,
+            });
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
 pub fn hodograph_matrix_csr(
     knots: &[f64],
     degree: usize,
@@ -1739,6 +1944,33 @@ pub fn hodograph_matrix_csr(
         });
     }
 
+    let mut live: Vec<Vec<bool>> = Vec::with_capacity(order);
+    for k in 1..=order {
+        let cur_rows = ncols - k;
+        let mut row = Vec::new();
+        row.try_reserve_exact(cur_rows)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "hodograph matrix allocation failed",
+            })?;
+        row.resize(cur_rows, false);
+        live.push(row);
+    }
+    let last_rows = ncols - order;
+    for i in 0..last_rows {
+        live[order - 1][i] = knots[i + degree + 1] > knots[i + order];
+    }
+    for k in (1..order).rev() {
+        let cur_rows = ncols - k;
+        let next_rows = ncols - (k + 1);
+        for i in 0..cur_rows {
+            if knots[i + degree + 1] > knots[i + k] {
+                let feeds_right = i < next_rows && live[k][i];
+                let feeds_left = i > 0 && live[k][i - 1];
+                live[k - 1][i] = feeds_right || feeds_left;
+            }
+        }
+    }
+
     let mut prev: Vec<f64> = Vec::new();
     prev.try_reserve_exact(ncols)
         .map_err(|_| NurbsError::InvalidRange {
@@ -1746,6 +1978,7 @@ pub fn hodograph_matrix_csr(
         })?;
     prev.resize(ncols, 1.0_f64);
 
+    let mut needs_scaled = false;
     for k in 1..=order {
         let prev_width = k;
         let cur_rows = ncols - k;
@@ -1763,13 +1996,19 @@ pub fn hodograph_matrix_csr(
         next.resize(cur_len, 0.0_f64);
 
         let tmp = (degree - k + 1) as f64;
-        for i in 0..cur_rows {
-            let u_lo = knots[i + k];
-            let u_hi = knots[i + degree + 1];
-            if u_hi <= u_lo {
+        let live_row = &live[k - 1];
+        for (i, &is_live) in live_row.iter().enumerate() {
+            if !is_live {
                 continue;
             }
+            let u_lo = knots[i + k];
+            let u_hi = knots[i + degree + 1];
             let alpha = safe_div_knot_span(tmp, u_lo, u_hi);
+            let alpha_abs = alpha.abs();
+            if !(1e-150..=1e150).contains(&alpha_abs) {
+                needs_scaled = true;
+                break;
+            }
             let dst_off = i * cur_width;
             let p_lo_off = i * prev_width;
             let p_hi_off = (i + 1) * prev_width;
@@ -1777,44 +2016,36 @@ pub fn hodograph_matrix_csr(
                 let next_coeff = if c == 0 { 0.0 } else { prev[p_hi_off + c - 1] };
                 let prev_coeff = if c == k { 0.0 } else { prev[p_lo_off + c] };
                 let diff = next_coeff - prev_coeff;
-                let val = if diff.is_finite() {
-                    if diff == 0.0 {
-                        0.0
-                    } else if alpha.is_finite() {
-                        let prod = alpha * diff;
-                        if prod.is_finite() {
-                            prod
-                        } else {
-                            safe_div_knot_span(diff * tmp, u_lo, u_hi)
-                        }
-                    } else {
-                        safe_div_knot_span(diff * tmp, u_lo, u_hi)
-                    }
-                } else {
-                    let half_diff = 0.5 * next_coeff - 0.5 * prev_coeff;
-                    if alpha.is_finite() {
-                        let hprod = alpha * half_diff;
-                        hprod + hprod
-                    } else {
-                        safe_div_knot_span(half_diff * (2.0 * tmp), u_lo, u_hi)
-                    }
-                };
-                if !val.is_finite() {
-                    return Err(NurbsError::NonFiniteValue {
-                        context: "hodograph_matrix_csr",
-                        index: dst_off + c,
-                        value: val,
-                    });
+                if diff == 0.0 {
+                    continue;
+                }
+                let val = alpha * diff;
+                let va = val.abs();
+                if !(1e-250..=1e250).contains(&va) {
+                    needs_scaled = true;
+                    break;
                 }
                 next[dst_off + c] = val;
             }
+            if needs_scaled {
+                break;
+            }
+        }
+        if needs_scaled {
+            break;
         }
         prev = next;
     }
 
+    let data = if needs_scaled {
+        hodograph_band_scaled(knots, degree, order, ncols, &live)?
+    } else {
+        prev
+    };
+
     let nrows = ncols - order;
     let width = order + 1;
-    let nnz = prev.len();
+    let nnz = data.len();
     let mut indices = Vec::new();
     let mut indptr = Vec::new();
     indices
@@ -1836,7 +2067,7 @@ pub fn hodograph_matrix_csr(
     }
 
     Ok(CsrMatrix {
-        data: prev,
+        data,
         indices,
         indptr,
         nrows,
@@ -2704,5 +2935,34 @@ mod tests {
             hodograph_matrix_csr(&[0.0, 0.0, 1.0, 1.0], usize::MAX, 0),
             Err(NurbsError::InvalidRange { .. })
         ));
+
+        let dead_ext = [-1e-308, -1e-308, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let d_dead = hodograph_matrix_csr(&dead_ext, 2, 2).unwrap();
+        assert_eq!(d_dead.data, vec![0.0, 0.0, 0.0, 2.0, -4.0, 2.0]);
+
+        let kv28 = [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.304_381_669_776_594_3e-54,
+            1.288_854_001_876_522_5e115,
+            1.288_854_001_876_522_5e115,
+            1.288_854_001_876_522_5e115,
+            1.288_854_001_876_522_5e115,
+            1.288_854_001_876_522_5e115,
+            1.288_854_001_876_522_5e115,
+        ];
+        let d28 = hodograph_matrix_csr(&kv28, 5, 5).unwrap();
+        assert!((d28.data[4] - (-3.294_281_434_522_648e-236)).abs() <= 1e-249);
+
+        let kv163 = [
+            -1e150, -1e150, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 1e-305, 1e-305, 1e-305,
+            1e-305, 1e-305,
+        ];
+        let d163 = hodograph_matrix_csr(&kv163, 5, 5).unwrap();
+        assert!(d163.data.iter().all(|v| v.is_finite()));
     }
 }

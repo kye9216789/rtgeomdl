@@ -195,13 +195,24 @@ def basis_matrix_torch_csr(
     )
 
 
+_STANDARD_TORCH_FLOAT_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
+_CSR_TORCH_FLOAT_DTYPES = (torch.float32, torch.float64)
+
+
 def _normalize_knots_input_torch(knots: npt.ArrayLike | Tensor) -> npt.ArrayLike:
     if isinstance(knots, Tensor):
         if knots.dtype == torch.bool or knots.is_complex():
             raise TypeError(f"expected real numeric dtype for `knots`, got {knots.dtype}")
         if knots.ndim != 1:
             raise ValueError(f"expected 1D `knots`, got shape {tuple(knots.shape)}")
-        return knots.detach().cpu().numpy()
+        if knots.device.type == "meta":
+            raise ValueError("cannot build hodograph matrix from meta-device `knots` tensor")
+        return _to_f64_numpy(knots)
     return knots
 
 
@@ -214,11 +225,15 @@ def hodograph_matrix(
     device: torch.device | str | None = None,
 ) -> Tensor:
     eff_dev = _resolve_device(device)
+    if eff_dev.type == "meta":
+        raise ValueError("rtgeomdl.torch.hodograph_matrix does not support meta device")
     if dtype is None:
         eff_dtype = torch.float32 if eff_dev.type == "mps" else torch.float64
     else:
-        if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
-            raise TypeError(f"expected floating-point torch.dtype, got {dtype!r}")
+        if not isinstance(dtype, torch.dtype) or dtype not in _STANDARD_TORCH_FLOAT_DTYPES:
+            raise TypeError(
+                f"expected standard floating-point torch.dtype (float16/bfloat16/float32/float64), got {dtype!r}"
+            )
         eff_dtype = dtype
     if eff_dev.type == "mps" and eff_dtype == torch.float64:
         raise TypeError("MPS does not support float64 tensors; pass dtype=torch.float32")
@@ -235,8 +250,12 @@ def hodograph_matrix_torch_csr(
     device: torch.device | str | None = None,
 ) -> Tensor:
     eff_dev = _resolve_device(device)
-    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
-        raise TypeError(f"expected floating-point torch.dtype, got {dtype!r}")
+    if eff_dev.type == "meta":
+        raise ValueError("rtgeomdl.torch.hodograph_matrix_torch_csr does not support meta device")
+    if not isinstance(dtype, torch.dtype) or dtype not in _CSR_TORCH_FLOAT_DTYPES:
+        raise TypeError(
+            f"expected torch.float32 or torch.float64 for sparse CSR hodograph matrix, got {dtype!r}"
+        )
     if eff_dev.type == "mps":
         raise NotImplementedError(
             "PyTorch does not support sparse CSR tensors on MPS; use device='cpu' "

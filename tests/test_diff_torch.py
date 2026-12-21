@@ -2216,10 +2216,35 @@ def test_torch_hodograph_matrix_parity_and_devices() -> None:
         rtt.hodograph_matrix(knots, deg, 1, dtype=torch.int64)
     with pytest.raises(TypeError):
         rtt.hodograph_matrix(torch.tensor([True, False, True, True]), 1, 1)
+    with pytest.raises(TypeError):
+        rtt.hodograph_matrix_torch_csr(knots, deg, 1, dtype=torch.float16)
+    with pytest.raises(TypeError):
+        rtt.hodograph_matrix_torch_csr(knots, deg, 1, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="meta"):
+        rtt.hodograph_matrix(knots, deg, 1, device="meta")
+    if hasattr(torch, "float8_e4m3fn"):
+        with pytest.raises(TypeError):
+            rtt.hodograph_matrix(knots, deg, 1, dtype=torch.float8_e4m3fn)
+
+    kv_bf16 = torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        rtt.hodograph_matrix(kv_bf16, 1, 1),
+        torch.tensor([[-1.0, 1.0]], dtype=torch.float64),
+    )
+    torch.testing.assert_close(
+        rtt.hodograph_matrix_torch_csr(kv_bf16, 1, 1).to_dense(),
+        torch.tensor([[-1.0, 1.0]], dtype=torch.float64),
+    )
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, [[torch.tensor(True), torch.tensor(False)], [torch.tensor(False), torch.tensor(True)]], [0.0, 0.0, 1.0, 1.0])
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, [[torch.tensor([[[1.0]]]), 0.0], [2.0, 3.0]], [0.0, 0.0, 1.0, 1.0])
 
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         dm = rtt.hodograph_matrix(knots, deg, 2, device="mps")
         assert dm.device.type == "mps" and dm.dtype == torch.float32
+        dm_bf = rtt.hodograph_matrix(kv_bf16.to("mps"), 1, 1, device="mps")
+        assert dm_bf.device.type == "mps" and dm_bf.dtype == torch.float32
         with pytest.raises(TypeError, match="MPS"):
             rtt.hodograph_matrix(knots, deg, 2, dtype=torch.float64, device="mps")
         with pytest.raises(NotImplementedError, match="MPS"):

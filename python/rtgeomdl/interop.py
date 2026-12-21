@@ -14,20 +14,90 @@ from rtgeomdl._core import (
 )
 
 
+def _is_real_numpy_dtype(dt: Any) -> bool:
+    if dt == np.bool_ or np.issubdtype(dt, np.complexfloating):
+        return False
+    if np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer):
+        return True
+    name = getattr(dt, "name", "")
+    return isinstance(name, str) and (name.startswith("bfloat") or name.startswith("float8"))
+
+
+def _coerce_real_scalar(elem: Any, name: str) -> float:
+    if isinstance(elem, (bool, np.bool_)):
+        raise TypeError(f"expected real numeric elements for `{name}`, got bool")
+    if isinstance(elem, (int, float)):
+        return float(elem)
+    if isinstance(elem, (list, tuple)):
+        raise ValueError(f"expected 1D `{name}`, got nested sequence")
+    if isinstance(elem, np.ndarray):
+        if elem.ndim >= 1:
+            raise ValueError(f"expected 1D `{name}`, got nested array of shape {elem.shape}")
+        raise TypeError(f"expected real numeric elements for `{name}`, got ndarray")
+    if isinstance(elem, (str, bytes, bytearray, memoryview, complex)):
+        raise TypeError(f"expected real numeric elements for `{name}`, got {type(elem).__name__}")
+    ndim = getattr(elem, "ndim", None)
+    if ndim is not None and int(ndim) != 0:
+        raise ValueError(f"expected 1D `{name}`, got nested element with ndim={ndim}")
+    dt = getattr(elem, "dtype", None)
+    if dt is not None:
+        if hasattr(dt, "kind"):
+            if not _is_real_numpy_dtype(dt):
+                raise TypeError(f"expected real numeric dtype for `{name}`, got {dt}")
+        elif hasattr(dt, "is_complex") or hasattr(dt, "is_floating_point"):
+            if getattr(dt, "is_complex", False) or str(dt) == "torch.bool":
+                raise TypeError(f"expected real numeric dtype for `{name}`, got {dt}")
+        else:
+            raise TypeError(f"expected real numeric dtype for `{name}`, got {dt}")
+    if hasattr(elem, "__float__"):
+        val = elem.__float__()
+        if not isinstance(val, float):
+            raise TypeError(f"expected real numeric elements for `{name}`")
+        return val
+    if hasattr(elem, "__index__"):
+        idx = elem.__index__()
+        if isinstance(idx, bool):
+            raise TypeError(f"expected real numeric elements for `{name}`, got bool")
+        return float(idx)
+    raise TypeError(f"expected real numeric elements for `{name}`, got {type(elem).__name__}")
+
+
 def _as_real_f64_1d(values: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
-    raw = np.asarray(values)
-    if (
-        raw.dtype == np.bool_
-        or np.issubdtype(raw.dtype, np.complexfloating)
-        or not (
-            np.issubdtype(raw.dtype, np.floating)
-            or np.issubdtype(raw.dtype, np.integer)
-        )
+    if isinstance(values, np.ndarray):
+        if not _is_real_numpy_dtype(values.dtype):
+            raise TypeError(f"expected real numeric dtype for `{name}`, got {values.dtype}")
+        if values.ndim != 1:
+            raise ValueError(f"expected 1D `{name}`, got shape {values.shape}")
+        return np.ascontiguousarray(values, dtype=np.float64)
+    if isinstance(values, (str, bytes, bytearray, memoryview, dict, set, frozenset)) or hasattr(
+        values, "keys"
     ):
-        raise TypeError(f"expected real numeric dtype for `{name}`, got {raw.dtype}")
-    if raw.ndim != 1:
-        raise ValueError(f"expected 1D `{name}`, got shape {raw.shape}")
-    return np.ascontiguousarray(raw, dtype=np.float64)
+        raise TypeError(f"expected 1D numeric sequence or array for `{name}`")
+    if hasattr(values, "dtype") and hasattr(values, "ndim"):
+        dt = getattr(values, "dtype")
+        if hasattr(dt, "kind"):
+            if not _is_real_numpy_dtype(dt):
+                raise TypeError(f"expected real numeric dtype for `{name}`, got {dt}")
+        elif hasattr(dt, "is_complex") or hasattr(dt, "is_floating_point"):
+            if getattr(dt, "is_complex", False) or str(dt) == "torch.bool":
+                raise TypeError(f"expected real numeric dtype for `{name}`, got {dt}")
+        else:
+            raise TypeError(f"expected real numeric dtype for `{name}`, got {dt}")
+        ndim = int(getattr(values, "ndim"))
+        if ndim != 1:
+            raise ValueError(f"expected 1D `{name}`, got ndim={ndim}")
+        return np.ascontiguousarray(np.asarray(values, dtype=np.float64))
+    try:
+        reported_len = len(values)
+        it = iter(values)
+    except TypeError as exc:
+        raise TypeError(f"expected 1D numeric sequence or array for `{name}`") from exc
+    items = [_coerce_real_scalar(x, name) for x in it]
+    if len(items) != reported_len:
+        raise ValueError(
+            f"{name} sequence length mismatch: __len__() reported {reported_len}, iterated {len(items)}"
+        )
+    return np.ascontiguousarray(np.array(items, dtype=np.float64))
 
 
 def _require_nonneg_int(value: int, name: str) -> int:

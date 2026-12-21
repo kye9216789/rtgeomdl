@@ -1465,3 +1465,15 @@ def test_jax_hodograph_matrix_parity_and_bcoo() -> None:
 
     with pytest.raises(TypeError):
         rtj.hodograph_matrix(knots, deg, 1, dtype=jnp.int32)
+
+    kv_bf16 = jnp.asarray([0.0, 0.0, 1.0, 1.0], dtype=jnp.bfloat16)
+    np.testing.assert_allclose(np.asarray(rtj.hodograph_matrix(kv_bf16, 1, 1)), [[-1.0, 1.0]])
+    np.testing.assert_allclose(
+        np.asarray(rtj.hodograph_matrix_jax_bcoo(kv_bf16, 1, 1).todense()), [[-1.0, 1.0]]
+    )
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(
+            1,
+            [[jnp.array(True), jnp.array(False)], [jnp.array(False), jnp.array(True)]],
+            [0.0, 0.0, 1.0, 1.0],
+        )

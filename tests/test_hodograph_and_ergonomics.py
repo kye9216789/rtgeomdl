@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import array
+from collections.abc import Sequence
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -193,3 +196,71 @@ def test_nurbs_curve_and_surface_arraylike_ergonomics() -> None:
         rt.NurbsSurface(2, 2, scp_list, ku_list, kv_s_list, [[1.0, 1.0]])
     with pytest.raises(OverflowError):
         rt.NurbsCurve(1, [[10**400, 0.0], [1.0, 0.0]], [0, 0, 1, 1])
+
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, [[np.complex64(1.5 + 99.0j), 0.0], [2.5, 1.0]], [0.0, 0.0, 1.0, 1.0])
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, [[np.clongdouble(1.5 + 99.0j), 0.0], [2.5, 1.0]], [0.0, 0.0, 1.0, 1.0])
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, [[0.0, 0.0], [1.0, 0.0]], memoryview(b"\x00\x00\x01\x01"))
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, memoryview(np.zeros((2, 2), dtype=np.float64)), [0.0, 0.0, 1.0, 1.0])
+
+    class _IndexBool:
+        def __index__(self) -> bool:
+            return True
+
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, [[_IndexBool(), 0.0], [1.0, 0.0]], [0.0, 0.0, 1.0, 1.0])
+
+    class _LyingList(list):
+        def __init__(self, data: list, fake_len: int) -> None:
+            super().__init__(data)
+            self._fake_len = fake_len
+
+        def __len__(self) -> int:
+            return self._fake_len
+
+    with pytest.raises(ValueError, match="length mismatch"):
+        rt.NurbsCurve(1, [[0.0, 0.0], [1.0, 0.0]], _LyingList([0.0, 0.0, 1.0, 1.0], 10**12))
+    with pytest.raises(ValueError, match="length mismatch"):
+        rt.NurbsCurve(1, [_LyingList([0.0, 0.0], 10**9), [1.0, 0.0]], [0.0, 0.0, 1.0, 1.0])
+    with pytest.raises(ValueError, match="length mismatch"):
+        rt.NurbsCurve(1, [[0.0, 0.0], [1.0, 0.0]], [0.0, 0.0, 1.0, 1.0], _LyingList([1.0, 2.0], 0))
+
+    class _LyingZero(Sequence):
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, i: int) -> object:
+            return ["not_a_number"][i]
+
+        def __iter__(self):
+            return iter(["not_a_number"])
+
+    with pytest.raises(TypeError):
+        rt.NurbsCurve(1, _LyingZero(), [0.0, 0.0, 1.0, 1.0])
+
+    with pytest.raises(TypeError):
+        rt.hodograph_matrix([False, 0, 1, True], 1, 1)
+    with pytest.raises(TypeError):
+        rt.hodograph_matrix_csr(np.array([0.0, 0.0, 1.0, 1.0]), True, 1)
+    with pytest.raises(TypeError):
+        rt.hodograph_matrix_csr(np.array([0.0, 0.0, 1.0, 1.0]), 1, True)
+    with pytest.raises(TypeError):
+        rt.hodograph_matrix_csr(np.array([0.0, 0.0, 1.0, 1.0]), 1, None)
+
+    d_dec = rt.hodograph_matrix([Decimal("0"), Decimal("0"), Decimal("1"), Decimal("1")], 1, 1)
+    d_frac = rt.hodograph_matrix([Fraction(0), Fraction(0), Fraction(1, 2), Fraction(1, 2)], 1, 1)
+    d_big = rt.hodograph_matrix([0, 0, 2**65, 2**65], 1, 1)
+    np.testing.assert_allclose(d_dec, [[-1.0, 1.0]], atol=1e-15)
+    np.testing.assert_allclose(d_frac, [[-2.0, 2.0]], atol=1e-15)
+    np.testing.assert_allclose(d_big, [[-1.0 / (2**65), 1.0 / (2**65)]], rtol=1e-15)
+
+    kv_dead = np.array([-1e-308, -1e-308, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    np.testing.assert_allclose(rt.hodograph_matrix(kv_dead, 2, 2), [[0, 0, 0, 0], [0, 2, -4, 2]])
+    kv28 = np.array([0.0] * 6 + [1.3043816697765943e-54] + [1.2888540018765225e115] * 6)
+    d28 = rt.hodograph_matrix(kv28, 5, 5)
+    assert abs(d28[0, 4] - (-3.2942814345226478e-236)) < 1e-249
+    kv163 = np.array([-1e150, -1e150] + [-1.0] * 6 + [0.0, 0.0] + [1e-305] * 5)
+    assert np.all(np.isfinite(rt.hodograph_matrix(kv163, 5, 5)))

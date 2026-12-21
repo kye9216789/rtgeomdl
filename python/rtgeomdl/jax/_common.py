@@ -203,6 +203,18 @@ def basis_matrix_jax_bcoo(
     return jsparse.BCOO((vals, coords), shape=shape)
 
 
+def _normalize_knots_input_jax(knots: npt.ArrayLike) -> npt.ArrayLike:
+    if isinstance(knots, jax.Array):
+        if knots.dtype == jnp.bool_ or jnp.issubdtype(knots.dtype, jnp.complexfloating):
+            raise TypeError(f"expected real numeric dtype for `knots`, got {knots.dtype}")
+        if not (jnp.issubdtype(knots.dtype, jnp.floating) or jnp.issubdtype(knots.dtype, jnp.integer)):
+            raise TypeError(f"expected real numeric dtype for `knots`, got {knots.dtype}")
+        if knots.ndim != 1:
+            raise ValueError(f"expected 1D `knots`, got shape {knots.shape}")
+        return np.ascontiguousarray(np.asarray(knots, dtype=np.float64))
+    return knots
+
+
 def hodograph_matrix(
     knots: npt.ArrayLike,
     degree: int,
@@ -215,7 +227,7 @@ def hodograph_matrix(
         if dtype is not None
         else jnp.dtype(jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
     )
-    dense = _interop_hodograph_matrix(knots, degree, order)
+    dense = _interop_hodograph_matrix(_normalize_knots_input_jax(knots), degree, order)
     return jnp.asarray(dense, dtype=eff_dtype)
 
 
@@ -232,7 +244,7 @@ def hodograph_matrix_jax_bcoo(
         else jnp.dtype(jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
     )
     data, indices, indptr, shape = _interop_hodograph_matrix(
-        knots, degree, order, as_csr_tuple=True
+        _normalize_knots_input_jax(knots), degree, order, as_csr_tuple=True
     )
     counts = np.diff(indptr)
     rows = np.repeat(np.arange(shape[0], dtype=np.int32), counts)
