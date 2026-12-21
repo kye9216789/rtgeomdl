@@ -2,6 +2,15 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.3.5] - 2026-12-21
+
+### Added
+- **Optional Cargo `diff` Feature Gate & Modular ML Bridge Subpackages (`RTGEOMDL-152`):** Added `diff` to `rtgeomdl-core` (`default = ["parallel", "diff"]`) so minimal Rust consumers can omit analytic differentiation with `--no-default-features` or keep single-threaded differentiation with `--no-default-features --features diff`; expanded CI to verify all 4 feature combinations; extracted shared pure-NumPy ML bridge utilities into `python/rtgeomdl/_diff_common.py` and split `python/rtgeomdl/{torch,jax}.py` into cohesive subpackages (`python/rtgeomdl/torch/` and `python/rtgeomdl/jax/`) with zero public API changes; made crates.io publishing in `.github/workflows/release.yml` idempotent.
+- **NumPy-Style Human & AI Documentation Suite (`PR #3`):** Added `mkdocstrings[python]` static API reference covering all 149 top-level `rtgeomdl` public symbols plus `rtgeomdl.{torch,jax,interop,adapters,compat}`, added `docs/concepts.md`, `docs/benchmarks.md`, `docs/troubleshooting.md`, and `docs/llms.txt`, added `[project.optional-dependencies] docs`, and locked `.github/workflows/docs.yml` to `uv sync --locked --extra docs`.
+
+### Changed
+- **Device-Aware `_BlockBandedBmmBwd` Chunking & AMP-Gated `_NoAutocastMm` (`RTGEOMDL-155`):** Raised `_BlockBandedBmmBwd` chunk target from `2 MiB` uniformly to `8 MiB` on CUDA and `64 MiB` on CPU/MPS (max 4 chunks), preserving low RTX 4090 `fp64` separated-derivative peak VRAM (`39.12 MB` at `M=256`, `-5.23 MB` vs unchunked `44.35 MB`, beating `v0.3.2`) while accelerating RTX 4090 CUDA Graph `1.41–1.47×` (`fp64`: `0.607 -> 0.430 ms`), `2.08–2.21×` (`fp32` `block_basis=True`: `0.280 -> 0.129 ms`), and `1.50× / 2.70×` (unsorted `fp64` / `fp32`), recovering macOS CPU `fp64` `block_bmm` speed (`1.79×` vs Fair SciPy), and accelerating MPS `block_basis=True` `1.46–1.84×`. Threaded outer autocast status (`guard_autocast`) so `_mm_no_autocast` / `_matmul_left2d_no_autocast` call plain `torch.mm` / `torch.matmul` directly with zero wrapper overhead when AMP is inactive while retaining full `RTGEOMDL-143` inside-autocast backward parity on CPU, CUDA, and MPS.
+
 ## [0.3.4] - 2026-12-21
 
 ### Added
