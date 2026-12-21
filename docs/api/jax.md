@@ -67,6 +67,7 @@ Build a pure-JAX curve evaluation function `eval_fn(ctrlpts, weights=None)` comp
 >>> ctrl = jnp.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
 >>> eval_fn(ctrl).shape
 (16, 2)
+
 ```
 
 ### `make_surface_eval_fn`

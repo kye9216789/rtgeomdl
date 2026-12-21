@@ -1,4 +1,4 @@
-# rtgeomdl (v0.3.4)
+# rtgeomdl (v0.3.5)
 
 > Pure-Rust NURBS curve and tensor-product surface math kernel (`rtgeomdl-core`, `#![forbid(unsafe_code)]`, zero external BLAS/LAPACK) with zero-copy Python/NumPy (`PyO3` + `rust-numpy`, `gil_used = false`) bindings and optional PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) differentiation bridges.
 
@@ -15,7 +15,7 @@ Non-goals (not in `rtgeomdl`):
 - Surface-surface intersection (SSI), trimmed multi-patch stitching, or 3D self-intersection-trimmed offsets.
 - STEP/IGES parsers, FEA/IGA assemblers, or GUI viewers.
 
-## Install and Extras (`v0.3.4`)
+## Install and Extras (`v0.3.5`)
 
 - **Python / Wheel Target (`RTGEOMDL-142`)**: `requires-python = ">=3.12,<3.13"` (`pyproject.toml`); pre-built `cp312` wheels for Linux (`x86_64`/`aarch64`, `manylinux_2_28`/`musllinux_1_2`) and macOS (`arm64`/`x86_64`) only (no `abi3`).
 - Core: `pip install rtgeomdl` (`numpy>=1.26`)
@@ -25,9 +25,9 @@ Non-goals (not in `rtgeomdl`):
 - SciPy interop: `pip install "rtgeomdl[scipy]"` (`scipy>=1.13`)
 - Mesh adapters: `pip install "rtgeomdl[mesh]"` (`trimesh>=4.0`, `meshio>=5.3`; `pyvista` is NOT included — install `pyvista` separately)
 - Docs: `pip install "rtgeomdl[docs]"` (`mkdocs-material>=9.5`, `mkdocstrings[python]>=0.26`)
-- Rust core: `cargo add rtgeomdl-core` (or `--no-default-features` for single-threaded / `wasm32`)
+- Rust core: `cargo add rtgeomdl-core` (`default = ["parallel", "diff"]`; `--no-default-features` disables both Rayon and `diff`; `--no-default-features --features diff` keeps analytic differentiation single-threaded / `wasm32`)
 
-## Hard Contracts (Verified Against `v0.3.4` Code)
+## Hard Contracts (Verified Against `v0.3.5` Code)
 
 ### Core Python / NumPy FFI (`import rtgeomdl as rg`)
 - All NumPy inputs MUST be **C-contiguous `np.float64`** (`np.ascontiguousarray(x, dtype=np.float64)`). Non-contiguous slices, Fortran arrays, and `float32`/`int64` raise `ValueError`.
@@ -47,7 +47,8 @@ Non-goals (not in `rtgeomdl`):
     - `False`: forces dense up to `4_194_304` elements, else chunked.
     - `True`: forces block-banded when `<= 64` blocks and `<= 2_097_152` elements, else dense/chunked.
   - All buffers registered with `persistent=False` (`layer.state_dict() == {}`).
-  - Autocast-safe forward AND backward on CPU, CUDA, and Apple MPS (`v0.3.4`, `RTGEOMDL-143`).
+  - Autocast-safe forward AND backward on CPU, CUDA, and Apple MPS (`v0.3.4` / `v0.3.5`, `RTGEOMDL-143`, `RTGEOMDL-155`), with zero `_NoAutocastMm` overhead when outer autocast is inactive.
+  - Device-aware BMM backward chunking (`v0.3.5`, `RTGEOMDL-155`): `8 MiB` threshold on CUDA, `64 MiB` on CPU/MPS (max 4 chunks; zero-copy fast path for contiguous gradients).
   - Input: `ctrlpts` `(..., M, D)` or `(..., Nu, Nv, D)`, optional broadcastable `weights`.
   - Output: curve `(..., N, D)` if `deriv_order == 0` else `(..., N, deriv_order + 1, D)`; surface `(..., Mu, Mv, D)` if `grid=True` else `(..., M, D)`.
   - Supports CPU, CUDA, MPS, `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`, and 2nd-order AD (`create_graph=True`) when `validate_weights=False`.
@@ -74,7 +75,7 @@ Non-goals (not in `rtgeomdl`):
 3. **`block_basis` strict type (`RTGEOMDL-145`)**: Pass `"auto"`, `True`, or `False` (never `0` or `1`).
 4. **`float16` high-order overflow**: Rational `deriv_order >= 2` and non-rational `deg=7, order=4` can exceed `fp16` max `65,504`. `out_dtype=torch.float32` protects forward outputs only — if trainable `weights` are `float16`, `w.grad` can overflow to `inf`. Use `bfloat16` or `float32` master weights under `torch.amp.autocast` (autocast backward is safe in `v0.3.4`, `RTGEOMDL-143`).
 5. **Apple MPS limits**: No `float64` (`TypeError`), no sparse CSR (`basis_matrix_torch_csr` raises `NotImplementedError`), and `LBFGS(..., line_search_fn="strong_wolfe")` triggers host-sync overhead.
-6. **Tier 2 `create_graph=True`**: Raises `NotImplementedError` on all 10 Tier 2 PyTorch ops. Use Tier 1 for 2nd-order AD.
+6. **Tier 2 `create_graph=True`**: Raises `NotImplementedError` on all 12 Tier 2 PyTorch ops. Use Tier 1 for 2nd-order AD.
 7. **Tier 2 `project_*` is unbatched**: Never pass `(B, M, D)` control points.
 8. **`fit_curve_lsq` return order**: Unpack as `ctrlpts, knots, params = fit_curve_lsq(...)`.
 9. **JAX Linux GPU & `B=0`**: `rtgeomdl[jax]` installs CPU-only `jaxlib` on Linux (use `jax-cuda12`/`jax-cuda13`). Inside `jax.jit`, invalid `B=0` raises `JaxRuntimeError`. Enable 64-bit with `jax.config.update("jax_enable_x64", True)`.
@@ -119,7 +120,7 @@ import rtgeomdl as rg
 from rtgeomdl.torch import NurbsCurveLayer, fit_curve_lsq, project_curve_distance
 
 knots = rg.generate_uniform_knots(2, 3)
-layer = NurbsCurveLayer(knots, degree=2, params=np.linspace(0.0, 1.0, 32), deriv_order=2, block_basis="auto")
+layer = NurbsCurveLayer(knots, degree=2, params=np.linspace(0.0, 1.0, 32), deriv_order=2, dtype=torch.float32, block_basis="auto")
 ctrlpts = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float32, requires_grad=True)
 raw_w = torch.zeros(3, dtype=torch.float32, requires_grad=True)
 w = F.softplus(raw_w) + 1e-4

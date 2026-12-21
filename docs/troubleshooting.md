@@ -63,7 +63,7 @@ Use `validate_weights=True` only in eager debugging or tests.
 
 ## 6. `NotImplementedError: ... create_graph=True is not supported`
 
-**Cause:** All 10 Tier 2 PyTorch functions (`eval_*`, `project_*`, `fit_*_lsq*`) bridge to Rust `float64` VJP kernels and support 1st-order autograd only.
+**Cause:** All 12 Tier 2 PyTorch functions (`eval_*`, `project_*`, `fit_*_lsq*`) bridge to Rust `float64` VJP kernels and support 1st-order autograd only.
 
 **Fix:** Use Tier 1 (`NurbsCurveLayer` / `NurbsSurfaceLayer` in PyTorch; `make_curve_eval_fn` / `make_surface_eval_fn` in JAX) for 2nd-order derivatives or Hessian-vector products.
 
@@ -137,5 +137,5 @@ sub_arc = curve.arc_length(0.25, 0.75, tol=1e-10)
 
 - **`UnsupportedRationalError`:** `NurbsCurve.derivative_curve`, `to_scipy_bspline`, and `to_scipy_ndbspline` accept non-rational B-splines only. Use `eval_ders` / `eval_ders_batch` (or Tier 1 `deriv_order`) for rational derivatives.
 - **Zero projection gradient at a point:** `project_*_distance(..., squared=False)` returns the Clarke zero subgradient (`0.0`) when $d \le 10^{-14} \cdot \text{scale}$ (use `squared=True` for a smooth $C^1$ gradient at $d = 0$). `project_curve` / `project_surface` zero out parameter sensitivities on clamped boundaries, $C^0$ kinks, and focal-point/medial-axis singularities (`clamped`, `singular`).
-- **Single-threaded / `wasm32` Rust builds:** Run `cargo add rtgeomdl-core --no-default-features` to disable `parallel` (Rayon).
+- **Minimal / single-threaded / `wasm32` Rust builds:** Run `cargo add rtgeomdl-core --no-default-features` to disable both `parallel` (Rayon) and `diff` (analytic VJP/JVP & LSQ differentiation). Add `--features diff` to retain pure-Rust analytic differentiation without Rayon, or `--features parallel` for multi-threaded geometry without differentiation.
 - **`ImportError` on optional modules:** Install `[scipy]`, `[mesh]` (`trimesh` + `meshio`), `pyvista` (separately), `[torch]`, `[jax]`, `[jax-cuda12]`, or `[jax-cuda13]`.

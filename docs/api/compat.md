@@ -25,6 +25,7 @@
 >>> c.knotvector = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
 >>> [round(x, 6) for x in c.evaluate_single(0.5)]
 [1.0, 1.0]
+
 ```
 
 ---

@@ -1,4 +1,4 @@
-# Differentiable NURBS (`v0.3.4`)
+# Differentiable NURBS (`v0.3.5`)
 
 `rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
 
@@ -21,7 +21,7 @@ Neither `torch` nor `jax` is a required dependency. Framework-free analytic VJP/
 
 ## API Selection Matrix
 
-| Use Case | API | Differentiable Inputs | Execution & Compilers | AD Order | Key Contracts (`v0.3.4`) |
+| Use Case | API | Differentiable Inputs | Execution & Compilers | AD Order | Key Contracts (`v0.3.5`) |
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | Fixed evaluation grid `(u, v)`; neural decoders, PINNs, batched GPU/MPS training, HVP/Hessians | **Tier 1:**<br>Torch: `NurbsCurveLayer`, `NurbsSurfaceLayer`<br>JAX: `make_curve_eval_fn`, `make_surface_eval_fn` | `ctrlpts`, `weights` | Native CPU, CUDA, Apple MPS; `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`; `jax.jit`, `jax.vmap`, `jax.lax.scan` | 1st & 2nd | Dtype-aware `block_basis="auto" | True | False` (Torch); `persistent=False` (`state_dict() == {}`); autocast-safe forward & backward (`v0.3.4`) |
 | Sparse B-spline linear operators (non-rational) | **Sparse Basis:**<br>SciPy: `basis_matrix`<br>Torch: `basis_matrix_torch_csr`<br>JAX: `basis_matrix_jax_bcoo` | `ctrlpts` (via sparse matmul) | Torch CPU/CUDA eager only; JAX BCOO; SciPy CSR | Framework native | `basis_matrix_torch_csr` raises `NotImplementedError` on MPS and `RuntimeError` during CUDA Graph capture |
@@ -70,7 +70,7 @@ flowchart TB
 
 ---
 
-## Operational Contracts (`v0.3.4`)
+## Operational Contracts (`v0.3.5`)
 
 ### 1. `block_basis` Dispatch and Automatic Re-Planning (`RTGEOMDL-145`)
 
@@ -83,7 +83,7 @@ flowchart TB
 - **`block_basis=False`:** Forces packed 2D dense GEMM up to `4_194_304` elements; falls back to chunked contraction above that limit.
 - **`block_basis=True`:** Forces block-banded SpMM when block limits hold (`<= 64` blocks and `<= 2_097_152` elements); falls back to dense or chunked contraction otherwise.
 - Passing any value other than `"auto"`, `True`, or `False` (including integers `0` or `1`) raises `ValueError`.
-- `_BlockBandedBmmBwd` (`v0.3.4`, `RTGEOMDL-144`) uses a zero-copy fast path on contiguous gradients and chunks non-contiguous/separated-derivative gradients larger than `2 MiB` (up to 4 chunks), reducing RTX 4090 `fp64` separated-derivative peak VRAM (`M=256, N=1024, B=64, D=7`) from `42.2 MB` to `36.3 MB`.
+- `_BlockBandedBmmBwd` (`v0.3.4` / `v0.3.5`, `RTGEOMDL-144`, `RTGEOMDL-155`) uses a zero-copy fast path on contiguous gradients and device-aware batch chunking for non-contiguous/separated-derivative gradients (`> 8 MiB` on CUDA, `> 64 MiB` on CPU/MPS, up to 4 chunks). On RTX 4090 `fp64` separated-derivative workloads (`M=256, N=1024, B=64, D=7`), this keeps peak VRAM at `39.1 MB` (`-5.2 MB` vs unchunked `44.4 MB`, beating `v0.3.2`) while keeping CUDA Graph latency at `0.430 ms` (`1.41×` faster than `v0.3.4`'s `2 MiB` threshold, within `1.2%` of unchunked) and restoring unchunked macOS CPU `fp64` and MPS speed.
 
 ### 2. Checkpoints and `state_dict()` (`RTGEOMDL-141`)
 
@@ -102,7 +102,7 @@ Within `v0.3.3+`, `load_state_dict(..., strict=True)` succeeds across re-gridded
 
 ### 3. Mixed Precision (`float16`, `bfloat16`), `out_dtype`, and `torch.amp.autocast` (`RTGEOMDL-143`)
 
-- **Autocast-safe forward and backward (`v0.3.4`):** Tier 1 wraps dense `torch.mm`/`torch.matmul` contractions in double-backward-safe `_NoAutocastMm` / `_NoAutocastMatmulLeft2D` and guards all custom contraction kernels with `torch.amp.autocast(..., enabled=False)`. Calling `.backward()` inside `torch.amp.autocast("mps" | "cuda" | "cpu", dtype=...)` keeps `float32` master parameter gradients finite and avoids `index_add_`/`addmm_` dtype mismatch errors. (On `v0.3.3`, calling `.backward()` inside `autocast("mps", dtype=torch.float16)` produced `w.grad = NaN`; upgrade to `v0.3.4`.)
+- **Autocast-safe forward and backward (`v0.3.4` / `v0.3.5`, `RTGEOMDL-143`, `RTGEOMDL-155`):** When outer `torch.amp.autocast` is active, Tier 1 wraps dense `torch.mm`/`torch.matmul` contractions in double-backward-safe `_NoAutocastMm` / `_NoAutocastMatmulLeft2D` and guards all custom contraction kernels with `torch.amp.autocast(..., enabled=False)`. When outer autocast is inactive, dense contractions call plain `torch.mm`/`torch.matmul` directly with zero wrapper overhead (`RTGEOMDL-155`). Calling `.backward()` inside `torch.amp.autocast("mps" | "cuda" | "cpu", dtype=...)` keeps `float32` master parameter gradients finite and avoids `index_add_`/`addmm_` dtype mismatch errors. (On `v0.3.3`, calling `.backward()` inside `autocast("mps", dtype=torch.float16)` produced `w.grad = NaN`; upgrade to `v0.3.4+`.)
 - **High-order `float16` overflow (`deriv_order >= 2`):** Spline derivatives scale as $O(p^k / h^k)$. Rational `deriv_order >= 2` and high-degree non-rational derivatives (such as `deg=7, deriv_order=4`) exceed `float16`'s maximum finite value (`65,504`) and overflow to `inf`.
 - **`out_dtype=torch.float32` (or `jnp.float32`):** Keeps the **forward** output tensor in `float32` at zero extra compute. It does not change the dtype of backward gradients for parameters stored in `float16`.
 - **Training rule for `deriv_order >= 2`:** Use `bfloat16` (max finite value `3.4e38`), keep trainable `ctrlpts`/`weights` in `float32` master parameters under `torch.amp.autocast`, or apply `torch.amp.GradScaler`.
@@ -124,7 +124,7 @@ Every rational weight must satisfy $0 < w_i < \infty$.
   - `fit_curve_lsq` returns `(ctrlpts, knots, params)`.
   - `fit_surface_lsq` returns `(ctrlpts, knots_u, knots_v, params_u, params_v)`.
   - Both propagate exact implicit gradients through `chord`, `centripetal`, and `uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda`.
-- **Tier 2 `create_graph=True`:** All 10 Tier 2 PyTorch functions raise `NotImplementedError` when `create_graph=True` is active. Use Tier 1 for 2nd-order AD.
+- **Tier 2 `create_graph=True`:** All 12 Tier 2 PyTorch functions raise `NotImplementedError` when `create_graph=True` is active. Use Tier 1 for 2nd-order AD.
 - **JAX `B=0` validation inside `jax.jit`:** Concrete eager `B=0` inputs raise `DomainError` or `NurbsError` directly; traced `B=0` inputs inside `jax.jit`/`jax.grad`/`jax.vmap` validate via `jax.debug.callback` and raise `JaxRuntimeError`.
 - **Apple MPS limits:** MPS does not support `torch.float64` (`TypeError`) or sparse CSR (`basis_matrix_torch_csr` raises `NotImplementedError`). PyTorch's `LBFGS(..., line_search_fn="strong_wolfe")` triggers repeated host syncs on MPS; use Adam/AdamW on MPS or run L-BFGS on CPU/CUDA.
 

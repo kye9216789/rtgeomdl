@@ -1,20 +1,52 @@
 # Core Engine (`rtgeomdl`)
 
-All core classes, fitting/projection functions, analytic VJP/JVP kernels, and exceptions are re-exported from `rtgeomdl._core` at the top level of `rtgeomdl`.
+All core classes, fitting/construction/modification functions, basis/knot primitives, analytic VJP/JVP kernels, and exceptions are re-exported from `rtgeomdl._core` at the top level of `rtgeomdl`.
 
 ---
 
 ## Summary
 
-### Geometry & Mesh Types
+### Geometry & Result Types
 
 | Symbol | Description |
 | :--- | :--- |
 | `NurbsCurve` | Immutable B-spline or rational NURBS curve in $\mathbb{R}^d$ with SIMD/Rayon evaluation, derivatives, arc length, manipulation, and projection. |
 | `NurbsSurface` | Immutable tensor-product B-spline or rational NURBS surface with grid/scattered evaluation, derivatives, curvature, projection, and tessellation. |
 | `TriangleMesh` | Read-only untrimmed surface mesh container (`vertices`, `normals`, `uvs`, `faces`). |
-| `FitResult` | Curve fitting result (`curve`, `max_error`, `rms_error`, `iterations`, `converged`). |
-| `ProjectionResult`, `BatchProjection` | Single-point and batch curve closest-point projection results. |
+| `Aabb`, `SurfaceCurvature`, `SurfaceTangentInversion` | Bounding box, principal/Gaussian/mean curvature, and surface tangent-inversion results. |
+| `FitResult`, `SurfaceFitResult`, `ConicFitResult`, `CoonsSurfaceResult` | Curve, surface, conic, and Coons-patch fitting/construction result containers. |
+| `ProjectionResult`, `BatchProjection`, `SurfaceProjectionResult`, `BatchSurfaceProjection` | Single-point and batch curve/surface closest-point projection results. |
+| `PowerBasisSegment`, `ConicBezierArc` | Piecewise power-basis and rational quadratic Bézier conic segment types. |
+
+### Curve & Surface Fitting
+
+| Symbol | Description |
+| :--- | :--- |
+| `interpolate_curve`, `interpolate_curve_end_derivs`, `interpolate_curve_hermite`, `interpolate_cubic_with_tangents` | Global curve interpolation (A9.1–A9.2, endpoint derivatives, Hermite, and cubic tangent interpolation). |
+| `approximate_curve`, `approximate_curve_constrained`, `approximate_curve_to_tolerance`, `remove_knots_bounded` | Global least-squares approximation, constrained approximation, adaptive error-bounded approximation, and bounded knot removal. |
+| `interp_local_cubic`, `interp_local_parabolic`, `interp_local_rat_quadratic`, `approx_local_cubic`, `approx_local_rat_quadratic`, `estimate_tangents` | Local curve interpolation/approximation and tangent estimation. |
+| `fit_rational_curve`, `fit_rational_fixed_weights`, `rational_curve_jacobians`, `fit_conic_arc` | Joint nonlinear rational NURBS fitting (VarPro / banded LM + Schur ODR), fixed-weight rational LSQ, analytic Jacobians, and conic arc fitting. |
+| `interpolate_surface`, `approximate_surface`, `local_interpolate_surface` | Global tensor-product surface interpolation (A9.4), approximation (A9.7), and local surface interpolation. |
+
+### Conics, Surface Construction & Shape Modification
+
+| Symbol | Description |
+| :--- | :--- |
+| `make_nurbs_circle`, `make_higher_order_circle`, `make_one_conic_arc`, `make_open_conic`, `make_spherical_triangle` | Exact rational NURBS conics, circles, arcs, and spherical triangles. |
+| `conic_shape_factor`, `classify_conic_bezier`, `classify_implicit_conic`, `implicit_to_rational_conic`, `rational_conic_to_implicit` | Conic shape factor, classification, and implicit/rational conversion. |
+| `make_bilinear_surface`, `make_ruled_surface`, `make_extruded_surface`, `make_revolved_surface`, `make_swung_surface`, `loft_curves` | Standard CAD tensor-product surface constructors. |
+| `make_sweep_surface_translational`, `make_sweep_surface_interp`, `make_sweep_surface_noninterp`, `make_coons_surface`, `make_gordon_surface`, `make_compatible` | Swept, Coons, Gordon surfaces, and curve compatibility alignment. |
+| `modify_weight`, `modify_two_weights`, `modify_surface_weight`, `reposition_point`, `reposition_surface_point`, `constrained_modify`, `constrained_modify_surface` | Ch. 11 weight and point-repositioning shape modification. |
+| `warp_curve`, `warp_surface`, `bend_curve`, `bend_surface`, `flatten_curve_to_plane`, `flatten_surface_to_plane`, `scale_surface_nonuniform` | Ch. 11 warping, bending, flattening, and non-uniform scaling. |
+
+### Basis, Knot, Parameterization, Bézier & Exchange Primitives
+
+| Symbol | Description |
+| :--- | :--- |
+| `find_span`, `find_span_side`, `find_span_mult`, `knot_multiplicity`, `basis_funs`, `all_basis_funs`, `ders_basis_funs`, `one_basis_fun`, `ders_one_basis_fun` | Knot-span search and B-spline basis/derivative algorithms (A2.1–A2.5). |
+| `generate_uniform_knots`, `generate_periodic_knots`, `average_knots`, `average_knots_with_end_ders`, `approx_knots`, `is_clamped`, `is_periodic_knots`, `greville_abscissae`, `merge_close_knots` | Clamped/periodic knot generators, averaging, Greville abscissae, and knot utilities. |
+| `parameterize_points`, `parameterize_closed_points`, `parameterize_grid`, `deduplicate_consecutive_points`, `hull_aabb`, `knot_removal_error_bound`, `solve_tridiagonal` | Curve/surface parameterization, deduplication, AABB, knot-removal error bound, and tridiagonal solver. |
+| `binomial`, `bernstein`, `all_bernstein`, `de_casteljau1`, `de_casteljau2`, `horner1`, `horner2`, `point_on_bezier_curve`, `bezier_to_power_matrix`, `power_to_bezier_matrix`, `bspline_to_piecewise_power`, `piecewise_power_to_bspline`, `canonicalize_curve_for_exchange`, `canonicalize_surface_for_exchange` | Bernstein/Bézier evaluation, power-basis conversion (A12.1), and canonical exchange normalization. |
 
 ### Differentiable Kernels (Pure-Rust CPU `float64`)
 
@@ -46,17 +78,52 @@ All core classes, fitting/projection functions, analytic VJP/JVP kernels, and ex
 ::: rtgeomdl._core.NurbsCurve
     options:
       members:
+        - degree
+        - dim
+        - num_ctrlpts
+        - is_rational
+        - is_clamped
+        - is_periodic
+        - domain
+        - ctrlpts
+        - knots
+        - weights
         - eval
         - eval_batch
         - eval_ders
         - eval_ders_batch
+        - eval_ders_via_cpts
+        - deriv_ctrlpts
+        - derivative_curve
         - basis_matrix_csr
+        - tangent
+        - tangent_batch
+        - curvature
+        - curvature_batch
+        - signed_curvature_2d
+        - signed_curvature_2d_batch
         - arc_length
         - param_at_length
         - arc_length_params
         - resample_arc_length
+        - hull_aabb
         - project_point
         - project_points_batch
+        - insert_knot
+        - eval_corner_cut
+        - refine_knots
+        - split
+        - decompose_bezier
+        - remove_knot
+        - elevate_degree
+        - degree_reduce
+        - clamp
+        - unclamp
+        - reverse
+        - transform_affine
+        - transform_projective
+        - reparameterize_linear
+        - reparameterize_mobius
 
 Construct an immutable B-spline or rational NURBS curve in $\mathbb{R}^d$.
 
@@ -92,6 +159,7 @@ Construct an immutable B-spline or rational NURBS curve in $\mathbb{R}^d$.
 >>> curve = rg.NurbsCurve(2, ctrl, knots, w)
 >>> round(curve.arc_length(tol=1e-12), 10)
 1.5707963268
+
 ```
 
 ### `NurbsSurface`
@@ -99,15 +167,68 @@ Construct an immutable B-spline or rational NURBS curve in $\mathbb{R}^d$.
 ::: rtgeomdl._core.NurbsSurface
     options:
       members:
+        - degree_u
+        - degree_v
+        - dim
+        - num_ctrlpts_u
+        - num_ctrlpts_v
+        - is_rational
+        - is_clamped_u
+        - is_clamped_v
+        - is_periodic_u
+        - is_periodic_v
+        - domain_u
+        - domain_v
+        - ctrlpts
+        - knots_u
+        - knots_v
+        - weights
         - eval
         - eval_batch
         - eval_grid
         - eval_ders
         - eval_ders_batch
+        - eval_ders_via_cpts
+        - normal
+        - normal_batch
+        - curvature
+        - invert_tangent
         - tessellate_uniform
         - tessellate_adaptive
+        - hull_aabb
         - project_point
         - project_points_batch
+        - basis_matrices_csr
+        - basis_matrix_csr
+        - extract_iso_u
+        - extract_iso_v
+        - insert_knot_u
+        - insert_knot_v
+        - refine_knots_u
+        - refine_knots_v
+        - refine_knots
+        - split_u
+        - split_v
+        - decompose_bezier
+        - remove_knot_u
+        - remove_knot_v
+        - elevate_degree_u
+        - elevate_degree_v
+        - degree_reduce_u
+        - degree_reduce_v
+        - clamp_u
+        - clamp_v
+        - clamp
+        - unclamp_u
+        - unclamp_v
+        - unclamp
+        - reverse_u
+        - reverse_v
+        - swap_uv
+        - reparameterize_linear_u
+        - reparameterize_linear_v
+        - transform_affine
+        - transform_projective
 
 Construct an immutable tensor-product B-spline or rational NURBS surface.
 
@@ -139,18 +260,166 @@ Construct an immutable tensor-product B-spline or rational NURBS surface.
 >>> surf = rg.NurbsSurface(2, 2, cp, rg.generate_uniform_knots(2, 4), rg.generate_uniform_knots(2, 4))
 >>> surf.eval_grid(np.linspace(0.0, 1.0, 5), np.linspace(0.0, 1.0, 6)).shape
 (5, 6, 3)
+
 ```
 
 ### Result Containers
 
 ::: rtgeomdl._core.TriangleMesh
+::: rtgeomdl._core.Aabb
+::: rtgeomdl._core.SurfaceCurvature
+::: rtgeomdl._core.SurfaceTangentInversion
+::: rtgeomdl._core.PowerBasisSegment
+::: rtgeomdl._core.ConicBezierArc
 ::: rtgeomdl._core.FitResult
+::: rtgeomdl._core.SurfaceFitResult
+::: rtgeomdl._core.ConicFitResult
+::: rtgeomdl._core.CoonsSurfaceResult
 ::: rtgeomdl._core.ProjectionResult
 ::: rtgeomdl._core.BatchProjection
+::: rtgeomdl._core.SurfaceProjectionResult
+::: rtgeomdl._core.BatchSurfaceProjection
 
 **Notes**
 
-- Array attributes (`vertices`, `normals`, `uvs`, `faces`, `point`, `params`, `points`, `distances`) are returned read-only (`flags.writeable == False`). Call `.copy()` before mutating in place.
+- Array attributes (`vertices`, `normals`, `uvs`, `faces`, `point`, `params`, `params_u`, `params_v`, `points`, `distances`) are returned read-only (`flags.writeable == False`). Call `.copy()` before mutating in place.
+
+---
+
+## Curve & Surface Fitting
+
+### Global & Local Curve Fitting
+
+::: rtgeomdl._core.interpolate_curve
+::: rtgeomdl._core.interpolate_curve_end_derivs
+::: rtgeomdl._core.interpolate_curve_hermite
+::: rtgeomdl._core.interpolate_cubic_with_tangents
+::: rtgeomdl._core.approximate_curve
+::: rtgeomdl._core.approximate_curve_constrained
+::: rtgeomdl._core.approximate_curve_to_tolerance
+::: rtgeomdl._core.remove_knots_bounded
+::: rtgeomdl._core.interp_local_cubic
+::: rtgeomdl._core.interp_local_parabolic
+::: rtgeomdl._core.interp_local_rat_quadratic
+::: rtgeomdl._core.approx_local_cubic
+::: rtgeomdl._core.approx_local_rat_quadratic
+::: rtgeomdl._core.estimate_tangents
+
+### Rational NURBS & Conic Fitting
+
+::: rtgeomdl._core.fit_rational_curve
+::: rtgeomdl._core.fit_rational_fixed_weights
+::: rtgeomdl._core.rational_curve_jacobians
+::: rtgeomdl._core.fit_conic_arc
+
+### Surface Fitting
+
+::: rtgeomdl._core.interpolate_surface
+::: rtgeomdl._core.approximate_surface
+::: rtgeomdl._core.local_interpolate_surface
+
+---
+
+## Conics & Surface Construction
+
+### Conics & Circular Arcs
+
+::: rtgeomdl._core.make_nurbs_circle
+::: rtgeomdl._core.make_higher_order_circle
+::: rtgeomdl._core.make_one_conic_arc
+::: rtgeomdl._core.make_open_conic
+::: rtgeomdl._core.make_spherical_triangle
+::: rtgeomdl._core.conic_shape_factor
+::: rtgeomdl._core.classify_conic_bezier
+::: rtgeomdl._core.classify_implicit_conic
+::: rtgeomdl._core.implicit_to_rational_conic
+::: rtgeomdl._core.rational_conic_to_implicit
+
+### Tensor-Product Surface Constructors
+
+::: rtgeomdl._core.make_bilinear_surface
+::: rtgeomdl._core.make_ruled_surface
+::: rtgeomdl._core.make_extruded_surface
+::: rtgeomdl._core.make_revolved_surface
+::: rtgeomdl._core.make_swung_surface
+::: rtgeomdl._core.loft_curves
+::: rtgeomdl._core.make_sweep_surface_translational
+::: rtgeomdl._core.make_sweep_surface_interp
+::: rtgeomdl._core.make_sweep_surface_noninterp
+::: rtgeomdl._core.make_coons_surface
+::: rtgeomdl._core.make_gordon_surface
+::: rtgeomdl._core.make_compatible
+
+---
+
+## Shape Modification (Ch. 11)
+
+::: rtgeomdl._core.modify_weight
+::: rtgeomdl._core.modify_two_weights
+::: rtgeomdl._core.modify_surface_weight
+::: rtgeomdl._core.reposition_point
+::: rtgeomdl._core.reposition_surface_point
+::: rtgeomdl._core.constrained_modify
+::: rtgeomdl._core.constrained_modify_surface
+::: rtgeomdl._core.warp_curve
+::: rtgeomdl._core.warp_surface
+::: rtgeomdl._core.bend_curve
+::: rtgeomdl._core.bend_surface
+::: rtgeomdl._core.flatten_curve_to_plane
+::: rtgeomdl._core.flatten_surface_to_plane
+::: rtgeomdl._core.scale_surface_nonuniform
+
+---
+
+## Basis, Knot, Parameterization, Bézier & Exchange Primitives
+
+### Basis & Span Evaluation
+
+::: rtgeomdl._core.find_span
+::: rtgeomdl._core.find_span_side
+::: rtgeomdl._core.find_span_mult
+::: rtgeomdl._core.knot_multiplicity
+::: rtgeomdl._core.basis_funs
+::: rtgeomdl._core.all_basis_funs
+::: rtgeomdl._core.ders_basis_funs
+::: rtgeomdl._core.one_basis_fun
+::: rtgeomdl._core.ders_one_basis_fun
+
+### Knot Vectors & Parameterization
+
+::: rtgeomdl._core.generate_uniform_knots
+::: rtgeomdl._core.generate_periodic_knots
+::: rtgeomdl._core.average_knots
+::: rtgeomdl._core.average_knots_with_end_ders
+::: rtgeomdl._core.approx_knots
+::: rtgeomdl._core.is_clamped
+::: rtgeomdl._core.is_periodic_knots
+::: rtgeomdl._core.greville_abscissae
+::: rtgeomdl._core.merge_close_knots
+::: rtgeomdl._core.parameterize_points
+::: rtgeomdl._core.parameterize_closed_points
+::: rtgeomdl._core.parameterize_grid
+::: rtgeomdl._core.deduplicate_consecutive_points
+::: rtgeomdl._core.hull_aabb
+::: rtgeomdl._core.knot_removal_error_bound
+::: rtgeomdl._core.solve_tridiagonal
+
+### Bézier, Power Basis & Canonical Exchange
+
+::: rtgeomdl._core.binomial
+::: rtgeomdl._core.bernstein
+::: rtgeomdl._core.all_bernstein
+::: rtgeomdl._core.de_casteljau1
+::: rtgeomdl._core.de_casteljau2
+::: rtgeomdl._core.horner1
+::: rtgeomdl._core.horner2
+::: rtgeomdl._core.point_on_bezier_curve
+::: rtgeomdl._core.bezier_to_power_matrix
+::: rtgeomdl._core.power_to_bezier_matrix
+::: rtgeomdl._core.bspline_to_piecewise_power
+::: rtgeomdl._core.piecewise_power_to_bspline
+::: rtgeomdl._core.canonicalize_curve_for_exchange
+::: rtgeomdl._core.canonicalize_surface_for_exchange
 
 ---
 
@@ -172,7 +441,7 @@ Compute exact 1st-order reverse-mode (VJP) or forward-mode (JVP) sensitivities i
 **Parameters**
 
 - `curve : NurbsCurve` / `surface : NurbsSurface` — Target geometry.
-- `params` / `us, vs : ndarray of float64, shape (N,)` — Evaluation parameters inside the active domain.
+- `params : ndarray of float64, shape (N,)` (`curve_eval_*`), `us, vs : ndarray of float64, shape (N,)` (`surface_eval_vjp`, `surface_eval_jvp`, `surface_eval_ders1_vjp`), or `us : ndarray of float64, shape (Nu,)`, `vs : ndarray of float64, shape (Nv,)` (`surface_eval_grid_vjp`) — Evaluation parameters inside the active domain.
 - `order : int` — Derivative order $K \ge 0$ (`curve_eval_ders_*`); rational curves support $K > p$ via the Leibniz quotient recurrence.
 - `grad_out : ndarray of float64` — Upstream cotangent matching the forward output shape (`(N, D)` for `eval`, `(N, order + 1, D)` for `eval_ders`, `(len(us), len(vs), D)` for `eval_grid`).
 
@@ -215,6 +484,7 @@ Compute analytic gradients of point-to-curve and point-to-surface projection.
 >>> vjp = rg.project_curve_distance_vjp(curve, targets, proj.params, np.ones(2, dtype=np.float64), squared=True)
 >>> vjp.grad_ctrlpts.shape, vjp.grad_targets.shape
 ((3, 2), (2, 2))
+
 ```
 
 ### Differentiable Linear LSQ Plans

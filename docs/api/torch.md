@@ -66,8 +66,9 @@ Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_ord
 **Notes**
 
 - **`block_basis="auto"` thresholds (`v0.3.4`):** Uses packed 2D GEMM if `M <= 256` and `N * (K + 1) * M <= 1_048_576` in `float32` accumulation, or `M <= 128` and `N * (K + 1) * M <= 262_144` in `float64`; otherwise uses single-`torch.bmm` permuted block-banded SpMM (for sorted and unsorted `params`). Calling `.float()` / `.double()` re-plans `"auto"` layers automatically.
+- **Device-aware BMM backward chunking (`v0.3.5`, `RTGEOMDL-155`):** `_BlockBandedBmmBwd` uses a zero-copy fast path on contiguous gradients and chunks non-contiguous gradients above `8 MiB` on CUDA (`64 MiB` on CPU/MPS, max 4 chunks).
 - **Checkpoints (`persistent=False`):** `layer.state_dict()` is `{}`. Save `(knots, degree, params, deriv_order)` separately. Load `<= v0.3.2` checkpoints with `strict=False`.
-- **Autocast (`v0.3.4`):** Forward and backward contractions disable ambient `torch.amp.autocast` internally across CPU, CUDA, and MPS.
+- **Autocast (`v0.3.4` / `v0.3.5`):** Forward and backward contractions disable ambient `torch.amp.autocast` internally across CPU, CUDA, and MPS, while bypassing `_NoAutocastMm` completely when outer autocast is inactive (`RTGEOMDL-155`).
 
 **Examples**
 
@@ -81,6 +82,7 @@ Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_ord
 >>> ders = layer(ctrl, w)
 >>> tuple(ders.shape)
 (16, 2, 2)
+
 ```
 
 ### `NurbsSurfaceLayer`
@@ -135,7 +137,7 @@ Evaluate curves or surfaces with differentiable evaluation parameters `(u, v)`, 
 
 **Parameters & Returns**
 
-- `u` / `v` / `us` / `vs : Tensor, shape (N,)` — Evaluation parameters (differentiable).
+- `u, v : Tensor, shape (N,)` (`eval_curve`, `eval_curve_ders`, `eval_surface`) or `us : Tensor, shape (Nu,)`, `vs : Tensor, shape (Nv,)` (`eval_surface_grid`) — Evaluation parameters (differentiable).
 - `ctrlpts : Tensor, shape (*batch, M, D)` or `(*batch, Nu, Nv, D)` — Supports arbitrary leading batch dims, including empty batches `B=0`.
 - `weights : Tensor, optional` — Shared `(M,)` and broadcast singleton `(1, M)` weights use one packed Rust FFI call. Heterogeneous per-batch weights `(B, M)` (`B > 1`) iterate in a Python loop (`2.0×–2.75×` overhead).
 - **Returns:** `Tensor` with matching leading `*batch` dimensions.

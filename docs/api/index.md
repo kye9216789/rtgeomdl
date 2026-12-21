@@ -1,6 +1,6 @@
-# API Reference (`v0.3.4`)
+# API Reference (`v0.3.5`)
 
-This reference documents every public Python module in `rtgeomdl`. Signatures and type annotations are extracted directly from `python/rtgeomdl/_core.pyi` and `python/rtgeomdl/*.py` via `mkdocstrings[python]` (`allow_inspection: false`), paired with NumPy-style parameter, return, exception, and example sections.
+This reference documents every public Python module in `rtgeomdl`. Signatures and type annotations are extracted directly from `python/rtgeomdl/_core.pyi` and `python/rtgeomdl/` (`interop.py`, `adapters.py`, `torch/`, `jax/`, `compat/`) via `mkdocstrings[python]` (`allow_inspection: false`), paired with NumPy-style parameter, return, exception, and example sections.
 
 For the pure-Rust crate API, see [docs.rs/rtgeomdl-core](https://docs.rs/rtgeomdl-core). For a compact machine-readable index, see [`llms.txt`](../llms.txt).
 

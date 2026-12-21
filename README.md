@@ -45,7 +45,7 @@
 > [!NOTE]
 > Independent clean-room Rust implementation inspired by `geomdl` and *The NURBS Book* (Piegl & Tiller, 2nd Ed.). Not affiliated with or endorsed by the `geomdl` authors.
 
-`rtgeomdl` (`v0.3.4`) is a pure-Rust NURBS curve and tensor-product surface library with zero-copy NumPy (`PyO3` + `rust-numpy`) bindings and optional differentiable bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`). It implements four core operations — **Evaluate**, **Project**, **Fit**, and **Differentiate** — with `#![forbid(unsafe_code)]` in `rtgeomdl-core` and zero external BLAS or LAPACK dependencies.
+`rtgeomdl` (`v0.3.5`) is a pure-Rust NURBS curve and tensor-product surface library with zero-copy NumPy (`PyO3` + `rust-numpy`) bindings and optional differentiable bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`). It implements four core operations — **Evaluate**, **Project**, **Fit**, and **Differentiate** — with `#![forbid(unsafe_code)]` in `rtgeomdl-core` and zero external BLAS or LAPACK dependencies.
 
 ---
 
@@ -76,7 +76,8 @@ pip install "rtgeomdl[docs]"         # MkDocs Material and mkdocstrings[python]
 
 ```bash
 cargo add rtgeomdl-core
-cargo add rtgeomdl-core --no-default-features  # disables Rayon (single-threaded / wasm32)
+cargo add rtgeomdl-core --no-default-features                  # disables parallel (Rayon) and diff
+cargo add rtgeomdl-core --no-default-features --features diff  # single-threaded / wasm32 with analytic diff
 ```
 
 ---
@@ -91,7 +92,7 @@ cargo add rtgeomdl-core --no-default-features  # disables Rayon (single-threaded
 | [API Reference](https://kye9216789.github.io/rtgeomdl/api/) | NumPy-style parameter/return/raises reference with auto-extracted signatures (`mkdocstrings`) |
 | [Benchmarks](https://kye9216789.github.io/rtgeomdl/benchmarks/) | Cross-platform RTX 4090 CUDA + macOS M1 Pro CPU/MPS/JAX results and 4 robotics path-planning workloads |
 | [Migration & Showcases](https://kye9216789.github.io/rtgeomdl/migration-geomdl/) | [`geomdl` Migration](https://kye9216789.github.io/rtgeomdl/migration-geomdl/) · [SciPy Upgrade](https://kye9216789.github.io/rtgeomdl/migration-scipy/) · [Showcases](https://kye9216789.github.io/rtgeomdl/showcases/) · [Troubleshooting](https://kye9216789.github.io/rtgeomdl/troubleshooting/) |
-| [AI Reference (`llms.txt`)](https://kye9216789.github.io/rtgeomdl/llms.txt) | Compact `v0.3.4` signatures, shape/dtype rules, gotchas, and runnable recipes |
+| [AI Reference (`llms.txt`)](https://kye9216789.github.io/rtgeomdl/llms.txt) | Compact `v0.3.5` signatures, shape/dtype rules, gotchas, and runnable recipes |
 | [Governance & Releases](https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md) | [`SCOPE.md`](https://github.com/kye9216789/rtgeomdl/blob/main/SCOPE.md) · [`CHANGELOG.md`](https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md) · [`CONTRIBUTING.md`](https://github.com/kye9216789/rtgeomdl/blob/main/CONTRIBUTING.md) |
 
 ---
@@ -255,15 +256,15 @@ fn main() -> Result<(), rtgeomdl_core::NurbsError> {
 
 ## Differentiable and Robotics Benchmarks
 
-Cross-platform measurements on **WSL2 + NVIDIA RTX 4090 (CUDA 13.2, Ryzen 7 7800X3D, PyTorch `2.16.0+cu132`, JAX `0.12.1`)** and **macOS 27.3 Apple M1 Pro (10c, 16 GB, PyTorch `2.16.0` Accelerate/MPS, JAX `0.12.1` CPU)** comparing `rtgeomdl v0.3.3` (`dde699f`) and `v0.3.4` (`c15eac5`) against upstream recursive Cox-de Boor (`mpd-splines`) and Fair SciPy Dense (`scipy.interpolate.BSpline.design_matrix` + packed 2D `torch.mm`). See [Benchmarks](https://kye9216789.github.io/rtgeomdl/benchmarks/) for complete tables and domain guidance.
+Cross-platform measurements on **WSL2 + NVIDIA RTX 4090 (CUDA 13.2, Ryzen 7 7800X3D, PyTorch `2.16.0+cu132`, JAX `0.12.1`)** and **macOS 27.3 Apple M1 Pro (10c, 16 GB, PyTorch `2.16.0` Accelerate/MPS, JAX `0.12.1` CPU)** comparing `rtgeomdl v0.3.3`–`v0.3.5` against upstream recursive Cox-de Boor (`mpd-splines`) and Fair SciPy Dense (`scipy.interpolate.BSpline.design_matrix` + packed 2D `torch.mm`). See [Benchmarks](https://kye9216789.github.io/rtgeomdl/benchmarks/) for complete tables and domain guidance.
 
 | Workload | Platform & Backend | Measured Result | Comparison vs Baseline |
 | :--- | :--- | ---: | :--- |
 | Basis matrix init (`deg=7, order=4, M=160`) | CPU | `0.16–0.44 ms` | **823×–1,149×** vs recursive `mpd-splines` (`181–184 ms`); **3.3×–5.9×** vs Fair SciPy `design_matrix` (`0.44` vs `2.59 ms`) |
-| Long-horizon block-banded (`M=160–256, N=1024, B=64`) | RTX 4090 CUDA Graph | `0.298 / 0.422 ms` (`fp64`)<br>`0.121 ms` (`fp32`) | **12.45×–15.39×** (`fp64`) / **4.34×–4.56×** (`fp32`) vs Fair SciPy Dense; unsorted `fp64` CG **14.85×** |
-| Long-horizon eager single-`bmm` (`M=256, N=1024, B=64`) | RTX 4090 Eager | `0.829 ms` (sorted)<br>`0.888 ms` (unsorted) | **1.17×** (sorted) / **1.09×** (unsorted) vs Fair SciPy Dense (`v0.3.3`); `v0.3.4` dtype-aware `fp32` auto dispatch adds **1.48×** eager speedup and `-5.5 MB` VRAM |
-| Long-horizon non-CUDA (`M=256, N=1024, B=64`) | macOS Apple M1 Pro | CPU `fp64` / MPS `fp32` | **1.79×** sorted / **1.63×** unsorted (CPU `fp64`); **1.15×** (MPS `fp32`); `v0.3.4` `fp32` auto dispatch adds **1.69×–1.91×** on CPU `fp32` (`M=128..256`) |
-| Short/medium packed 2D GEMM (`M=18, N=128, B=64`) | macOS Apple M1 Pro | CPU / MPS | **5.39× (8t) / 11.89× (1t)** CPU `fp32`, **2.88×** CPU `fp64`, **1.23×** MPS `fp32` vs `v0.3.0` (`0.94×–1.13×` vs Fair SciPy Dense) |
+| Long-horizon block-banded (`M=160–256, N=1024, B=64`) | RTX 4090 CUDA Graph | `0.385 / 0.430 ms` (`fp64`)<br>`0.125 / 0.129 ms` (`fp32`) | **12×–15×** (`fp64`) / **4×+** (`fp32`) vs Fair SciPy Dense; `v0.3.5` `8 MiB` CUDA chunking keeps `fp64` separated-deriv VRAM low (`39.1 MB`, `-5.2 MB` vs unchunked) while speeding up CG **1.41×–2.70×** vs `v0.3.4` |
+| Long-horizon eager single-`bmm` (`M=256, N=1024, B=64`) | RTX 4090 Eager | `0.829 ms` (sorted)<br>`0.888 ms` (unsorted) | **1.17×** (sorted) / **1.09×** (unsorted) vs Fair SciPy Dense (`v0.3.3`); `v0.3.4+` dtype-aware `fp32` auto dispatch adds **1.48×** eager speedup and `-5.5 MB` VRAM |
+| Long-horizon non-CUDA (`M=256, N=1024, B=64`) | macOS Apple M1 Pro | CPU `fp64` / MPS `fp32` | **1.79×** sorted / **1.63×** unsorted (CPU `fp64`, restored in `v0.3.5` via `64 MiB` host threshold); **1.15×** (MPS `fp32`); `v0.3.4+` `fp32` auto dispatch adds **1.30×–1.85×** on CPU `fp32` (`M=128..256`) and **2.35×** on 3D Min-Snap `M=160` |
+| Short/medium packed 2D GEMM (`M=18, N=128, B=64`) | macOS Apple M1 Pro | CPU / MPS | **5.39× (8t) / 11.89× (1t)** CPU `fp32`, **2.88×** CPU `fp64`, **1.23×** MPS `fp32` vs `v0.3.0`; `v0.3.5` bypasses `_NoAutocastMm` when AMP is off (`0.157 ms` 1t `fp32`, parity with plain `torch.mm`) |
 | 60-epoch policy training (`mpd-splines` style) | RTX 4090 CUDA | **`15,469 traj/s`** | **+12.2%** vs baseline `13,789 traj/s` (`val_cf 93.8%`, best `98.4%`, `13.2 MB` peak VRAM, `ΔRSS +0.07 MB`) |
 | 50-tick online MPC replanning (`M=48, N=256, B=16`) | RTX 4090 CUDA | **`16.01 ms/tick`** | **1.32×** vs SciPy; **`+0.01 MB`** growth vs SciPy `+483.85 MB` (220-tick soak: `0.00 MB` ΔVRAM/ΔRSS); M1 Pro CPU rebuild **2.31×** |
 | 3D quadrotor Minimum-Snap (`deg=7, order=4`) | RTX 4090 CUDA (`fp64`) | `0.0434 ms` (`M=160` CG) | **4.2× lower** true Snap energy vs finite diff (`7.6%` error); 4th-derivative error `1.75e-17 ~ 2.02e-16` |

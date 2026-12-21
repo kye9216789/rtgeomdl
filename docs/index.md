@@ -1,4 +1,4 @@
-# rtgeomdl (`v0.3.4`)
+# rtgeomdl (`v0.3.5`)
 
 Pure-Rust NURBS curve and tensor-product surface engine with zero-copy Python/NumPy bindings and optional PyTorch and JAX differentiation bridges.
 
@@ -169,4 +169,4 @@ Pure-Rust NURBS curve and tensor-product surface engine with zero-copy Python/Nu
 | **User Guide** | [Troubleshooting & FAQ](troubleshooting.md) | Direct fixes for installation, FFI layout, checkpoints, `fp16`/`autocast`, `validate_weights`, MPS, JAX, and `arc_length` |
 | **API Reference** | [API Overview](api/index.md) | NumPy-style parameter/return/raises documentation paired with live `mkdocstrings` signatures |
 | **Benchmarks** | [Benchmarks](benchmarks.md) | Measured RTX 4090 CUDA + macOS Apple M1 Pro CPU/MPS/JAX results and 4 robotics path-planning workloads |
-| **AI Reference** | [`llms.txt`](llms.txt) | Compact `v0.3.4` signatures, shape/dtype contracts, gotchas, and runnable recipes |
+| **AI Reference** | [`llms.txt`](llms.txt) | Compact `v0.3.5` signatures, shape/dtype contracts, gotchas, and runnable recipes |

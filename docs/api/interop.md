@@ -50,6 +50,7 @@ All functions below are re-exported at the top level of `rtgeomdl`.
 >>> data, indices, indptr, shape = rg.basis_matrix(curve, np.linspace(0.0, 1.0, 5), as_csr_tuple=True)
 >>> shape
 (5, 3)
+
 ```
 
 ---

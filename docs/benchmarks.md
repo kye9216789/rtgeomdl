@@ -1,6 +1,6 @@
 # Cross-Platform Benchmarks
 
-This page reports measured cross-platform performance for **`rtgeomdl v0.3.3`** (`dde699f`) and **`v0.3.4`** (`c15eac5`) on Linux/WSL2 NVIDIA RTX 4090 (CUDA) and macOS Apple Silicon (M1 Pro CPU, MPS, and JAX).
+This page reports measured cross-platform performance for **`rtgeomdl v0.3.3`–`v0.3.5`** on Linux/WSL2 NVIDIA RTX 4090 (CUDA) and macOS Apple Silicon (M1 Pro CPU, MPS, and JAX).
 
 ---
 
@@ -42,13 +42,15 @@ This page reports measured cross-platform performance for **`rtgeomdl v0.3.3`** 
 | macOS M1 Pro CPU | `fp64` sorted / unsorted (`M=256`) | — | **1.79×** / **1.63×** | Non-CUDA |
 | macOS M1 Pro MPS | `fp32` (`M=256, N=1024, B=64`) | — | **1.15×** | Metal backend |
 
-### `v0.3.4` Additions (`RTGEOMDL-144` & `RTGEOMDL-145`)
+### `v0.3.4` and `v0.3.5` Additions (`RTGEOMDL-144`, `RTGEOMDL-145`, `RTGEOMDL-155`)
 
-| Improvement | Workload | Measured Gain (`v0.3.4` vs `v0.3.3`) |
+| Improvement | Workload | Measured Gain |
 | :--- | :--- | :--- |
-| **Dtype-aware `block_basis="auto"` (`fp32` dense up to `M=256` / `1M` elems)** | macOS Apple Silicon CPU `fp32` (`M=128..256, N=256..1024`) | **1.69×–1.91× faster** (resolves the `v0.3.3` Apple CPU `fp32` dense-vs-block crossover) |
-| **Dtype-aware `block_basis="auto"`** | RTX 4090 `fp32` eager | **1.48× faster**, **-5.5 MB peak VRAM** (preserves **3.3×–4.2×** RTX 4090 `fp64` block-banded CUDA Graph advantage) |
-| **Batch-chunked `_BlockBandedBmmBwd`** | RTX 4090 `fp64` separated-derivative (`M=256, N=1024, B=64, D=7`) | Peak VRAM **`42.2 MB -> 36.3 MB` (`-5.9 MB`)**, matching Dense (`36.7 MB`); contiguous-loss CUDA Graph latency unchanged (`0.072–0.076 ms` `fp32`, `0.344 ms` `fp64`) |
+| **Dtype-aware `block_basis="auto"` (`fp32` dense up to `M=256` / `1M` elems)** | macOS Apple Silicon CPU `fp32` (`M=128..256, N=256..1024`) | **1.30×–1.85× faster** (`M=128..256`) and **2.35× faster** on 3D Min-Snap `M=160` vs `v0.3.3` (`0.93×–0.99×` vs Fair SciPy Dense) |
+| **Dtype-aware `block_basis="auto"`** | RTX 4090 `fp32` eager & CUDA Graph | **1.48× faster** eager, **-5.5 MB peak VRAM**, `0.089 ms` CG (`M=256`), preserving **12×–15×** RTX 4090 `fp64` block-banded CUDA Graph advantage |
+| **Device-aware chunked `_BlockBandedBmmBwd` (`8 MiB` CUDA / `64 MiB` host, `v0.3.5`)** | RTX 4090 `fp64` & `fp32` separated-deriv / unsorted (`M=128..256, N=1024, B=64, D=7`) | Keeps `fp64` `M=256` separated-deriv peak VRAM at **`39.12 MB`** (`-5.23 MB` vs unchunked `44.35 MB`, beating `v0.3.2`) while speeding up CUDA Graph **1.41×–1.47×** (`fp64`: `0.607 -> 0.430 ms`, within `1.2%` of unchunked), **2.08×–2.21×** (`fp32` `block_basis=True`: `0.280 -> 0.129 ms`), and **1.50× / 2.70×** on unsorted contiguous `fp64`/`fp32` vs `v0.3.4`'s `2 MiB` threshold |
+| **Device-aware chunked `_BlockBandedBmmBwd` (`64 MiB` host, `v0.3.5`)** | macOS M1 Pro CPU `fp64` & MPS `fp32` (`block_basis=True`, `M=160..256, N=1024, B=64, D=7`) | Removes `v0.3.4`'s `2 MiB` CPU/MPS chunking penalty (`1.49×–2.05×` backward slowdown in `v0.3.4`), restoring **`1.79×`** CPU `fp64` speedup vs Fair SciPy and speeding up MPS `block_basis=True` **1.46×–1.84×** (`1.693 -> 0.918 ms` at `M=160`, `1.468 -> 1.007 ms` at `M=256`) |
+| **AMP-gated `_NoAutocastMm` bypass (`v0.3.5`)** | macOS M1 Pro CPU small dense GEMM (`M=18, N=128, B=64, D=7`) | Eliminates `+4%–21%` wrapper overhead when autocast is inactive (`1t fp32`: `0.1685 -> 0.1572 ms`, matching plain `torch.mm` `0.1567 ms`) while preserving full `RTGEOMDL-143` inside-autocast backward parity on CPU, CUDA, and MPS |
 
 ### Short / Medium-Batch Packed 2D GEMM (`M=18, N=128, B=64`, macOS M1 Pro, `v0.3.3`)
 
