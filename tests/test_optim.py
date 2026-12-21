@@ -506,3 +506,260 @@ def test_optim_cuda_graph_bit_exact_with_out_of_box_project() -> None:
     out_graph, info = ropt.solve_batched_alm(x0, obj, con, project_fn=proj, alm_cfg=acfg, use_cuda_graph=True)
     assert info["capture_ms"] > 0.0
     assert torch.equal(out_graph, out_eager)
+
+
+def test_rational_bounds_soundness_collinear_nonuniform_and_nonunit_span() -> None:
+    knots5 = np.array([0.0] * 6 + [0.2, 0.4, 0.6, 0.8] + [1.0] * 6, dtype=np.float64)
+    grev5 = [float(knots5[i + 1 : i + 6].mean()) for i in range(10)]
+    cp_grev = torch.tensor(grev5, dtype=torch.float64).view(1, 10, 1)
+    w_osc = torch.tensor([[1.0 if i % 2 == 0 else 1.08 for i in range(10)]], dtype=torch.float64)
+    b5 = ropt.ConvexHullBounds(knots5, 5, [-2.0], [2.0], [100.0], [0.5], j_max=[1.0], dtype=torch.float64)
+    v5 = b5.violations(cp_grev, 0.5, w_osc)
+    l5 = rtt.NurbsCurveLayer(knots5, 5, np.linspace(0.0, 1.0, 1024), deriv_order=3, dtype=torch.float64)
+    d5 = ropt.ConvexHullBounds.scale_derivatives(l5(cp_grev, w_osc), 0.5)
+    assert float(v5["acc"].max()) + 0.5 >= float(d5[:, :, 2, :].abs().max()) - 1e-8
+    assert float(v5["jerk"].max()) + 1.0 >= float(d5[:, :, 3, :].abs().max()) - 1e-7
+
+    rng = np.random.default_rng(2026)
+    configs = [
+        (2, np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])),
+        (3, np.array([0.0, 0.0, 0.0, 0.0, 0.25, 0.7, 1.0, 1.0, 1.0, 1.0])),
+        (3, np.array([-2.0, -1.0, 0.0, 1.0, 2.5, 4.0, 5.0, 6.0, 7.0])),
+        (3, np.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0])),
+        (4, np.array([0.0] * 5 + [0.3, 0.65] + [1.0] * 5)),
+        (5, np.array([0.0] * 6 + [1.0, 2.2, 3.0] + [3.0] * 5)),
+    ]
+    for deg, kv in configs:
+        n_ctrl = len(kv) - deg - 1
+        span = float(kv[n_ctrl] - kv[deg])
+        u = np.linspace(float(kv[deg]), float(kv[n_ctrl]), 512, dtype=np.float64)
+        j_lim = [0.0, 0.0] if deg >= 3 else None
+        b = ropt.ConvexHullBounds(kv, deg, [-100.0, -100.0], [100.0, 100.0], [0.0, 0.0], [0.0, 0.0], j_max=j_lim, dtype=torch.float64)
+        layer = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=3 if deg >= 3 else 2, dtype=torch.float64)
+        cp_batch = torch.tensor(rng.normal(0.0, 1.5, size=(12, n_ctrl, 2)), dtype=torch.float64)
+        w_batch = torch.tensor(np.exp(rng.uniform(-1.2, 1.2, size=(12, n_ctrl))), dtype=torch.float64)
+        dur = 1.7
+        viols = b.violations(cp_batch, dur, w_batch)
+        ders_phys = ropt.ConvexHullBounds.scale_derivatives(layer(cp_batch, w_batch), dur, param_span=span)
+        assert float(viols["vel"].amax(dim=-1).min() - ders_phys[:, :, 1, :].abs().amax(dim=(-2, -1)).min()) >= -1e-9
+        for row in range(12):
+            assert float(viols["vel"][row].max()) >= float(ders_phys[row, :, 1, :].abs().max()) - 1e-9
+            assert float(viols["acc"][row].max()) >= float(ders_phys[row, :, 2, :].abs().max()) - 1e-7
+            if deg >= 3:
+                assert float(viols["jerk"][row].max()) >= float(ders_phys[row, :, 3, :].abs().max()) - 1e-6
+
+    knots_03 = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0], dtype=np.float64)
+    b03 = ropt.ConvexHullBounds(knots_03, 3, [-5.0], [5.0], [2.0], [10.0], dtype=torch.float64)
+    grev03 = [float(knots_03[i + 1 : i + 4].mean()) for i in range(6)]
+    p1_03, _, _ = b03.derivative_ctrlpts(torch.tensor(grev03, dtype=torch.float64).view(1, 6, 1), duration=3.0)
+    torch.testing.assert_close(p1_03, torch.ones_like(p1_03), atol=1e-12, rtol=1e-12)
+
+
+def test_optim_inference_mode_autocast_and_buffer_lifecycle() -> None:
+    x0 = torch.tensor([[3.0, -4.0]], dtype=torch.float64)
+    with torch.inference_mode():
+        with pytest.raises(RuntimeError, match="inference_mode"):
+            ropt.solve_batched_alm(x0, lambda x: x.pow(2).sum(-1), None)
+        opt = ropt.BatchedLBFGS(1, 2, dtype=torch.float64)
+        with pytest.raises(RuntimeError, match="inference_mode"):
+            opt.step_(x0.clone(), lambda x: x.pow(2).sum(-1))
+
+    knots = _clamped_uniform_knots(5, 3)
+    b = ropt.ConvexHullBounds(knots, 3, [-1.0], [1.0], [2.0], [4.0], dtype=torch.float32)
+    with torch.inference_mode():
+        b.double()
+    cp = torch.randn(1, 5, 1, dtype=torch.float64, requires_grad=True)
+    sum(b.smoothness_energy(cp)).backward()
+    assert cp.grad is not None and torch.all(torch.isfinite(cp.grad))
+
+    b_a = ropt.ConvexHullBounds(knots, 3, [-1.0], [1.0], [2.0], [4.0], dtype=torch.float32)
+    b_b = ropt.ConvexHullBounds(knots, 3, [-5.0], [5.0], [10.0], [20.0], dtype=torch.float32)
+    b_a.load_state_dict(b_b.state_dict())
+    b_a.to(dtype=torch.float64)
+    torch.testing.assert_close(b_a.q_upper, torch.tensor([5.0], dtype=torch.float64))
+
+    b64 = ropt.ConvexHullBounds(knots, 3, [-1.0], [1.0], [2.0], [4.0], dtype=torch.float64)
+    b64.q_upper[0] = 999.0
+    assert b64._q_upper_f64.tolist() == [1.0]
+
+    b_big = ropt.ConvexHullBounds(knots, 3, [-1e5], [1e5], [1e5], [1e5], dtype=torch.float32)
+    with pytest.raises(ValueError, match="overflows"):
+        b_big.to(dtype=torch.float16)
+
+    b32 = ropt.ConvexHullBounds(knots, 3, [-1.0], [1.0], [2.0], [4.0], dtype=torch.float32)
+    b32.violations(torch.zeros((2, 5, 1), dtype=torch.float64), 1.0)
+    orig_from_numpy = torch.from_numpy
+    calls = 0
+
+    def _counting_from_numpy(arr: np.ndarray) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return orig_from_numpy(arr)
+
+    torch.from_numpy = _counting_from_numpy
+    try:
+        b32.violations(torch.zeros((2, 5, 1), dtype=torch.float64), 1.0)
+    finally:
+        torch.from_numpy = orig_from_numpy
+    assert calls == 0
+
+    eye4 = torch.eye(4, dtype=torch.float32)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        p1_ac, _, _ = b32.derivative_ctrlpts(torch.ones((2, 5, 1), dtype=torch.float32))
+        assert p1_ac.dtype == torch.float32
+        x_ac, _ = ropt.solve_batched_alm(
+            torch.ones((2, 4), dtype=torch.float32),
+            lambda x: x.pow(2).sum(-1),
+            None,
+            project_fn=lambda x: x @ eye4,
+            alm_cfg=ropt.ALMConfig(outer_iters=1, inner_iters=5),
+        )
+        assert x_ac.dtype == torch.float32
+
+
+def test_optim_extreme_weights_durations_and_scale_derivatives_broadcast() -> None:
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    b16 = ropt.ConvexHullBounds(knots, 3, [-2.0], [2.0], [10.0], [20.0], j_max=[50.0], dtype=torch.float16)
+    cp16 = torch.tensor([[[0.0], [0.0], [0.5], [1.0], [1.0]]], dtype=torch.float16, requires_grad=True)
+    w16 = ropt.ConvexHullBounds.bounded_weights(
+        torch.tensor([[-3.0, 3.0, 0.0, 0.0, 0.0]], dtype=torch.float16), max_log_weight=2.0
+    )
+    v16 = b16.violations(cp16, 1.0, w16)
+    assert all(not torch.isnan(val).any() for val in v16.values())
+    sum(t.sum() for t in v16.values()).backward()
+    assert cp16.grad is not None and not torch.isnan(cp16.grad).any()
+
+    b64 = ropt.ConvexHullBounds(knots, 3, [-2.0], [2.0], [10.0], [20.0], j_max=[50.0], dtype=torch.float64)
+    cp64 = torch.tensor([[[0.0], [0.0], [0.5], [1.0], [1.0]]], dtype=torch.float64)
+
+    t_neg = torch.tensor([-100.0], dtype=torch.float64, requires_grad=True)
+    vt_neg = b64.violations(cp64, t_neg)
+    assert min(float(vt_neg[k].detach().min()) for k in ("vel", "acc", "jerk")) > 0.0
+    sum(vt_neg[k].sum() for k in ("vel", "acc", "jerk")).backward()
+    assert t_neg.grad is not None and float(t_neg.grad[0]) < 0.0
+
+    vt_zero = b64.violations(cp64, torch.tensor([0.0], dtype=torch.float64))
+    assert all((torch.isinf(vt_zero[k]) & (vt_zero[k] > 0)).all() for k in ("vel", "acc", "jerk"))
+
+    w_neg = torch.tensor([[-1.0, -2.0, -0.5, -1.5, -1.0]], dtype=torch.float64, requires_grad=True)
+    vn = b64.violations(cp64, 1.0, w_neg)
+    assert float(vn["w_span"].detach().max()) > 0.0
+    assert float(vn["vel"].detach().max()) > 0.0
+    sum(t.sum() for t in vn.values()).backward()
+    assert w_neg.grad is not None and torch.all(torch.isfinite(w_neg.grad)) and bool((w_neg.grad < 0).any())
+
+    w_sub = torch.tensor([[1e-320, 1e-316, 1e-320, 1e-316, 1e-320]], dtype=torch.float64)
+    vsub = b64.violations(cp64, 1.0, w_sub)
+    assert abs(float(vsub["w_span"]) - (math.log(1e-316 / 1e-320) - 0.25)) < 1e-12
+
+    w_ext = torch.tensor([[1e-200, 1e200, 1.0, 1.0, 1.0]], dtype=torch.float64)
+    vext = b64.violations(torch.zeros_like(cp64), 1.0, w_ext)
+    assert all(not torch.isnan(val).any() for val in vext.values())
+
+    cp_huge = torch.full((1, 5, 1), 1e308, dtype=torch.float64)
+    v_huge = b64.violations(cp_huge, 1.0, torch.ones((1, 5), dtype=torch.float64))
+    assert float(v_huge["vel"].max()) <= -10.0 + 1e-12
+
+    b32 = ropt.ConvexHullBounds(knots, 3, [-2.0], [2.0], [10.0], [20.0], j_max=[50.0], dtype=torch.float32)
+    with pytest.raises(ValueError, match="overflows"):
+        b32.violations(torch.zeros((1, 5, 1), dtype=torch.float32), 1e-20)
+
+    ders0 = torch.ones((1, 5, 1, 2), dtype=torch.float64)
+    dur4 = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float64)
+    out0 = ropt.ConvexHullBounds.scale_derivatives(ders0, dur4.view(4, 1, 1, 1))
+    assert out0.shape == (4, 5, 1, 2) and out0 is not ders0
+    assert ropt.ConvexHullBounds.scale_derivatives(torch.ones((1, 5, 2, 2)), dur4).shape == (4, 5, 2, 2)
+    assert ropt.ConvexHullBounds.scale_derivatives(torch.ones((2, 3, 5, 2, 2)), torch.ones((2, 1))).shape == (2, 3, 5, 2, 2)
+    assert ropt.ConvexHullBounds.scale_derivatives(torch.ones((5, 2, 2)), dur4).shape == (4, 5, 2, 2)
+    with pytest.raises(ValueError, match="order\\+1 >= 1"):
+        ropt.ConvexHullBounds.scale_derivatives(torch.ones((2, 5, 0, 2)), 2.0)
+
+
+def test_lbfgs_and_alm_safety_guards_and_config_immutability() -> None:
+    from rtgeomdl.optim.bounds import _check_finite_in_dtype
+
+    with pytest.raises(ValueError, match="finite"):
+        _check_finite_in_dtype(np.array([float("nan")]), torch.float64, "nan")
+
+    alm = ropt.AugmentedLagrangianState(1, 2, ropt.ALMConfig(rho_init=0.5), dtype=torch.float64)
+    for bad_g in (
+        torch.tensor([[True, False]]),
+        torch.tensor([[1, 2]], dtype=torch.int64),
+        torch.tensor([[1 + 5j, 2 - 3j]], dtype=torch.complex64),
+    ):
+        with pytest.raises(TypeError):
+            alm.penalty(bad_g)
+        with pytest.raises(TypeError):
+            alm.update_(bad_g)
+    with pytest.raises(TypeError):
+        ropt.solve_batched_alm(
+            torch.ones((1, 2), dtype=torch.float64),
+            lambda x: x.pow(2).sum(-1),
+            lambda x: x > 0.0,
+        )
+
+    alm_hi = ropt.AugmentedLagrangianState(
+        2, 2, ropt.ALMConfig(rho_init=1e10, rho_max=1e10, mu_max=1e10), dtype=torch.float64
+    )
+    alm_hi.mu.fill_(1e10)
+    p_mix = alm_hi.penalty(torch.tensor([[-1.0, -1.0], [1.0, 1.0]], dtype=torch.float16))
+    assert p_mix.dtype == torch.float64 and torch.all(torch.isfinite(p_mix)) and float(p_mix[0]) == 0.0
+
+    for bad_cfg in (
+        ropt.ALMConfig(rho_init=1e-8),
+        ropt.ALMConfig(rho_init=1e5, rho_max=1e6),
+        ropt.ALMConfig(mu_max=1e6),
+    ):
+        with pytest.raises(ValueError):
+            ropt.AugmentedLagrangianState(2, 2, bad_cfg, dtype=torch.float16)
+    with pytest.raises(ValueError):
+        ropt.BatchedLBFGS(1, 2, ropt.LBFGSConfig(alphas=(1e-10,)), dtype=torch.float16)
+
+    lcfg = ropt.LBFGSConfig()
+    acfg = ropt.ALMConfig()
+    with pytest.raises(AttributeError):
+        setattr(lcfg, "history_size", 0)
+    with pytest.raises(AttributeError):
+        setattr(acfg, "rho_init", -1.0)
+    bad_alphas: object = {0.5: "bad"}
+    with pytest.raises(TypeError):
+        ropt.LBFGSConfig(alphas=bad_alphas)
+
+    opt16 = ropt.BatchedLBFGS(1, 1, ropt.LBFGSConfig(max_step_inf=200.0), dtype=torch.float16)
+    xb16 = torch.tensor([[65408.0]], dtype=torch.float16)
+    opt16.step_(xb16, lambda x: -20000.0 * torch.tanh((x[:, 0] - 65408.0) / 128.0))
+    assert torch.all(torch.isfinite(xb16))
+
+    opt_a = ropt.BatchedLBFGS(1, 2, ropt.LBFGSConfig(alphas=(1.0,)), dtype=torch.float64)
+    xb = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    f_ret = opt_a.step_(xb, lambda x: (x[:, 0] + 10.0).pow(2), project_fn=lambda x: xb.copy_(x + 5.0))
+    assert xb.tolist() == [[0.0, 0.0]] and f_ret.tolist() == [100.0]
+    assert float(opt_a.s_hist.abs().max()) == 0.0 and float(opt_a.y_hist.abs().max()) == 0.0
+
+    with pytest.raises(ValueError, match="require gradients"):
+        opt_a.step_(torch.zeros(1, 2, dtype=torch.float64, requires_grad=True), lambda x: x.pow(2).sum(-1))
+
+    f_prom = opt_a.step_(torch.ones(1, 2, dtype=torch.float64), lambda x: x.pow(2).sum(-1).to(torch.float16))
+    assert f_prom.dtype == torch.float64
+
+    def _mut_loss(z: torch.Tensor) -> torch.Tensor:
+        out = (z - 0.5).pow(2).sum(-1)
+        if not z.requires_grad:
+            z.fill_(999.0)
+        return out
+
+    xm = torch.zeros(1, 2, dtype=torch.float64)
+    opt_a.step_(xm, _mut_loss, project_fn=lambda z: z.clamp(-1.0, 1.0))
+    assert float(xm.abs().max()) <= 1.0
+
+    bad_obj: object = "not_callable"
+    with pytest.raises(TypeError):
+        ropt.solve_batched_alm(torch.empty((0, 2)), bad_obj, None)
+    bad_proj: object = lambda x: None
+    with pytest.raises(ValueError, match="project_fn"):
+        ropt.solve_batched_alm(
+            torch.ones((1, 2)),
+            lambda x: x.sum(-1),
+            None,
+            project_fn=bad_proj,
+        )

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -15,10 +15,23 @@ from rtgeomdl.optim.bounds import (
     _require_pos_finite_real,
     _resolve_optim_device_dtype,
 )
-from rtgeomdl.optim.lbfgs import BatchedLBFGS, LBFGSConfig, _require_int_at_least
+from rtgeomdl.optim.lbfgs import (
+    BatchedLBFGS,
+    LBFGSConfig,
+    _check_scalar_in_dtype,
+    _require_int_at_least,
+)
+from rtgeomdl.torch._common import _autocast_disabled_active
 
 
-@dataclass
+def _require_real_float_tensor(t: Tensor, name: str) -> None:
+    if not isinstance(t, Tensor):
+        raise TypeError(f"expected Tensor for `{name}`, got {type(t).__name__}")
+    if t.dtype == torch.bool or t.is_complex() or not t.dtype.is_floating_point:
+        raise TypeError(f"expected floating-point Tensor for `{name}`, got {t.dtype}")
+
+
+@dataclass(frozen=True)
 class ALMConfig:
     outer_iters: int = 4
     inner_iters: int = 25
@@ -31,25 +44,19 @@ class ALMConfig:
     normalize_residuals: bool = False
 
     def __post_init__(self) -> None:
-        self.outer_iters = _require_int_at_least(self.outer_iters, 1, "outer_iters")
-        self.inner_iters = _require_int_at_least(self.inner_iters, 0, "inner_iters")
-        self.rho_init = _require_pos_finite_real(self.rho_init, "rho_init")
-        self.rho_growth = _require_finite_real(self.rho_growth, "rho_growth")
-        if self.rho_growth < 1.0:
-            raise ValueError(f"`rho_growth` must be >= 1.0, got {self.rho_growth}")
-        self.rho_max = _require_pos_finite_real(self.rho_max, "rho_max")
-        if self.rho_max < self.rho_init:
-            raise ValueError(
-                f"`rho_max` ({self.rho_max}) must be >= `rho_init` ({self.rho_init})"
-            )
-        self.mu_max = _require_nonneg_finite_real(self.mu_max, "mu_max")
-        self.viol_decrease_ratio = _require_finite_real(
-            self.viol_decrease_ratio, "viol_decrease_ratio"
-        )
-        if not (0.0 <= self.viol_decrease_ratio <= 1.0):
-            raise ValueError(
-                f"`viol_decrease_ratio` must lie in [0, 1], got {self.viol_decrease_ratio}"
-            )
+        out_i = _require_int_at_least(self.outer_iters, 1, "outer_iters")
+        in_i = _require_int_at_least(self.inner_iters, 0, "inner_iters")
+        r_init = _require_pos_finite_real(self.rho_init, "rho_init")
+        r_grow = _require_finite_real(self.rho_growth, "rho_growth")
+        if r_grow < 1.0:
+            raise ValueError(f"`rho_growth` must be >= 1.0, got {r_grow}")
+        r_max = _require_pos_finite_real(self.rho_max, "rho_max")
+        if r_max < r_init:
+            raise ValueError(f"`rho_max` ({r_max}) must be >= `rho_init` ({r_init})")
+        m_max = _require_nonneg_finite_real(self.mu_max, "mu_max")
+        v_dec = _require_finite_real(self.viol_decrease_ratio, "viol_decrease_ratio")
+        if not (0.0 <= v_dec <= 1.0):
+            raise ValueError(f"`viol_decrease_ratio` must lie in [0, 1], got {v_dec}")
         if not isinstance(self.reset_lbfgs_on_outer, bool):
             raise TypeError(
                 f"expected bool for `reset_lbfgs_on_outer`, got {type(self.reset_lbfgs_on_outer).__name__}"
@@ -58,6 +65,14 @@ class ALMConfig:
             raise TypeError(
                 f"expected bool for `normalize_residuals`, got {type(self.normalize_residuals).__name__}"
             )
+
+        object.__setattr__(self, "outer_iters", out_i)
+        object.__setattr__(self, "inner_iters", in_i)
+        object.__setattr__(self, "rho_init", r_init)
+        object.__setattr__(self, "rho_growth", r_grow)
+        object.__setattr__(self, "rho_max", r_max)
+        object.__setattr__(self, "mu_max", m_max)
+        object.__setattr__(self, "viol_decrease_ratio", v_dec)
 
 
 class AugmentedLagrangianState:
@@ -78,6 +93,12 @@ class AugmentedLagrangianState:
         if cfg is not None and not isinstance(cfg, ALMConfig):
             raise TypeError(f"expected ALMConfig or None for `cfg`, got {type(cfg).__name__}")
         self.cfg = cfg if cfg is not None else ALMConfig()
+
+        _check_scalar_in_dtype(self.cfg.rho_init, eff_dtype, "rho_init", require_pos=True)
+        _check_scalar_in_dtype(self.cfg.rho_max, eff_dtype, "rho_max", require_pos=True)
+        _check_scalar_in_dtype(self.cfg.mu_max, eff_dtype, "mu_max")
+        _check_scalar_in_dtype(self.cfg.rho_growth, eff_dtype, "rho_growth", require_pos=True)
+
         self._resid_scale = (
             1.0 / math.sqrt(self.C) if (self.cfg.normalize_residuals and self.C > 0) else 1.0
         )
@@ -92,15 +113,12 @@ class AugmentedLagrangianState:
 
     @staticmethod
     def normalize_residual(g: Tensor) -> Tensor:
-        if not isinstance(g, Tensor):
-            raise TypeError(f"expected Tensor for `g`, got {type(g).__name__}")
+        _require_real_float_tensor(g, "g")
         if g.ndim < 1:
             raise ValueError(f"expected `g` with ndim >= 1, got shape {tuple(g.shape)}")
-        if g.dtype == torch.bool or g.is_complex() or not g.dtype.is_floating_point:
-            raise TypeError(f"expected floating-point Tensor for `g`, got {g.dtype}")
         n = int(g.shape[-1])
         if n <= 1:
-            return g
+            return g.clone()
         return g * (1.0 / math.sqrt(n))
 
     def reset_(self) -> None:
@@ -109,44 +127,50 @@ class AugmentedLagrangianState:
         self.prev_viol.fill_(float("inf"))
 
     def penalty(self, g: Tensor) -> Tensor:
-        if not isinstance(g, Tensor):
-            raise TypeError(f"expected Tensor for `g`, got {type(g).__name__}")
+        _require_real_float_tensor(g, "g")
         if g.ndim != 2 or g.shape[1] != self.C:
             raise ValueError(f"expected `g` of shape (N, {self.C}), got {tuple(g.shape)}")
         if g.device != self.device:
             raise ValueError(f"expected `g` on device {self.device}, got {g.device}")
+        work_dtype = torch.promote_types(self.dtype, g.dtype)
         n_total = g.shape[0]
         if self.B == 0:
             if n_total != 0:
                 raise ValueError(f"expected empty `g` for batch_size=0, got shape {tuple(g.shape)}")
-            return torch.zeros((0,), device=self.device, dtype=g.dtype)
+            return torch.zeros((0,), device=self.device, dtype=work_dtype)
         if n_total == 0 or n_total % self.B != 0:
             raise ValueError(
                 f"expected `g.shape[0]` ({n_total}) to be a positive multiple of batch_size ({self.B})"
             )
         if self.C == 0:
-            return torch.zeros((n_total,), device=self.device, dtype=g.dtype)
+            return torch.zeros((n_total,), device=self.device, dtype=work_dtype)
 
-        if n_total == self.B:
-            mu_e = self.mu
-            rho_e = self.rho
-        else:
-            k = n_total // self.B
-            mu_e = self.mu.unsqueeze(1).expand(self.B, k, self.C).reshape(n_total, self.C)
-            rho_e = self.rho.unsqueeze(1).expand(self.B, k, 1).reshape(n_total, 1)
+        def _impl() -> Tensor:
+            if n_total == self.B:
+                mu_e = self.mu
+                rho_e = self.rho
+            else:
+                k = n_total // self.B
+                mu_e = self.mu.unsqueeze(1).expand(self.B, k, self.C).reshape(n_total, self.C)
+                rho_e = self.rho.unsqueeze(1).expand(self.B, k, 1).reshape(n_total, 1)
 
-        if g.dtype != self.dtype:
-            mu_e = mu_e.to(dtype=g.dtype)
-            rho_e = rho_e.to(dtype=g.dtype)
+            g_w = g if g.dtype == work_dtype else g.to(dtype=work_dtype)
+            if self.dtype != work_dtype:
+                mu_e = mu_e.to(dtype=work_dtype)
+                rho_e = rho_e.to(dtype=work_dtype)
 
-        g_hat = g * self._resid_scale if self._resid_scale != 1.0 else g
-        shifted = F.relu(g_hat + mu_e / rho_e)
-        return 0.5 * rho_e.squeeze(-1) * shifted.pow(2).sum(dim=-1)
+            g_hat = g_w * self._resid_scale if self._resid_scale != 1.0 else g_w
+            shifted = F.relu(g_hat + mu_e / rho_e)
+            return 0.5 * rho_e.squeeze(-1) * shifted.pow(2).sum(dim=-1)
+
+        if _autocast_disabled_active(self.device):
+            with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                return _impl()
+        return _impl()
 
     @torch.no_grad()
     def update_(self, g: Tensor) -> Tensor:
-        if not isinstance(g, Tensor):
-            raise TypeError(f"expected Tensor for `g`, got {type(g).__name__}")
+        _require_real_float_tensor(g, "g")
         if g.shape != (self.B, self.C):
             raise ValueError(f"expected `g` of shape ({self.B}, {self.C}), got {tuple(g.shape)}")
         if g.device != self.device:
@@ -154,24 +178,30 @@ class AugmentedLagrangianState:
         if self.B == 0 or self.C == 0:
             return torch.zeros((self.B,), device=self.device, dtype=self.dtype)
 
-        g_w = g if g.dtype == self.dtype else g.to(dtype=self.dtype)
-        g_fin = torch.isfinite(g_w).all(dim=-1)
-        g_safe = torch.where(g_fin.unsqueeze(-1), g_w, self._zeros_bc)
-        g_hat = g_safe * self._resid_scale if self._resid_scale != 1.0 else g_safe
+        def _impl() -> Tensor:
+            g_w = g if g.dtype == self.dtype else g.to(dtype=self.dtype)
+            g_fin = torch.isfinite(g_w).all(dim=-1)
+            g_safe = torch.where(g_fin.unsqueeze(-1), g_w, self._zeros_bc)
+            g_hat = g_safe * self._resid_scale if self._resid_scale != 1.0 else g_safe
 
-        mu_cand = (self.mu + self.rho * g_hat).clamp(0.0, self.cfg.mu_max)
-        self.mu.copy_(torch.where(g_fin.unsqueeze(-1), mu_cand, self.mu))
+            mu_cand = (self.mu + self.rho * g_hat).clamp(0.0, self.cfg.mu_max)
+            self.mu.copy_(torch.where(g_fin.unsqueeze(-1), mu_cand, self.mu))
 
-        max_viol_fin = F.relu(g_safe).amax(dim=-1)
-        max_viol = torch.where(g_fin, max_viol_fin, self._inf_b)
-        need_grow = g_fin & (max_viol_fin > (self.cfg.viol_decrease_ratio * self.prev_viol))
-        rho_grown = (self.rho.squeeze(-1) * self.cfg.rho_growth).clamp_max(self.cfg.rho_max)
-        rho_next = torch.where(need_grow, rho_grown, self.rho.squeeze(-1))
-        self.rho.copy_(rho_next.unsqueeze(-1))
-        self.prev_viol.copy_(
-            torch.where(g_fin, torch.minimum(max_viol_fin, self.prev_viol), self.prev_viol)
-        )
-        return max_viol
+            max_viol_fin = F.relu(g_safe).amax(dim=-1)
+            max_viol = torch.where(g_fin, max_viol_fin, self._inf_b)
+            need_grow = g_fin & (max_viol_fin > (self.cfg.viol_decrease_ratio * self.prev_viol))
+            rho_grown = (self.rho.squeeze(-1) * self.cfg.rho_growth).clamp_max(self.cfg.rho_max)
+            rho_next = torch.where(need_grow, rho_grown, self.rho.squeeze(-1))
+            self.rho.copy_(rho_next.unsqueeze(-1))
+            self.prev_viol.copy_(
+                torch.where(g_fin, torch.minimum(max_viol_fin, self.prev_viol), self.prev_viol)
+            )
+            return max_viol
+
+        if _autocast_disabled_active(self.device):
+            with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                return _impl()
+        return _impl()
 
 
 def solve_batched_alm(
@@ -185,10 +215,20 @@ def solve_batched_alm(
     use_cuda_graph: bool = False,
     warmup_iters: int = 2,
 ) -> tuple[Tensor, dict[str, float]]:
-    if not isinstance(x_init, Tensor):
-        raise TypeError(f"expected Tensor for `x_init`, got {type(x_init).__name__}")
-    if x_init.dtype == torch.bool or x_init.is_complex() or not x_init.dtype.is_floating_point:
-        raise TypeError(f"expected floating-point Tensor for `x_init`, got {x_init.dtype}")
+    if torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            "solve_batched_alm requires autograd and cannot run inside torch.inference_mode(); "
+            "use torch.no_grad() instead"
+        )
+    if not callable(objective_fn):
+        raise TypeError(f"expected callable for `objective_fn`, got {type(objective_fn).__name__}")
+    if constraints_fn is not None and not callable(constraints_fn):
+        raise TypeError(
+            f"expected callable or None for `constraints_fn`, got {type(constraints_fn).__name__}"
+        )
+    if project_fn is not None and not callable(project_fn):
+        raise TypeError(f"expected callable or None for `project_fn`, got {type(project_fn).__name__}")
+    _require_real_float_tensor(x_init, "x_init")
     if x_init.ndim != 2 or x_init.shape[1] < 1:
         raise ValueError(f"expected 2D `x_init` of shape (B, D) with D >= 1, got {tuple(x_init.shape)}")
     if x_init.device.type == "meta":
@@ -220,22 +260,36 @@ def solve_batched_alm(
     if use_cuda_graph and device.type != "cuda":
         use_cuda_graph = False
 
+    def _run_guarded(fn: Callable[[], Any]) -> Any:
+        if _autocast_disabled_active(device):
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                return fn()
+        return fn()
+
     x0 = x_init.detach().clone()
     if project_fn is not None:
         with torch.no_grad():
-            x0 = project_fn(x0).detach().clone()
-        if x0.shape != x_init.shape or x0.device != device or x0.dtype != dtype:
+            x0_proj = _run_guarded(lambda: project_fn(x0.clone()))
+        if (
+            not isinstance(x0_proj, Tensor)
+            or x0_proj.shape != x_init.shape
+            or x0_proj.device != device
+            or x0_proj.dtype != dtype
+        ):
             raise ValueError(
-                f"expected `project_fn` to preserve shape {tuple(x_init.shape)}, device {device}, dtype {dtype}"
+                f"expected `project_fn` to return Tensor of shape {tuple(x_init.shape)}, "
+                f"device {device}, dtype {dtype}"
             )
+        x0 = x0_proj.detach().clone()
     x_buf = x0.clone()
     opt = BatchedLBFGS(bsz, dim, lcfg, dtype=dtype, device=device)
 
     alm: AugmentedLagrangianState | None = None
     if constraints_fn is not None:
         with torch.no_grad():
-            g0 = constraints_fn(x_buf)
-        if not isinstance(g0, Tensor) or g0.ndim != 2 or g0.shape[0] != bsz or g0.device != device:
+            g0 = _run_guarded(lambda: constraints_fn(x_buf.clone()))
+        _require_real_float_tensor(g0, "constraints_fn(x)")
+        if g0.ndim != 2 or g0.shape[0] != bsz or g0.device != device:
             raise ValueError(
                 f"expected `constraints_fn` to return 2D Tensor of shape ({bsz}, C) on {device}"
             )
@@ -252,7 +306,7 @@ def solve_batched_alm(
     def do_one_outer_update() -> None:
         with torch.no_grad():
             if alm is not None and constraints_fn is not None:
-                alm.update_(constraints_fn(x_buf))
+                alm.update_(_run_guarded(lambda: constraints_fn(x_buf.clone())))
             if acfg.reset_lbfgs_on_outer and alm is not None:
                 opt.reset_()
 

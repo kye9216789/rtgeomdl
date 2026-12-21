@@ -18,8 +18,12 @@ def _is_real_numpy_dtype(dt: Any) -> bool:
     if dt.kind in ("f", "i", "u"):
         return True
     name = getattr(dt, "name", "")
-    return dt.kind == "V" and isinstance(name, str) and (
-        name.startswith("bfloat") or name.startswith("float8")
+    return (
+        dt.kind == "V"
+        and getattr(dt, "fields", None) is None
+        and getattr(dt, "subdtype", None) is None
+        and isinstance(name, str)
+        and (name.startswith("bfloat") or name.startswith("float8"))
     )
 
 

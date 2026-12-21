@@ -268,3 +268,13 @@ def test_nurbs_curve_and_surface_arraylike_ergonomics() -> None:
         rt.hodograph_matrix(np.array([0, 0, 1, 1], dtype="timedelta64[ns]"), 1, 1)
     with pytest.raises(TypeError):
         rt.hodograph_matrix([np.timedelta64(0, "ns"), np.timedelta64(0, "ns"), np.timedelta64(1, "ns"), np.timedelta64(1, "ns")], 1, 1)
+
+    from rtgeomdl.interop import _is_real_numpy_dtype
+
+    class _FakeStructuredVoid:
+        kind = "V"
+        name = "bfloat16_fake"
+        fields = {"x": (np.dtype("f4"), 0)}
+        subdtype = None
+
+    assert not _is_real_numpy_dtype(_FakeStructuredVoid())

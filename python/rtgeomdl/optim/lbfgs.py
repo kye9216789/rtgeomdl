@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Callable
 
@@ -13,6 +14,7 @@ from rtgeomdl.optim.bounds import (
     _require_pos_finite_real,
     _resolve_optim_device_dtype,
 )
+from rtgeomdl.torch._common import _autocast_disabled_active
 
 
 def _require_int_at_least(value: int, minimum: int, name: str) -> int:
@@ -24,7 +26,26 @@ def _require_int_at_least(value: int, minimum: int, name: str) -> int:
     return iv
 
 
-@dataclass
+def _check_scalar_in_dtype(
+    val: float,
+    dtype: torch.dtype,
+    name: str,
+    *,
+    require_pos: bool = False,
+    allow_inf: bool = False,
+) -> None:
+    if allow_inf and math.isinf(val) and val > 0.0:
+        return
+    finfo = torch.finfo(dtype)
+    if abs(val) > float(finfo.max):
+        raise ValueError(f"`{name}` ({val!r}) overflows target dtype {dtype}")
+    if require_pos and val < float(finfo.tiny):
+        raise ValueError(
+            f"`{name}` ({val!r}) underflows normal positive range of target dtype {dtype} (min={finfo.tiny})"
+        )
+
+
+@dataclass(frozen=True)
 class LBFGSConfig:
     history_size: int = 6
     alphas: tuple[float, ...] = (0.04, 0.12, 0.30, 0.60, 1.0)
@@ -36,16 +57,19 @@ class LBFGSConfig:
     gamma_max: float = 50.0
 
     def __post_init__(self) -> None:
-        self.history_size = _require_int_at_least(self.history_size, 1, "history_size")
-        if isinstance(self.alphas, (str, bytes)) or not hasattr(self.alphas, "__iter__"):
+        h = _require_int_at_least(self.history_size, 1, "history_size")
+        if isinstance(self.alphas, (str, bytes, bytearray, dict, set, frozenset)) or not isinstance(
+            self.alphas, (Sequence, np.ndarray)
+        ):
             raise TypeError("`alphas` must be a non-empty sequence of positive finite floats")
+        if isinstance(self.alphas, np.ndarray) and self.alphas.ndim != 1:
+            raise ValueError(f"`alphas` array must be 1D, got shape {self.alphas.shape}")
         alpha_vals = tuple(_require_pos_finite_real(a, "alphas") for a in self.alphas)
         if not alpha_vals:
             raise ValueError("`alphas` must be non-empty")
-        self.alphas = alpha_vals
-        self.c1_armijo = _require_finite_real(self.c1_armijo, "c1_armijo")
-        if not (0.0 <= self.c1_armijo < 1.0):
-            raise ValueError(f"`c1_armijo` must lie in [0, 1), got {self.c1_armijo}")
+        c1 = _require_finite_real(self.c1_armijo, "c1_armijo")
+        if not (0.0 <= c1 < 1.0):
+            raise ValueError(f"`c1_armijo` must lie in [0, 1), got {c1}")
         if isinstance(self.max_step_inf, bool) or not isinstance(
             self.max_step_inf, (int, float, np.integer, np.floating)
         ):
@@ -55,15 +79,21 @@ class LBFGSConfig:
         max_step = float(self.max_step_inf)
         if math.isnan(max_step) or max_step <= 0.0:
             raise ValueError(f"`max_step_inf` must be > 0 or +inf, got {max_step!r}")
-        self.max_step_inf = max_step
-        self.sy_eps = _require_pos_finite_real(self.sy_eps, "sy_eps")
-        self.yy_eps = _require_pos_finite_real(self.yy_eps, "yy_eps")
-        self.gamma_min = _require_pos_finite_real(self.gamma_min, "gamma_min")
-        self.gamma_max = _require_pos_finite_real(self.gamma_max, "gamma_max")
-        if self.gamma_min > self.gamma_max:
-            raise ValueError(
-                f"`gamma_min` ({self.gamma_min}) must be <= `gamma_max` ({self.gamma_max})"
-            )
+        sy_e = _require_pos_finite_real(self.sy_eps, "sy_eps")
+        yy_e = _require_pos_finite_real(self.yy_eps, "yy_eps")
+        g_min = _require_pos_finite_real(self.gamma_min, "gamma_min")
+        g_max = _require_pos_finite_real(self.gamma_max, "gamma_max")
+        if g_min > g_max:
+            raise ValueError(f"`gamma_min` ({g_min}) must be <= `gamma_max` ({g_max})")
+
+        object.__setattr__(self, "history_size", h)
+        object.__setattr__(self, "alphas", alpha_vals)
+        object.__setattr__(self, "c1_armijo", c1)
+        object.__setattr__(self, "max_step_inf", max_step)
+        object.__setattr__(self, "sy_eps", sy_e)
+        object.__setattr__(self, "yy_eps", yy_e)
+        object.__setattr__(self, "gamma_min", g_min)
+        object.__setattr__(self, "gamma_max", g_max)
 
 
 class BatchedLBFGS:
@@ -82,8 +112,17 @@ class BatchedLBFGS:
         if cfg is not None and not isinstance(cfg, LBFGSConfig):
             raise TypeError(f"expected LBFGSConfig or None for `cfg`, got {type(cfg).__name__}")
         self.cfg = cfg if cfg is not None else LBFGSConfig()
+        for a in self.cfg.alphas:
+            _check_scalar_in_dtype(a, eff_dtype, "alphas", require_pos=True)
+        _check_scalar_in_dtype(self.cfg.max_step_inf, eff_dtype, "max_step_inf", allow_inf=True)
+        _check_scalar_in_dtype(self.cfg.sy_eps, eff_dtype, "sy_eps")
+        _check_scalar_in_dtype(self.cfg.yy_eps, eff_dtype, "yy_eps")
+        _check_scalar_in_dtype(self.cfg.gamma_min, eff_dtype, "gamma_min", require_pos=True)
+        _check_scalar_in_dtype(self.cfg.gamma_max, eff_dtype, "gamma_max", require_pos=True)
+
         self.m = self.cfg.history_size
         self.K = len(self.cfg.alphas)
+
         self.alphas = torch.tensor(self.cfg.alphas, device=eff_dev, dtype=eff_dtype)
         self.device = self.alphas.device
         self.dtype = eff_dtype
@@ -93,6 +132,7 @@ class BatchedLBFGS:
         self._zeros_b = torch.zeros((self.B,), device=self.device, dtype=self.dtype)
         self._ones_b1 = torch.ones((self.B, 1), device=self.device, dtype=self.dtype)
         self._zeros_bd = torch.zeros((self.B, self.D), device=self.device, dtype=self.dtype)
+        self._zeros_bmd = torch.zeros((self.B, self.m, self.D), device=self.device, dtype=self.dtype)
         self._inf_bk = torch.full((self.B, self.K), float("inf"), device=self.device, dtype=self.dtype)
         self.s_hist = torch.zeros((self.B, self.m, self.D), device=self.device, dtype=self.dtype)
         self.y_hist = torch.zeros((self.B, self.m, self.D), device=self.device, dtype=self.dtype)
@@ -206,8 +246,19 @@ class BatchedLBFGS:
         loss_fn: Callable[[Tensor], Tensor],
         project_fn: Callable[[Tensor], Tensor] | None = None,
     ) -> Tensor:
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError(
+                "BatchedLBFGS.step_ requires autograd and cannot run inside torch.inference_mode(); "
+                "use torch.no_grad() instead"
+            )
+        if not callable(loss_fn):
+            raise TypeError(f"expected callable for `loss_fn`, got {type(loss_fn).__name__}")
+        if project_fn is not None and not callable(project_fn):
+            raise TypeError(f"expected callable or None for `project_fn`, got {type(project_fn).__name__}")
         if not isinstance(x_buf, Tensor):
             raise TypeError(f"expected Tensor for `x_buf`, got {type(x_buf).__name__}")
+        if x_buf.requires_grad:
+            raise ValueError("`x_buf` must not require gradients; pass a detached buffer")
         if x_buf.shape != (self.B, self.D):
             raise ValueError(
                 f"expected `x_buf` of shape ({self.B}, {self.D}), got {tuple(x_buf.shape)}"
@@ -219,118 +270,128 @@ class BatchedLBFGS:
         if self.B == 0:
             return torch.empty((0,), device=self.device, dtype=self.dtype)
 
-        with torch.enable_grad():
-            x_leaf = x_buf.detach().requires_grad_(True)
-            f0 = loss_fn(x_leaf)
-            if not isinstance(f0, Tensor) or f0.shape != (self.B,) or f0.device != self.device:
-                raise ValueError(
-                    f"expected `loss_fn` to return Tensor of shape ({self.B},) on {self.device}"
-                )
-            if f0.dtype == torch.bool or f0.is_complex() or not f0.dtype.is_floating_point:
-                raise TypeError(f"expected floating-point loss Tensor, got {f0.dtype}")
-            if f0.requires_grad:
-                grad_out = self._ones_b if f0.dtype == self.dtype else torch.ones_like(f0)
-                g_opt = torch.autograd.grad(
-                    f0,
-                    x_leaf,
-                    grad_outputs=grad_out,
-                    allow_unused=True,
-                )[0]
-                g_det = self._zeros_bd if g_opt is None else g_opt.detach()
-            else:
-                g_det = self._zeros_bd
+        def _impl() -> Tensor:
+            x_det = x_buf.detach().clone()
+            with torch.enable_grad():
+                x_leaf = x_det.detach().requires_grad_(True)
+                f0 = loss_fn(x_leaf)
+                if not isinstance(f0, Tensor) or f0.shape != (self.B,) or f0.device != self.device:
+                    raise ValueError(
+                        f"expected `loss_fn` to return Tensor of shape ({self.B},) on {self.device}"
+                    )
+                if f0.dtype == torch.bool or f0.is_complex() or not f0.dtype.is_floating_point:
+                    raise TypeError(f"expected floating-point loss Tensor, got {f0.dtype}")
+                if f0.requires_grad:
+                    grad_out = self._ones_b if f0.dtype == self.dtype else torch.ones_like(f0)
+                    g_opt = torch.autograd.grad(
+                        f0,
+                        x_leaf,
+                        grad_outputs=grad_out,
+                        allow_unused=True,
+                    )[0]
+                    g_det = self._zeros_bd if g_opt is None else g_opt.detach()
+                else:
+                    g_det = self._zeros_bd
 
-        f0_det = f0.detach()
-        f_dtype = f0_det.dtype
-        x_det = x_leaf.detach()
+            f0_det = f0.detach()
 
-        with torch.no_grad():
-            x_fin = torch.isfinite(x_det).all(dim=-1)
-            g_fin = torch.isfinite(g_det).all(dim=-1)
-            self._update_history_(x_det, g_det, x_fin & g_fin)
-            g_safe = torch.where(g_fin.unsqueeze(-1), g_det, self._zeros_bd)
-            d, dg = self._compute_direction(g_safe)
+            with torch.no_grad():
+                x_fin = torch.isfinite(x_det).all(dim=-1)
+                g_fin = torch.isfinite(g_det).all(dim=-1)
+                self._update_history_(x_det, g_det, x_fin & g_fin)
+                g_safe = torch.where(g_fin.unsqueeze(-1), g_det, self._zeros_bd)
+                d, dg = self._compute_direction(g_safe)
 
-            cand_x = x_det.unsqueeze(1) + self._alphas_1k1 * d.unsqueeze(1)
-            if project_fn is not None:
-                cand_proj = project_fn(cand_x.reshape(self.B * self.K, self.D))
+                cand_x = x_det.unsqueeze(1) + self._alphas_1k1 * d.unsqueeze(1)
+                if project_fn is not None:
+                    cand_proj = project_fn(cand_x.reshape(self.B * self.K, self.D))
+                    if (
+                        not isinstance(cand_proj, Tensor)
+                        or cand_proj.shape != (self.B * self.K, self.D)
+                        or cand_proj.device != self.device
+                        or cand_proj.dtype != self.dtype
+                    ):
+                        raise ValueError(
+                            f"expected `project_fn` to return Tensor of shape ({self.B * self.K}, {self.D}) "
+                            f"on ({self.device}, {self.dtype})"
+                        )
+                    cand_x = cand_proj.detach().clone().reshape(self.B, self.K, self.D)
+
+                f_cand_flat = loss_fn(cand_x.reshape(self.B * self.K, self.D).clone())
                 if (
-                    not isinstance(cand_proj, Tensor)
-                    or cand_proj.shape != (self.B * self.K, self.D)
-                    or cand_proj.device != self.device
-                    or cand_proj.dtype != self.dtype
+                    not isinstance(f_cand_flat, Tensor)
+                    or f_cand_flat.shape != (self.B * self.K,)
+                    or f_cand_flat.device != self.device
                 ):
                     raise ValueError(
-                        f"expected `project_fn` to return Tensor of shape ({self.B * self.K}, {self.D}) "
-                        f"on ({self.device}, {self.dtype})"
+                        f"expected `loss_fn` to return Tensor of shape ({self.B * self.K},) on {self.device}"
                     )
-                cand_x = cand_proj.reshape(self.B, self.K, self.D)
+                if (
+                    f_cand_flat.dtype == torch.bool
+                    or f_cand_flat.is_complex()
+                    or not f_cand_flat.dtype.is_floating_point
+                ):
+                    raise TypeError(f"expected floating-point loss Tensor, got {f_cand_flat.dtype}")
 
-            f_cand_flat = loss_fn(cand_x.reshape(self.B * self.K, self.D))
-            if (
-                not isinstance(f_cand_flat, Tensor)
-                or f_cand_flat.shape != (self.B * self.K,)
-                or f_cand_flat.device != self.device
-            ):
-                raise ValueError(
-                    f"expected `loss_fn` to return Tensor of shape ({self.B * self.K},) on {self.device}"
+                f_dtype = torch.promote_types(
+                    torch.promote_types(self.dtype, f0_det.dtype),
+                    f_cand_flat.dtype,
                 )
-            if (
-                f_cand_flat.dtype == torch.bool
-                or f_cand_flat.is_complex()
-                or not f_cand_flat.dtype.is_floating_point
-            ):
-                raise TypeError(f"expected floating-point loss Tensor, got {f_cand_flat.dtype}")
-            f_cand = (
-                f_cand_flat if f_cand_flat.dtype == f_dtype else f_cand_flat.to(dtype=f_dtype)
-            ).reshape(self.B, self.K)
+                f0_w = f0_det if f0_det.dtype == f_dtype else f0_det.to(dtype=f_dtype)
+                f_cand = (
+                    f_cand_flat if f_cand_flat.dtype == f_dtype else f_cand_flat.to(dtype=f_dtype)
+                ).reshape(self.B, self.K)
 
-            if f_dtype == self.dtype:
-                alphas_f = self._alphas_1k
-                dg_f = dg
-                inf_val = self._inf_bk
-            else:
-                alphas_f = self._alphas_1k.to(dtype=f_dtype)
-                dg_f = dg.to(dtype=f_dtype)
-                inf_val = torch.full_like(f_cand, float("inf"))
+                if f_dtype == self.dtype:
+                    alphas_f = self._alphas_1k
+                    dg_f = dg
+                    inf_val = self._inf_bk
+                else:
+                    alphas_f = self._alphas_1k.to(dtype=f_dtype)
+                    dg_f = dg.to(dtype=f_dtype)
+                    inf_val = torch.full_like(f_cand, float("inf"))
 
-            f0_fin = torch.isfinite(f0_det)
-            finite_c = torch.isfinite(f_cand) & (
-                torch.isfinite(cand_x).all(dim=-1)
-                if project_fn is not None
-                else x_fin.unsqueeze(1)
-            )
-            thresh = f0_det.unsqueeze(1) + self.cfg.c1_armijo * alphas_f * dg_f.unsqueeze(1)
-            armijo = finite_c & f0_fin.unsqueeze(1) & (f_cand <= thresh)
+                f0_fin = torch.isfinite(f0_w)
+                finite_c = torch.isfinite(f_cand) & torch.isfinite(cand_x).all(dim=-1)
+                thresh = f0_w.unsqueeze(1) + self.cfg.c1_armijo * alphas_f * dg_f.unsqueeze(1)
+                armijo = finite_c & f0_fin.unsqueeze(1) & (f_cand <= thresh)
 
-            f_armijo = torch.where(armijo, f_cand, inf_val)
-            _, best_armijo_idx = f_armijo.min(dim=1)
-            any_armijo = armijo.any(dim=1)
+                f_armijo = torch.where(armijo, f_cand, inf_val)
+                _, best_armijo_idx = f_armijo.min(dim=1)
+                any_armijo = armijo.any(dim=1)
 
-            f_finite = torch.where(finite_c, f_cand, inf_val)
-            best_fin_val, best_fin_idx = f_finite.min(dim=1)
-            better_fin = finite_c.any(dim=1) & ((~f0_fin) | (best_fin_val < f0_det))
+                f_finite = torch.where(finite_c, f_cand, inf_val)
+                best_fin_val, best_fin_idx = f_finite.min(dim=1)
+                better_fin = finite_c.any(dim=1) & ((~f0_fin) | (best_fin_val < f0_w))
 
-            chosen_idx = torch.where(any_armijo, best_armijo_idx, best_fin_idx)
-            accept = any_armijo | better_fin
+                chosen_idx = torch.where(any_armijo, best_armijo_idx, best_fin_idx)
+                accept = any_armijo | better_fin
 
-            if project_fn is not None:
-                gather_idx = chosen_idx.view(self.B, 1, 1).expand(self.B, 1, self.D)
-                x_cand_best = cand_x.gather(1, gather_idx).squeeze(1)
-                x_next = torch.where(accept.unsqueeze(-1), x_cand_best, x_det)
-            else:
-                alpha_star = torch.where(
-                    accept,
-                    self.alphas.gather(0, chosen_idx),
-                    self._zeros_b,
-                )
-                x_next = x_det + alpha_star.unsqueeze(-1) * d
-            x_buf.copy_(x_next)
+                if project_fn is not None:
+                    gather_idx = chosen_idx.view(self.B, 1, 1).expand(self.B, 1, self.D)
+                    x_cand_best = cand_x.gather(1, gather_idx).squeeze(1)
+                    x_next = torch.where(accept.unsqueeze(-1), x_cand_best, x_det)
+                else:
+                    alpha_star = torch.where(
+                        accept,
+                        self.alphas.gather(0, chosen_idx),
+                        self._zeros_b,
+                    )
+                    x_next = x_det + alpha_star.unsqueeze(-1) * d
+                x_buf.copy_(x_next)
 
-            keep = accept.view(self.B, 1)
-            self.valid_hist.copy_(self.valid_hist & keep)
-            self.rho_hist.copy_(torch.where(keep, self.rho_hist, self._zeros_b.unsqueeze(1)))
-            self.has_prev.copy_(self.has_prev & accept)
+                keep2 = accept.view(self.B, 1)
+                keep3 = accept.view(self.B, 1, 1)
+                self.s_hist.copy_(torch.where(keep3, self.s_hist, self._zeros_bmd))
+                self.y_hist.copy_(torch.where(keep3, self.y_hist, self._zeros_bmd))
+                self.valid_hist.copy_(self.valid_hist & keep2)
+                self.rho_hist.copy_(torch.where(keep2, self.rho_hist, self._zeros_b.unsqueeze(1)))
+                self.has_prev.copy_(self.has_prev & accept)
 
-            chosen_f = f_cand.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
-            return torch.where(accept, chosen_f, f0_det)
+                chosen_f = f_cand.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
+                return torch.where(accept, chosen_f, f0_w)
+
+        if _autocast_disabled_active(self.device):
+            with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                return _impl()
+        return _impl()
