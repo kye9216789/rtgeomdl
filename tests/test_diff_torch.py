@@ -2465,13 +2465,194 @@ def test_torch_triton_curve_layer_parity_autograd_compile_and_cudagraph() -> Non
         layer_inf(cp_inf).square().sum().backward()
         assert cp_inf.grad is not None and torch.all(torch.isfinite(cp_inf.grad))
         layer_inf.cpu()
-        assert len(layer_inf._triton_cache) == 0
+        assert len(layer_inf._triton_idx_cache) == 0 and len(layer_inf._triton_val_cache) == 0
+        assert layer_inf.dense_basis is not None or layer_inf.block_basis is not None
 
         kv_hi = rt.generate_uniform_knots(17, 22)
         layer_hi = rtt.NurbsCurveLayer(kv_hi, 17, np.linspace(0.0, 1.0, 16), deriv_order=1, dtype=torch.float64, device="cuda")
         cp_hi = torch.randn((2, 22, 3), device="cuda", dtype=torch.float64, requires_grad=True)
         layer_hi(cp_hi).square().sum().backward()
         assert cp_hi.grad is not None and torch.all(torch.isfinite(cp_hi.grad))
+
+        kv_ad = rt.generate_uniform_knots(5, 20)
+        u_ad = np.linspace(0.0, 1.0, 11)
+        layer_ad64 = rtt.NurbsCurveLayer(kv_ad, 5, u_ad, deriv_order=1, dtype=torch.float64, device="cuda")
+        cp_ad = torch.randn((2, 20, 3), device="cuda", dtype=torch.float64, requires_grad=True)
+        w_ad = (torch.rand((2, 20), device="cuda", dtype=torch.float64) + 0.5).requires_grad_(True)
+        v_ad = torch.randn_like(cp_ad)
+        with torch.autograd.forward_ad.dual_level():
+            d_cp = torch.autograd.forward_ad.make_dual(cp_ad.detach(), v_ad)
+            tk._TRITON_ENABLED = False
+            _, tan_ref = torch.autograd.forward_ad.unpack_dual(layer_ad64(d_cp))
+            tk._TRITON_ENABLED = True
+            _, tan_got = torch.autograd.forward_ad.unpack_dual(layer_ad64(d_cp))
+        assert tan_ref is not None and tan_got is not None
+        torch.testing.assert_close(tan_got, tan_ref, atol=1e-11, rtol=1e-11)
+        assert torch.autograd.gradcheck(
+            lambda x: layer_ad64(x), (cp_ad,), check_forward_ad=True, check_backward_ad=True
+        )
+        assert torch.autograd.gradcheck(
+            lambda x, w: layer_ad64(x, w), (cp_ad, w_ad), check_forward_ad=True, check_backward_ad=True
+        )
+
+        layer_ad32 = rtt.NurbsCurveLayer(kv_ad, 5, u_ad, deriv_order=1, dtype=torch.float32, device="cuda")
+        x32 = torch.randn((4, 20, 5), device="cuda", dtype=torch.float32)
+        v32 = torch.randn_like(x32)
+        p_e, t_e = torch.func.jvp(lambda a: layer_ad32(a), (x32,), (v32,))
+        p_c, t_c = torch.compile(fullgraph=True)(
+            lambda a, b: torch.func.jvp(lambda t: layer_ad32(t), (a,), (b,))
+        )(x32, v32)
+        torch.testing.assert_close(p_c, p_e, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(t_c, t_e, atol=1e-4, rtol=1e-4)
+        jf_e = torch.func.jacfwd(lambda a: layer_ad32(a))(x32[0])
+        jf_c = torch.compile(fullgraph=True)(
+            lambda a: torch.func.jacfwd(lambda t: layer_ad32(t))(a)
+        )(x32[0])
+        torch.testing.assert_close(jf_c, jf_e, atol=1e-4, rtol=1e-4)
+        hs_e = torch.func.hessian(lambda a: layer_ad32(a).square().sum())(x32[0])
+        hs_c = torch.compile(fullgraph=True)(
+            lambda a: torch.func.hessian(lambda t: layer_ad32(t).square().sum())(a)
+        )(x32[0])
+        torch.testing.assert_close(hs_c, hs_e, atol=1e-3, rtol=1e-3)
+
+        import warnings
+
+        with warnings.catch_warnings(record=True) as w_rec:
+            warnings.simplefilter("always")
+            vm_c = torch.compile(fullgraph=True)(
+                lambda a: torch.func.vmap(lambda t: layer_ad32(t))(a)
+            )(x32)
+            jac_v = torch.autograd.functional.jacobian(
+                lambda a: layer_ad32(a), x32[0].clone().requires_grad_(True), vectorize=True
+            )
+            hess_v = torch.autograd.functional.hessian(
+                lambda a: layer_ad32(a).square().sum(),
+                x32[0].clone().requires_grad_(True),
+                vectorize=True,
+            )
+            col_i32, basis_t, row_ptr, sample_idx, cp_basis = layer_ad32._ensure_triton_tensors(
+                x32.device, torch.float32
+            )
+            vm_op = torch.func.vmap(
+                lambda a: tk._triton_curve_fwd_op(
+                    a.unsqueeze(0), col_i32, basis_t, row_ptr, sample_idx, cp_basis, 20, 2, 6
+                ).squeeze(0)
+            )(x32)
+        bf_warns = [str(w_.message) for w_ in w_rec if "BatchedFallback" in str(w_.message)]
+        assert bf_warns == []
+        torch.testing.assert_close(vm_c, layer_ad32(x32), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(vm_op, layer_ad32(x32), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(jac_v, jf_e, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(hess_v, hs_e, atol=1e-3, rtol=1e-3)
+
+        kv_big = rt.generate_uniform_knots(5, 256)
+        u_big = np.linspace(0.0, 1.0, 1024)
+        layer_def64 = rtt.NurbsCurveLayer(kv_big, 5, u_big, deriv_order=3, device="cuda")
+        cp_big32 = torch.randn((4, 256, 7), device="cuda", dtype=torch.float32, requires_grad=True)
+        exp_64_to_32 = torch._dynamo.explain(lambda x: layer_def64(x))(cp_big32)
+        assert "triton_curve_fwd" in "\n".join(g.code for g in exp_64_to_32.graphs)
+        layer_f32_cold = rtt.NurbsCurveLayer(
+            kv_big, 5, u_big, deriv_order=3, dtype=torch.float32, device="cuda"
+        )
+        cp_big64 = torch.randn((4, 256, 7), device="cuda", dtype=torch.float64, requires_grad=True)
+        exp_32_to_64 = torch._dynamo.explain(lambda x: layer_f32_cold(x))(cp_big64)
+        assert "triton_curve_fwd" in "\n".join(g.code for g in exp_32_to_64.graphs)
+        assert layer_f32_cold.dense_basis is None and layer_f32_cold.block_basis is None
+        assert layer_f32_cold._triton_val_cache[(layer_f32_cold.basis_vals.device, torch.float32)][0] is layer_f32_cold.basis_vals
+
+        layer_out64 = rtt.NurbsCurveLayer(
+            kv_ad, 5, u_ad, deriv_order=1, dtype=torch.float64, out_dtype=torch.float64, device="cpu"
+        )
+        layer_out64.float().cuda()
+        assert layer_out64.basis_vals.dtype == torch.float64
+        exp_out64 = torch._dynamo.explain(lambda x: layer_out64(x))(x32)
+        assert "triton_curve_fwd" in "\n".join(g.code for g in exp_out64.graphs)
+
+        kv16 = rt.generate_uniform_knots(16, 22)
+        u16 = np.linspace(0.0, 1.0, 16)
+        with torch.inference_mode():
+            l_inf_hi = rtt.NurbsCurveLayer(kv16, 16, u16, deriv_order=1, dtype=torch.float32, device="cuda")
+        cp_inf_hi = torch.randn((2, 22, 3), device="cuda", dtype=torch.float32, requires_grad=True)
+        l_inf_hi(cp_inf_hi).square().sum().backward()
+        assert cp_inf_hi.grad is not None and torch.all(torch.isfinite(cp_inf_hi.grad))
+
+        kv_m = rt.generate_uniform_knots(16, 40)
+        u_m = rng.permutation(np.linspace(0.0, 1.0, 64))
+        l_meta = rtt.NurbsCurveLayer(
+            kv_m, 16, u_m, deriv_order=1, dtype=torch.float32, device="meta", block_basis=True
+        )
+        l_meta.to_empty(device="cuda")
+        assert int(l_meta.col_indices.max()) < 40 and int(l_meta.col_indices.min()) >= 0
+        l_fresh = rtt.NurbsCurveLayer(
+            kv_m, 16, u_m, deriv_order=1, dtype=torch.float32, device="cuda", block_basis=True
+        )
+        cp_m = torch.randn((2, 40, 3), device="cuda", dtype=torch.float32, requires_grad=True)
+        torch.testing.assert_close(l_meta(cp_m), l_fresh(cp_m), atol=1e-5, rtol=1e-5)
     finally:
         tk._TRITON_ENABLED = prev_enabled
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+def test_torch_layers_inference_mode_meta_to_empty_and_forward_ad_cpu() -> None:
+    rng = np.random.default_rng(1471)
+    kv = rt.generate_uniform_knots(16, 24)
+    u = rng.permutation(np.linspace(0.0, 1.0, 20))
+    for bb in (True, False):
+        with torch.inference_mode():
+            layer = rtt.NurbsCurveLayer(kv, 16, u, deriv_order=1, dtype=torch.float64, block_basis=bb)
+        cp = torch.randn((2, 24, 3), dtype=torch.float64, requires_grad=True)
+        layer(cp).square().sum().backward()
+        assert cp.grad is not None and torch.all(torch.isfinite(cp.grad))
+
+    l_meta = rtt.NurbsCurveLayer(kv, 16, u, deriv_order=1, dtype=torch.float64, device="meta", block_basis=True)
+    l_meta.to_empty(device="cpu")
+    l_ref = rtt.NurbsCurveLayer(kv, 16, u, deriv_order=1, dtype=torch.float64, device="cpu", block_basis=True)
+    assert torch.equal(l_meta.col_indices, l_ref.col_indices)
+    cp_c = torch.randn((2, 24, 3), dtype=torch.float64)
+    torch.testing.assert_close(l_meta(cp_c), l_ref(cp_c), atol=1e-12, rtol=1e-12)
+
+    kv_s = rt.generate_uniform_knots(3, 12)
+    us = rng.permutation(np.linspace(0.0, 1.0, 10))
+    vs = rng.permutation(np.linspace(0.0, 1.0, 10))
+    for grid in (True, False):
+        with torch.inference_mode():
+            sl = rtt.NurbsSurfaceLayer(kv_s, kv_s, 3, 3, us, vs, grid=grid, dtype=torch.float64, block_basis=True)
+        cp_s = torch.randn((2, 12, 12, 3), dtype=torch.float64, requires_grad=True)
+        sl(cp_s).square().sum().backward()
+        assert cp_s.grad is not None and torch.all(torch.isfinite(cp_s.grad))
+
+        sl_m = rtt.NurbsSurfaceLayer(
+            kv_s, kv_s, 3, 3, us, vs, grid=grid, dtype=torch.float64, device="meta", block_basis=True
+        )
+        sl_m.to_empty(device="cpu")
+        sl_r = rtt.NurbsSurfaceLayer(
+            kv_s, kv_s, 3, 3, us, vs, grid=grid, dtype=torch.float64, device="cpu", block_basis=True
+        )
+        assert torch.equal(sl_m.u_indices, sl_r.u_indices)
+        assert torch.equal(sl_m.v_indices, sl_r.v_indices)
+        torch.testing.assert_close(sl_m(cp_s.detach()), sl_r(cp_s.detach()), atol=1e-12, rtol=1e-12)
+
+    l_od = rtt.NurbsCurveLayer(kv_s, 3, us, deriv_order=1, dtype=torch.float64, out_dtype=torch.float64)
+    l_od.float()
+    assert l_od.basis_vals.dtype == torch.float64
+    sl_od = rtt.NurbsSurfaceLayer(
+        kv_s, kv_s, 3, 3, us, vs, grid=True, dtype=torch.float64, out_dtype=torch.float64
+    )
+    sl_od.float()
+    assert sl_od.u_vals.dtype == torch.float64 and sl_od.v_vals.dtype == torch.float64
+
+    l_ad = rtt.NurbsCurveLayer(kv_s, 3, us, deriv_order=1, dtype=torch.float64, block_basis=True)
+    x_ad = torch.randn((2, 12, 3), dtype=torch.float64, requires_grad=True)
+    v_ad = torch.randn_like(x_ad)
+    assert torch.autograd.gradcheck(lambda a: l_ad(a), (x_ad,), check_forward_ad=True, check_backward_ad=True)
+    p_e, t_e = torch.func.jvp(lambda a: l_ad(a), (x_ad.detach(),), (v_ad,))
+    p_c, t_c = torch.compile(fullgraph=True)(
+        lambda a, b: torch.func.jvp(lambda t: l_ad(t), (a,), (b,))
+    )(x_ad.detach(), v_ad)
+    torch.testing.assert_close(p_c, p_e, atol=1e-11, rtol=1e-11)
+    torch.testing.assert_close(t_c, t_e, atol=1e-11, rtol=1e-11)
+    hs_e = torch.func.hessian(lambda a: l_ad(a).square().sum())(x_ad[0].detach())
+    hs_c = torch.compile(fullgraph=True)(
+        lambda a: torch.func.hessian(lambda t: l_ad(t).square().sum())(a)
+    )(x_ad[0].detach())
+    torch.testing.assert_close(hs_c, hs_e, atol=1e-10, rtol=1e-10)

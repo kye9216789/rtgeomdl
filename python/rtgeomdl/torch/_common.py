@@ -313,10 +313,15 @@ def _is_mps_deterministic(dev: torch.device) -> bool:
 
 def _is_functorch_tensor(tensor: Tensor) -> bool:
     if torch.compiler.is_compiling():
-        return False
+        return bool(
+            torch._C._functorch.peek_interpreter_stack() is not None
+            or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+        )
     return bool(
         torch._C._functorch.is_batchedtensor(tensor)
         or torch._C._functorch.is_gradtrackingtensor(tensor)
+        or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+        or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
     )
 
 

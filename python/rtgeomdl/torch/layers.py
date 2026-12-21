@@ -39,6 +39,7 @@ from rtgeomdl.torch._kernels import (
     _mm_no_autocast,
     _normalize_weights_torch,
     _restore_buffer_from_f64,
+    _restore_int_buffer,
     _select_basis_tensor,
 )
 from rtgeomdl.torch._triton_kernels import (
@@ -49,6 +50,32 @@ from rtgeomdl.torch._triton_kernels import (
     _is_triton_available,
     _triton_curve_eligible,
 )
+
+_TRITON_F64_PREWARM_MAX_BYTES: int = 4 * 1024 * 1024
+
+
+def _buffer_from_numpy(
+    arr: np.ndarray, dev: torch.device, dtype: torch.dtype | None = None
+) -> Tensor:
+    with torch.inference_mode(False):
+        t = torch.from_numpy(arr)
+        if dtype is not None:
+            t = t.to(dtype=dtype)
+        t = t.to(device=dev)
+        return t if dev.type == "meta" else t.contiguous().clone()
+
+
+def _select_buf(
+    owner: Any, buf: Tensor, snap_attr: str, dev: torch.device, acc_dtype: torch.dtype
+) -> Tensor:
+    if buf.device == dev and buf.dtype == acc_dtype:
+        return buf
+    if not (
+        (acc_dtype == torch.float64 and buf.dtype != torch.float64)
+        or (acc_dtype == torch.float32 and buf.dtype in (torch.float16, torch.bfloat16))
+    ):
+        return buf.to(device=dev, dtype=acc_dtype)
+    return _select_basis_tensor(buf, getattr(owner, snap_attr), dev, acc_dtype)
 
 
 class NurbsCurveLayer(nn.Module):
@@ -90,22 +117,34 @@ class NurbsCurveLayer(nn.Module):
         self.block_basis_mode = validated_block
         self._col_indices_np = col_idx_np
         self._basis_vals_f64 = basis_np
+        self._dense_basis_f64: np.ndarray | None = None
+        self._block_basis_f64: np.ndarray | None = None
+        self._bmm_meta: Any = None
+        self._block_meta: Any = None
+        self._block_win_np: np.ndarray | None = None
+        self._block_perm_np: np.ndarray | None = None
+        self._block_inv_perm_np: np.ndarray | None = None
+        self._plan_installed = False
+        self._plan_dtype = buf_dtype
         self._triton_csr_np: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-        self._triton_cache: dict[
-            tuple[torch.device, torch.dtype], tuple[Tensor, Tensor, Tensor, Tensor, Tensor]
-        ] = {}
+        self._triton_idx_cache: dict[torch.device, tuple[Tensor, Tensor, Tensor]] = {}
+        self._triton_val_cache: dict[tuple[torch.device, torch.dtype], tuple[Tensor, Tensor]] = {}
         self.register_buffer(
             "col_indices",
-            torch.from_numpy(col_idx_np).to(device=eff_dev),
+            _buffer_from_numpy(col_idx_np, eff_dev),
             persistent=False,
         )
         self.register_buffer(
             "basis_vals",
-            torch.from_numpy(basis_np).to(device=eff_dev, dtype=buf_dtype),
+            _buffer_from_numpy(basis_np, eff_dev, buf_dtype),
             persistent=False,
         )
-        self._install_basis_plan(eff_dev, buf_dtype)
-        self._maybe_prewarm_triton(self.basis_vals.device, buf_dtype)
+        actual_dev = self.basis_vals.device
+        if self._uses_triton_plan(actual_dev, buf_dtype):
+            self._clear_basis_plan(buf_dtype)
+            self._maybe_prewarm_triton(actual_dev, buf_dtype)
+        else:
+            self._install_basis_plan(actual_dev, buf_dtype)
 
     def _can_build_triton_csr(self) -> bool:
         p1 = self.degree + 1
@@ -118,48 +157,104 @@ class NurbsCurveLayer(nn.Module):
             and self.num_samples * p1 < (1 << 31)
         )
 
+    def _uses_triton_plan(self, dev: torch.device, plan_dtype: torch.dtype) -> bool:
+        return (
+            dev.type == "cuda"
+            and plan_dtype in (torch.float32, torch.float64)
+            and self._can_build_triton_csr()
+        )
+
+    def _clear_basis_plan(self, plan_dtype: torch.dtype) -> None:
+        self._dense_basis_f64 = None
+        self._block_basis_f64 = None
+        self._bmm_meta = None
+        self._block_meta = None
+        self._block_win_np = None
+        self._block_perm_np = None
+        self._block_inv_perm_np = None
+        self._plan_installed = False
+        self._plan_dtype = plan_dtype
+        self.register_buffer("dense_basis", None, persistent=False)
+        self.register_buffer("block_basis", None, persistent=False)
+        self.register_buffer("block_win_idx", None, persistent=False)
+        self.register_buffer("block_perm", None, persistent=False)
+        self.register_buffer("block_inv_perm", None, persistent=False)
+
     def _ensure_triton_tensors(
         self, dev: torch.device, acc_dtype: torch.dtype
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        key = (dev, acc_dtype)
-        cached = self._triton_cache.get(key)
-        if cached is not None:
-            return cached
+        idx_entry = self._triton_idx_cache.get(dev)
+        val_key = (dev, acc_dtype)
+        val_entry = self._triton_val_cache.get(val_key)
+        if idx_entry is not None and val_entry is not None:
+            col_i32, row_ptr, sample_idx = idx_entry
+            basis_t, cp_basis = val_entry
+            return col_i32, basis_t, row_ptr, sample_idx, cp_basis
+        if (
+            torch.compiler.is_compiling()
+            and idx_entry is not None
+            and acc_dtype == torch.float32
+            and (dev, torch.float64) in self._triton_val_cache
+        ):
+            col_i32, row_ptr, sample_idx = idx_entry
+            b64, cpb64 = self._triton_val_cache[(dev, torch.float64)]
+            return (
+                col_i32,
+                b64.to(dtype=torch.float32),
+                row_ptr,
+                sample_idx,
+                cpb64.to(dtype=torch.float32),
+            )
         if self._triton_csr_np is None:
             self._triton_csr_np = _build_triton_csr_np(
                 self._col_indices_np, self._basis_vals_f64, self.num_ctrlpts
             )
         col_i32_np, row_ptr_np, sample_idx_np, cp_basis_f64 = self._triton_csr_np
         with torch.inference_mode(False):
-            col_i32 = torch.from_numpy(col_i32_np).to(device=dev).contiguous().clone()
-            row_ptr = torch.from_numpy(row_ptr_np).to(device=dev).contiguous().clone()
-            sample_idx = torch.from_numpy(sample_idx_np).to(device=dev).contiguous().clone()
-            basis_t = (
-                torch.from_numpy(self._basis_vals_f64)
-                .to(dtype=acc_dtype)
-                .to(device=dev)
-                .contiguous()
-                .clone()
-            )
-            cp_basis = (
-                torch.from_numpy(cp_basis_f64)
-                .to(dtype=acc_dtype)
-                .to(device=dev)
-                .contiguous()
-                .clone()
-            )
-        entry = (col_i32, basis_t, row_ptr, sample_idx, cp_basis)
-        if dev.type != "meta":
-            self._triton_cache[key] = entry
-        return entry
+            if idx_entry is None:
+                col_i32 = _buffer_from_numpy(col_i32_np, dev)
+                row_ptr = _buffer_from_numpy(row_ptr_np, dev)
+                sample_idx = _buffer_from_numpy(sample_idx_np, dev)
+                idx_entry = (col_i32, row_ptr, sample_idx)
+                if dev.type != "meta":
+                    self._triton_idx_cache[dev] = idx_entry
+            else:
+                col_i32, row_ptr, sample_idx = idx_entry
+            if val_entry is None:
+                if (
+                    self.basis_vals.device == dev
+                    and self.basis_vals.dtype == acc_dtype
+                    and self.basis_vals.is_contiguous()
+                    and not self.basis_vals.is_inference()
+                ):
+                    basis_t = self.basis_vals
+                else:
+                    basis_t = _buffer_from_numpy(self._basis_vals_f64, dev, acc_dtype)
+                cp_basis = _buffer_from_numpy(cp_basis_f64, dev, acc_dtype)
+                val_entry = (basis_t, cp_basis)
+                if dev.type != "meta":
+                    self._triton_val_cache[val_key] = val_entry
+            else:
+                basis_t, cp_basis = val_entry
+        return col_i32, basis_t, row_ptr, sample_idx, cp_basis
+
+    def _can_use_triton_compiled(self, dev: torch.device, acc_dtype: torch.dtype) -> bool:
+        if not torch.compiler.is_compiling():
+            return True
+        if dev not in self._triton_idx_cache:
+            return False
+        if (dev, acc_dtype) in self._triton_val_cache:
+            return True
+        return acc_dtype == torch.float32 and (dev, torch.float64) in self._triton_val_cache
 
     def _maybe_prewarm_triton(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
-        if (
-            dev.type == "cuda"
-            and buf_dtype in (torch.float32, torch.float64)
-            and self._can_build_triton_csr()
-        ):
+        if self._uses_triton_plan(dev, buf_dtype):
             self._ensure_triton_tensors(dev, buf_dtype)
+            if (
+                buf_dtype == torch.float32
+                and self._basis_vals_f64.nbytes <= _TRITON_F64_PREWARM_MAX_BYTES
+            ):
+                self._ensure_triton_tensors(dev, torch.float64)
 
     def _install_basis_plan(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
         (
@@ -177,33 +272,37 @@ class NurbsCurveLayer(nn.Module):
             buf_dtype,
             self.block_basis_mode,
         )
+        self._block_win_np = block_win_np
+        self._block_perm_np = block_perm_np
+        self._block_inv_perm_np = block_inv_perm_np
+        self._plan_installed = True
         self._plan_dtype = buf_dtype
         self.register_buffer(
             "dense_basis",
             None
             if self._dense_basis_f64 is None
-            else torch.from_numpy(self._dense_basis_f64).to(device=dev, dtype=buf_dtype),
+            else _buffer_from_numpy(self._dense_basis_f64, dev, buf_dtype),
             persistent=False,
         )
         self.register_buffer(
             "block_basis",
             None
             if self._block_basis_f64 is None
-            else torch.from_numpy(self._block_basis_f64).to(device=dev, dtype=buf_dtype),
+            else _buffer_from_numpy(self._block_basis_f64, dev, buf_dtype),
             persistent=False,
         )
         self.register_buffer(
             "block_win_idx",
-            None if block_win_np is None else torch.from_numpy(block_win_np).to(device=dev),
+            None if block_win_np is None else _buffer_from_numpy(block_win_np, dev),
             persistent=False,
         )
         if block_perm_np is not None and block_inv_perm_np is not None:
             self.register_buffer(
-                "block_perm", torch.from_numpy(block_perm_np).to(device=dev), persistent=False
+                "block_perm", _buffer_from_numpy(block_perm_np, dev), persistent=False
             )
             self.register_buffer(
                 "block_inv_perm",
-                torch.from_numpy(block_inv_perm_np).to(device=dev),
+                _buffer_from_numpy(block_inv_perm_np, dev),
                 persistent=False,
             )
         else:
@@ -212,24 +311,44 @@ class NurbsCurveLayer(nn.Module):
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsCurveLayer:
         super()._apply(fn, recurse=recurse)
-        self._triton_cache.clear()
+        self._triton_idx_cache.clear()
+        self._triton_val_cache.clear()
+        self.col_indices = _restore_int_buffer(self.col_indices, self._col_indices_np)
         self.basis_vals = _restore_buffer_from_f64(self.basis_vals, self._basis_vals_f64)
         dev = self.basis_vals.device
         new_plan_dtype = _accum_dtype(self.basis_vals.dtype)
-        if (
-            dev.type != "meta"
-            and self.block_basis_mode == "auto"
-            and new_plan_dtype in (torch.float32, torch.float64)
-            and new_plan_dtype != self._plan_dtype
+        if self.out_dtype is not None:
+            new_plan_dtype = torch.promote_types(new_plan_dtype, _accum_dtype(self.out_dtype))
+        if dev.type != "meta" and self.basis_vals.dtype != new_plan_dtype:
+            self.basis_vals = _buffer_from_numpy(self._basis_vals_f64, dev, new_plan_dtype)
+        if self._uses_triton_plan(dev, new_plan_dtype):
+            self._clear_basis_plan(new_plan_dtype)
+            self._maybe_prewarm_triton(dev, new_plan_dtype)
+            return self
+        if dev.type != "meta" and (
+            not self._plan_installed
+            or (
+                self.block_basis_mode == "auto"
+                and new_plan_dtype in (torch.float32, torch.float64)
+                and new_plan_dtype != self._plan_dtype
+            )
         ):
             self._install_basis_plan(dev, new_plan_dtype)
-            self._maybe_prewarm_triton(dev, new_plan_dtype)
             return self
         if self.dense_basis is not None and self._dense_basis_f64 is not None:
             self.dense_basis = _restore_buffer_from_f64(self.dense_basis, self._dense_basis_f64)
+            if dev.type != "meta" and self.dense_basis.dtype != new_plan_dtype:
+                self.dense_basis = _buffer_from_numpy(self._dense_basis_f64, dev, new_plan_dtype)
         if self.block_basis is not None and self._block_basis_f64 is not None:
             self.block_basis = _restore_buffer_from_f64(self.block_basis, self._block_basis_f64)
-        self._maybe_prewarm_triton(dev, new_plan_dtype)
+            if dev.type != "meta" and self.block_basis.dtype != new_plan_dtype:
+                self.block_basis = _buffer_from_numpy(self._block_basis_f64, dev, new_plan_dtype)
+        if self.block_win_idx is not None and self._block_win_np is not None:
+            self.block_win_idx = _restore_int_buffer(self.block_win_idx, self._block_win_np)
+        if self.block_perm is not None and self._block_perm_np is not None:
+            self.block_perm = _restore_int_buffer(self.block_perm, self._block_perm_np)
+        if self.block_inv_perm is not None and self._block_inv_perm_np is not None:
+            self.block_inv_perm = _restore_int_buffer(self.block_inv_perm, self._block_inv_perm_np)
         return self
 
     def _contract_field_chunked(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
@@ -252,7 +371,7 @@ class NurbsCurveLayer(nn.Module):
             dense_np = _build_dense_basis_chunk(
                 self._col_indices_np[s:e], self._basis_vals_f64[s:e], n_ctrl
             )
-            dense = torch.from_numpy(dense_np).to(dtype=acc_dtype).to(device=dev)
+            dense = _buffer_from_numpy(dense_np, dev, acc_dtype)
             chunks.append(_contract_dense_1d(dense, field, n_ctrl, e - s, k1, guard_autocast))
         if len(chunks) == 1:
             return chunks[0]
@@ -264,7 +383,7 @@ class NurbsCurveLayer(nn.Module):
         k1 = self.deriv_order + 1
         if _triton_curve_eligible(
             field, self.num_ctrlpts, self.num_samples, k1, self.degree + 1
-        ) and (not torch.compiler.is_compiling() or (dev, acc_dtype) in self._triton_cache):
+        ) and self._can_use_triton_compiled(dev, acc_dtype):
             col_i32, basis_t, row_ptr, sample_idx, cp_basis = self._ensure_triton_tensors(
                 dev, acc_dtype
             )
@@ -280,14 +399,14 @@ class NurbsCurveLayer(nn.Module):
                 k1,
                 self.degree + 1,
             )
-        if self.dense_basis is not None and self._dense_basis_f64 is not None:
-            dense = _select_basis_tensor(self.dense_basis, self._dense_basis_f64, dev, acc_dtype)
+        if self.dense_basis is not None:
+            dense = _select_buf(self, self.dense_basis, "_dense_basis_f64", dev, acc_dtype)
             return _contract_dense_1d(
                 dense, field, self.num_ctrlpts, self.num_samples, k1, guard_autocast
             )
 
-        if self.block_basis is not None and self._block_basis_f64 is not None:
-            bb = _select_basis_tensor(self.block_basis, self._block_basis_f64, dev, acc_dtype)
+        if self.block_basis is not None:
+            bb = _select_buf(self, self.block_basis, "_block_basis_f64", dev, acc_dtype)
             perm = (
                 None
                 if self.block_perm is None
@@ -324,16 +443,22 @@ class NurbsCurveLayer(nn.Module):
                     field, bb, perm, inv_perm, self.num_samples, k1, self._block_meta
                 )
 
-        if _is_mps_deterministic(dev):
-            return self._contract_field_chunked(field, guard_autocast)
-
-        basis = _select_basis_tensor(self.basis_vals, self._basis_vals_f64, dev, acc_dtype)
+        if (dev, acc_dtype) in self._triton_val_cache:
+            basis = self._triton_val_cache[(dev, acc_dtype)][0]
+        elif acc_dtype == torch.float32 and (dev, torch.float64) in self._triton_val_cache:
+            basis = self._triton_val_cache[(dev, torch.float64)][0].to(dtype=torch.float32)
+        else:
+            basis = _select_buf(self, self.basis_vals, "_basis_vals_f64", dev, acc_dtype)
         idx = self.col_indices if self.col_indices.device == dev else self.col_indices.to(device=dev)
         if _is_functorch_tensor(field):
             gathered = field[..., idx, :]
             if self.deriv_order == 0:
                 return torch.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
             return torch.einsum("mkj,...mjd->...mkd", basis, gathered)
+        if _is_mps_deterministic(dev) or (
+            dev.type == "cuda" and torch.are_deterministic_algorithms_enabled()
+        ):
+            return self._contract_field_chunked(field, guard_autocast)
         return _BandedCurveChunkedFwd.apply(field, basis, idx, k1)
 
     def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
@@ -452,23 +577,29 @@ class NurbsSurfaceLayer(nn.Module):
         self._v_indices_np = v_idx_np
         self._u_vals_f64 = np.ascontiguousarray(u_vals_np[:, 0, :], dtype=np.float64)
         self._v_vals_f64 = np.ascontiguousarray(v_vals_np[:, 0, :], dtype=np.float64)
+        self._u_block_win_np: np.ndarray | None = None
+        self._u_block_perm_np: np.ndarray | None = None
+        self._u_block_inv_perm_np: np.ndarray | None = None
+        self._v_block_win_np: np.ndarray | None = None
+        self._v_block_perm_np: np.ndarray | None = None
+        self._v_block_inv_perm_np: np.ndarray | None = None
         self.register_buffer(
-            "u_indices", torch.from_numpy(u_idx_np).to(device=eff_dev), persistent=False
+            "u_indices", _buffer_from_numpy(u_idx_np, eff_dev), persistent=False
         )
         self.register_buffer(
             "u_vals",
-            torch.from_numpy(self._u_vals_f64).to(device=eff_dev, dtype=buf_dtype),
+            _buffer_from_numpy(self._u_vals_f64, eff_dev, buf_dtype),
             persistent=False,
         )
         self.register_buffer(
-            "v_indices", torch.from_numpy(v_idx_np).to(device=eff_dev), persistent=False
+            "v_indices", _buffer_from_numpy(v_idx_np, eff_dev), persistent=False
         )
         self.register_buffer(
             "v_vals",
-            torch.from_numpy(self._v_vals_f64).to(device=eff_dev, dtype=buf_dtype),
+            _buffer_from_numpy(self._v_vals_f64, eff_dev, buf_dtype),
             persistent=False,
         )
-        self._install_grid_plans(eff_dev, buf_dtype)
+        self._install_grid_plans(self.u_vals.device, buf_dtype)
 
     def _install_grid_plans(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
         self._plan_dtype = buf_dtype
@@ -518,39 +649,45 @@ class NurbsSurfaceLayer(nn.Module):
             self._v_block_meta = None
             v_perm_np = None
             v_inv_perm_np = None
+        self._u_block_win_np = u_win_np
+        self._u_block_perm_np = u_perm_np
+        self._u_block_inv_perm_np = u_inv_perm_np
+        self._v_block_win_np = v_win_np
+        self._v_block_perm_np = v_perm_np
+        self._v_block_inv_perm_np = v_inv_perm_np
         self.register_buffer(
             "u_dense",
             None
             if self._u_dense_f64 is None
-            else torch.from_numpy(self._u_dense_f64).to(device=dev, dtype=buf_dtype),
+            else _buffer_from_numpy(self._u_dense_f64, dev, buf_dtype),
             persistent=False,
         )
         self.register_buffer(
             "v_dense",
             None
             if self._v_dense_f64 is None
-            else torch.from_numpy(self._v_dense_f64).to(device=dev, dtype=buf_dtype),
+            else _buffer_from_numpy(self._v_dense_f64, dev, buf_dtype),
             persistent=False,
         )
         self.register_buffer(
             "u_block_basis",
             None
             if self._u_block_f64 is None
-            else torch.from_numpy(self._u_block_f64).to(device=dev, dtype=buf_dtype),
+            else _buffer_from_numpy(self._u_block_f64, dev, buf_dtype),
             persistent=False,
         )
         self.register_buffer(
             "u_block_win_idx",
-            None if u_win_np is None else torch.from_numpy(u_win_np).to(device=dev),
+            None if u_win_np is None else _buffer_from_numpy(u_win_np, dev),
             persistent=False,
         )
         if u_perm_np is not None and u_inv_perm_np is not None:
             self.register_buffer(
-                "u_block_perm", torch.from_numpy(u_perm_np).to(device=dev), persistent=False
+                "u_block_perm", _buffer_from_numpy(u_perm_np, dev), persistent=False
             )
             self.register_buffer(
                 "u_block_inv_perm",
-                torch.from_numpy(u_inv_perm_np).to(device=dev),
+                _buffer_from_numpy(u_inv_perm_np, dev),
                 persistent=False,
             )
         else:
@@ -560,21 +697,21 @@ class NurbsSurfaceLayer(nn.Module):
             "v_block_basis",
             None
             if self._v_block_f64 is None
-            else torch.from_numpy(self._v_block_f64).to(device=dev, dtype=buf_dtype),
+            else _buffer_from_numpy(self._v_block_f64, dev, buf_dtype),
             persistent=False,
         )
         self.register_buffer(
             "v_block_win_idx",
-            None if v_win_np is None else torch.from_numpy(v_win_np).to(device=dev),
+            None if v_win_np is None else _buffer_from_numpy(v_win_np, dev),
             persistent=False,
         )
         if v_perm_np is not None and v_inv_perm_np is not None:
             self.register_buffer(
-                "v_block_perm", torch.from_numpy(v_perm_np).to(device=dev), persistent=False
+                "v_block_perm", _buffer_from_numpy(v_perm_np, dev), persistent=False
             )
             self.register_buffer(
                 "v_block_inv_perm",
-                torch.from_numpy(v_inv_perm_np).to(device=dev),
+                _buffer_from_numpy(v_inv_perm_np, dev),
                 persistent=False,
             )
         else:
@@ -583,10 +720,17 @@ class NurbsSurfaceLayer(nn.Module):
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsSurfaceLayer:
         super()._apply(fn, recurse=recurse)
+        self.u_indices = _restore_int_buffer(self.u_indices, self._u_indices_np)
+        self.v_indices = _restore_int_buffer(self.v_indices, self._v_indices_np)
         self.u_vals = _restore_buffer_from_f64(self.u_vals, self._u_vals_f64)
         self.v_vals = _restore_buffer_from_f64(self.v_vals, self._v_vals_f64)
         dev = self.u_vals.device
         new_plan_dtype = _accum_dtype(self.u_vals.dtype)
+        if self.out_dtype is not None:
+            new_plan_dtype = torch.promote_types(new_plan_dtype, _accum_dtype(self.out_dtype))
+        if dev.type != "meta" and self.u_vals.dtype != new_plan_dtype:
+            self.u_vals = _buffer_from_numpy(self._u_vals_f64, dev, new_plan_dtype)
+            self.v_vals = _buffer_from_numpy(self._v_vals_f64, dev, new_plan_dtype)
         if (
             self.grid
             and dev.type != "meta"
@@ -598,47 +742,71 @@ class NurbsSurfaceLayer(nn.Module):
             return self
         if self.u_dense is not None and self._u_dense_f64 is not None:
             self.u_dense = _restore_buffer_from_f64(self.u_dense, self._u_dense_f64)
+            if dev.type != "meta" and self.u_dense.dtype != new_plan_dtype:
+                self.u_dense = _buffer_from_numpy(self._u_dense_f64, dev, new_plan_dtype)
         if self.v_dense is not None and self._v_dense_f64 is not None:
             self.v_dense = _restore_buffer_from_f64(self.v_dense, self._v_dense_f64)
+            if dev.type != "meta" and self.v_dense.dtype != new_plan_dtype:
+                self.v_dense = _buffer_from_numpy(self._v_dense_f64, dev, new_plan_dtype)
         if self.u_block_basis is not None and self._u_block_f64 is not None:
             self.u_block_basis = _restore_buffer_from_f64(self.u_block_basis, self._u_block_f64)
+            if dev.type != "meta" and self.u_block_basis.dtype != new_plan_dtype:
+                self.u_block_basis = _buffer_from_numpy(self._u_block_f64, dev, new_plan_dtype)
         if self.v_block_basis is not None and self._v_block_f64 is not None:
             self.v_block_basis = _restore_buffer_from_f64(self.v_block_basis, self._v_block_f64)
+            if dev.type != "meta" and self.v_block_basis.dtype != new_plan_dtype:
+                self.v_block_basis = _buffer_from_numpy(self._v_block_f64, dev, new_plan_dtype)
+        if self.u_block_win_idx is not None and self._u_block_win_np is not None:
+            self.u_block_win_idx = _restore_int_buffer(self.u_block_win_idx, self._u_block_win_np)
+        if self.u_block_perm is not None and self._u_block_perm_np is not None:
+            self.u_block_perm = _restore_int_buffer(self.u_block_perm, self._u_block_perm_np)
+        if self.u_block_inv_perm is not None and self._u_block_inv_perm_np is not None:
+            self.u_block_inv_perm = _restore_int_buffer(
+                self.u_block_inv_perm, self._u_block_inv_perm_np
+            )
+        if self.v_block_win_idx is not None and self._v_block_win_np is not None:
+            self.v_block_win_idx = _restore_int_buffer(self.v_block_win_idx, self._v_block_win_np)
+        if self.v_block_perm is not None and self._v_block_perm_np is not None:
+            self.v_block_perm = _restore_int_buffer(self.v_block_perm, self._v_block_perm_np)
+        if self.v_block_inv_perm is not None and self._v_block_inv_perm_np is not None:
+            self.v_block_inv_perm = _restore_int_buffer(
+                self.v_block_inv_perm, self._v_block_inv_perm_np
+            )
         return self
 
     def _contract_axis_1d(self, axis: str, field: Tensor, guard_autocast: bool = False) -> Tensor:
         dev = field.device
         dtype = field.dtype
         if axis == "u":
-            dense_buf, dense_f64 = self.u_dense, self._u_dense_f64
-            blk_buf, blk_f64 = self.u_block_basis, self._u_block_f64
+            dense_buf, dense_attr = self.u_dense, "_u_dense_f64"
+            blk_buf, blk_attr = self.u_block_basis, "_u_block_f64"
             bmm_meta, win_buf, blk_meta = (
                 self._u_bmm_meta,
                 self.u_block_win_idx,
                 self._u_block_meta,
             )
             blk_perm, blk_inv_perm = self.u_block_perm, self.u_block_inv_perm
-            val_buf, val_f64 = self.u_vals, self._u_vals_f64
-            idx_buf, idx_np = self.u_indices, self._u_indices_np
+            val_buf, val_attr = self.u_vals, "_u_vals_f64"
+            idx_buf, idx_attr = self.u_indices, "_u_indices_np"
             n_ctrl, n_samples = self.num_ctrlpts_u, self.num_samples_u
         else:
-            dense_buf, dense_f64 = self.v_dense, self._v_dense_f64
-            blk_buf, blk_f64 = self.v_block_basis, self._v_block_f64
+            dense_buf, dense_attr = self.v_dense, "_v_dense_f64"
+            blk_buf, blk_attr = self.v_block_basis, "_v_block_f64"
             bmm_meta, win_buf, blk_meta = (
                 self._v_bmm_meta,
                 self.v_block_win_idx,
                 self._v_block_meta,
             )
             blk_perm, blk_inv_perm = self.v_block_perm, self.v_block_inv_perm
-            val_buf, val_f64 = self.v_vals, self._v_vals_f64
-            idx_buf, idx_np = self.v_indices, self._v_indices_np
+            val_buf, val_attr = self.v_vals, "_v_vals_f64"
+            idx_buf, idx_attr = self.v_indices, "_v_indices_np"
             n_ctrl, n_samples = self.num_ctrlpts_v, self.num_samples_v
 
-        if dense_buf is not None and dense_f64 is not None:
-            dense = _select_basis_tensor(dense_buf, dense_f64, dev, dtype)
+        if dense_buf is not None:
+            dense = _select_buf(self, dense_buf, dense_attr, dev, dtype)
             return _contract_dense_1d(dense, field, n_ctrl, n_samples, 1, guard_autocast)
-        if blk_buf is not None and blk_f64 is not None:
-            bb = _select_basis_tensor(blk_buf, blk_f64, dev, dtype)
+        if blk_buf is not None:
+            bb = _select_buf(self, blk_buf, blk_attr, dev, dtype)
             perm = (
                 None
                 if blk_perm is None
@@ -661,8 +829,10 @@ class NurbsSurfaceLayer(nn.Module):
                     return _contract_block_plain(field, bb, n_samples, 1, blk_meta, inv_perm)
                 return _BlockBandedCurveFwd.apply(field, bb, perm, inv_perm, n_samples, 1, blk_meta)
         if _is_mps_deterministic(dev):
-            return _contract_axis_chunked(idx_np, val_f64, n_ctrl, field, guard_autocast)
-        vals = _select_basis_tensor(val_buf, val_f64, dev, dtype).unsqueeze(1)
+            return _contract_axis_chunked(
+                getattr(self, idx_attr), getattr(self, val_attr), n_ctrl, field, guard_autocast
+            )
+        vals = _select_buf(self, val_buf, val_attr, dev, dtype).unsqueeze(1)
         idx = idx_buf if idx_buf.device == dev else idx_buf.to(device=dev)
         if _is_functorch_tensor(field):
             gathered = field[..., idx, :]
@@ -695,22 +865,16 @@ class NurbsSurfaceLayer(nn.Module):
             dense_np = np.zeros((cm, n_flat), dtype=np.float64)
             rows = np.arange(cm, dtype=np.int64)[:, None]
             np.add.at(dense_np, (rows, flat_i), outer_w)
-            dense = torch.from_numpy(dense_np).to(dtype=dtype).to(device=dev)
+            dense = _buffer_from_numpy(dense_np, dev, dtype)
             chunks.append(_matmul_left2d_no_autocast(dense, flat_field, guard_autocast))
         return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
 
     def _contract_tensor(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
         dev = field.device
         dtype = field.dtype
-        if (
-            self.grid
-            and self.u_dense is not None
-            and self.v_dense is not None
-            and self._u_dense_f64 is not None
-            and self._v_dense_f64 is not None
-        ):
-            u_mat = _select_basis_tensor(self.u_dense, self._u_dense_f64, dev, dtype)
-            v_mat = _select_basis_tensor(self.v_dense, self._v_dense_f64, dev, dtype)
+        if self.grid and self.u_dense is not None and self.v_dense is not None:
+            u_mat = _select_buf(self, self.u_dense, "_u_dense_f64", dev, dtype)
+            v_mat = _select_buf(self, self.v_dense, "_v_dense_f64", dev, dtype)
             dim = field.shape[-1]
             if field.ndim == 3:
                 if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
@@ -759,8 +923,8 @@ class NurbsSurfaceLayer(nn.Module):
 
         u_idx = self.u_indices if self.u_indices.device == dev else self.u_indices.to(device=dev)
         v_idx = self.v_indices if self.v_indices.device == dev else self.v_indices.to(device=dev)
-        u_val = _select_basis_tensor(self.u_vals, self._u_vals_f64, dev, dtype)
-        v_val = _select_basis_tensor(self.v_vals, self._v_vals_f64, dev, dtype)
+        u_val = _select_buf(self, self.u_vals, "_u_vals_f64", dev, dtype)
+        v_val = _select_buf(self, self.v_vals, "_v_vals_f64", dev, dtype)
         flat_idx = u_idx.unsqueeze(-1) * self.num_ctrlpts_v + v_idx.unsqueeze(-2)
         if _is_functorch_tensor(field):
             batch_shape = field.shape[:-3]

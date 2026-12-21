@@ -178,13 +178,23 @@ def _restore_buffer_from_f64(buf: Tensor, snap: np.ndarray) -> Tensor:
     if buf.device.type == "meta":
         return buf
     target_dtype = _accum_dtype(buf.dtype)
-    if target_dtype in (torch.float32, torch.float64):
-        restored = torch.from_numpy(snap).to(dtype=target_dtype).to(device=buf.device)
-        if buf.dtype == target_dtype:
-            buf.copy_(restored)
-            return buf
-        return restored
-    return buf
+    with torch.inference_mode(False):
+        if target_dtype in (torch.float32, torch.float64):
+            restored = (
+                torch.from_numpy(snap).to(dtype=target_dtype).to(device=buf.device).contiguous().clone()
+            )
+            if buf.dtype == target_dtype and not buf.is_inference():
+                buf.copy_(restored)
+                return buf
+            return restored
+        return buf.clone() if buf.is_inference() else buf
+
+
+def _restore_int_buffer(buf: Tensor, snap: np.ndarray) -> Tensor:
+    if buf.device.type == "meta":
+        return buf
+    with torch.inference_mode(False):
+        return torch.from_numpy(snap).to(device=buf.device, dtype=buf.dtype).contiguous().clone()
 
 
 def _select_basis_tensor(
@@ -195,7 +205,8 @@ def _select_basis_tensor(
         or (acc_dtype == torch.float32 and buf.dtype in (torch.float16, torch.bfloat16))
     )
     if needs_snap:
-        return torch.from_numpy(snap).to(dtype=acc_dtype).to(device=dev)
+        with torch.inference_mode(False):
+            return torch.from_numpy(snap).to(dtype=acc_dtype).to(device=dev).contiguous().clone()
     if buf.device != dev or buf.dtype != acc_dtype:
         return buf.to(device=dev, dtype=acc_dtype)
     return buf

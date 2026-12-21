@@ -241,6 +241,45 @@ if _HAS_TRITON:
     ) -> Tensor:
         return cp.new_empty((cp.shape[0], col_i32.shape[0], k1, cp.shape[2]))
 
+    @_triton_curve_fwd_op.register_vmap
+    def _triton_curve_fwd_vmap(
+        info: Any,
+        in_dims: tuple[int | None, ...],
+        cp: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> tuple[Tensor, int | None]:
+        cp_dim = in_dims[0]
+        if any(d is not None for d in in_dims[1:]):
+            raise NotImplementedError("triton_curve_fwd vmap only supports batching over cp")
+        if cp_dim is None:
+            return (
+                _triton_curve_fwd_op(
+                    cp, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+                ),
+                None,
+            )
+        cp_m = cp.movedim(cp_dim, 0)
+        vsz, bsz, m, dim = cp_m.shape
+        out = _triton_curve_fwd_op(
+            cp_m.reshape(vsz * bsz, m, dim),
+            col_i32,
+            basis,
+            row_ptr,
+            sample_idx,
+            cp_basis,
+            n_ctrl,
+            k1,
+            p1,
+        )
+        return out.reshape(vsz, bsz, col_i32.shape[0], k1, dim), 0
+
     @torch.library.custom_op("rtgeomdl::triton_curve_bwd", mutates_args=())
     def _triton_curve_bwd_op(
         go: Tensor,
@@ -301,6 +340,45 @@ if _HAS_TRITON:
     ) -> Tensor:
         return go.new_empty((go.shape[0], n_ctrl, go.shape[3]))
 
+    @_triton_curve_bwd_op.register_vmap
+    def _triton_curve_bwd_vmap(
+        info: Any,
+        in_dims: tuple[int | None, ...],
+        go: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> tuple[Tensor, int | None]:
+        go_dim = in_dims[0]
+        if any(d is not None for d in in_dims[1:]):
+            raise NotImplementedError("triton_curve_bwd vmap only supports batching over grad_out")
+        if go_dim is None:
+            return (
+                _triton_curve_bwd_op(
+                    go, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+                ),
+                None,
+            )
+        go_m = go.movedim(go_dim, 0)
+        vsz, bsz, n_samples, k_dim, dim = go_m.shape
+        out = _triton_curve_bwd_op(
+            go_m.reshape(vsz * bsz, n_samples, k_dim, dim),
+            col_i32,
+            basis,
+            row_ptr,
+            sample_idx,
+            cp_basis,
+            n_ctrl,
+            k1,
+            p1,
+        )
+        return out.reshape(vsz, bsz, n_ctrl, dim), 0
+
     def _setup_triton_curve_ctx(ctx: Any, inputs: tuple[Any, ...], output: Tensor) -> None:
         _, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1 = inputs
         ctx.save_for_backward(col_i32, basis, row_ptr, sample_idx, cp_basis)
@@ -308,17 +386,125 @@ if _HAS_TRITON:
         ctx.k1 = k1
         ctx.p1 = p1
 
+    def _legacy_batched_bwd(
+        go: Tensor, col_i32: Tensor, basis: Tensor, n_ctrl: int, k1: int, p1: int
+    ) -> Tensor:
+        bsz, n_samples, _, dim = go.shape
+        if bsz == 0 or n_samples == 0 or dim == 0:
+            return go.new_zeros((bsz, n_ctrl, dim))
+        chunk_n = max(1, 4_000_000 // max(1, k1 * n_ctrl))
+        col_i64 = col_i32.to(dtype=torch.int64)
+        acc: Tensor | None = None
+        for s in range(0, n_samples, chunk_n):
+            e = min(n_samples, s + chunk_n)
+            cn = e - s
+            idx_exp = col_i64[s:e].unsqueeze(1).expand(cn, k1, p1)
+            mat = basis.new_zeros((cn, k1, n_ctrl))
+            mat.scatter_(2, idx_exp, basis[s:e])
+            go_chunk = go if s == 0 and e == n_samples else go.narrow(1, s, cn)
+            part = (
+                torch.mm(
+                    go_chunk.reshape(bsz, cn * k1, dim).transpose(1, 2).reshape(bsz * dim, cn * k1),
+                    mat.reshape(cn * k1, n_ctrl),
+                )
+                .reshape(bsz, dim, n_ctrl)
+                .transpose(1, 2)
+            )
+            acc = part if acc is None else acc + part
+        assert acc is not None
+        return acc
+
+    def _legacy_batched_fwd(
+        cp: Tensor, col_i32: Tensor, basis: Tensor, n_ctrl: int, k1: int, p1: int
+    ) -> Tensor:
+        bsz, _, dim = cp.shape
+        n_samples = col_i32.shape[0]
+        if bsz == 0 or n_samples == 0 or dim == 0:
+            return cp.new_empty((bsz, n_samples, k1, dim))
+        chunk_n = max(1, 4_000_000 // max(1, k1 * n_ctrl))
+        col_i64 = col_i32.to(dtype=torch.int64)
+        parts: list[Tensor] = []
+        for s in range(0, n_samples, chunk_n):
+            e = min(n_samples, s + chunk_n)
+            cn = e - s
+            idx_exp = col_i64[s:e].unsqueeze(1).expand(cn, k1, p1)
+            mat = basis.new_zeros((cn, k1, n_ctrl))
+            mat.scatter_(2, idx_exp, basis[s:e])
+            parts.append(
+                torch.mm(
+                    cp.transpose(1, 2).reshape(bsz * dim, n_ctrl),
+                    mat.reshape(cn * k1, n_ctrl).T,
+                )
+                .reshape(bsz, dim, cn, k1)
+                .movedim(1, -1)
+            )
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+    def _call_triton_bwd_dual_safe(
+        go: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> Tensor:
+        if not torch.compiler.is_compiling():
+            if torch._C._functorch.is_legacy_batchedtensor(go):
+                return _legacy_batched_bwd(go, col_i32, basis, n_ctrl, k1, p1)
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(go)
+            if tangent is not None:
+                gp = _call_triton_bwd_dual_safe(
+                    primal, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+                )
+                gt = _call_triton_bwd_dual_safe(
+                    tangent, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+                )
+                return torch.autograd.forward_ad.make_dual(gp, gt)
+        return _triton_curve_bwd_op(
+            go, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+        )
+
+    def _call_triton_fwd_dual_safe(
+        cp: Tensor,
+        col_i32: Tensor,
+        basis: Tensor,
+        row_ptr: Tensor,
+        sample_idx: Tensor,
+        cp_basis: Tensor,
+        n_ctrl: int,
+        k1: int,
+        p1: int,
+    ) -> Tensor:
+        if not torch.compiler.is_compiling():
+            if torch._C._functorch.is_legacy_batchedtensor(cp):
+                return _legacy_batched_fwd(cp, col_i32, basis, n_ctrl, k1, p1)
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(cp)
+            if tangent is not None:
+                op = _call_triton_fwd_dual_safe(
+                    primal, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+                )
+                ot = _call_triton_fwd_dual_safe(
+                    tangent, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+                )
+                return torch.autograd.forward_ad.make_dual(op, ot)
+        return _triton_curve_fwd_op(
+            cp, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+        )
+
     def _triton_curve_fwd_autograd_bwd(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
         col_i32, basis, row_ptr, sample_idx, cp_basis = ctx.saved_tensors
         dev = grad_out.device
         go = grad_out if grad_out.dtype == cp_basis.dtype else grad_out.to(dtype=cp_basis.dtype)
         if _autocast_disabled_active(dev):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                gcp = _triton_curve_bwd_op(
+                gcp = _call_triton_bwd_dual_safe(
                     go, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
                 )
         else:
-            gcp = _triton_curve_bwd_op(
+            gcp = _call_triton_bwd_dual_safe(
                 go, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
             )
         return gcp, None, None, None, None, None, None, None, None
@@ -329,11 +515,11 @@ if _HAS_TRITON:
         gcp = grad_cp if grad_cp.dtype == basis.dtype else grad_cp.to(dtype=basis.dtype)
         if _autocast_disabled_active(dev):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                go = _triton_curve_fwd_op(
+                go = _call_triton_fwd_dual_safe(
                     gcp, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
                 )
         else:
-            go = _triton_curve_fwd_op(
+            go = _call_triton_fwd_dual_safe(
                 gcp, col_i32, basis, row_ptr, sample_idx, cp_basis, ctx.n_ctrl, ctx.k1, ctx.p1
             )
         return go, None, None, None, None, None, None, None, None
@@ -361,17 +547,17 @@ def _contract_triton_1d(
     batch = field.shape[:-2]
     dim = field.shape[-1]
     if not batch:
-        out_4d = _triton_curve_fwd_op(
+        out_4d = _call_triton_fwd_dual_safe(
             field.unsqueeze(0), col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
         )
         return out_4d.squeeze(0).squeeze(-2) if k1 == 1 else out_4d.squeeze(0)
     if len(batch) == 1:
-        out_4d = _triton_curve_fwd_op(
+        out_4d = _call_triton_fwd_dual_safe(
             field, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
         )
         return out_4d.squeeze(-2) if k1 == 1 else out_4d
     b_total = math.prod(batch)
-    out_4d = _triton_curve_fwd_op(
+    out_4d = _call_triton_fwd_dual_safe(
         field.reshape(b_total, n_ctrl, dim),
         col_i32,
         basis,
