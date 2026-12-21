@@ -162,7 +162,7 @@ class NurbsCurveLayer(nn.Module):
             self.block_basis = _restore_buffer_from_f64(self.block_basis, self._block_basis_f64)
         return self
 
-    def _contract_field_chunked(self, field: Tensor) -> Tensor:
+    def _contract_field_chunked(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
         dev = field.device
         acc_dtype = field.dtype
         m = self.num_samples
@@ -183,18 +183,20 @@ class NurbsCurveLayer(nn.Module):
                 self._col_indices_np[s:e], self._basis_vals_f64[s:e], n_ctrl
             )
             dense = torch.from_numpy(dense_np).to(dtype=acc_dtype).to(device=dev)
-            chunks.append(_contract_dense_1d(dense, field, n_ctrl, e - s, k1))
+            chunks.append(_contract_dense_1d(dense, field, n_ctrl, e - s, k1, guard_autocast))
         if len(chunks) == 1:
             return chunks[0]
         return torch.cat(chunks, dim=-2 if self.deriv_order == 0 else -3)
 
-    def _contract_field(self, field: Tensor) -> Tensor:
+    def _contract_field(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
         acc_dtype = field.dtype
         dev = field.device
         k1 = self.deriv_order + 1
         if self.dense_basis is not None and self._dense_basis_f64 is not None:
             dense = _select_basis_tensor(self.dense_basis, self._dense_basis_f64, dev, acc_dtype)
-            return _contract_dense_1d(dense, field, self.num_ctrlpts, self.num_samples, k1)
+            return _contract_dense_1d(
+                dense, field, self.num_ctrlpts, self.num_samples, k1, guard_autocast
+            )
 
         if self.block_basis is not None and self._block_basis_f64 is not None:
             bb = _select_basis_tensor(self.block_basis, self._block_basis_f64, dev, acc_dtype)
@@ -235,7 +237,7 @@ class NurbsCurveLayer(nn.Module):
                 )
 
         if _is_mps_deterministic(dev):
-            return self._contract_field_chunked(field)
+            return self._contract_field_chunked(field, guard_autocast)
 
         basis = _select_basis_tensor(self.basis_vals, self._basis_vals_f64, dev, acc_dtype)
         idx = self.col_indices if self.col_indices.device == dev else self.col_indices.to(device=dev)
@@ -250,10 +252,12 @@ class NurbsCurveLayer(nn.Module):
         dev = ctrlpts.device
         if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                return self._forward_acc(ctrlpts, weights)
-        return self._forward_acc(ctrlpts, weights)
+                return self._forward_acc(ctrlpts, weights, True)
+        return self._forward_acc(ctrlpts, weights, False)
 
-    def _forward_acc(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+    def _forward_acc(
+        self, ctrlpts: Tensor, weights: Tensor | None = None, guard_autocast: bool = False
+    ) -> Tensor:
         if ctrlpts.ndim < 2:
             raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
         if ctrlpts.shape[-2] != self.num_ctrlpts:
@@ -271,7 +275,7 @@ class NurbsCurveLayer(nn.Module):
                 else torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
             )
             ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
-            out = self._contract_field(ctrl_w)
+            out = self._contract_field(ctrl_w, guard_autocast)
             return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
 
         _require_same_device(ctrlpts, ("weights", weights))
@@ -291,7 +295,7 @@ class NurbsCurveLayer(nn.Module):
         w_exp = _normalize_weights_torch(w_w, -1).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
         homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
-        out_h = self._contract_field(homog)
+        out_h = self._contract_field(homog, guard_autocast)
 
         if self.deriv_order == 0:
             res = out_h[..., :-1] / out_h[..., -1:]
@@ -514,7 +518,7 @@ class NurbsSurfaceLayer(nn.Module):
             self.v_block_basis = _restore_buffer_from_f64(self.v_block_basis, self._v_block_f64)
         return self
 
-    def _contract_axis_1d(self, axis: str, field: Tensor) -> Tensor:
+    def _contract_axis_1d(self, axis: str, field: Tensor, guard_autocast: bool = False) -> Tensor:
         dev = field.device
         dtype = field.dtype
         if axis == "u":
@@ -544,7 +548,7 @@ class NurbsSurfaceLayer(nn.Module):
 
         if dense_buf is not None and dense_f64 is not None:
             dense = _select_basis_tensor(dense_buf, dense_f64, dev, dtype)
-            return _contract_dense_1d(dense, field, n_ctrl, n_samples, 1)
+            return _contract_dense_1d(dense, field, n_ctrl, n_samples, 1, guard_autocast)
         if blk_buf is not None and blk_f64 is not None:
             bb = _select_basis_tensor(blk_buf, blk_f64, dev, dtype)
             perm = (
@@ -569,7 +573,7 @@ class NurbsSurfaceLayer(nn.Module):
                     return _contract_block_plain(field, bb, n_samples, 1, blk_meta, inv_perm)
                 return _BlockBandedCurveFwd.apply(field, bb, perm, inv_perm, n_samples, 1, blk_meta)
         if _is_mps_deterministic(dev):
-            return _contract_axis_chunked(idx_np, val_f64, n_ctrl, field)
+            return _contract_axis_chunked(idx_np, val_f64, n_ctrl, field, guard_autocast)
         vals = _select_basis_tensor(val_buf, val_f64, dev, dtype).unsqueeze(1)
         idx = idx_buf if idx_buf.device == dev else idx_buf.to(device=dev)
         if _is_functorch_tensor(field):
@@ -577,7 +581,7 @@ class NurbsSurfaceLayer(nn.Module):
             return torch.einsum("mj,...mjd->...md", vals[:, 0, :], gathered)
         return _BandedCurveChunkedFwd.apply(field, vals, idx, 1)
 
-    def _contract_scattered_chunked(self, field: Tensor) -> Tensor:
+    def _contract_scattered_chunked(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
         m = self.num_samples_u
         nu = self.num_ctrlpts_u
         nv = self.num_ctrlpts_v
@@ -604,10 +608,10 @@ class NurbsSurfaceLayer(nn.Module):
             rows = np.arange(cm, dtype=np.int64)[:, None]
             np.add.at(dense_np, (rows, flat_i), outer_w)
             dense = torch.from_numpy(dense_np).to(dtype=dtype).to(device=dev)
-            chunks.append(_matmul_left2d_no_autocast(dense, flat_field))
+            chunks.append(_matmul_left2d_no_autocast(dense, flat_field, guard_autocast))
         return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
 
-    def _contract_tensor(self, field: Tensor) -> Tensor:
+    def _contract_tensor(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
         dev = field.device
         dtype = field.dtype
         if (
@@ -622,46 +626,48 @@ class NurbsSurfaceLayer(nn.Module):
             dim = field.shape[-1]
             if field.ndim == 3:
                 if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
-                    tmp = _matmul_left2d_no_autocast(v_mat, field)
-                    return _matmul_left2d_no_autocast(u_mat, tmp.flatten(-2)).unflatten(
-                        -1, (self.num_samples_v, dim)
-                    )
-                tmp = _matmul_left2d_no_autocast(u_mat, field.flatten(-2)).unflatten(
-                    -1, (self.num_ctrlpts_v, dim)
-                )
-                return _matmul_left2d_no_autocast(v_mat, tmp)
+                    tmp = _matmul_left2d_no_autocast(v_mat, field, guard_autocast)
+                    return _matmul_left2d_no_autocast(
+                        u_mat, tmp.flatten(-2), guard_autocast
+                    ).unflatten(-1, (self.num_samples_v, dim))
+                tmp = _matmul_left2d_no_autocast(
+                    u_mat, field.flatten(-2), guard_autocast
+                ).unflatten(-1, (self.num_ctrlpts_v, dim))
+                return _matmul_left2d_no_autocast(v_mat, tmp, guard_autocast)
             batch = field.shape[:-3]
             n_batch = len(batch)
             if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
                 t1 = _mm_no_autocast(
-                    field.transpose(-2, -1).reshape(-1, self.num_ctrlpts_v), v_mat.T
+                    field.transpose(-2, -1).reshape(-1, self.num_ctrlpts_v),
+                    v_mat.T,
+                    guard_autocast,
                 ).reshape(*batch, self.num_ctrlpts_u, dim, self.num_samples_v)
                 t2 = _mm_no_autocast(
-                    t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T
+                    t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T, guard_autocast
                 ).reshape(*batch, dim, self.num_samples_v, self.num_samples_u)
                 return t2.permute(*range(n_batch), n_batch + 2, n_batch + 1, n_batch)
             t1 = _mm_no_autocast(
-                field.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T
+                field.movedim(-3, -1).reshape(-1, self.num_ctrlpts_u), u_mat.T, guard_autocast
             ).reshape(*batch, self.num_ctrlpts_v, dim, self.num_samples_u)
             t2 = _mm_no_autocast(
-                t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_v), v_mat.T
+                t1.movedim(-3, -1).reshape(-1, self.num_ctrlpts_v), v_mat.T, guard_autocast
             ).reshape(*batch, dim, self.num_samples_u, self.num_samples_v)
             return t2.movedim(-3, -1)
 
         if self.grid:
             dim = field.shape[-1]
             if self.num_ctrlpts_u * self.num_samples_v <= self.num_samples_u * self.num_ctrlpts_v:
-                tmp = self._contract_axis_1d("v", field)
-                return self._contract_axis_1d("u", tmp.flatten(-2)).unflatten(
+                tmp = self._contract_axis_1d("v", field, guard_autocast)
+                return self._contract_axis_1d("u", tmp.flatten(-2), guard_autocast).unflatten(
                     -1, (self.num_samples_v, dim)
                 )
-            tmp = self._contract_axis_1d("u", field.flatten(-2)).unflatten(
+            tmp = self._contract_axis_1d("u", field.flatten(-2), guard_autocast).unflatten(
                 -1, (self.num_ctrlpts_v, dim)
             )
-            return self._contract_axis_1d("v", tmp)
+            return self._contract_axis_1d("v", tmp, guard_autocast)
 
         if _is_mps_deterministic(dev):
-            return self._contract_scattered_chunked(field)
+            return self._contract_scattered_chunked(field, guard_autocast)
 
         u_idx = self.u_indices if self.u_indices.device == dev else self.u_indices.to(device=dev)
         v_idx = self.v_indices if self.v_indices.device == dev else self.v_indices.to(device=dev)
@@ -680,10 +686,12 @@ class NurbsSurfaceLayer(nn.Module):
         dev = ctrlpts.device
         if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                return self._forward_acc(ctrlpts, weights)
-        return self._forward_acc(ctrlpts, weights)
+                return self._forward_acc(ctrlpts, weights, True)
+        return self._forward_acc(ctrlpts, weights, False)
 
-    def _forward_acc(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+    def _forward_acc(
+        self, ctrlpts: Tensor, weights: Tensor | None = None, guard_autocast: bool = False
+    ) -> Tensor:
         if ctrlpts.ndim < 3:
             raise ValueError(f"expected ctrlpts with ndim >= 3, got shape {tuple(ctrlpts.shape)}")
         if ctrlpts.shape[-3] != self.num_ctrlpts_u or ctrlpts.shape[-2] != self.num_ctrlpts_v:
@@ -702,7 +710,7 @@ class NurbsSurfaceLayer(nn.Module):
                 else torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
             )
             ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
-            out = self._contract_tensor(ctrl_w)
+            out = self._contract_tensor(ctrl_w, guard_autocast)
             return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
 
         _require_same_device(ctrlpts, ("weights", weights))
@@ -724,6 +732,6 @@ class NurbsSurfaceLayer(nn.Module):
         w_exp = _normalize_weights_torch(w_w, (-2, -1)).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 3)
         homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
-        out_h = self._contract_tensor(homog)
+        out_h = self._contract_tensor(homog, guard_autocast)
         res = out_h[..., :-1] / out_h[..., -1:]
         return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)

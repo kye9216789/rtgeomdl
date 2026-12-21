@@ -1836,26 +1836,42 @@ def test_torch_block_basis_option_dtype_auto_dispatch_and_chunked_bmm_backward()
         with pytest.raises(ValueError, match="block_basis"):
             rtt.NurbsSurfaceLayer(kv, kv_v, deg, 2, u, vs, block_basis=bad)
 
-    for m_samples in (256, 263):
-        u_sep = rng.permutation(np.linspace(0.0, 1.0, m_samples, dtype=np.float64))
-        l_chunk_bmm = rtt.NurbsCurveLayer(kv, deg, u_sep, deriv_order=2, dtype=torch.float64, block_basis=True)
-        l_chunk_dns = rtt.NurbsCurveLayer(kv, deg, u_sep, deriv_order=2, dtype=torch.float64, block_basis=False)
-        for shape in ((64, m_ctrl, 6), (8, 8, m_ctrl, 6)):
-            p1 = torch.tensor(rng.standard_normal(shape), dtype=torch.float64, requires_grad=True)
-            p2 = p1.detach().clone().requires_grad_(True)
-            y1 = l_chunk_bmm(p1)
-            y2 = l_chunk_dns(p2)
-            loss1 = (
-                y1[..., 0, :].square().mean()
-                + 0.1 * y1[..., 1, :].square().mean()
-                + 0.01 * y1[..., 2, :].square().mean()
-            )
-            loss2 = (
-                y2[..., 0, :].square().mean()
-                + 0.1 * y2[..., 1, :].square().mean()
-                + 0.01 * y2[..., 2, :].square().mean()
-            )
-            loss1.backward()
-            loss2.backward()
-            assert p1.grad is not None and p2.grad is not None
-            torch.testing.assert_close(p1.grad, p2.grad, atol=1e-11, rtol=1e-11)
+    from rtgeomdl.torch import _kernels as rtt_kernels
+
+    orig_host_target = rtt_kernels._BMM_BWD_CHUNK_TARGET_BYTES_HOST
+    for host_target in (orig_host_target, 1024 * 1024):
+        rtt_kernels._BMM_BWD_CHUNK_TARGET_BYTES_HOST = host_target
+        try:
+            for m_samples in (256, 263):
+                u_sep = rng.permutation(np.linspace(0.0, 1.0, m_samples, dtype=np.float64))
+                l_chunk_bmm = rtt.NurbsCurveLayer(kv, deg, u_sep, deriv_order=2, dtype=torch.float64, block_basis=True)
+                l_chunk_dns = rtt.NurbsCurveLayer(kv, deg, u_sep, deriv_order=2, dtype=torch.float64, block_basis=False)
+                for shape in ((64, m_ctrl, 6), (8, 8, m_ctrl, 6)):
+                    p1 = torch.tensor(rng.standard_normal(shape), dtype=torch.float64, requires_grad=True)
+                    p2 = p1.detach().clone().requires_grad_(True)
+                    y1 = l_chunk_bmm(p1)
+                    y2 = l_chunk_dns(p2)
+                    loss1 = (
+                        y1[..., 0, :].square().mean()
+                        + 0.1 * y1[..., 1, :].square().mean()
+                        + 0.01 * y1[..., 2, :].square().mean()
+                    )
+                    loss2 = (
+                        y2[..., 0, :].square().mean()
+                        + 0.1 * y2[..., 1, :].square().mean()
+                        + 0.01 * y2[..., 2, :].square().mean()
+                    )
+                    loss1.backward()
+                    loss2.backward()
+                    assert p1.grad is not None and p2.grad is not None
+                    torch.testing.assert_close(p1.grad, p2.grad, atol=1e-11, rtol=1e-11)
+        finally:
+            rtt_kernels._BMM_BWD_CHUNK_TARGET_BYTES_HOST = orig_host_target
+
+    a_plain = torch.randn((8, 6), dtype=torch.float32)
+    b_plain = torch.randn((6, 4), dtype=torch.float32, requires_grad=True)
+    y_plain = rtt_kernels._mm_no_autocast(a_plain, b_plain)
+    assert y_plain.grad_fn is not None and "MmBackward" in type(y_plain.grad_fn).__name__
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        y_amp = rtt_kernels._mm_no_autocast(a_plain, b_plain)
+        assert y_amp.grad_fn is not None and "_NoAutocastMm" in type(y_amp.grad_fn).__name__

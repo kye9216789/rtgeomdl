@@ -17,7 +17,8 @@ from rtgeomdl.torch._common import (
     _BLOCK_BASIS_MAX_ELEMS,
     _BLOCK_BASIS_TARGET_ROWS,
     _BLOCK_BASIS_TARGET_WIDTH,
-    _BMM_BWD_CHUNK_TARGET_BYTES,
+    _BMM_BWD_CHUNK_TARGET_BYTES_CUDA,
+    _BMM_BWD_CHUNK_TARGET_BYTES_HOST,
     _BMM_BWD_MAX_CHUNKS,
     _DENSE_BASIS_FORCED_MAX_ELEMS,
     _DENSE_BASIS_MAX_CTRL_F32,
@@ -252,9 +253,11 @@ class _NoAutocastMm(torch.autograd.Function):
         return ga, gb
 
 
-def _mm_no_autocast(a: Tensor, b: Tensor) -> Tensor:
+def _mm_no_autocast(a: Tensor, b: Tensor, guard_autocast: bool = False) -> Tensor:
+    dev = a.device
+    if not guard_autocast and not _autocast_disabled_active(dev):
+        return torch.mm(a, b)
     if _is_functorch_tensor(a) or _is_functorch_tensor(b):
-        dev = a.device
         if _autocast_disabled_active(dev):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
                 return torch.mm(a, b)
@@ -279,9 +282,11 @@ class _NoAutocastMatmulLeft2D(torch.autograd.Function):
         return None, gx
 
 
-def _matmul_left2d_no_autocast(mat: Tensor, x: Tensor) -> Tensor:
+def _matmul_left2d_no_autocast(mat: Tensor, x: Tensor, guard_autocast: bool = False) -> Tensor:
+    dev = x.device
+    if not guard_autocast and not _autocast_disabled_active(dev):
+        return torch.matmul(mat, x)
     if _is_functorch_tensor(x) or _is_functorch_tensor(mat):
-        dev = x.device
         if _autocast_disabled_active(dev):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
                 return torch.matmul(mat, x)
@@ -290,14 +295,19 @@ def _matmul_left2d_no_autocast(mat: Tensor, x: Tensor) -> Tensor:
 
 
 def _contract_dense_1d(
-    dense: Tensor, field: Tensor, n_ctrl: int, n_samples: int, k1: int
+    dense: Tensor,
+    field: Tensor,
+    n_ctrl: int,
+    n_samples: int,
+    k1: int,
+    guard_autocast: bool = False,
 ) -> Tensor:
     if field.ndim == 2:
-        out = _mm_no_autocast(dense, field)
+        out = _mm_no_autocast(dense, field, guard_autocast)
         return out if k1 == 1 else out.unflatten(0, (n_samples, k1))
     batch = field.shape[:-2]
     dim = field.shape[-1]
-    out = _mm_no_autocast(field.transpose(-1, -2).reshape(-1, n_ctrl), dense.T)
+    out = _mm_no_autocast(field.transpose(-1, -2).reshape(-1, n_ctrl), dense.T, guard_autocast)
     if k1 == 1:
         return out.reshape(*batch, dim, n_samples).movedim(-2, -1)
     return out.reshape(*batch, dim, n_samples, k1).movedim(-3, -1)
@@ -397,10 +407,15 @@ def _block_bmm_bwd_impl(
         return gf.view(n_ctrl, *batch, dim).movedim(0, -2).contiguous()
 
     nbytes = grad_out.numel() * grad_out.element_size()
-    if b_total > 1 and nbytes > _BMM_BWD_CHUNK_TARGET_BYTES:
+    chunk_target = (
+        _BMM_BWD_CHUNK_TARGET_BYTES_CUDA
+        if grad_out.device.type == "cuda"
+        else _BMM_BWD_CHUNK_TARGET_BYTES_HOST
+    )
+    if b_total > 1 and nbytes > chunk_target:
         n_chunks = min(
             _BMM_BWD_MAX_CHUNKS,
-            math.ceil(nbytes / _BMM_BWD_CHUNK_TARGET_BYTES),
+            math.ceil(nbytes / chunk_target),
         )
         if grad_out.is_contiguous():
             g_flat = (
@@ -956,6 +971,7 @@ def _contract_axis_chunked(
     vals_f64: np.ndarray,
     n_ctrl: int,
     field: Tensor,
+    guard_autocast: bool = False,
 ) -> Tensor:
     m = idx_np.shape[0]
     if m == 0:
@@ -970,7 +986,7 @@ def _contract_axis_chunked(
         dense_np = np.zeros((e - s, n_ctrl), dtype=np.float64)
         dense_np[rows, idx_np[s:e]] = vals_f64[s:e]
         dense = torch.from_numpy(dense_np).to(dtype=dtype).to(device=dev)
-        chunks.append(_matmul_left2d_no_autocast(dense, field))
+        chunks.append(_matmul_left2d_no_autocast(dense, field, guard_autocast))
     return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
 
 
