@@ -2175,3 +2175,11 @@ def test_torch_batched_project_curve_and_surface_parity_gradcheck_and_empty() ->
         assert sdm.device.type == "mps" and sdm.shape == (2, 2)
         sdm.sum().backward()
         assert stm.grad is not None and spm.grad is not None and torch.isfinite(spm.grad).all()
+
+    t1 = torch.tensor([[0.5, 0.5, 0.5]], dtype=torch.float64)
+    p1_1d = torch.tensor(cp_b_np[0], dtype=torch.float64)
+    for bad_u0 in (0.5, np.array(0.5), torch.tensor(0.5, dtype=torch.float64)):
+        with pytest.raises(ValueError, match="ndim >= 1"):
+            rtt.project_curve_distance(t1, p1_1d, knots, deg, init_u=bad_u0)
+        with pytest.raises(ValueError, match="ndim >= 1"):
+            rtt.project_curve(t1, p1_1d, knots, deg, init_u=bad_u0)

@@ -93,15 +93,15 @@ def _as_f64_nd(values: npt.ArrayLike, name: str) -> np.ndarray:
     if isinstance(values, Tensor):
         if values.is_complex() or values.dtype == torch.bool:
             raise TypeError(f"expected real numeric dtype for `{name}`, got {values.dtype}")
-        arr = _to_f64_numpy(values)
-    else:
-        raw = np.asarray(values)
-        if np.issubdtype(raw.dtype, np.complexfloating) or raw.dtype == np.bool_:
-            raise TypeError(f"expected real numeric dtype for `{name}`, got {raw.dtype}")
-        arr = np.ascontiguousarray(raw, dtype=np.float64)
-    if arr.ndim < 1:
-        raise ValueError(f"expected `{name}` with ndim >= 1, got shape {arr.shape}")
-    return arr
+        if values.ndim < 1:
+            raise ValueError(f"expected `{name}` with ndim >= 1, got shape {tuple(values.shape)}")
+        return _to_f64_numpy(values)
+    raw = np.asarray(values)
+    if np.issubdtype(raw.dtype, np.complexfloating) or raw.dtype == np.bool_:
+        raise TypeError(f"expected real numeric dtype for `{name}`, got {raw.dtype}")
+    if raw.ndim < 1:
+        raise ValueError(f"expected `{name}` with ndim >= 1, got shape {raw.shape}")
+    return np.ascontiguousarray(raw, dtype=np.float64)
 
 
 def _extract_banded_basis(

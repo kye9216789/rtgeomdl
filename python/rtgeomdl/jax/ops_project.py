@@ -21,6 +21,8 @@ from rtgeomdl.jax._common import (
     _cast_out,
     _check_empty_project_curve_jax,
     _check_empty_project_surface_jax,
+    _check_static_project_curve_jax,
+    _check_static_project_surface_jax,
     _ensure_float_array,
     _host_f64,
     _pack_f64,
@@ -81,7 +83,7 @@ def _project_curve_impl(
     pts_shape = (*batch, m, dim)
     packed_shape = (*batch, m, 2)
 
-    if batch and math.prod(batch) == 0:
+    if m == 0 or (batch and math.prod(batch) == 0):
         _check_empty_project_curve_jax(
             targets, ctrlpts, weights, init_static, init_traced, knots_np, deg, p_tol, c_tol, m_iter
         )
@@ -92,6 +94,9 @@ def _project_curve_impl(
             jnp.empty(pts_shape, dtype=out_dtype),
             jnp.empty(u_shape, dtype=out_dtype),
         )
+    _check_static_project_curve_jax(
+        targets, ctrlpts, weights, init_static, init_traced, knots_np, deg, p_tol, c_tol, m_iter
+    )
 
     def _run_proj(
         t_h: Any, p_h: Any, w_h: Any | None, u0_h: Any | None
@@ -457,7 +462,7 @@ def _project_surface_impl(
     pts_shape = (*batch, m, dim)
     packed_shape = (*batch, m, 2)
 
-    if batch and math.prod(batch) == 0:
+    if m == 0 or (batch and math.prod(batch) == 0):
         _check_empty_project_surface_jax(
             targets, ctrlpts, weights, ku_np, kv_np, pu, pv, p_tol, c_tol, m_iter
         )
@@ -469,6 +474,9 @@ def _project_surface_impl(
             jnp.empty(pts_shape, dtype=out_dtype),
             jnp.empty(u_shape, dtype=out_dtype),
         )
+    _check_static_project_surface_jax(
+        targets, ctrlpts, weights, ku_np, kv_np, pu, pv, p_tol, c_tol, m_iter
+    )
 
     def _run_proj(t_h: Any, p_h: Any, w_h: Any | None) -> tuple[np.ndarray, ...]:
         pu_np, pv_np, points_np, d_out, _ = _host_project_surface_forward(

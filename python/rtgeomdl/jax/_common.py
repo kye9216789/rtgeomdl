@@ -37,10 +37,13 @@ def _as_f64_nd(values: npt.ArrayLike, name: str) -> np.ndarray:
     raw = np.asarray(values)
     if np.issubdtype(raw.dtype, np.complexfloating) or raw.dtype == np.bool_:
         raise TypeError(f"expected real numeric dtype for `{name}`, got {raw.dtype}")
-    arr = np.ascontiguousarray(raw, dtype=np.float64)
-    if arr.ndim < 1:
-        raise ValueError(f"expected `{name}` with ndim >= 1, got shape {arr.shape}")
-    return arr
+    if raw.ndim < 1:
+        raise ValueError(f"expected `{name}` with ndim >= 1, got shape {raw.shape}")
+    return np.ascontiguousarray(raw, dtype=np.float64)
+
+
+def _is_vmap_batch_tracer(val: Any) -> bool:
+    return isinstance(val, jax.core.Tracer) and type(val).__name__ == "BatchTracer"
 
 
 def _host_f64(arr: Any) -> np.ndarray:
@@ -275,6 +278,183 @@ def _check_empty_surface_jax(
         w_np = _host_f64(vals[idx]) if has_w else None
         _validate_empty_surface_batch(
             u_s, v_s, nu, nv, dim, w_np, shared_w, ku_np, kv_np, pu, pv, is_grid, p_np
+        )
+
+    jax.debug.callback(_cb, *cb_args)
+
+
+def _check_static_project_curve_jax(
+    targets: jax.Array,
+    ctrlpts: jax.Array,
+    weights: jax.Array | None,
+    init_u_static: np.ndarray | None,
+    init_u_traced: jax.Array | None,
+    knots_np: np.ndarray,
+    deg: int,
+    point_tol: float | None,
+    cosine_tol: float,
+    max_iter: int,
+) -> None:
+    if not any(_is_vmap_batch_tracer(v) for v in (targets, ctrlpts, weights, init_u_traced)):
+        return
+    n_ctrl, dim = ctrlpts.shape[-2], ctrlpts.shape[-1]
+    has_weights = weights is not None
+    t_val = targets if targets.size > 0 else None
+    p_val = ctrlpts if ctrlpts.size > 0 else None
+    w_val = weights if (weights is not None and weights.size > 0) else None
+    u_val = init_u_traced if (init_u_traced is not None and init_u_traced.size > 0) else None
+
+    t_tr = t_val is not None and isinstance(t_val, jax.core.Tracer)
+    p_tr = p_val is not None and isinstance(p_val, jax.core.Tracer)
+    w_tr = w_val is not None and isinstance(w_val, jax.core.Tracer)
+    u_tr = u_val is not None and isinstance(u_val, jax.core.Tracer)
+
+    _validate_empty_project_curve(
+        None if (t_val is None or t_tr) else _host_f64(t_val),
+        None if (p_val is None or p_tr) else _host_f64(p_val),
+        None if (w_val is None or w_tr) else _host_f64(w_val),
+        init_u_static if not u_tr else None,
+        n_ctrl,
+        dim,
+        has_weights,
+        knots_np,
+        deg,
+        point_tol,
+        cosine_tol,
+        max_iter,
+    )
+
+    t_unmapped = t_tr and not _is_vmap_batch_tracer(t_val)
+    p_unmapped = p_tr and not _is_vmap_batch_tracer(p_val)
+    w_unmapped = w_tr and not _is_vmap_batch_tracer(w_val)
+    u_unmapped = u_tr and not _is_vmap_batch_tracer(u_val)
+    if not (t_unmapped or p_unmapped or w_unmapped or u_unmapped):
+        return
+
+    cb_args: list[jax.Array] = []
+    if t_unmapped and t_val is not None:
+        cb_args.append(jax.lax.stop_gradient(t_val))
+    if p_unmapped and p_val is not None:
+        cb_args.append(jax.lax.stop_gradient(p_val))
+    if w_unmapped and w_val is not None:
+        cb_args.append(jax.lax.stop_gradient(w_val))
+    if u_unmapped and u_val is not None:
+        cb_args.append(jax.lax.stop_gradient(u_val))
+
+    def _cb(*vals: Any) -> None:
+        idx = 0
+        t_np = None
+        if t_unmapped:
+            t_np = _host_f64(vals[idx])
+            idx += 1
+        p_np = None
+        if p_unmapped:
+            p_np = _host_f64(vals[idx])
+            idx += 1
+        w_np = None
+        if w_unmapped:
+            w_np = _host_f64(vals[idx])
+            idx += 1
+        u_np = _host_f64(vals[idx]) if u_unmapped else None
+        _validate_empty_project_curve(
+            t_np,
+            p_np,
+            w_np,
+            u_np,
+            n_ctrl,
+            dim,
+            has_weights,
+            knots_np,
+            deg,
+            point_tol,
+            cosine_tol,
+            max_iter,
+        )
+
+    jax.debug.callback(_cb, *cb_args)
+
+
+def _check_static_project_surface_jax(
+    targets: jax.Array,
+    ctrlpts: jax.Array,
+    weights: jax.Array | None,
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    pu: int,
+    pv: int,
+    point_tol: float | None,
+    cosine_tol: float,
+    max_iter: int,
+) -> None:
+    if not any(_is_vmap_batch_tracer(v) for v in (targets, ctrlpts, weights)):
+        return
+    nu, nv, dim = ctrlpts.shape[-3], ctrlpts.shape[-2], ctrlpts.shape[-1]
+    has_weights = weights is not None
+    t_val = targets if targets.size > 0 else None
+    p_val = ctrlpts if ctrlpts.size > 0 else None
+    w_val = weights if (weights is not None and weights.size > 0) else None
+
+    t_tr = t_val is not None and isinstance(t_val, jax.core.Tracer)
+    p_tr = p_val is not None and isinstance(p_val, jax.core.Tracer)
+    w_tr = w_val is not None and isinstance(w_val, jax.core.Tracer)
+
+    _validate_empty_project_surface(
+        None if (t_val is None or t_tr) else _host_f64(t_val),
+        None if (p_val is None or p_tr) else _host_f64(p_val),
+        None if (w_val is None or w_tr) else _host_f64(w_val),
+        nu,
+        nv,
+        dim,
+        has_weights,
+        ku_np,
+        kv_np,
+        pu,
+        pv,
+        point_tol,
+        cosine_tol,
+        max_iter,
+    )
+
+    t_unmapped = t_tr and not _is_vmap_batch_tracer(t_val)
+    p_unmapped = p_tr and not _is_vmap_batch_tracer(p_val)
+    w_unmapped = w_tr and not _is_vmap_batch_tracer(w_val)
+    if not (t_unmapped or p_unmapped or w_unmapped):
+        return
+
+    cb_args: list[jax.Array] = []
+    if t_unmapped and t_val is not None:
+        cb_args.append(jax.lax.stop_gradient(t_val))
+    if p_unmapped and p_val is not None:
+        cb_args.append(jax.lax.stop_gradient(p_val))
+    if w_unmapped and w_val is not None:
+        cb_args.append(jax.lax.stop_gradient(w_val))
+
+    def _cb(*vals: Any) -> None:
+        idx = 0
+        t_np = None
+        if t_unmapped:
+            t_np = _host_f64(vals[idx])
+            idx += 1
+        p_np = None
+        if p_unmapped:
+            p_np = _host_f64(vals[idx])
+            idx += 1
+        w_np = _host_f64(vals[idx]) if w_unmapped else None
+        _validate_empty_project_surface(
+            t_np,
+            p_np,
+            w_np,
+            nu,
+            nv,
+            dim,
+            has_weights,
+            ku_np,
+            kv_np,
+            pu,
+            pv,
+            point_tol,
+            cosine_tol,
+            max_iter,
         )
 
     jax.debug.callback(_cb, *cb_args)

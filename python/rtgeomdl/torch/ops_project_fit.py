@@ -71,6 +71,7 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
             batch,
             shared_geom,
         )
+        ctx.set_materialize_grads(False)
         ctx.curves = curves
         ctx.t_np = t_np
         ctx.p_np = p_np
@@ -81,14 +82,16 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
         ctx.squared = squared
         ctx.batch = batch
         ctx.shared_geom = shared_geom
-        ctx.t_ref = targets
-        ctx.p_ref = ctrlpts
-        ctx.w_ref = weights
+        ctx.t_spec = (targets.device, targets.dtype)
+        ctx.p_spec = (ctrlpts.device, ctrlpts.dtype)
+        ctx.w_spec = None if weights is None else (weights.device, weights.dtype)
         return _from_numpy_device_dtype(out_np, targets.device, out_dtype)
 
     @staticmethod
-    def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
+    def backward(ctx: Any, grad_dist: Tensor | None) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("project_curve_distance")
+        if grad_dist is None:
+            return (None,) * 10
         gd_np = _to_f64_numpy(grad_dist)
         gt_np, gp_np, gw_np = _host_project_curve_backward(
             ctx.t_np,
@@ -106,11 +109,15 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
             grad_dist=gd_np,
             distance_only=True,
         )
-        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = _from_numpy_like(gp_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        grad_t = (
+            _from_numpy_device_dtype(gt_np, *ctx.t_spec) if ctx.needs_input_grad[0] else None
+        )
+        grad_p = (
+            _from_numpy_device_dtype(gp_np, *ctx.p_spec) if ctx.needs_input_grad[1] else None
+        )
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
-            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
+        if ctx.w_spec is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_device_dtype(gw_np, *ctx.w_spec)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None
 
 
@@ -156,6 +163,7 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
             batch,
             shared_geom,
         )
+        ctx.set_materialize_grads(False)
         ctx.surfs = surfs
         ctx.t_np = t_np
         ctx.p_np = p_np
@@ -169,14 +177,16 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
         ctx.squared = squared
         ctx.batch = batch
         ctx.shared_geom = shared_geom
-        ctx.t_ref = targets
-        ctx.p_ref = ctrlpts
-        ctx.w_ref = weights
+        ctx.t_spec = (targets.device, targets.dtype)
+        ctx.p_spec = (ctrlpts.device, ctrlpts.dtype)
+        ctx.w_spec = None if weights is None else (weights.device, weights.dtype)
         return _from_numpy_device_dtype(out_np, targets.device, out_dtype)
 
     @staticmethod
-    def backward(ctx: Any, grad_dist: Tensor) -> tuple[Tensor | None, ...]:
+    def backward(ctx: Any, grad_dist: Tensor | None) -> tuple[Tensor | None, ...]:
         _reject_higher_order_autograd("project_surface_distance")
+        if grad_dist is None:
+            return (None,) * 11
         gd_np = _to_f64_numpy(grad_dist)
         gt_np, gp_np, gw_np = _host_project_surface_backward(
             ctx.t_np,
@@ -198,11 +208,15 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
             grad_dist=gd_np,
             distance_only=True,
         )
-        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = _from_numpy_like(gp_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        grad_t = (
+            _from_numpy_device_dtype(gt_np, *ctx.t_spec) if ctx.needs_input_grad[0] else None
+        )
+        grad_p = (
+            _from_numpy_device_dtype(gp_np, *ctx.p_spec) if ctx.needs_input_grad[1] else None
+        )
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
-            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
+        if ctx.w_spec is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_device_dtype(gw_np, *ctx.w_spec)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None, None
 
 
@@ -247,6 +261,7 @@ class _ProjectCurveFn(torch.autograd.Function):
             batch,
             shared_geom,
         )
+        ctx.set_materialize_grads(False)
         ctx.curves = curves
         ctx.t_np = t_np
         ctx.p_np = p_np
@@ -257,9 +272,9 @@ class _ProjectCurveFn(torch.autograd.Function):
         ctx.squared_dist = squared_dist
         ctx.batch = batch
         ctx.shared_geom = shared_geom
-        ctx.t_ref = targets
-        ctx.p_ref = ctrlpts
-        ctx.w_ref = weights
+        ctx.t_spec = (targets.device, targets.dtype)
+        ctx.p_spec = (ctrlpts.device, ctrlpts.dtype)
+        ctx.w_spec = None if weights is None else (weights.device, weights.dtype)
         return (
             _from_numpy_device_dtype(params_np, targets.device, out_dtype),
             _from_numpy_device_dtype(points_np, targets.device, out_dtype),
@@ -295,11 +310,15 @@ class _ProjectCurveFn(torch.autograd.Function):
             grad_dist=gd_np,
             distance_only=False,
         )
-        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = _from_numpy_like(gctrl_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        grad_t = (
+            _from_numpy_device_dtype(gt_np, *ctx.t_spec) if ctx.needs_input_grad[0] else None
+        )
+        grad_p = (
+            _from_numpy_device_dtype(gctrl_np, *ctx.p_spec) if ctx.needs_input_grad[1] else None
+        )
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
-            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
+        if ctx.w_spec is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_device_dtype(gw_np, *ctx.w_spec)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None
 
 
@@ -345,6 +364,7 @@ class _ProjectSurfaceFn(torch.autograd.Function):
             batch,
             shared_geom,
         )
+        ctx.set_materialize_grads(False)
         ctx.surfs = surfs
         ctx.t_np = t_np
         ctx.p_np = p_np
@@ -358,9 +378,9 @@ class _ProjectSurfaceFn(torch.autograd.Function):
         ctx.squared_dist = squared_dist
         ctx.batch = batch
         ctx.shared_geom = shared_geom
-        ctx.t_ref = targets
-        ctx.p_ref = ctrlpts
-        ctx.w_ref = weights
+        ctx.t_spec = (targets.device, targets.dtype)
+        ctx.p_spec = (ctrlpts.device, ctrlpts.dtype)
+        ctx.w_spec = None if weights is None else (weights.device, weights.dtype)
         return (
             _from_numpy_device_dtype(pu_np, targets.device, out_dtype),
             _from_numpy_device_dtype(pv_np, targets.device, out_dtype),
@@ -403,11 +423,15 @@ class _ProjectSurfaceFn(torch.autograd.Function):
             grad_dist=gd_np,
             distance_only=False,
         )
-        grad_t = _from_numpy_like(gt_np, ctx.t_ref) if ctx.needs_input_grad[0] else None
-        grad_p = _from_numpy_like(gctrl_np, ctx.p_ref) if ctx.needs_input_grad[1] else None
+        grad_t = (
+            _from_numpy_device_dtype(gt_np, *ctx.t_spec) if ctx.needs_input_grad[0] else None
+        )
+        grad_p = (
+            _from_numpy_device_dtype(gctrl_np, *ctx.p_spec) if ctx.needs_input_grad[1] else None
+        )
         grad_w = None
-        if ctx.w_ref is not None and ctx.needs_input_grad[2] and gw_np is not None:
-            grad_w = _from_numpy_like(gw_np, ctx.w_ref)
+        if ctx.w_spec is not None and ctx.needs_input_grad[2] and gw_np is not None:
+            grad_w = _from_numpy_device_dtype(gw_np, *ctx.w_spec)
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None, None
 
 

@@ -1238,3 +1238,85 @@ def test_jax_batched_project_curve_and_surface_jit_vmap_check_grads_and_empty() 
             jnp.ones((1, nu, nv, 3), dtype=jnp.float64),
             jnp.full((1, nu, nv), -1.0, dtype=jnp.float64),
         ).block_until_ready()
+
+    p_nan = jnp.full((2, n_ctrl, dim), jnp.nan, dtype=jnp.float64)
+    w_neg = jnp.full((2, n_ctrl), -1.0, dtype=jnp.float64)
+    bad_knots = np.array([0.0, 0.0, 0.0, 0.0, 0.8, 0.2, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    with pytest.raises(rt.NurbsError):
+        rtj.project_curve_distance(jnp.empty((0, dim), dtype=jnp.float64), p_nan[0], knots, deg)
+    with pytest.raises(rt.DomainError):
+        rtj.project_curve_distance(
+            jnp.empty((0, dim), dtype=jnp.float64), cp_b[0], knots, deg, max_iter=0
+        )
+    with pytest.raises(Exception):
+        jax.jit(lambda t_, p_: rtj.project_curve(t_, p_, knots, deg))(tm0, p_nan)[0].block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(lambda t_, p_, w_: rtj.project_curve_distance(t_, p_, knots, deg, weights=w_))(
+            tm0, cp_b[:2], w_neg
+        ).block_until_ready()
+    with pytest.raises(rt.DomainError):
+        jax.jit(lambda t_, p_: rtj.project_curve_distance(t_, p_, knots, deg, point_tol=-1.0))(
+            tm0, cp_b[:2]
+        )
+    with pytest.raises(Exception):
+        jax.jit(
+            jax.grad(
+                lambda p_: jnp.sum(rtj.project_curve_distance(tm0, p_, knots, deg)),
+                argnums=0,
+            )
+        )(p_nan).block_until_ready()
+
+    st_m0 = jnp.empty((2, 0, 3), dtype=jnp.float64)
+    sp_nan = jnp.full((2, nu, nv, 3), jnp.nan, dtype=jnp.float64)
+    with pytest.raises(rt.NurbsError):
+        rtj.project_surface_distance(
+            jnp.empty((0, 3), dtype=jnp.float64), sp_nan[0], ku, kv, pu, pv
+        )
+    with pytest.raises(Exception):
+        jax.jit(lambda t_, p_: rtj.project_surface(t_, p_, ku, kv, pu, pv))(
+            st_m0, sp_nan
+        )[0].block_until_ready()
+
+    t_v0 = jnp.empty((0, 4, dim), dtype=jnp.float64)
+    p_v0 = jnp.empty((0, n_ctrl, dim), dtype=jnp.float64)
+    with pytest.raises(rt.DomainError):
+        jax.vmap(lambda t_, p_: rtj.project_curve_distance(t_, p_, knots, deg, max_iter=0))(
+            t_v0, p_v0
+        )
+    with pytest.raises(rt.NurbsError):
+        jax.vmap(lambda t_, p_: rtj.project_curve_distance(t_, p_, bad_knots, deg))(t_v0, p_v0)
+    with pytest.raises(rt.NurbsError):
+        jax.vmap(
+            lambda t_, p_: rtj.project_curve_distance(
+                t_, p_, knots, deg, init_u=np.array([np.nan, 0.2, 0.5, 0.8])
+            )
+        )(t_v0, p_v0)
+    with pytest.raises(rt.NurbsError):
+        jax.vmap(lambda t_: rtj.project_curve_distance(t_, p_nan[0], knots, deg))(t_v0)
+    with pytest.raises(Exception):
+        jax.jit(
+            jax.vmap(
+                lambda t_, p_: rtj.project_curve_distance(t_, p_, knots, deg), in_axes=(0, None)
+            )
+        )(t_v0, p_nan[0]).block_until_ready()
+    st_v0 = jnp.empty((0, 2, 3), dtype=jnp.float64)
+    sp_v0 = jnp.empty((0, nu, nv, 3), dtype=jnp.float64)
+    with pytest.raises(rt.DomainError):
+        jax.vmap(
+            lambda t_, p_: rtj.project_surface_distance(t_, p_, ku, kv, pu, pv, max_iter=0)
+        )(st_v0, sp_v0)
+    with pytest.raises(Exception):
+        jax.jit(
+            jax.vmap(
+                lambda t_, p_: rtj.project_surface(t_, p_, ku, kv, pu, pv), in_axes=(0, None)
+            )
+        )(st_v0, sp_nan[0])[0].block_until_ready()
+
+    t1_j = jnp.array([[0.5, 0.5, 0.5]], dtype=jnp.float64)
+    for bad_u0 in (0.5, np.array(0.5), jnp.array(0.5)):
+        with pytest.raises(ValueError, match="ndim >= 1"):
+            rtj.project_curve_distance(t1_j, cp_b[0], knots, deg, init_u=bad_u0)
+    with pytest.raises(ValueError, match="ndim >= 1"):
+        jax.jit(lambda u0_: rtj.project_curve_distance(t1_j, cp_b[0], knots, deg, init_u=u0_))(
+            jnp.array(0.5)
+        )
