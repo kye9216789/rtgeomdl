@@ -34,7 +34,7 @@ pub(crate) struct SurfaceDersScratch {
     pub(super) temp_w: Vec<f64>,
     pub(super) ad_buf: Vec<f64>,
     pub(super) wd_buf: Vec<f64>,
-    pub(super) out_buf: Vec<f64>,
+    pub(crate) out_buf: Vec<f64>,
     pub(super) basis_u: DersBasisScratch,
     pub(super) basis_v: DersBasisScratch,
     pub(super) hint_u: usize,

@@ -12,8 +12,8 @@ use pyo3::types::{
     PyList, PyMemoryView, PySequence, PySet, PyString, PyTuple,
 };
 use rtgeomdl_core::{
-    CsrMatrix, NurbsError as CoreNurbsError, ParamMethod, RationalFitStrategy, ReparamMode, Side,
-    TangentMethod,
+    CsrMatrix, NurbsError as CoreNurbsError, ParamMethod, RationalFitStrategy, ReparamMode,
+    ScatteredReparamMode, Side, SurfaceInitMode, TangentMethod,
 };
 
 pub(crate) type PyCsrTuple<'py> = (
@@ -724,6 +724,30 @@ pub(crate) fn parse_reparam_mode(reparam: &str) -> PyResult<ReparamMode> {
         "schur_odr" | "odr" | "schur" => Ok(ReparamMode::SchurOdr),
         _ => Err(PyValueError::new_err(format!(
             "invalid reparam mode '{reparam}': expected 'none', 'alternating', 'tdm_sdm', or 'schur_odr'"
+        ))),
+    }
+}
+
+pub(crate) fn parse_surface_init_mode(init_mode: &str) -> PyResult<SurfaceInitMode> {
+    match init_mode.to_ascii_lowercase().as_str() {
+        "auto" => Ok(SurfaceInitMode::Auto),
+        "plane" | "pca" => Ok(SurfaceInitMode::Plane),
+        "cylinder" | "cylindrical" => Ok(SurfaceInitMode::Cylinder),
+        "sphere" | "spherical" => Ok(SurfaceInitMode::Sphere),
+        _ => Err(PyValueError::new_err(format!(
+            "invalid init_mode '{init_mode}': expected 'auto', 'plane', 'cylinder', or 'sphere'"
+        ))),
+    }
+}
+
+pub(crate) fn parse_scattered_reparam_mode(reparam: &str) -> PyResult<ScatteredReparamMode> {
+    match reparam.to_ascii_lowercase().as_str() {
+        "none" | "fixed" => Ok(ScatteredReparamMode::None),
+        "pdm" => Ok(ScatteredReparamMode::Pdm),
+        "tdm" => Ok(ScatteredReparamMode::Tdm),
+        "sdm" => Ok(ScatteredReparamMode::Sdm),
+        _ => Err(PyValueError::new_err(format!(
+            "invalid reparam mode '{reparam}': expected 'none', 'pdm', 'tdm', or 'sdm'"
         ))),
     }
 }

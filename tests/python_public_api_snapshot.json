@@ -216,6 +216,15 @@
       "point",
       "u"
     ],
+    "ScatteredSurfaceFitResult": [
+      "converged",
+      "iterations",
+      "max_error",
+      "params_u",
+      "params_v",
+      "rms_error",
+      "surface"
+    ],
     "SurfaceCurvature": [
       "degenerate",
       "gaussian",
@@ -313,6 +322,7 @@
     "NurbsSurface",
     "PowerBasisSegment",
     "ProjectionResult",
+    "ScatteredSurfaceFitResult",
     "SingularSystemError",
     "SurfaceCurvature",
     "SurfaceEvalBatchVjp",
@@ -374,6 +384,7 @@
     "fit_conic_arc",
     "fit_rational_curve",
     "fit_rational_fixed_weights",
+    "fit_scattered_surface",
     "flatten_curve_to_plane",
     "flatten_surface_to_plane",
     "from_scipy_bspline",

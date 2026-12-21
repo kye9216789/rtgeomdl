@@ -405,3 +405,234 @@ pub(crate) fn fairness_sqrt_rows(
 
     Ok((rows, n_rows))
 }
+
+pub(crate) fn bspline_gram_matrices_banded(
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+) -> Result<(SymBandedMatrix, SymBandedMatrix, SymBandedMatrix), NurbsError> {
+    if num_ctrlpts == 0 {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    let (u_min, u_max) = validate_knots_for_assembly(knots, degree, num_ctrlpts)?;
+    let span_total = u_max - u_min;
+    let norm_knots: Vec<f64> = if span_total.is_finite() && span_total > 0.0 {
+        let inv = 1.0 / span_total;
+        knots
+            .iter()
+            .map(|&t| {
+                let d = t - u_min;
+                let s = if inv.is_finite() {
+                    d * inv
+                } else {
+                    d / span_total
+                };
+                if s.is_finite() {
+                    s
+                } else {
+                    (t / span_total) - (u_min / span_total)
+                }
+            })
+            .collect()
+    } else {
+        let half_min = 0.5 * u_min;
+        let half_max = 0.5 * u_max;
+        let half_span = half_max - half_min;
+        if half_span.is_finite() && half_span > 0.0 {
+            knots
+                .iter()
+                .map(|&t| (0.5 * t - half_min) / half_span)
+                .collect()
+        } else {
+            knots.to_vec()
+        }
+    };
+
+    let mut m0 = SymBandedMatrix::new(num_ctrlpts, degree);
+    let mut e1 = SymBandedMatrix::new(num_ctrlpts, degree);
+    let mut e2 = SymBandedMatrix::new(num_ctrlpts, degree);
+    let max_order = degree.min(2);
+    let req_order = degree + 1;
+    let sub_panels = req_order.div_ceil(16);
+    let gl_order = req_order.min(16);
+    let half_rule = gauss_legendre_half_rule(gl_order)?;
+    let p1 = degree + 1;
+    let mut ders = vec![0.0_f64; (max_order + 1) * p1];
+    let mut basis_scratch = DersBasisScratch::new(degree);
+
+    let accumulate_node = |span: usize,
+                           u: f64,
+                           w_quad: f64,
+                           ders_buf: &mut [f64],
+                           scratch: &mut DersBasisScratch,
+                           out_m0: &mut SymBandedMatrix,
+                           out_e1: &mut SymBandedMatrix,
+                           out_e2: &mut SymBandedMatrix|
+     -> Result<(), NurbsError> {
+        let col_start = span - degree;
+        ders_basis_funs_with_scratch(span, u, degree, max_order, &norm_knots, ders_buf, scratch);
+        let d0 = &ders_buf[0..p1];
+        for i in 0..p1 {
+            let row = col_start + i;
+            let w_d0i = w_quad * d0[i];
+            for (j, &d0j) in d0.iter().enumerate().take(i + 1) {
+                out_m0.add_lower(row, col_start + j, w_d0i * d0j)?;
+            }
+        }
+        if max_order >= 1 {
+            let d1 = &ders_buf[p1..2 * p1];
+            for i in 0..p1 {
+                let row = col_start + i;
+                let w_d1i = w_quad * d1[i];
+                for (j, &d1j) in d1.iter().enumerate().take(i + 1) {
+                    out_e1.add_lower(row, col_start + j, w_d1i * d1j)?;
+                }
+            }
+        }
+        if max_order >= 2 {
+            let d2 = &ders_buf[2 * p1..3 * p1];
+            for i in 0..p1 {
+                let row = col_start + i;
+                let w_d2i = w_quad * d2[i];
+                for (j, &d2j) in d2.iter().enumerate().take(i + 1) {
+                    out_e2.add_lower(row, col_start + j, w_d2i * d2j)?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for span in degree..num_ctrlpts {
+        let a = norm_knots[span];
+        let b = norm_knots[span + 1];
+        if b <= a {
+            continue;
+        }
+        let panel_len = (b - a) / sub_panels as f64;
+        for panel in 0..sub_panels {
+            let pa = a + panel as f64 * panel_len;
+            let pb = if panel + 1 == sub_panels {
+                b
+            } else {
+                pa + panel_len
+            };
+            let half = 0.5 * (pb - pa);
+            let mid = 0.5 * (pa + pb);
+            for &(xi, wi) in half_rule {
+                let w_quad = half * wi;
+                if xi == 0.0 {
+                    accumulate_node(
+                        span,
+                        mid,
+                        w_quad,
+                        &mut ders,
+                        &mut basis_scratch,
+                        &mut m0,
+                        &mut e1,
+                        &mut e2,
+                    )?;
+                } else {
+                    let dx = half * xi;
+                    accumulate_node(
+                        span,
+                        mid - dx,
+                        w_quad,
+                        &mut ders,
+                        &mut basis_scratch,
+                        &mut m0,
+                        &mut e1,
+                        &mut e2,
+                    )?;
+                    accumulate_node(
+                        span,
+                        mid + dx,
+                        w_quad,
+                        &mut ders,
+                        &mut basis_scratch,
+                        &mut m0,
+                        &mut e1,
+                        &mut e2,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok((m0, e1, e2))
+}
+
+pub(crate) fn surface_fairness_lower_triplets(
+    knots_u: &[f64],
+    degree_u: usize,
+    nu: usize,
+    knots_v: &[f64],
+    degree_v: usize,
+    nv: usize,
+) -> Result<Vec<(usize, usize, f64)>, NurbsError> {
+    let (m0_u, e1_u, e2_u) = bspline_gram_matrices_banded(knots_u, degree_u, nu)?;
+    let (m0_v, e1_v, e2_v) = bspline_gram_matrices_banded(knots_v, degree_v, nv)?;
+    let mut triplets = Vec::new();
+    for i1 in 0..nu {
+        let i2_lo = i1.saturating_sub(degree_u);
+        let i2_hi = (i1 + degree_u).min(nu - 1);
+        for i2 in i2_lo..=i2_hi {
+            let m0u = m0_u.get(i1, i2);
+            let e1u = e1_u.get(i1, i2);
+            let e2u = e2_u.get(i1, i2);
+            for j1 in 0..nv {
+                let r = i1 * nv + j1;
+                let j2_lo = j1.saturating_sub(degree_v);
+                let j2_hi = (j1 + degree_v).min(nv - 1);
+                for j2 in j2_lo..=j2_hi {
+                    let c = i2 * nv + j2;
+                    if r < c {
+                        continue;
+                    }
+                    let m0v = m0_v.get(j1, j2);
+                    let e1v = e1_v.get(j1, j2);
+                    let e2v = e2_v.get(j1, j2);
+                    let val = match (degree_u >= 2, degree_v >= 2) {
+                        (true, true) => e2u * m0v + 2.0 * e1u * e1v + m0u * e2v,
+                        (false, true) => e1u * m0v + 2.0 * e1u * e1v + m0u * e2v,
+                        (true, false) => e2u * m0v + 2.0 * e1u * e1v + m0u * e1v,
+                        (false, false) => e1u * m0v + m0u * e1v,
+                    };
+                    if val != 0.0 || r == c {
+                        triplets.push((r, c, val));
+                    }
+                }
+            }
+        }
+    }
+    Ok(triplets)
+}
+
+pub(crate) fn surface_fairness_energy_and_grad(
+    ctrlpts: &[f64],
+    dim: usize,
+    lower_triplets: &[(usize, usize, f64)],
+) -> (f64, Vec<f64>) {
+    let n_ctrl = ctrlpts.len() / dim;
+    let mut ep = vec![0.0_f64; ctrlpts.len()];
+    for &(r, c, v) in lower_triplets {
+        if v == 0.0 || r >= n_ctrl || c >= n_ctrl {
+            continue;
+        }
+        let pr = &ctrlpts[r * dim..(r + 1) * dim];
+        let pc = &ctrlpts[c * dim..(c + 1) * dim];
+        if r == c {
+            for d in 0..dim {
+                ep[r * dim + d] += v * pr[d];
+            }
+        } else {
+            for d in 0..dim {
+                ep[r * dim + d] += v * pc[d];
+                ep[c * dim + d] += v * pr[d];
+            }
+        }
+    }
+    let mut quad = 0.0_f64;
+    for (&p, &g) in ctrlpts.iter().zip(ep.iter()) {
+        quad += p * g;
+    }
+    ((0.5 * quad).max(0.0), ep)
+}

@@ -1,6 +1,7 @@
 use super::{
-    approximate_surface, compute_surface_eval_errors, interpolate_surface,
-    interpolate_surface_with_params, local_interpolate_surface,
+    approximate_surface, compute_surface_eval_errors, fit_scattered_surface, interpolate_surface,
+    interpolate_surface_with_params, local_interpolate_surface, ScatteredReparamMode,
+    ScatteredSurfaceFitOptions, SurfaceInitMode,
 };
 use crate::basis::Side;
 use crate::error::NurbsError;
@@ -368,4 +369,197 @@ fn test_a9_5_local_interpolate_surface_size_planar_c1_and_locality() {
             }
         }
     }
+}
+
+#[test]
+fn test_fit_scattered_surface_held_out_exact_recovery_holes_and_invariance() {
+    let mut grid = Vec::with_capacity(4 * 4 * 3);
+    for i in 0..4 {
+        let x = i as f64 / 3.0;
+        for j in 0..4 {
+            let y = j as f64 / 3.0;
+            let z = 0.35 * (x - 0.4).powi(2) - 0.25 * (y - 0.5).powi(2) + 0.3 * x * y;
+            grid.extend_from_slice(&[x, y, z]);
+        }
+    }
+    let gt = interpolate_surface(&grid, 4, 4, 3, 3, 3, ParamMethod::Uniform).unwrap();
+
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let mut next_u01 = || -> f64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+
+    let mut us_gt = vec![0.0, 0.0, 1.0, 1.0];
+    let mut vs_gt = vec![0.0, 1.0, 0.0, 1.0];
+    for _ in 0..450 {
+        let u = next_u01();
+        let v = next_u01();
+        let r2 = (u - 0.5).powi(2) + (v - 0.5).powi(2);
+        if r2 < 0.14 * 0.14 {
+            continue;
+        }
+        us_gt.push(u);
+        vs_gt.push(v);
+    }
+    let pts = gt.eval_batch(&us_gt, &vs_gt).unwrap();
+
+    let held_u: Vec<f64> = (0..13).map(|i| 0.05 + 0.9 * i as f64 / 12.0).collect();
+    let held_v: Vec<f64> = (0..13).map(|j| 0.05 + 0.9 * j as f64 / 12.0).collect();
+    let held_pts = gt.eval_grid(&held_u, &held_v).unwrap();
+
+    for &(scale, shift) in &[(1.0, 0.0), (1e-5, 0.0), (1e5, 0.0), (1.0, 1e4)] {
+        let mut t_pts = Vec::with_capacity(pts.len());
+        for &c in &pts {
+            t_pts.push(c * scale + shift);
+        }
+        let mut t_held = Vec::with_capacity(held_pts.len());
+        for &c in &held_pts {
+            t_held.push(c * scale + shift);
+        }
+        let opts = ScatteredSurfaceFitOptions {
+            init_mode: SurfaceInitMode::Auto,
+            smoothing_lambda: 0.0,
+            reparam: ScatteredReparamMode::Sdm,
+            max_iter: 30,
+            tol: 1e-10,
+        };
+        let res =
+            fit_scattered_surface(&t_pts, 3, 2, 2, 3, 3, Some(&opts), None, None, None, None, None)
+                .unwrap();
+        assert!(
+            res.converged,
+            "scale={scale} shift={shift} not converged: max={} rms={} iters={}",
+            res.max_error, res.rms_error, res.iterations
+        );
+        let proj = res.surface.project_points_batch(&t_held, None).unwrap();
+        let max_held = proj.distances.into_iter().fold(0.0_f64, f64::max);
+        assert!(
+            max_held / scale < 1e-9,
+            "scale={scale} shift={shift} held-out max_err/scale={}",
+            max_held / scale
+        );
+    }
+}
+
+#[test]
+fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
+    let mut cyl_pts = Vec::new();
+    for i in 0..16 {
+        let theta = 2.2 + 2.4 * (i as f64 / 15.0);
+        for j in 0..10 {
+            let z = -0.5 + 2.0 * (j as f64 / 9.0);
+            cyl_pts.extend_from_slice(&[theta.cos(), theta.sin(), z]);
+        }
+    }
+    let cyl_opts = ScatteredSurfaceFitOptions {
+        init_mode: SurfaceInitMode::Cylinder,
+        smoothing_lambda: 0.0,
+        reparam: ScatteredReparamMode::Sdm,
+        max_iter: 20,
+        tol: 1e-9,
+    };
+    let cyl_res = fit_scattered_surface(
+        &cyl_pts,
+        3,
+        3,
+        2,
+        8,
+        4,
+        Some(&cyl_opts),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(cyl_res.max_error < 1e-3, "cyl max_error={}", cyl_res.max_error);
+
+    let mut sph_pts = Vec::new();
+    for i in 0..14 {
+        let phi = -0.8 + 1.6 * (i as f64 / 13.0);
+        for j in 0..14 {
+            let el = -0.7 + 1.4 * (j as f64 / 13.0);
+            sph_pts.extend_from_slice(&[el.cos() * phi.cos(), el.cos() * phi.sin(), el.sin()]);
+        }
+    }
+    let sph_opts = ScatteredSurfaceFitOptions {
+        init_mode: SurfaceInitMode::Sphere,
+        smoothing_lambda: 0.0,
+        reparam: ScatteredReparamMode::Tdm,
+        max_iter: 20,
+        tol: 1e-9,
+    };
+    let sph_res = fit_scattered_surface(
+        &sph_pts,
+        3,
+        3,
+        3,
+        6,
+        6,
+        Some(&sph_opts),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(sph_res.max_error < 1e-3, "sph max_error={}", sph_res.max_error);
+
+    let mut hole_pts = Vec::new();
+    for i in 0..15 {
+        let x = i as f64 / 14.0;
+        for j in 0..15 {
+            let y = j as f64 / 14.0;
+            if (x - 0.5).abs() < 0.32 && (y - 0.5).abs() < 0.32 {
+                continue;
+            }
+            hole_pts.extend_from_slice(&[x, y, 0.2 * x - 0.1 * y + 0.5]);
+        }
+    }
+    let hole_res = fit_scattered_surface(
+        &hole_pts,
+        3,
+        2,
+        2,
+        8,
+        8,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(hole_res.max_error < 1e-10, "giant hole plane err={}", hole_res.max_error);
+
+    assert!(matches!(
+        fit_scattered_surface(&[], 3, 2, 2, 4, 4, None, None, None, None, None, None),
+        Err(NurbsError::EmptyControlPoints)
+    ));
+    assert!(matches!(
+        fit_scattered_surface(
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            2,
+            2,
+            2,
+            4,
+            4,
+            Some(&ScatteredSurfaceFitOptions {
+                init_mode: SurfaceInitMode::Cylinder,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(NurbsError::InvalidDimension { dim: 2 })
+    ));
 }

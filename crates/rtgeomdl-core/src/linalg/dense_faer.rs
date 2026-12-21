@@ -19,7 +19,7 @@ use faer::Conj;
 use faer::{Mat, Par, Spec};
 
 #[inline]
-fn to_faer_par(par: LinalgPar) -> Result<Par, NurbsError> {
+pub(super) fn to_faer_par(par: LinalgPar) -> Result<Par, NurbsError> {
     match par {
         LinalgPar::Seq => Ok(Par::Seq),
         #[cfg(all(test, feature = "parallel"))]

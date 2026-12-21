@@ -267,3 +267,72 @@ fn test_banded_piv_lu_wide_bands_cyclic_woodbury_and_guards() {
     let params_over = [0.0, 0.15, 0.35, 0.5, 0.65, 0.85, 1.0];
     assert!(check_schoenberg_whitney(&params_over, &knots_rep, 3, 6).is_ok());
 }
+
+#[test]
+fn test_sparse_cholesky_plan_and_surface_fairness_invariants() {
+    let n = 16usize;
+    let mut triplets = Vec::new();
+    let mut dense = vec![0.0_f64; n * n];
+    for i in 0..n {
+        let diag = 5.0 + 0.1 * i as f64;
+        triplets.push((i, i, diag));
+        dense[i * n + i] = diag;
+        if i > 0 {
+            triplets.push((i, i - 1, -1.2));
+            dense[i * n + (i - 1)] = -1.2;
+            dense[(i - 1) * n + i] = -1.2;
+        }
+        if i >= 4 {
+            triplets.push((i, i - 4, -0.7));
+            dense[i * n + (i - 4)] = -0.7;
+            dense[(i - 4) * n + i] = -0.7;
+        }
+    }
+    let rhs: Vec<f64> = (0..(n * 3)).map(|k| ((k as f64) * 0.37).sin()).collect();
+    let x_sparse = solve_sparse_spd_multi_rhs(n, &triplets, &rhs, 3, LinalgPar::Seq).unwrap();
+    let x_dense = solve_dense_llt(&dense, n, &rhs, 3, LinalgPar::Seq).unwrap();
+    for (a, b) in x_sparse.iter().zip(x_dense.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+
+    let plan = SparseSymbolicPlan::analyze_lower(n, &triplets).unwrap();
+    let factor = plan.factor_numeric(&triplets, LinalgPar::Seq).unwrap();
+    let x_plan = factor.solve_multi(&rhs, 3, LinalgPar::Seq).unwrap();
+    for (a, b) in x_plan.iter().zip(x_dense.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+
+    let ku = crate::knot::generate_uniform(3, 6).unwrap();
+    let kv = crate::knot::generate_uniform(3, 5).unwrap();
+    let fair = surface_fairness_lower_triplets(&ku, 3, 6, &kv, 3, 5).unwrap();
+    let mut plane_cp = Vec::with_capacity(6 * 5 * 3);
+    let gu = crate::knot::greville_abscissae(3, &ku).unwrap();
+    let gv = crate::knot::greville_abscissae(3, &kv).unwrap();
+    for &u in &gu {
+        for &v in &gv {
+            plane_cp.extend_from_slice(&[2.0 * u - v + 1.5, -u + 3.0 * v, 0.5 * u + 0.25 * v - 4.0]);
+        }
+    }
+    let (energy, grad) = surface_fairness_energy_and_grad(&plane_cp, 3, &fair);
+    assert!(energy <= 1e-11, "plane fairness energy={energy}");
+    assert!(grad.iter().all(|g| g.abs() < 1e-11));
+
+    let mut quad_cp = Vec::with_capacity(6 * 5 * 3);
+    let q_u: Vec<f64> = (0..6)
+        .map(|i| {
+            (ku[i + 1] * ku[i + 2] + ku[i + 1] * ku[i + 3] + ku[i + 2] * ku[i + 3]) / 3.0
+        })
+        .collect();
+    let q_v: Vec<f64> = (0..5)
+        .map(|j| {
+            (kv[j + 1] * kv[j + 2] + kv[j + 1] * kv[j + 3] + kv[j + 2] * kv[j + 3]) / 3.0
+        })
+        .collect();
+    for i in 0..6 {
+        for j in 0..5 {
+            quad_cp.extend_from_slice(&[gu[i], gv[j], q_u[i] + q_v[j]]);
+        }
+    }
+    let (q_energy, _) = surface_fairness_energy_and_grad(&quad_cp, 3, &fair);
+    assert!((q_energy - 4.0).abs() < 1e-11, "paraboloid fairness energy={q_energy}");
+}

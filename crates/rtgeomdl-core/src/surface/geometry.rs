@@ -1342,6 +1342,7 @@ fn select_grid_candidates(
 fn project_single_with_cache(
     cache: &SurfaceProjectionCache<'_>,
     target: &[f64],
+    init_override: Option<(f64, f64)>,
     ws: &mut ProjectionScratch,
 ) -> Result<LocalSurfaceResult, NurbsError> {
     let dim = cache.surface.dim();
@@ -1365,7 +1366,7 @@ fn project_single_with_cache(
         });
     };
 
-    if let Some((u0, v0)) = cache.options.init_uv {
+    if let Some((u0, v0)) = init_override.or(cache.options.init_uv) {
         let mut matched_any = false;
         for cell_grid in &cache.cells {
             if cell_grid.cell.contains(u0, v0) {
@@ -1756,7 +1757,7 @@ impl NurbsSurface {
         validate_target_point(target, self.dim)?;
         let cache = SurfaceProjectionCache::new(self, options)?;
         let mut ws = ProjectionScratch::new(&cache)?;
-        let res = project_single_with_cache(&cache, target, &mut ws)?;
+        let res = project_single_with_cache(&cache, target, None, &mut ws)?;
         let point = if matches!(res.side_u, Side::Right) && matches!(res.side_v, Side::Right) {
             self.eval(res.u, res.v)?
         } else {
@@ -1775,6 +1776,56 @@ impl NurbsSurface {
     pub fn project_points_batch(
         &self,
         targets: &[f64],
+        options: Option<SurfaceProjectionOptions>,
+    ) -> Result<BatchSurfaceProjection, NurbsError> {
+        self.project_points_batch_impl(targets, None, options)
+    }
+
+    pub(crate) fn project_points_batch_with_inits(
+        &self,
+        targets: &[f64],
+        init_us: &[f64],
+        init_vs: &[f64],
+        options: Option<SurfaceProjectionOptions>,
+    ) -> Result<BatchSurfaceProjection, NurbsError> {
+        let dim = self.dim;
+        if targets.len() % dim != 0 {
+            return Err(NurbsError::ControlPointsShapeMismatch {
+                dim,
+                actual: targets.len(),
+            });
+        }
+        let n_targets = targets.len() / dim;
+        if init_us.len() != n_targets || init_vs.len() != n_targets {
+            return Err(NurbsError::InvalidParameters {
+                reason: "init_us and init_vs must match target point count",
+            });
+        }
+        for (idx, &u) in init_us.iter().enumerate() {
+            if !u.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "init_us",
+                    index: idx,
+                    value: u,
+                });
+            }
+        }
+        for (idx, &v) in init_vs.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "init_vs",
+                    index: idx,
+                    value: v,
+                });
+            }
+        }
+        self.project_points_batch_impl(targets, Some((init_us, init_vs)), options)
+    }
+
+    fn project_points_batch_impl(
+        &self,
+        targets: &[f64],
+        inits: Option<(&[f64], &[f64])>,
         options: Option<SurfaceProjectionOptions>,
     ) -> Result<BatchSurfaceProjection, NurbsError> {
         let dim = self.dim;
@@ -1826,8 +1877,10 @@ impl NurbsSurface {
                 .enumerate()
                 .try_for_each(|(chunk_idx, (((((pu, pv), pt), dist_out), it), cv))| {
                     let start = chunk_idx * chunk_size;
-                    let t_chunk = &targets[start * dim..(start + pu.len()) * dim];
-                    project_surface_chunk(&cache, t_chunk, pu, pv, pt, dist_out, it, cv)
+                    let len = pu.len();
+                    let t_chunk = &targets[start * dim..(start + len) * dim];
+                    let init_chunk = inits.map(|(iu, iv)| (&iu[start..start + len], &iv[start..start + len]));
+                    project_surface_chunk(&cache, t_chunk, init_chunk, pu, pv, pt, dist_out, it, cv)
                 })?;
             return Ok(BatchSurfaceProjection {
                 params_u,
@@ -1843,6 +1896,7 @@ impl NurbsSurface {
         project_surface_chunk(
             &cache,
             targets,
+            inits,
             &mut params_u,
             &mut params_v,
             &mut points,
@@ -1866,6 +1920,7 @@ impl NurbsSurface {
 fn project_surface_chunk(
     cache: &SurfaceProjectionCache<'_>,
     targets: &[f64],
+    inits: Option<(&[f64], &[f64])>,
     params_u: &mut [f64],
     params_v: &mut [f64],
     points: &mut [f64],
@@ -1878,7 +1933,8 @@ fn project_surface_chunk(
     for i in 0..params_u.len() {
         let target = &targets[i * dim..(i + 1) * dim];
         validate_target_point(target, dim)?;
-        let res = project_single_with_cache(cache, target, &mut ws)?;
+        let init_override = inits.map(|(iu, iv)| (iu[i], iv[i]));
+        let res = project_single_with_cache(cache, target, init_override, &mut ws)?;
         let pt_slot = &mut points[i * dim..(i + 1) * dim];
         if matches!(res.side_u, Side::Right) && matches!(res.side_v, Side::Right) {
             cache.surface.eval_into(res.u, res.v, pt_slot)?;

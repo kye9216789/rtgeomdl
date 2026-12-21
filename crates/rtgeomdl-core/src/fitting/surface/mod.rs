@@ -1,10 +1,15 @@
 mod global;
 mod local;
+mod scattered;
 #[cfg(test)]
 mod tests;
 
 pub use global::{approximate_surface, interpolate_surface, interpolate_surface_with_params};
 pub use local::local_interpolate_surface;
+pub use scattered::{
+    fit_scattered_surface, ScatteredReparamMode, ScatteredSurfaceFitOptions,
+    ScatteredSurfaceFitResult, SurfaceInitMode,
+};
 
 use crate::error::NurbsError;
 use crate::fitting::scaled_max_rms;

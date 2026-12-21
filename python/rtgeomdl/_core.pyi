@@ -12,6 +12,8 @@ _ConicTypeLiteral = Literal["circle", "ellipse", "parabola", "hyperbola", "line"
 _RationalStrategyLiteral = Literal["auto", "varpro", "full_lm"]
 _ReparamModeLiteral = Literal["none", "alternating", "tdm_sdm", "schur_odr"]
 _SweepFrameModeLiteral = Literal["rmf", "rotation_minimizing", "frenet"]
+_SurfaceInitModeLiteral = Literal["auto", "plane", "cylinder", "sphere"]
+_ScatteredReparamModeLiteral = Literal["none", "pdm", "tdm", "sdm"]
 
 class NurbsError(ValueError): ...
 class DomainError(NurbsError): ...
@@ -1269,6 +1271,47 @@ def approximate_surface(
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
 ) -> SurfaceFitResult: ...
+
+class ScatteredSurfaceFitResult:
+    @property
+    def surface(self) -> NurbsSurface: ...
+
+    @property
+    def params_u(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def params_v(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def max_error(self) -> float: ...
+
+    @property
+    def rms_error(self) -> float: ...
+
+    @property
+    def iterations(self) -> int: ...
+
+    @property
+    def converged(self) -> bool: ...
+
+def fit_scattered_surface(
+    points: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    num_ctrlpts_u: int,
+    num_ctrlpts_v: int,
+    init_mode: _SurfaceInitModeLiteral = "auto",
+    smoothing_lambda: float = 0.0,
+    reparam: _ScatteredReparamModeLiteral = "sdm",
+    max_iter: int = 20,
+    tol: float = 1e-10,
+    point_weights: Optional[npt.NDArray[np.float64]] = None,
+    params_u: Optional[npt.NDArray[np.float64]] = None,
+    params_v: Optional[npt.NDArray[np.float64]] = None,
+    initial_surface: Optional[NurbsSurface] = None,
+    knots_u: Optional[npt.NDArray[np.float64]] = None,
+    knots_v: Optional[npt.NDArray[np.float64]] = None,
+) -> ScatteredSurfaceFitResult: ...
 
 class CoonsSurfaceResult:
     @property

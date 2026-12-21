@@ -24,11 +24,15 @@ ProjectionResult
 RationalFitOptions
 RationalFitStrategy
 ReparamMode
+ScatteredReparamMode
+ScatteredSurfaceFitOptions
+ScatteredSurfaceFitResult
 Side
 SurfaceConstraint
 SurfaceCurvature
 SurfaceEvalVjp
 SurfaceFitResult
+SurfaceInitMode
 SurfaceLsqDiffPlan
 SurfaceProjectVjp
 SurfaceProjectionOptions
@@ -87,6 +91,7 @@ find_span_side
 fit_conic_arc
 fit_rational_curve
 fit_rational_fixed_weights
+fit_scattered_surface
 flatten_curve_to_plane
 flatten_surface_to_plane
 generate_periodic
