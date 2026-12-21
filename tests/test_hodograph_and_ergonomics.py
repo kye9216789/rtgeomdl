@@ -264,3 +264,7 @@ def test_nurbs_curve_and_surface_arraylike_ergonomics() -> None:
     assert abs(d28[0, 4] - (-3.2942814345226478e-236)) < 1e-249
     kv163 = np.array([-1e150, -1e150] + [-1.0] * 6 + [0.0, 0.0] + [1e-305] * 5)
     assert np.all(np.isfinite(rt.hodograph_matrix(kv163, 5, 5)))
+    with pytest.raises(TypeError):
+        rt.hodograph_matrix(np.array([0, 0, 1, 1], dtype="timedelta64[ns]"), 1, 1)
+    with pytest.raises(TypeError):
+        rt.hodograph_matrix([np.timedelta64(0, "ns"), np.timedelta64(0, "ns"), np.timedelta64(1, "ns"), np.timedelta64(1, "ns")], 1, 1)

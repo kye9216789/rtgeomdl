@@ -15,12 +15,12 @@ from rtgeomdl._core import (
 
 
 def _is_real_numpy_dtype(dt: Any) -> bool:
-    if dt == np.bool_ or np.issubdtype(dt, np.complexfloating):
-        return False
-    if np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer):
+    if dt.kind in ("f", "i", "u"):
         return True
     name = getattr(dt, "name", "")
-    return isinstance(name, str) and (name.startswith("bfloat") or name.startswith("float8"))
+    return dt.kind == "V" and isinstance(name, str) and (
+        name.startswith("bfloat") or name.startswith("float8")
+    )
 
 
 def _coerce_real_scalar(elem: Any, name: str) -> float:
