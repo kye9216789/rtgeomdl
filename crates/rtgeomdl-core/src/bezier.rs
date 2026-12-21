@@ -29,7 +29,13 @@ pub fn binomial(n: usize, k: usize) -> f64 {
     let k_eff = k.min(n - k);
     let mut result = 1.0_f64;
     for i in 1..=k_eff {
-        result = result * ((n - k_eff + i) as f64) / (i as f64);
+        let num = (n - k_eff + i) as f64;
+        let den = i as f64;
+        if result > 1e300 {
+            result = (result / den) * num;
+        } else {
+            result = result * num / den;
+        }
     }
     result
 }
@@ -460,6 +466,16 @@ mod tests {
                 let rhs = binomial(n - 1, k - 1) + binomial(n - 1, k);
                 assert!((lhs - rhs).abs() <= 1e-9 * lhs.max(1.0));
             }
+        }
+
+        for n in [1024usize, 1025] {
+            for k in 505..=520 {
+                let c = binomial(n, k);
+                assert!(c.is_finite() && c > 0.0);
+            }
+            let mid = binomial(n, n / 2);
+            let prev = binomial(n - 1, n / 2 - 1) + binomial(n - 1, n / 2);
+            assert!((mid - prev).abs() <= 1e-12 * mid);
         }
     }
 

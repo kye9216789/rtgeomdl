@@ -508,3 +508,175 @@ def test_batched_weight_r1_extreme_scale_translation_and_error_regressions():
         curve_eval_vjp_batch(
             kc3, 3, np.zeros((2, 5, 3)), np.array([0.5]), np.zeros((2, 1, 3)), weights=np.ones(2)
         )
+
+
+def test_r2_per_dim_order_decoupling_active_strip_and_high_n_binomial() -> None:
+    knots_u = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    w_12 = np.array([[1.0, 2.0]], dtype=np.float64)
+    u_mid = np.array([0.5], dtype=np.float64)
+
+    r_1d = curve_eval_ders_vjp_batch(
+        knots_u,
+        1,
+        np.array([[[0.0], [1e-170]]]),
+        u_mid,
+        1,
+        np.array([[[[0.0], [1e170]]]]),
+        weights=w_12,
+    )
+    r_2d = curve_eval_ders_vjp_batch(
+        knots_u,
+        1,
+        np.array([[[0.0, 0.0], [1e-170, 1e170]]]),
+        u_mid,
+        1,
+        np.array([[[[0.0, 0.0], [1e170, 0.0]]]]),
+        weights=w_12,
+    )
+    np.testing.assert_allclose(r_2d.grad_u, r_1d.grad_u, rtol=1e-13, atol=0.0)
+    np.testing.assert_allclose(r_2d.grad_weights, r_1d.grad_weights, rtol=1e-13, atol=0.0)
+
+    cp_unit = np.array([[[0.0, 0.0], [1.0, 1.0]]], dtype=np.float64)
+    r_z = curve_eval_ders_vjp_batch(
+        knots_u,
+        1,
+        cp_unit,
+        u_mid,
+        1,
+        np.array([[[[1e-170, 1e170], [0.0, 0.0]]]]),
+        weights=w_12,
+    )
+    r_t = curve_eval_ders_vjp_batch(
+        knots_u,
+        1,
+        cp_unit,
+        u_mid,
+        1,
+        np.array([[[[1e-170, 1e170], [0.0, 1e-300]]]]),
+        weights=w_12,
+    )
+    np.testing.assert_allclose(r_t.grad_ctrlpts[0, :, 0], r_z.grad_ctrlpts[0, :, 0], rtol=1e-13)
+
+    knots_tiny = np.array([0.0, 0.0, 1e-200, 1e-200], dtype=np.float64)
+    cp_tiny = np.array([[[0.0], [1e-200]]], dtype=np.float64)
+    w_11 = np.array([[1.0, 1.0]], dtype=np.float64)
+    u_tiny = np.array([0.5e-200], dtype=np.float64)
+    g0 = np.array([[[[1.0], [0.0], [0.0]]]], dtype=np.float64)
+    g2 = np.array([[[[0.0], [0.0], [1e-50]]]], dtype=np.float64)
+    v0 = curve_eval_ders_vjp_batch(knots_tiny, 1, cp_tiny, u_tiny, 2, g0, weights=w_11)
+    v2 = curve_eval_ders_vjp_batch(knots_tiny, 1, cp_tiny, u_tiny, 2, g2, weights=w_11)
+    v02 = curve_eval_ders_vjp_batch(knots_tiny, 1, cp_tiny, u_tiny, 2, g0 + g2, weights=w_11)
+    np.testing.assert_allclose(v02.grad_u, v0.grad_u + v2.grad_u, rtol=1e-13)
+    np.testing.assert_allclose(v02.grad_ctrlpts, v0.grad_ctrlpts + v2.grad_ctrlpts, rtol=1e-13)
+    np.testing.assert_allclose(v02.grad_weights, v0.grad_weights + v2.grad_weights, rtol=1e-13)
+
+    pu, pv, nu, nv = 2, 2, 4, 6
+    ku, kv = generate_uniform_knots(pu, nu), generate_uniform_knots(pv, nv)
+    rng = np.random.default_rng(7)
+    scp = rng.uniform(0.0, 1.0, size=(1, nu, nv, 3))
+    scp[:, :, 0, :] = -1e16
+    sw = np.exp(rng.uniform(-0.3, 0.3, size=(1, nu, nv)))
+    us, vs = np.array([0.2]), np.array([0.9])
+    g_s = rng.normal(size=(1, 1, 1, 3))
+
+    pt_nr = surface_eval_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_s.reshape(1, 1, 3))
+    gr_nr = surface_eval_grid_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_s)
+    np.testing.assert_allclose(gr_nr.grad_u, pt_nr.grad_u, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(gr_nr.grad_v, pt_nr.grad_v, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(gr_nr.grad_ctrlpts, pt_nr.grad_ctrlpts, rtol=1e-13, atol=1e-13)
+
+    pt_rat = surface_eval_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_s.reshape(1, 1, 3), weights=sw)
+    gr_rat = surface_eval_grid_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_s, weights=sw)
+    np.testing.assert_allclose(gr_rat.grad_u, pt_rat.grad_u, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(gr_rat.grad_v, pt_rat.grad_v, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(gr_rat.grad_weights, pt_rat.grad_weights, rtol=1e-13, atol=1e-13)
+
+    vs_multi = np.array([0.1, 0.9])
+    g_m = rng.normal(size=(1, 1, 2, 3))
+    pt_m = surface_eval_vjp_batch(
+        ku, kv, pu, pv, scp, np.array([0.2, 0.2]), vs_multi, g_m.reshape(1, 2, 3), weights=sw
+    )
+    gr_m = surface_eval_grid_vjp_batch(ku, kv, pu, pv, scp, us, vs_multi, g_m, weights=sw)
+    np.testing.assert_allclose(gr_m.grad_u.sum(), pt_m.grad_u.sum(), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gr_m.grad_v, pt_m.grad_v, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gr_m.grad_weights, pt_m.grad_weights, rtol=1e-12, atol=1e-12)
+
+    cp_sub = np.array([[[0.0], [1e-180]]], dtype=np.float64)
+    w_sub = np.array([[1e-250, 2e-250]], dtype=np.float64)
+    r_pt = curve_eval_vjp_batch(knots_u, 1, cp_sub, u_mid, np.array([[[1e-180]]]), weights=w_sub)
+    r_dr = curve_eval_ders_vjp_batch(
+        knots_u, 1, cp_sub, u_mid, 1, np.array([[[[1e-180], [5e-324]]]]), weights=w_sub
+    )
+    np.testing.assert_allclose(r_pt.grad_weights, r_dr.grad_weights, rtol=1e-13, atol=0.0)
+
+    knots_q = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_sym = np.array([[[0.0], [1e180], [0.0]]], dtype=np.float64)
+    w_sym = np.array([[1e250, 2e250, 1e250]], dtype=np.float64)
+    r_sym = curve_eval_vjp_batch(knots_q, 2, cp_sym, u_mid, np.array([[[1e180]]]), weights=w_sym)
+    r_sym_dr = curve_eval_ders_vjp_batch(
+        knots_q, 2, cp_sym, u_mid, 1, np.array([[[[1e180], [5e-324]]]]), weights=w_sym
+    )
+    assert r_sym.grad_u[0] == 0.0
+    np.testing.assert_allclose(r_sym.grad_weights, r_sym_dr.grad_weights, rtol=1e-13, atol=0.0)
+
+    scp_sub = np.array([[[[0.0], [1e-180]], [[0.0], [1e-180]]]], dtype=np.float64)
+    sw_sub = np.array([[[1e-250, 2e-250], [1e-250, 2e-250]]], dtype=np.float64)
+    sp_sub = surface_eval_vjp_batch(
+        knots_u, knots_u, 1, 1, scp_sub, u_mid, u_mid, np.array([[[1e-180]]]), weights=sw_sub
+    )
+    sg_sub = surface_eval_grid_vjp_batch(
+        knots_u, knots_u, 1, 1, scp_sub, u_mid, u_mid, np.array([[[[1e-180]]]]), weights=sw_sub
+    )
+    np.testing.assert_allclose(sg_sub.grad_weights, sp_sub.grad_weights, rtol=1e-13, atol=0.0)
+    assert np.max(np.abs(sp_sub.grad_weights)) > 1e-112
+
+    p_hi, n_hi = 512, 513
+    kc_hi = generate_uniform_knots(p_hi, n_hi)
+    g_hi = np.zeros((1, 1, 1025, 1), dtype=np.float64)
+    g_hi[0, 0, 1024, 0] = 1.0
+    r_hi = curve_eval_ders_vjp_batch(
+        kc_hi,
+        p_hi,
+        np.ones((1, n_hi, 1)),
+        u_mid,
+        1024,
+        g_hi,
+        weights=np.full((1, n_hi), 2.0),
+    )
+    assert r_hi.grad_u[0] == 0.0
+    assert np.max(np.abs(r_hi.grad_ctrlpts)) == 0.0
+    assert np.max(np.abs(r_hi.grad_weights)) == 0.0
+
+    cp_ext = np.array([[[1.5e308], [-1.5e308], [1.5e308]]], dtype=np.float64)
+    u_ext = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float64)
+    g_ext = np.full((1, 5, 1), 1e-100, dtype=np.float64)
+    r_ext_ref = curve_eval_ders_vjp_batch(
+        knots_q,
+        2,
+        cp_ext,
+        u_ext,
+        1,
+        np.concatenate([g_ext[:, :, None, :], np.zeros((1, 5, 1, 1))], axis=2),
+        weights=np.ones((1, 3)),
+    )
+    r_ext_rat = curve_eval_vjp_batch(knots_q, 2, cp_ext, u_ext, g_ext, weights=np.ones((1, 3)))
+    r_ext_nr = curve_eval_vjp_batch(knots_q, 2, cp_ext, u_ext, g_ext)
+    np.testing.assert_allclose(r_ext_rat.grad_u, r_ext_ref.grad_u, rtol=1e-13, atol=0.0)
+    np.testing.assert_allclose(r_ext_nr.grad_u, r_ext_ref.grad_u, rtol=1e-13, atol=0.0)
+    scp_ext = np.broadcast_to(cp_ext[:, :, None, :], (1, 3, 3, 1)).copy()
+    sr_ext = surface_eval_vjp_batch(
+        knots_q, knots_q, 2, 2, scp_ext, u_ext, u_ext, g_ext, weights=np.ones((1, 3, 3))
+    )
+    sg_ext = surface_eval_grid_vjp_batch(
+        knots_q,
+        knots_q,
+        2,
+        2,
+        scp_ext,
+        u_ext,
+        u_mid,
+        np.full((1, 5, 1, 1), 1e-100),
+        weights=np.ones((1, 3, 3)),
+    )
+    np.testing.assert_allclose(sr_ext.grad_u, r_ext_ref.grad_u, rtol=1e-13, atol=1e194)
+    np.testing.assert_allclose(sg_ext.grad_u, r_ext_ref.grad_u, rtol=1e-13, atol=1e194)

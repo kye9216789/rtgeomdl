@@ -1,6 +1,6 @@
 use super::curve_eval::{
-    mul_div_pow_k, safe_rat_weighted_term, safe_rat_weighted_term_div, scale_w, scale_w_div,
-    WeightDiv,
+    add_scaled_f64, mul_div_pow_k, mul_div_pow_k_pow2, safe_rat_weighted_term,
+    safe_rat_weighted_term_div, scale_w, scale_w_div, WeightDiv,
 };
 use super::{
     checked_product_2, checked_product_3, validate_finite_slice, validate_tangent_inputs,
@@ -11,7 +11,10 @@ use crate::basis::{
     DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
-use crate::homog::{cp_needs_weight_norm, cp_scale_bounds, pow2_ceil_scale, pow2_max_scale};
+use crate::homog::{
+    binary_exp, cp_needs_weight_norm, cp_scale_bounds, pow2_ceil_scale, pow2_max_scale,
+    scale_pow2_i64,
+};
 use crate::knot::validate_knot_vector;
 use crate::parallel::{
     try_for_each_indexed_chunk_mut_2, try_for_each_indexed_chunk_mut_3, try_map_range_chunks,
@@ -182,21 +185,25 @@ fn patch_shift_finite(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn strip_weight_divisor_if_safe(
     weights: &[f64],
     first_u: usize,
     pu1: usize,
     nv: usize,
+    j_min: usize,
+    j_max: usize,
     max_shifted_cp: f64,
     min_nz_shifted_cp: f64,
     max_abs_grad: f64,
+    min_nz_grad: f64,
 ) -> Option<f64> {
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
     for a in 0..pu1 {
         let row_base = (first_u + a) * nv;
-        for &w in &weights[row_base..row_base + nv] {
+        for &w in &weights[row_base + j_min..=row_base + j_max] {
             let av = w.abs();
             if av < w_min {
                 w_min = av;
@@ -245,6 +252,12 @@ fn strip_weight_divisor_if_safe(
                 return None;
             }
         }
+        if min_nz_grad.is_finite()
+            && min_nz_shifted_cp.is_finite()
+            && (min_nz_grad / w_max_s) * min_nz_shifted_cp < 1e-260
+        {
+            return None;
+        }
     }
     Some(ws)
 }
@@ -280,8 +293,42 @@ fn accumulate_surface_point_vjp_precomputed(
             let shift = patch_shift_finite(ctrlpts, first_u, first_v, pu1, pv1, nv, dim);
             let mut du_acc = 0.0_f64;
             let mut dv_acc = 0.0_f64;
+            let mut du_m = 0.0_f64;
+            let mut du_e = 0i64;
+            let mut dv_m = 0.0_f64;
+            let mut dv_e = 0i64;
             for (d, &gd) in grad_s.iter().enumerate() {
                 let base_d = if shift { cp0[d] } else { 0.0 };
+                let mut max_d = 0.0_f64;
+                for (a, &n_a0) in nu0.iter().enumerate() {
+                    let row = first_u + a;
+                    for (b, &m_b0) in nv0.iter().enumerate() {
+                        let cp_off = (row * nv + first_v + b) * dim + d;
+                        if n_a0 != 0.0 && m_b0 != 0.0 {
+                            grad_ctrlpts[cp_off] += (n_a0 * m_b0) * gd;
+                        }
+                        if gd != 0.0 {
+                            let av = (ctrlpts[cp_off] - base_d).abs();
+                            if av > max_d {
+                                max_d = av;
+                            }
+                        }
+                    }
+                }
+                if gd == 0.0 || max_d == 0.0 {
+                    continue;
+                }
+                let cp_exp_d: i64 = if !shift || !(1e-140..=1e140).contains(&max_d) {
+                    binary_exp(max_d) as i64
+                } else {
+                    0
+                };
+                let g_exp_d: i64 = if !(1e-140..=1e140).contains(&gd.abs()) {
+                    binary_exp(gd.abs()) as i64
+                } else {
+                    0
+                };
+                let gd_norm = scale_pow2_i64(gd, -g_exp_d);
                 let mut su_d = 0.0_f64;
                 let mut sv_d = 0.0_f64;
                 for a in 0..pu1 {
@@ -291,14 +338,10 @@ fn accumulate_surface_point_vjp_precomputed(
                     let mut rv0 = 0.0_f64;
                     let mut rv1 = 0.0_f64;
                     for b in 0..pv1 {
-                        let col = first_v + b;
-                        let cp_off = (row * nv + col) * dim + d;
-                        let p_d = ctrlpts[cp_off] - base_d;
+                        let cp_off = (row * nv + first_v + b) * dim + d;
+                        let p_d = scale_pow2_i64(ctrlpts[cp_off] - base_d, -cp_exp_d);
                         if nv0[b] != 0.0 {
                             rv0 += nv0[b] * p_d;
-                            if n_a0 != 0.0 {
-                                grad_ctrlpts[cp_off] += (n_a0 * nv0[b]) * gd;
-                            }
                         }
                         if nv1[b] != 0.0 {
                             rv1 += nv1[b] * p_d;
@@ -311,8 +354,20 @@ fn accumulate_surface_point_vjp_precomputed(
                         sv_d += n_a0 * rv1;
                     }
                 }
-                du_acc += mul_div_pow_k(gd, su_d, scale_hu, 1);
-                dv_acc += mul_div_pow_k(gd, sv_d, scale_hv, 1);
+                if cp_exp_d == 0 && g_exp_d == 0 {
+                    du_acc += mul_div_pow_k(gd, su_d, scale_hu, 1);
+                    dv_acc += mul_div_pow_k(gd, sv_d, scale_hv, 1);
+                } else {
+                    let exp_uv = g_exp_d + cp_exp_d;
+                    add_scaled_f64(&mut du_m, &mut du_e, gd_norm * su_d, exp_uv);
+                    add_scaled_f64(&mut dv_m, &mut dv_e, gd_norm * sv_d, exp_uv);
+                }
+            }
+            if du_m != 0.0 {
+                du_acc += mul_div_pow_k_pow2(du_m, 1.0, scale_hu, 1, du_e);
+            }
+            if dv_m != 0.0 {
+                dv_acc += mul_div_pow_k_pow2(dv_m, 1.0, scale_hv, 1, dv_e);
             }
             Ok((du_acc, dv_acc))
         }
@@ -341,9 +396,193 @@ fn accumulate_surface_point_vjp_precomputed(
                 return Err(NurbsError::ZeroRationalDenominator { u });
             }
 
-            for (d, s_d) in s_pt_buf.iter_mut().enumerate() {
+            let mut max_g = 0.0_f64;
+            let mut min_nz_g = f64::INFINITY;
+            for &gd in grad_s {
+                let ag = gd.abs();
+                if ag > max_g {
+                    max_g = ag;
+                }
+                if ag > 0.0 && ag < min_nz_g {
+                    min_nz_g = ag;
+                }
+            }
+            let mut max_cp_patch = 0.0_f64;
+            let mut min_nz_cp_patch = f64::INFINITY;
+            for a in 0..pu1 {
+                let row = first_u + a;
+                for b in 0..pv1 {
+                    let base = (row * nv + first_v + b) * dim;
+                    for d in 0..dim {
+                        let base_d = if shift { cp0[d] } else { 0.0 };
+                        let av = (ctrlpts[base + d] - base_d).abs();
+                        if av > max_cp_patch {
+                            max_cp_patch = av;
+                        }
+                        if av > 0.0 && av < min_nz_cp_patch {
+                            min_nz_cp_patch = av;
+                        }
+                    }
+                }
+            }
+            let needs_scaled_path = !shift
+                || w_div.exp2 != 0
+                || max_g > 1e140
+                || (min_nz_g.is_finite() && min_nz_g < 1e-140)
+                || max_cp_patch > 1e140
+                || (min_nz_cp_patch.is_finite() && min_nz_cp_patch < 1e-140);
+
+            if !needs_scaled_path {
+                for (d, s_d) in s_pt_buf.iter_mut().enumerate() {
+                    let base_d = cp0[d];
+                    let mut a0_d = 0.0_f64;
+                    for (a, &n_a0) in nu0.iter().enumerate() {
+                        if n_a0 == 0.0 {
+                            continue;
+                        }
+                        let row = first_u + a;
+                        let mut ra0 = 0.0_f64;
+                        for (b, &m_b0) in nv0.iter().enumerate() {
+                            if m_b0 == 0.0 {
+                                continue;
+                            }
+                            let cidx = row * nv + first_v + b;
+                            let wp = scale_w_div(weights[cidx], w_div)
+                                * (ctrlpts[cidx * dim + d] - base_d);
+                            ra0 += m_b0 * wp;
+                        }
+                        a0_d += n_a0 * ra0;
+                    }
+                    *s_d = a0_d / w0;
+                }
+
+                let mut du_acc = 0.0_f64;
+                let mut dv_acc = 0.0_f64;
+                let mut gw_opt = grad_weights;
+
+                for a in 0..pu1 {
+                    let row = first_u + a;
+                    let n_a0 = nu0[a];
+                    let n_a1 = nu1[a];
+                    if n_a0 == 0.0 && n_a1 == 0.0 {
+                        continue;
+                    }
+                    for b in 0..pv1 {
+                        let m_b0 = nv0[b];
+                        let m_b1 = nv1[b];
+                        let n00 = n_a0 * m_b0;
+                        let n10 = n_a1 * m_b0;
+                        let n01 = n_a0 * m_b1;
+                        if n00 == 0.0 && n10 == 0.0 && n01 == 0.0 {
+                            continue;
+                        }
+                        let cidx = row * nv + first_v + b;
+                        let base = cidx * dim;
+                        let w_raw = weights[cidx];
+                        if n00 != 0.0 {
+                            let r_ab = safe_rat_weighted_term_div(n00, w_raw, w_div, w0);
+                            for (d, &gd) in grad_s.iter().enumerate() {
+                                grad_ctrlpts[base + d] += r_ab * gd;
+                            }
+                        }
+                        let mut g_dot_diff = 0.0_f64;
+                        for (d, &gd) in grad_s.iter().enumerate() {
+                            if gd == 0.0 {
+                                continue;
+                            }
+                            g_dot_diff += gd * ((ctrlpts[base + d] - cp0[d]) - s_pt_buf[d]);
+                        }
+                        if g_dot_diff != 0.0 {
+                            if n10 != 0.0 {
+                                let prod = n10 * g_dot_diff;
+                                if prod.is_normal() {
+                                    let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
+                                    if term.is_finite() {
+                                        du_acc += div_pow_k(term, scale_hu, 1);
+                                    } else {
+                                        let rn = safe_rat_weighted_term_div(n10, w_raw, w_div, w0);
+                                        du_acc += mul_div_pow_k(rn, g_dot_diff, scale_hu, 1);
+                                    }
+                                } else {
+                                    let rn = safe_rat_weighted_term_div(n10, w_raw, w_div, w0);
+                                    du_acc += mul_div_pow_k(rn, g_dot_diff, scale_hu, 1);
+                                }
+                            }
+                            if n01 != 0.0 {
+                                let prod = n01 * g_dot_diff;
+                                if prod.is_normal() {
+                                    let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
+                                    if term.is_finite() {
+                                        dv_acc += div_pow_k(term, scale_hv, 1);
+                                    } else {
+                                        let rn = safe_rat_weighted_term_div(n01, w_raw, w_div, w0);
+                                        dv_acc += mul_div_pow_k(rn, g_dot_diff, scale_hv, 1);
+                                    }
+                                } else {
+                                    let rn = safe_rat_weighted_term_div(n01, w_raw, w_div, w0);
+                                    dv_acc += mul_div_pow_k(rn, g_dot_diff, scale_hv, 1);
+                                }
+                            }
+                            if n00 != 0.0 {
+                                if let Some(gw) = gw_opt.as_deref_mut() {
+                                    gw[cidx] += scale_w_div((n00 * g_dot_diff) / w0, w_div);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok((du_acc, dv_acc));
+            }
+
+            for (a, &n_a0) in nu0.iter().enumerate() {
+                if n_a0 == 0.0 {
+                    continue;
+                }
+                let row = first_u + a;
+                for (b, &m_b0) in nv0.iter().enumerate() {
+                    if m_b0 == 0.0 {
+                        continue;
+                    }
+                    let cidx = row * nv + first_v + b;
+                    let base = cidx * dim;
+                    let r_ab = safe_rat_weighted_term_div(n_a0 * m_b0, weights[cidx], w_div, w0);
+                    for (d, &gd) in grad_s.iter().enumerate() {
+                        grad_ctrlpts[base + d] += r_ab * gd;
+                    }
+                }
+            }
+
+            let mut cp_exp_stack = [i64::MIN; 16];
+            let mut cp_exp_vec;
+            let cp_exps: &mut [i64] = if dim <= 16 {
+                &mut cp_exp_stack[..dim]
+            } else {
+                cp_exp_vec = vec![i64::MIN; dim];
+                &mut cp_exp_vec
+            };
+            for (d, (&gd, exp_slot)) in grad_s.iter().zip(cp_exps.iter_mut()).enumerate() {
+                if gd == 0.0 {
+                    s_pt_buf[d] = 0.0;
+                    continue;
+                }
                 let base_d = if shift { cp0[d] } else { 0.0 };
-                let mut a0_d = 0.0_f64;
+                let mut max_d = 0.0_f64;
+                for a in 0..pu1 {
+                    let row = first_u + a;
+                    for b in 0..pv1 {
+                        let av = (ctrlpts[(row * nv + first_v + b) * dim + d] - base_d).abs();
+                        if av > max_d {
+                            max_d = av;
+                        }
+                    }
+                }
+                if max_d == 0.0 {
+                    s_pt_buf[d] = 0.0;
+                    continue;
+                }
+                let cp_exp_d = binary_exp(max_d) as i64;
+                *exp_slot = cp_exp_d;
+                let mut a0_norm = 0.0_f64;
                 for (a, &n_a0) in nu0.iter().enumerate() {
                     if n_a0 == 0.0 {
                         continue;
@@ -355,19 +594,19 @@ fn accumulate_surface_point_vjp_precomputed(
                             continue;
                         }
                         let cidx = row * nv + first_v + b;
-                        let wp =
-                            scale_w_div(weights[cidx], w_div) * (ctrlpts[cidx * dim + d] - base_d);
-                        ra0 += m_b0 * wp;
+                        let p_norm = scale_pow2_i64(ctrlpts[cidx * dim + d] - base_d, -cp_exp_d);
+                        ra0 += m_b0 * (scale_w_div(weights[cidx], w_div) * p_norm);
                     }
-                    a0_d += n_a0 * ra0;
+                    a0_norm += n_a0 * ra0;
                 }
-                *s_d = a0_d / w0;
+                s_pt_buf[d] = a0_norm / w0;
             }
 
-            let mut du_acc = 0.0_f64;
-            let mut dv_acc = 0.0_f64;
+            let mut du_m = 0.0_f64;
+            let mut du_e = 0i64;
+            let mut dv_m = 0.0_f64;
+            let mut dv_e = 0i64;
             let mut gw_opt = grad_weights;
-
             for a in 0..pu1 {
                 let row = first_u + a;
                 let n_a0 = nu0[a];
@@ -386,62 +625,55 @@ fn accumulate_surface_point_vjp_precomputed(
                     }
                     let cidx = row * nv + first_v + b;
                     let base = cidx * dim;
-                    let w_raw = weights[cidx];
-                    if n00 != 0.0 {
-                        let r_ab = safe_rat_weighted_term_div(n00, w_raw, w_div, w0);
-                        for (d, &gd) in grad_s.iter().enumerate() {
-                            grad_ctrlpts[base + d] += r_ab * gd;
-                        }
-                    }
-                    let mut g_dot_diff = 0.0_f64;
-                    for (d, &gd) in grad_s.iter().enumerate() {
-                        if gd == 0.0 {
+                    let mut dot_m = 0.0_f64;
+                    let mut dot_e = 0i64;
+                    for (d, (&gd, &cp_exp_d)) in grad_s.iter().zip(cp_exps.iter()).enumerate() {
+                        if cp_exp_d == i64::MIN {
                             continue;
                         }
                         let base_d = if shift { cp0[d] } else { 0.0 };
-                        g_dot_diff += gd * ((ctrlpts[base + d] - base_d) - s_pt_buf[d]);
+                        let p_norm = scale_pow2_i64(ctrlpts[base + d] - base_d, -cp_exp_d);
+                        let diff_norm = p_norm - s_pt_buf[d];
+                        if diff_norm == 0.0 {
+                            continue;
+                        }
+                        let g_exp_d = binary_exp(gd.abs()) as i64;
+                        let gd_norm = scale_pow2_i64(gd, -g_exp_d);
+                        add_scaled_f64(
+                            &mut dot_m,
+                            &mut dot_e,
+                            gd_norm * diff_norm,
+                            g_exp_d + cp_exp_d,
+                        );
                     }
-                    if g_dot_diff != 0.0 {
+                    if dot_m == 0.0 {
+                        continue;
+                    }
+                    let w_raw = weights[cidx];
+                    if n10 != 0.0 || n01 != 0.0 {
+                        let we = binary_exp(w_raw.abs()) as i64;
+                        let wm = scale_pow2_i64(w_raw, -we);
+                        let term_e = (we - (w_div.exp2 as i64)) + dot_e;
                         if n10 != 0.0 {
-                            let prod = n10 * g_dot_diff;
-                            if prod.is_normal() {
-                                let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
-                                if term.is_finite() {
-                                    du_acc += div_pow_k(term, scale_hu, 1);
-                                } else {
-                                    let rn = safe_rat_weighted_term_div(n10, w_raw, w_div, w0);
-                                    du_acc += mul_div_pow_k(rn, g_dot_diff, scale_hu, 1);
-                                }
-                            } else {
-                                let rn = safe_rat_weighted_term_div(n10, w_raw, w_div, w0);
-                                du_acc += mul_div_pow_k(rn, g_dot_diff, scale_hu, 1);
-                            }
+                            add_scaled_f64(&mut du_m, &mut du_e, ((n10 * wm) / w0) * dot_m, term_e);
                         }
                         if n01 != 0.0 {
-                            let prod = n01 * g_dot_diff;
-                            if prod.is_normal() {
-                                let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
-                                if term.is_finite() {
-                                    dv_acc += div_pow_k(term, scale_hv, 1);
-                                } else {
-                                    let rn = safe_rat_weighted_term_div(n01, w_raw, w_div, w0);
-                                    dv_acc += mul_div_pow_k(rn, g_dot_diff, scale_hv, 1);
-                                }
-                            } else {
-                                let rn = safe_rat_weighted_term_div(n01, w_raw, w_div, w0);
-                                dv_acc += mul_div_pow_k(rn, g_dot_diff, scale_hv, 1);
-                            }
+                            add_scaled_f64(&mut dv_m, &mut dv_e, ((n01 * wm) / w0) * dot_m, term_e);
                         }
-                        if n00 != 0.0 {
-                            if let Some(gw) = gw_opt.as_deref_mut() {
-                                gw[cidx] += scale_w_div((n00 * g_dot_diff) / w0, w_div);
-                            }
+                    }
+                    if n00 != 0.0 {
+                        if let Some(gw) = gw_opt.as_deref_mut() {
+                            gw[cidx] +=
+                                scale_pow2_i64((n00 * dot_m) / w0, dot_e - (w_div.exp2 as i64));
                         }
                     }
                 }
             }
 
-            Ok((du_acc, dv_acc))
+            Ok((
+                mul_div_pow_k_pow2(du_m, 1.0, scale_hu, 1, du_e),
+                mul_div_pow_k_pow2(dv_m, 1.0, scale_hv, 1, dv_e),
+            ))
         }
     }
 }
@@ -1795,14 +2027,25 @@ fn surface_grid_row_vjp_precomputed(
     let ncomp = dim + usize::from(is_rat);
     let first_u = span_u - pu;
 
-    let cp_ref = &ctrlpts[(first_u * nv) * dim..(first_u * nv) * dim + dim];
+    let mut j_min = nv;
+    let mut j_max = 0usize;
+    for &sv in v_spans {
+        let fv = sv - pv;
+        if fv < j_min {
+            j_min = fv;
+        }
+        if sv > j_max {
+            j_max = sv;
+        }
+    }
+    let cp_ref = &ctrlpts[(first_u * nv + j_min) * dim..(first_u * nv + j_min) * dim + dim];
     let mut strip_shift_ok = true;
     let mut max_shifted_cp = 0.0_f64;
     let mut min_nz_shifted_cp = f64::INFINITY;
     for a in 0..pu1 {
         let row = first_u + a;
         let row_slice = &ctrlpts[row * nv * dim..(row + 1) * nv * dim];
-        for j in 0..nv {
+        for j in j_min..=j_max {
             let base = j * dim;
             for d in 0..dim {
                 let diff = row_slice[base + d] - cp_ref[d];
@@ -1827,11 +2070,50 @@ fn surface_grid_row_vjp_precomputed(
         }
     }
 
+    if strip_shift_ok && j_max > j_min + pv {
+        let mut prev_fv = usize::MAX;
+        for &sv in v_spans {
+            let fv = sv - pv;
+            if fv == prev_fv || fv == j_min {
+                continue;
+            }
+            prev_fv = fv;
+            let local_anchor = &ctrlpts[(first_u * nv + fv) * dim..(first_u * nv + fv) * dim + dim];
+            for d in 0..dim {
+                let offset_d = (local_anchor[d] - cp_ref[d]).abs();
+                if offset_d == 0.0 {
+                    continue;
+                }
+                let mut local_spread = 0.0_f64;
+                for a in 0..pu1 {
+                    let row = first_u + a;
+                    for b in 0..pv1 {
+                        let s = (ctrlpts[(row * nv + fv + b) * dim + d] - local_anchor[d]).abs();
+                        if s > local_spread {
+                            local_spread = s;
+                        }
+                    }
+                }
+                if offset_d > 1024.0 * local_spread {
+                    strip_shift_ok = false;
+                    break;
+                }
+            }
+            if !strip_shift_ok {
+                break;
+            }
+        }
+    }
+
     let mut max_abs_grad = 0.0_f64;
+    let mut min_nz_grad = f64::INFINITY;
     for &g in grad_out_row {
         let ag = g.abs();
         if ag > max_abs_grad {
             max_abs_grad = ag;
+        }
+        if ag > 0.0 && ag < min_nz_grad {
+            min_nz_grad = ag;
         }
     }
 
@@ -1844,15 +2126,20 @@ fn surface_grid_row_vjp_precomputed(
                 first_u,
                 pu1,
                 nv,
+                j_min,
+                j_max,
                 max_shifted_cp,
                 min_nz_shifted_cp,
                 max_abs_grad,
+                min_nz_grad,
             )
         })
     };
     let nonrat_prod = max_shifted_cp * max_abs_grad;
-    let nonrat_overflow_risk =
-        !is_rat && max_shifted_cp > 0.0 && max_abs_grad > 0.0 && (!nonrat_prod.is_finite() || nonrat_prod > 1e240);
+    let nonrat_overflow_risk = !is_rat
+        && max_shifted_cp > 0.0
+        && max_abs_grad > 0.0
+        && (!nonrat_prod.is_finite() || nonrat_prod > 1e240);
 
     if scale_hu != 1.0
         || has_extreme_v_scale
@@ -1894,8 +2181,8 @@ fn surface_grid_row_vjp_precomputed(
     let _ = r;
     let w_div = strip_w_div.unwrap_or(1.0);
 
-    r0.fill(0.0);
-    r1.fill(0.0);
+    r0[j_min * ncomp..(j_max + 1) * ncomp].fill(0.0);
+    r1[j_min * ncomp..(j_max + 1) * ncomp].fill(0.0);
     match weights {
         None => {
             for a in 0..pu1 {
@@ -1903,7 +2190,7 @@ fn surface_grid_row_vjp_precomputed(
                 let n0_a = nu0[a];
                 let n1_a = nu1[a];
                 let row_slice = &ctrlpts[row * nv * dim..(row + 1) * nv * dim];
-                for j in 0..nv {
+                for j in j_min..=j_max {
                     let base = j * dim;
                     for d in 0..dim {
                         let val = row_slice[base + d] - cp_ref[d];
@@ -1918,7 +2205,7 @@ fn surface_grid_row_vjp_precomputed(
                 let row = first_u + a;
                 let n0_a = nu0[a];
                 let n1_a = nu1[a];
-                for j in 0..nv {
+                for j in j_min..=j_max {
                     let cidx = row * nv + j;
                     let w_ij = scale_w(ws[cidx], w_div);
                     let dst_off = j * ncomp;
@@ -1935,9 +2222,9 @@ fn surface_grid_row_vjp_precomputed(
         }
     }
 
-    ta.fill(0.0);
+    ta[j_min * dim..(j_max + 1) * dim].fill(0.0);
     if is_rat {
-        tw.fill(0.0);
+        tw[j_min..=j_max].fill(0.0);
     }
 
     let mut gu_r = 0.0_f64;
@@ -2031,10 +2318,12 @@ fn surface_grid_row_vjp_precomputed(
 
     match weights {
         None => {
+            let ta_active = &ta[j_min * dim..(j_max + 1) * dim];
             for (a, &n0_a) in nu0.iter().enumerate() {
                 let row = first_u + a;
-                let dst = &mut grad_p[row * nv * dim..(row + 1) * nv * dim];
-                for (d_val, &t_val) in dst.iter_mut().zip(ta.iter()) {
+                let row_base = row * nv * dim;
+                let dst = &mut grad_p[row_base + j_min * dim..row_base + (j_max + 1) * dim];
+                for (d_val, &t_val) in dst.iter_mut().zip(ta_active.iter()) {
                     *d_val += n0_a * t_val;
                 }
             }
@@ -2043,7 +2332,7 @@ fn surface_grid_row_vjp_precomputed(
             let gw = grad_w.expect("rational surface grid VJP requires grad_w");
             for (a, &n0_a) in nu0.iter().enumerate() {
                 let row = first_u + a;
-                for (j, &tw_j) in tw.iter().enumerate() {
+                for (j, &tw_j) in tw[j_min..=j_max].iter().enumerate().map(|(o, t)| (j_min + o, t)) {
                     let cidx = row * nv + j;
                     let base = cidx * dim;
                     let ta_off = j * dim;

@@ -249,7 +249,50 @@ fn div_pow_k_pow2(val: f64, h: f64, k: usize, exp2: i64) -> f64 {
 }
 
 #[inline]
-fn mul_div_pow_k_pow2(a: f64, b: f64, h: f64, k: usize, exp2: i64) -> f64 {
+pub(super) fn add_scaled_f64(acc_m: &mut f64, acc_e: &mut i64, val: f64, exp: i64) {
+    if val == 0.0 {
+        return;
+    }
+    if !val.is_finite() {
+        *acc_m = val;
+        *acc_e = 0;
+        return;
+    }
+    let ve = binary_exp(val.abs()) as i64;
+    let vm = scale_pow2_i64(val, -ve);
+    let te = exp + ve;
+    if *acc_m == 0.0 {
+        *acc_m = vm;
+        *acc_e = te;
+        return;
+    }
+    if te > *acc_e {
+        let diff = *acc_e - te;
+        *acc_m = if diff < -1074 {
+            vm
+        } else {
+            scale_pow2_i64(*acc_m, diff) + vm
+        };
+        *acc_e = te;
+    } else {
+        let diff = te - *acc_e;
+        if diff >= -1074 {
+            *acc_m += scale_pow2_i64(vm, diff);
+        }
+    }
+    if *acc_m == 0.0 {
+        *acc_e = 0;
+    } else if acc_m.is_finite() {
+        let de = binary_exp(acc_m.abs()) as i64;
+        if de != 0 {
+            *acc_m = scale_pow2_i64(*acc_m, -de);
+            *acc_e += de;
+        }
+    }
+}
+
+#[inline]
+pub(super) fn mul_div_pow_k_pow2(a: f64, b: f64, h: f64, k: usize, exp2: i64) -> f64 {
     if a == 0.0 || b == 0.0 {
         return 0.0;
     }
@@ -314,19 +357,59 @@ fn accumulate_curve_point_vjp_precomputed(
         None => {
             let shift = span_shift_finite(ctrlpts, first, p1, dim);
             let mut du_acc = 0.0_f64;
+            let mut du_m = 0.0_f64;
+            let mut du_e = 0i64;
             for (d, &gd) in grad_c.iter().enumerate() {
-                let mut c1_d = 0.0_f64;
                 let base_d = if shift { cp0[d] } else { 0.0 };
+                let mut max_d = 0.0_f64;
                 for j in 0..p1 {
                     let cp_idx = (first + j) * dim + d;
-                    if n1[j] != 0.0 {
-                        c1_d += n1[j] * (ctrlpts[cp_idx] - base_d);
-                    }
                     if n0[j] != 0.0 {
                         grad_ctrlpts[cp_idx] += n0[j] * gd;
                     }
+                    if gd != 0.0 && n1[j] != 0.0 {
+                        let a = (ctrlpts[cp_idx] - base_d).abs();
+                        if a > max_d {
+                            max_d = a;
+                        }
+                    }
                 }
-                du_acc += mul_div_pow_k(gd, c1_d, scale_h, 1);
+                if gd == 0.0 || max_d == 0.0 {
+                    continue;
+                }
+                let cp_exp_d: i64 = if !shift || !(1e-140..=1e140).contains(&max_d) {
+                    binary_exp(max_d) as i64
+                } else {
+                    0
+                };
+                let g_exp_d: i64 = if !(1e-140..=1e140).contains(&gd.abs()) {
+                    binary_exp(gd.abs()) as i64
+                } else {
+                    0
+                };
+                if cp_exp_d == 0 && g_exp_d == 0 {
+                    let mut c1_d = 0.0_f64;
+                    for j in 0..p1 {
+                        if n1[j] != 0.0 {
+                            c1_d += n1[j] * (ctrlpts[(first + j) * dim + d] - base_d);
+                        }
+                    }
+                    du_acc += mul_div_pow_k(gd, c1_d, scale_h, 1);
+                } else {
+                    let gd_norm = scale_pow2_i64(gd, -g_exp_d);
+                    let mut c1_norm = 0.0_f64;
+                    for j in 0..p1 {
+                        if n1[j] != 0.0 {
+                            let p_norm =
+                                scale_pow2_i64(ctrlpts[(first + j) * dim + d] - base_d, -cp_exp_d);
+                            c1_norm += n1[j] * p_norm;
+                        }
+                    }
+                    add_scaled_f64(&mut du_m, &mut du_e, gd_norm * c1_norm, g_exp_d + cp_exp_d);
+                }
+            }
+            if du_m != 0.0 {
+                du_acc += mul_div_pow_k_pow2(du_m, 1.0, scale_h, 1, du_e);
             }
             Ok(du_acc)
         }
@@ -345,73 +428,204 @@ fn accumulate_curve_point_vjp_precomputed(
                 return Err(NurbsError::ZeroRationalDenominator { u });
             }
 
-            for (d, c_d) in c_pt_buf.iter_mut().enumerate() {
+            let mut max_g = 0.0_f64;
+            let mut min_nz_g = f64::INFINITY;
+            for &gd in grad_c {
+                let ag = gd.abs();
+                if ag > max_g {
+                    max_g = ag;
+                }
+                if ag > 0.0 && ag < min_nz_g {
+                    min_nz_g = ag;
+                }
+            }
+            let mut max_cp_span = 0.0_f64;
+            let mut min_nz_cp_span = f64::INFINITY;
+            for j in 0..p1 {
+                let base = (first + j) * dim;
+                for d in 0..dim {
+                    let base_d = if shift { cp0[d] } else { 0.0 };
+                    let a = (ctrlpts[base + d] - base_d).abs();
+                    if a > max_cp_span {
+                        max_cp_span = a;
+                    }
+                    if a > 0.0 && a < min_nz_cp_span {
+                        min_nz_cp_span = a;
+                    }
+                }
+            }
+
+            let needs_scaled_path = !shift
+                || w_div.exp2 != 0
+                || max_g > 1e140
+                || (min_nz_g.is_finite() && min_nz_g < 1e-140)
+                || max_cp_span > 1e140
+                || (min_nz_cp_span.is_finite() && min_nz_cp_span < 1e-140);
+
+            if !needs_scaled_path {
+                for (d, c_d) in c_pt_buf.iter_mut().enumerate() {
+                    let base_d = cp0[d];
+                    let mut a0_d = 0.0_f64;
+                    for (j, &nb0) in n0.iter().enumerate() {
+                        if nb0 == 0.0 {
+                            continue;
+                        }
+                        let idx = first + j;
+                        let wj = scale_w_div(weights[idx], w_div);
+                        a0_d += (nb0 * wj) * (ctrlpts[idx * dim + d] - base_d);
+                    }
+                    *c_d = a0_d / w0;
+                }
+
+                let mut du_acc = 0.0_f64;
+                let mut gw_opt = grad_weights;
+                for j in 0..p1 {
+                    let idx = first + j;
+                    let base = idx * dim;
+                    let nb0 = n0[j];
+                    let nb1 = n1[j];
+                    if nb0 == 0.0 && nb1 == 0.0 {
+                        continue;
+                    }
+                    let w_raw = weights[idx];
+                    if nb0 != 0.0 {
+                        let rj = safe_rat_weighted_term_div(nb0, w_raw, w_div, w0);
+                        for (d, &gd) in grad_c.iter().enumerate() {
+                            grad_ctrlpts[base + d] += rj * gd;
+                        }
+                    }
+                    let mut g_dot_diff = 0.0_f64;
+                    for (d, &gd) in grad_c.iter().enumerate() {
+                        if gd == 0.0 {
+                            continue;
+                        }
+                        g_dot_diff += gd * ((ctrlpts[base + d] - cp0[d]) - c_pt_buf[d]);
+                    }
+                    if g_dot_diff != 0.0 {
+                        if nb1 != 0.0 {
+                            let prod = nb1 * g_dot_diff;
+                            if prod.is_normal() {
+                                let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
+                                if term.is_finite() {
+                                    du_acc += div_pow_k(term, scale_h, 1);
+                                } else {
+                                    let rn = safe_rat_weighted_term_div(nb1, w_raw, w_div, w0);
+                                    du_acc += mul_div_pow_k(rn, g_dot_diff, scale_h, 1);
+                                }
+                            } else {
+                                let rn = safe_rat_weighted_term_div(nb1, w_raw, w_div, w0);
+                                du_acc += mul_div_pow_k(rn, g_dot_diff, scale_h, 1);
+                            }
+                        }
+                        if nb0 != 0.0 {
+                            if let Some(gw) = gw_opt.as_deref_mut() {
+                                gw[idx] += scale_w_div((nb0 * g_dot_diff) / w0, w_div);
+                            }
+                        }
+                    }
+                }
+                return Ok(du_acc);
+            }
+
+            for (j, &nb0) in n0.iter().enumerate() {
+                if nb0 == 0.0 {
+                    continue;
+                }
+                let idx = first + j;
+                let base = idx * dim;
+                let rj = safe_rat_weighted_term_div(nb0, weights[idx], w_div, w0);
+                for (d, &gd) in grad_c.iter().enumerate() {
+                    grad_ctrlpts[base + d] += rj * gd;
+                }
+            }
+
+            let mut cp_exp_stack = [i64::MIN; 16];
+            let mut cp_exp_vec;
+            let cp_exps: &mut [i64] = if dim <= 16 {
+                &mut cp_exp_stack[..dim]
+            } else {
+                cp_exp_vec = vec![i64::MIN; dim];
+                &mut cp_exp_vec
+            };
+            for (d, (&gd, exp_slot)) in grad_c.iter().zip(cp_exps.iter_mut()).enumerate() {
+                if gd == 0.0 {
+                    c_pt_buf[d] = 0.0;
+                    continue;
+                }
                 let base_d = if shift { cp0[d] } else { 0.0 };
-                let mut a0_d = 0.0_f64;
+                let mut max_d = 0.0_f64;
+                for j in 0..p1 {
+                    let a = (ctrlpts[(first + j) * dim + d] - base_d).abs();
+                    if a > max_d {
+                        max_d = a;
+                    }
+                }
+                if max_d == 0.0 {
+                    c_pt_buf[d] = 0.0;
+                    continue;
+                }
+                let cp_exp_d = binary_exp(max_d) as i64;
+                *exp_slot = cp_exp_d;
+                let mut a0_norm = 0.0_f64;
                 for (j, &nb0) in n0.iter().enumerate() {
                     if nb0 == 0.0 {
                         continue;
                     }
                     let idx = first + j;
                     let wj = scale_w_div(weights[idx], w_div);
-                    let p_d = ctrlpts[idx * dim + d] - base_d;
-                    a0_d += (nb0 * wj) * p_d;
+                    let p_norm = scale_pow2_i64(ctrlpts[idx * dim + d] - base_d, -cp_exp_d);
+                    a0_norm += (nb0 * wj) * p_norm;
                 }
-                *c_d = a0_d / w0;
+                c_pt_buf[d] = a0_norm / w0;
             }
 
-            let mut du_acc = 0.0_f64;
+            let mut du_m = 0.0_f64;
+            let mut du_e = 0i64;
             let mut gw_opt = grad_weights;
             for j in 0..p1 {
-                let idx = first + j;
-                let base = idx * dim;
                 let nb0 = n0[j];
                 let nb1 = n1[j];
                 if nb0 == 0.0 && nb1 == 0.0 {
                     continue;
                 }
-                let w_raw = weights[idx];
-                if nb0 != 0.0 {
-                    let rj = safe_rat_weighted_term_div(nb0, w_raw, w_div, w0);
-                    for (d, &gd) in grad_c.iter().enumerate() {
-                        grad_ctrlpts[base + d] += rj * gd;
-                    }
-                }
-                let mut g_dot_diff = 0.0_f64;
-                for (d, &gd) in grad_c.iter().enumerate() {
-                    if gd == 0.0 {
+                let idx = first + j;
+                let base = idx * dim;
+                let mut dot_m = 0.0_f64;
+                let mut dot_e = 0i64;
+                for (d, (&gd, &cp_exp_d)) in grad_c.iter().zip(cp_exps.iter()).enumerate() {
+                    if cp_exp_d == i64::MIN {
                         continue;
                     }
                     let base_d = if shift { cp0[d] } else { 0.0 };
-                    let diff_d = (ctrlpts[base + d] - base_d) - c_pt_buf[d];
-                    g_dot_diff += gd * diff_d;
-                }
-                if g_dot_diff != 0.0 {
-                    if nb1 != 0.0 {
-                        let prod = nb1 * g_dot_diff;
-                        if prod.is_normal() {
-                            let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
-                            if term.is_finite() {
-                                du_acc += div_pow_k(term, scale_h, 1);
-                            } else {
-                                let rn = safe_rat_weighted_term_div(nb1, w_raw, w_div, w0);
-                                du_acc += mul_div_pow_k(rn, g_dot_diff, scale_h, 1);
-                            }
-                        } else {
-                            let rn = safe_rat_weighted_term_div(nb1, w_raw, w_div, w0);
-                            du_acc += mul_div_pow_k(rn, g_dot_diff, scale_h, 1);
-                        }
+                    let p_norm = scale_pow2_i64(ctrlpts[base + d] - base_d, -cp_exp_d);
+                    let diff_norm = p_norm - c_pt_buf[d];
+                    if diff_norm == 0.0 {
+                        continue;
                     }
-                    if nb0 != 0.0 {
-                        if let Some(gw) = gw_opt.as_deref_mut() {
-                            let num = nb0 * g_dot_diff;
-                            gw[idx] += scale_w_div(num / w0, w_div);
-                        }
+                    let g_exp_d = binary_exp(gd.abs()) as i64;
+                    let gd_norm = scale_pow2_i64(gd, -g_exp_d);
+                    add_scaled_f64(&mut dot_m, &mut dot_e, gd_norm * diff_norm, g_exp_d + cp_exp_d);
+                }
+                if dot_m == 0.0 {
+                    continue;
+                }
+                if nb1 != 0.0 {
+                    let w_raw = weights[idx];
+                    let we = binary_exp(w_raw.abs()) as i64;
+                    let wm = scale_pow2_i64(w_raw, -we);
+                    let term_m = ((nb1 * wm) / w0) * dot_m;
+                    let term_e = (we - (w_div.exp2 as i64)) + dot_e;
+                    add_scaled_f64(&mut du_m, &mut du_e, term_m, term_e);
+                }
+                if nb0 != 0.0 {
+                    if let Some(gw) = gw_opt.as_deref_mut() {
+                        gw[idx] +=
+                            scale_pow2_i64((nb0 * dot_m) / w0, dot_e - (w_div.exp2 as i64));
                     }
                 }
             }
 
-            Ok(du_acc)
+            Ok(mul_div_pow_k_pow2(du_m, 1.0, scale_h, 1, du_e))
         }
     }
 }
@@ -1005,28 +1219,36 @@ fn accumulate_curve_ders_point_vjp_precomputed(
             let shift = span_shift_finite(ctrlpts, first, p1, dim);
             let w_div = active_curve_weight_div_opt(&nders[0..p1], ws, first, force_w_norm)
                 .ok_or(NurbsError::ZeroRationalDenominator { u })?;
-            let mut max_shifted_cp = 0.0_f64;
-            for j in 0..p1 {
-                let cp = &ctrlpts[(first + j) * dim..(first + j + 1) * dim];
-                for d in 0..dim {
-                    let base_d = if shift { cp0[d] } else { 0.0 };
-                    let a = (cp[d] - base_d).abs();
-                    if a > max_shifted_cp {
-                        max_shifted_cp = a;
+            let mut cp_exp_stack = [0i64; 16];
+            let mut cp_exp_vec;
+            let cp_exps: &mut [i64] = if dim <= 16 {
+                &mut cp_exp_stack[..dim]
+            } else {
+                cp_exp_vec = vec![0i64; dim];
+                &mut cp_exp_vec
+            };
+            for (d, exp_slot) in cp_exps.iter_mut().enumerate() {
+                let base_d = if shift { cp0[d] } else { 0.0 };
+                let mut max_d = 0.0_f64;
+                for j in 0..p1 {
+                    let a = (ctrlpts[(first + j) * dim + d] - base_d).abs();
+                    if a > max_d {
+                        max_d = a;
                     }
                 }
+                *exp_slot = if max_d > 0.0
+                    && (!shift || h_scale != 1.0 || !(1e-100..=1e100).contains(&max_d))
+                {
+                    binary_exp(max_d) as i64
+                } else {
+                    0
+                };
             }
-            let cp_exp: i64 = if max_shifted_cp > 0.0
-                && (h_scale != 1.0 || !(1e-100..=1e100).contains(&max_shifted_cp))
-            {
-                binary_exp(max_shifted_cp) as i64
-            } else {
-                0
-            };
 
             let rows_eval = eff_order + 2;
             ad[..rows_eval * dim].fill(0.0);
             wd[..rows_eval].fill(0.0);
+            let span_weights_equal = ws[first..first + p1].iter().all(|&w| w == ws[first]);
             for k in 0..=eff_du_eval {
                 let nk = &nders[k * p1..(k + 1) * p1];
                 let mut wk = 0.0_f64;
@@ -1037,14 +1259,15 @@ fn accumulate_curve_ders_point_vjp_precomputed(
                     }
                     let cidx = first + j;
                     let nw = nb * scale_w_div(ws[cidx], w_div);
-                    wk += nw;
+                    if k == 0 || !span_weights_equal {
+                        wk += nw;
+                    }
                     let cp = &ctrlpts[cidx * dim..(cidx + 1) * dim];
                     for d in 0..dim {
                         let base_d = if shift { cp0[d] } else { 0.0 };
                         let dp = cp[d] - base_d;
                         if dp != 0.0 {
-                            let dp_norm = scale_pow2_i64(dp, -cp_exp);
-                            ad_row[d] += nw * dp_norm;
+                            ad_row[d] += nw * scale_pow2_i64(dp, -cp_exps[d]);
                         }
                     }
                 }
@@ -1063,154 +1286,166 @@ fn accumulate_curve_ders_point_vjp_precomputed(
             let use_inv = inv_w0.is_finite();
 
             let mut gu_tau = 0.0_f64;
-            let mut max_g = 0.0_f64;
-            let mut min_nz_g = f64::INFINITY;
             for k in 0..=eff_order {
                 let src_k = &g_sample[k * dim..(k + 1) * dim];
                 let ck1 = &cd[(k + 1) * dim..(k + 2) * dim];
-                for (&gd_raw, &c1d) in src_k.iter().zip(ck1.iter()) {
-                    if gd_raw != 0.0 {
-                        let ag = gd_raw.abs();
-                        if ag > max_g {
-                            max_g = ag;
-                        }
-                        if ag < min_nz_g {
-                            min_nz_g = ag;
-                        }
-                        if c1d != 0.0 {
-                            gu_tau += mul_div_pow_k_pow2(gd_raw, c1d, h_scale, k + 1, cp_exp);
-                        }
+                let mut km = 0.0_f64;
+                let mut ke = 0i64;
+                for (d, (&gd_raw, &c1d)) in src_k.iter().zip(ck1.iter()).enumerate() {
+                    if gd_raw != 0.0 && c1d != 0.0 {
+                        let ge = binary_exp(gd_raw.abs()) as i64;
+                        let gm = scale_pow2_i64(gd_raw, -ge);
+                        add_scaled_f64(&mut km, &mut ke, gm * c1d, cp_exps[d] + ge);
                     }
                 }
-            }
-
-            let need_adj_scale =
-                h_scale != 1.0 || cp_exp != 0 || max_g > 1e100 || (min_nz_g.is_finite() && min_nz_g < 1e-100);
-            let e_adj: i64 = if need_adj_scale {
-                let h_exp = if h_scale == 1.0 {
-                    0i64
-                } else {
-                    binary_exp(h_scale) as i64
-                };
-                let mut e_max = i64::MIN;
-                for k in 0..=eff_order {
-                    let src_k = &g_sample[k * dim..(k + 1) * dim];
-                    for &gv in src_k {
-                        if gv != 0.0 {
-                            let e = (binary_exp(gv.abs()) as i64) - (k as i64) * h_exp;
-                            if e > e_max {
-                                e_max = e;
-                            }
-                        }
-                    }
-                }
-                if e_max == i64::MIN { 0 } else { -e_max }
-            } else {
-                0
-            };
-
-            for k in 0..=eff_order {
-                let dst = &mut bar_c[k * dim..(k + 1) * dim];
-                let src = &g_sample[k * dim..(k + 1) * dim];
-                for d in 0..dim {
-                    dst[d] = div_pow_k_pow2(src[d], h_scale, k, e_adj);
-                }
-            }
-
-            bar_a[..(eff_du_vjp + 1) * dim].fill(0.0);
-            bar_w[..=eff_du_vjp].fill(0.0);
-
-            for k in (0..=eff_order).rev() {
-                let ck_off = k * dim;
-                let mut dot_k = 0.0_f64;
-                for d in 0..dim {
-                    let bc_d = bar_c[ck_off + d];
-                    if bc_d == 0.0 {
-                        continue;
-                    }
-                    if k <= eff_du_vjp {
-                        bar_a[ck_off + d] += if use_inv {
-                            bc_d * inv_w0
-                        } else {
-                            bc_d / wd[0]
-                        };
-                    }
-                    let c_d = cd[ck_off + d];
-                    if c_d != 0.0 {
-                        dot_k += bc_d * c_d;
-                    }
-                }
-                if dot_k != 0.0 {
-                    bar_w[0] -= if use_inv { dot_k * inv_w0 } else { dot_k / wd[0] };
-                }
-
-                let i_max = k.min(eff_du_vjp);
-                for i in 1..=i_max {
-                    let binom = binomial(k, i);
-                    let prev_off = (k - i) * dim;
-                    let mut dot_ki = 0.0_f64;
-                    let scale = if wd[i] == 0.0 {
-                        0.0
-                    } else if use_inv {
-                        binom * wd[i] * inv_w0
-                    } else {
-                        (binom * wd[i]) / wd[0]
-                    };
-                    for d in 0..dim {
-                        let bc_d = bar_c[ck_off + d];
-                        if bc_d == 0.0 {
-                            continue;
-                        }
-                        let c_prev = cd[prev_off + d];
-                        if c_prev != 0.0 {
-                            dot_ki += bc_d * c_prev;
-                        }
-                        if scale != 0.0 {
-                            bar_c[prev_off + d] -= scale * bc_d;
-                        }
-                    }
-                    if dot_ki != 0.0 {
-                        bar_w[i] -= if use_inv {
-                            (binom * inv_w0) * dot_ki
-                        } else {
-                            (binom * dot_ki) / wd[0]
-                        };
-                    }
+                if km != 0.0 {
+                    gu_tau += mul_div_pow_k_pow2(km, 1.0, h_scale, k + 1, ke);
                 }
             }
 
             let gw = grad_w.expect("rational curve VJP requires grad_w");
-            let gw_exp = cp_exp - e_adj - (w_div.exp2 as i64);
-            for j in 0..p1 {
-                let cidx = first + j;
-                let base = cidx * dim;
-                let wj = scale_w_div(ws[cidx], w_div);
-                let mut gw_acc = 0.0_f64;
-                for k in 0..=eff_du_vjp {
-                    let nb = nders[k * p1 + j];
-                    if nb == 0.0 {
+            let h_exp = if h_scale == 1.0 {
+                0i64
+            } else {
+                binary_exp(h_scale) as i64
+            };
+            let bc_d = &mut bar_c[..=eff_order];
+            let ba_d = &mut bar_a[..=eff_du_vjp];
+            let bw_d = &mut bar_w[..=eff_du_vjp];
+
+            let run_coord_pass = |d: usize,
+                                  top_k: usize,
+                                  e_adj_d: i64,
+                                  bc_buf: &mut [f64],
+                                  ba_buf: &mut [f64],
+                                  bw_buf: &mut [f64],
+                                  grad_p_out: &mut [f64],
+                                  gw_out: &mut [f64]| {
+                let du_v = top_k.min(deg);
+                ba_buf[..=du_v].fill(0.0);
+                bw_buf[..=du_v].fill(0.0);
+                for k in (0..=top_k).rev() {
+                    let bc_val = bc_buf[k];
+                    if bc_val == 0.0 {
                         continue;
                     }
-                    let ba_row = &bar_a[k * dim..(k + 1) * dim];
-                    let mut dot_ap = 0.0_f64;
-                    for (d, &ba_d) in ba_row.iter().enumerate() {
-                        if ba_d == 0.0 {
-                            continue;
-                        }
-                        let base_d = if shift { cp0[d] } else { 0.0 };
-                        grad_p[base + d] += scale_pow2_i64((wj * nb) * ba_d, -e_adj);
-                        let dp = ctrlpts[base + d] - base_d;
-                        if dp != 0.0 {
-                            dot_ap += ba_d * scale_pow2_i64(dp, -cp_exp);
-                        }
+                    if k <= du_v {
+                        ba_buf[k] += if use_inv {
+                            bc_val * inv_w0
+                        } else {
+                            bc_val / wd[0]
+                        };
                     }
-                    let term_w = dot_ap + bar_w[k];
-                    if term_w != 0.0 {
-                        gw_acc += nb * term_w;
+                    let c_kd = cd[k * dim + d];
+                    if c_kd != 0.0 {
+                        let dot_k = bc_val * c_kd;
+                        bw_buf[0] -= if use_inv { dot_k * inv_w0 } else { dot_k / wd[0] };
+                    }
+                    let i_max = k.min(du_v);
+                    for i in 1..=i_max {
+                        let binom = binomial(k, i);
+                        let c_prev = cd[(k - i) * dim + d];
+                        if c_prev != 0.0 {
+                            let dot_ki = bc_val * c_prev;
+                            bw_buf[i] -= if use_inv {
+                                (binom * inv_w0) * dot_ki
+                            } else {
+                                (binom * dot_ki) / wd[0]
+                            };
+                        }
+                        if wd[i] != 0.0 {
+                            let scale = if use_inv {
+                                binom * wd[i] * inv_w0
+                            } else {
+                                (binom * wd[i]) / wd[0]
+                            };
+                            bc_buf[k - i] -= scale * bc_val;
+                        }
                     }
                 }
-                if gw_acc != 0.0 {
-                    gw[cidx] += scale_pow2_i64(gw_acc, gw_exp);
+                let cp_exp_d = cp_exps[d];
+                let base_d = if shift { cp0[d] } else { 0.0 };
+                let gw_exp = cp_exp_d - e_adj_d - (w_div.exp2 as i64);
+                for j in 0..p1 {
+                    let cidx = first + j;
+                    let wj = scale_w_div(ws[cidx], w_div);
+                    let dp = ctrlpts[cidx * dim + d] - base_d;
+                    let dp_norm = if dp != 0.0 {
+                        scale_pow2_i64(dp, -cp_exp_d)
+                    } else {
+                        0.0
+                    };
+                    let mut gw_acc = 0.0_f64;
+                    for k in 0..=du_v {
+                        let nb = nders[k * p1 + j];
+                        if nb == 0.0 {
+                            continue;
+                        }
+                        let ba_val = ba_buf[k];
+                        let mut term_w = bw_buf[k];
+                        if ba_val != 0.0 {
+                            grad_p_out[cidx * dim + d] +=
+                                scale_pow2_i64((wj * nb) * ba_val, -e_adj_d);
+                            if dp_norm != 0.0 {
+                                term_w += ba_val * dp_norm;
+                            }
+                        }
+                        if term_w != 0.0 {
+                            gw_acc += nb * term_w;
+                        }
+                    }
+                    if gw_acc != 0.0 {
+                        gw_out[cidx] += scale_pow2_i64(gw_acc, gw_exp);
+                    }
+                }
+            };
+
+            for d in 0..dim {
+                let mut e_min = i64::MAX;
+                let mut e_max = i64::MIN;
+                let mut top_k = 0usize;
+                for k in 0..=eff_order {
+                    let gv = g_sample[k * dim + d];
+                    if gv != 0.0 {
+                        let e = (binary_exp(gv.abs()) as i64) - (k as i64) * h_exp;
+                        if e < e_min {
+                            e_min = e;
+                        }
+                        if e > e_max {
+                            e_max = e;
+                        }
+                        top_k = k;
+                    }
+                }
+                if e_max == i64::MIN {
+                    continue;
+                }
+                if e_max - e_min <= 500 {
+                    let e_adj_d = if h_scale == 1.0
+                        && cp_exps[d] == 0
+                        && e_min >= -400
+                        && e_max <= 400
+                    {
+                        0
+                    } else {
+                        -e_max
+                    };
+                    for k in 0..=top_k {
+                        bc_d[k] = div_pow_k_pow2(g_sample[k * dim + d], h_scale, k, e_adj_d);
+                    }
+                    run_coord_pass(d, top_k, e_adj_d, bc_d, ba_d, bw_d, grad_p, gw);
+                } else {
+                    for k_src in 0..=top_k {
+                        let gv = g_sample[k_src * dim + d];
+                        if gv == 0.0 {
+                            continue;
+                        }
+                        let e_k = (binary_exp(gv.abs()) as i64) - (k_src as i64) * h_exp;
+                        let e_adj_k = -e_k;
+                        bc_d[..k_src].fill(0.0);
+                        bc_d[k_src] = div_pow_k_pow2(gv, h_scale, k_src, e_adj_k);
+                        run_coord_pass(d, k_src, e_adj_k, bc_d, ba_d, bw_d, grad_p, gw);
+                    }
                 }
             }
             Ok(gu_tau)
@@ -1488,6 +1723,8 @@ pub fn curve_eval_ders_jvp(
                     wd.fill(0.0);
                     dad.fill(0.0);
                     dwd.fill(0.0);
+                    let span_weights_equal =
+                        ws[first..first + p1].iter().all(|&w| w == ws[first]);
                     for k in 0..=du_eval {
                         let nk = &nders[k * p1..(k + 1) * p1];
                         let mut wk = 0.0_f64;
@@ -1499,7 +1736,9 @@ pub fn curve_eval_ders_jvp(
                             let cidx = first + j;
                             let wj = scale_w(ws[cidx], w_div);
                             let nw = nb * wj;
-                            wk += nw;
+                            if k == 0 || !span_weights_equal {
+                                wk += nw;
+                            }
                             let base = cidx * dim;
                             for d in 0..dim {
                                 let base_d = if shift { cp0[d] } else { 0.0 };

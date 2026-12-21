@@ -291,12 +291,13 @@ fn ders_basis_funs_direct(
             let pk = degree as isize - k as isize;
             let pk_u = pk as usize;
             let span_deg = pk_u + 1;
+            let fac_k = span_deg as f64;
 
             if r >= k {
                 let rk_u = rk as usize;
                 let k_left = knots[span + rk_u + 1 - span_deg];
                 let k_right = knots[span + rk_u + 1];
-                let val = safe_div_knot_span(a[s1 * stride], k_left, k_right);
+                let val = safe_div_knot_span(a[s1 * stride] * fac_k, k_left, k_right);
                 a[s2 * stride] = val;
                 d = val * ndu[rk_u * stride + pk_u];
             }
@@ -312,7 +313,7 @@ fn ders_basis_funs_direct(
                 let idx = (rk + j as isize) as usize;
                 let k_left = knots[span + idx + 1 - span_deg];
                 let k_right = knots[span + idx + 1];
-                let diff = a[s1 * stride + j] - a[s1 * stride + j - 1];
+                let diff = (a[s1 * stride + j] - a[s1 * stride + j - 1]) * fac_k;
                 let val = safe_div_knot_span(diff, k_left, k_right);
                 a[s2 * stride + j] = val;
                 d += val * ndu[idx * stride + pk_u];
@@ -321,7 +322,7 @@ fn ders_basis_funs_direct(
             if r <= pk_u {
                 let k_left = knots[span + r + 1 - span_deg];
                 let k_right = knots[span + r + 1];
-                let val = safe_div_knot_span(-a[s1 * stride + k - 1], k_left, k_right);
+                let val = safe_div_knot_span(-a[s1 * stride + k - 1] * fac_k, k_left, k_right);
                 a[s2 * stride + k] = val;
                 d += val * ndu[r * stride + pk_u];
             }
@@ -329,15 +330,6 @@ fn ders_basis_funs_direct(
             ders[k * stride + r] = d;
             std::mem::swap(&mut s1, &mut s2);
         }
-    }
-
-    let mut r_fac = degree as f64;
-    for k in 1..=du {
-        let row = &mut ders[k * stride..(k + 1) * stride];
-        for val in row.iter_mut() {
-            *val *= r_fac;
-        }
-        r_fac *= (degree - k) as f64;
     }
 }
 
@@ -933,6 +925,18 @@ pub(crate) fn div_pow_k(mut val: f64, h: f64, k: usize) -> f64 {
 }
 
 #[inline]
+fn high_order_fact_bound(degree: usize, du: usize) -> f64 {
+    let mut fact = 1.0_f64;
+    for k in 0..du {
+        fact *= 2.0 * ((degree - k) as f64);
+        if !fact.is_finite() {
+            return f64::INFINITY;
+        }
+    }
+    fact
+}
+
+#[inline]
 pub(crate) fn needs_ders_rescale(span: usize, degree: usize, order: usize, knots: &[f64]) -> bool {
     let du = order.min(degree);
     if du == 0 {
@@ -951,13 +955,7 @@ pub(crate) fn needs_ders_rescale(span: usize, degree: usize, order: usize, knots
         if !h_pow.is_normal() || !inv_h_pow.is_finite() {
             return true;
         }
-        let mut fact = 1.0_f64;
-        for k in 0..du {
-            fact *= (degree - k) as f64;
-            if !fact.is_finite() {
-                return true;
-            }
-        }
+        let fact = high_order_fact_bound(degree, du);
         !(fact * inv_h_pow).is_finite()
     }
 }
@@ -1030,7 +1028,7 @@ pub(crate) fn ders_basis_funs_rescaled_with_scratch(
     }
     let u0 = knots[span];
     let h = knots[span + 1] - u0;
-    let scale_h = if h.is_finite() && h > 0.0 {
+    let mut scale_h = if h.is_finite() && h > 0.0 {
         h
     } else {
         0.5 * knots[span + 1] - 0.5 * u0
@@ -1038,6 +1036,14 @@ pub(crate) fn ders_basis_funs_rescaled_with_scratch(
     if !scale_h.is_finite() || scale_h <= 0.0 {
         ders_basis_funs_with_scratch(span, u, degree, order, knots, ders, scratch);
         return 1.0;
+    }
+    let du = order.min(degree);
+    if du > 4 && high_order_fact_bound(degree, du) > 1e150 {
+        let p_scale = (2 * degree).next_power_of_two() as f64;
+        let shrunk = scale_h / p_scale;
+        if shrunk.is_normal() {
+            scale_h = shrunk;
+        }
     }
     scratch.invalidate_cache();
     let local_len = 2 * degree + 2;
@@ -1242,11 +1248,12 @@ fn ders_basis_funs_kernel_with_recip(
             let rk = r as isize - k as isize;
             let pk = degree as isize - k as isize;
             let pk_u = pk as usize;
+            let fac_k = (pk_u + 1) as f64;
             let recip_row = (pk_u + 1) * pk_u / 2;
 
             if r >= k {
                 let rk_u = rk as usize;
-                let val = a[s1 * stride] * recip[recip_row + rk_u];
+                let val = a[s1 * stride] * (fac_k * recip[recip_row + rk_u]);
                 a[s2 * stride] = val;
                 d = val * ndu[rk_u * stride + pk_u];
             }
@@ -1260,13 +1267,14 @@ fn ders_basis_funs_kernel_with_recip(
 
             for j in j1..=j2 {
                 let idx = (rk + j as isize) as usize;
-                let val = (a[s1 * stride + j] - a[s1 * stride + j - 1]) * recip[recip_row + idx];
+                let val = (a[s1 * stride + j] - a[s1 * stride + j - 1])
+                    * (fac_k * recip[recip_row + idx]);
                 a[s2 * stride + j] = val;
                 d += val * ndu[idx * stride + pk_u];
             }
 
             if r <= pk_u {
-                let val = -a[s1 * stride + k - 1] * recip[recip_row + r];
+                let val = -a[s1 * stride + k - 1] * (fac_k * recip[recip_row + r]);
                 a[s2 * stride + k] = val;
                 d += val * ndu[r * stride + pk_u];
             }
@@ -1274,15 +1282,6 @@ fn ders_basis_funs_kernel_with_recip(
             ders[k * stride + r] = d;
             std::mem::swap(&mut s1, &mut s2);
         }
-    }
-
-    let mut r_fac = degree as f64;
-    for k in 1..=du {
-        let row = &mut ders[k * stride..(k + 1) * stride];
-        for val in row.iter_mut() {
-            *val *= r_fac;
-        }
-        r_fac *= (degree - k) as f64;
     }
 }
 
