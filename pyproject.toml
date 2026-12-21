@@ -52,6 +52,10 @@ jax-cuda12 = [
 jax-cuda13 = [
     "jax[cuda13]>=0.8.0; sys_platform == 'linux'",
 ]
+docs = [
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.26",
+]
 dev = [
     "geomdl>=5.3",
     "maturin>=1.7,<2.0",

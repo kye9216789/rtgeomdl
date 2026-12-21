@@ -1,0 +1,183 @@
+# rtgeomdl (v0.3.4)
+
+> Pure-Rust NURBS curve and tensor-product surface math kernel (`rtgeomdl-core`, `#![forbid(unsafe_code)]`, zero external BLAS/LAPACK) with zero-copy Python/NumPy (`PyO3` + `rust-numpy`, `gil_used = false`) bindings and optional PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) differentiation bridges.
+
+## Scope and Explicit Non-Goals
+
+Core operations:
+1. **Evaluate**: SIMD (`pulp`) curve/surface evaluation, arbitrary-order rational derivatives, curvature, arc length, sparse CSR basis matrices, untrimmed `TriangleMesh` tessellation.
+2. **Project**: AABB pruning + safeguarded Newton point projection onto curves and surfaces.
+3. **Fit**: Global/local B-spline interpolation and approximation (`A9.1`–`A9.12`) plus joint nonlinear rational NURBS fitting (VarPro / Full-LM + Schur ODR + conics).
+4. **Differentiate**: Pure-Rust analytic VJP/JVP for evaluation/derivatives, Envelope-theorem & 4-state KKT-IFT projection gradients, exact implicit differentiable linear LSQ fitting, and optional PyTorch/JAX bridges.
+
+Non-goals (not in `rtgeomdl`):
+- B-Rep topology or Boolean operations (`union`, `cut`, `intersect`, fillet, chamfer).
+- Surface-surface intersection (SSI), trimmed multi-patch stitching, or 3D self-intersection-trimmed offsets.
+- STEP/IGES parsers, FEA/IGA assemblers, or GUI viewers.
+
+## Install and Extras (`v0.3.4`)
+
+- **Python / Wheel Target (`RTGEOMDL-142`)**: `requires-python = ">=3.12,<3.13"` (`pyproject.toml`); pre-built `cp312` wheels for Linux (`x86_64`/`aarch64`, `manylinux_2_28`/`musllinux_1_2`) and macOS (`arm64`/`x86_64`) only (no `abi3`).
+- Core: `pip install rtgeomdl` (`numpy>=1.26`)
+- PyTorch: `pip install "rtgeomdl[torch]"` (`torch>=2.2`)
+- JAX CPU: `pip install "rtgeomdl[jax]"` (`jax>=0.4.25`; CPU-only `jaxlib` on Linux)
+- JAX Linux CUDA: `pip install "rtgeomdl[jax-cuda12]"` or `pip install "rtgeomdl[jax-cuda13]"`
+- SciPy interop: `pip install "rtgeomdl[scipy]"` (`scipy>=1.13`)
+- Mesh adapters: `pip install "rtgeomdl[mesh]"` (`trimesh>=4.0`, `meshio>=5.3`; `pyvista` is NOT included — install `pyvista` separately)
+- Docs: `pip install "rtgeomdl[docs]"` (`mkdocs-material>=9.5`, `mkdocstrings[python]>=0.26`)
+- Rust core: `cargo add rtgeomdl-core` (or `--no-default-features` for single-threaded / `wasm32`)
+
+## Hard Contracts (Verified Against `v0.3.4` Code)
+
+### Core Python / NumPy FFI (`import rtgeomdl as rg`)
+- All NumPy inputs MUST be **C-contiguous `np.float64`** (`np.ascontiguousarray(x, dtype=np.float64)`). Non-contiguous slices, Fortran arrays, and `float32`/`int64` raise `ValueError`.
+- `NurbsCurve(degree, ctrlpts, knots, weights=None)`: `ctrlpts` `(M, D)`, `knots` `(M + degree + 1,)`, `weights` `(M,)` strictly positive finite.
+- `NurbsSurface(degree_u, degree_v, ctrlpts, knots_u, knots_v, weights=None)`: `ctrlpts` `(Nu, Nv, D)`, `weights` `(Nu, Nv)`.
+- `out=` preallocated buffer supported on `NurbsCurve.eval_batch`, `NurbsCurve.eval_ders_batch`, `NurbsSurface.eval_batch`, `NurbsSurface.eval_grid` (writeable, C-contiguous `float64`, exact shape).
+- Array attributes on `ProjectionResult`, `BatchProjection`, `BatchSurfaceProjection`, `TriangleMesh`, and VJP containers have `writeable=False`; call `.copy()` before mutating.
+- Exceptions: `ValueError` -> `rg.NurbsError` -> `{rg.DomainError, rg.SingularSystemError, rg.ConvergenceError, rg.UnsupportedRationalError}`.
+- Tolerances default to `None` (geometry-relative AABB scaling).
+
+### Differentiable Bridges (`rtgeomdl.torch` and `rtgeomdl.jax`)
+- **Tier 1 PyTorch**:
+  - `NurbsCurveLayer(knots, degree, params, *, deriv_order=0, dtype=torch.float64, device=None, validate_weights=False, out_dtype=None, block_basis='auto')`
+  - `NurbsSurfaceLayer(knots_u, knots_v, degree_u, degree_v, us, vs, *, grid=True, dtype=torch.float64, device=None, validate_weights=False, out_dtype=None, block_basis='auto')`
+  - `block_basis` accepts `"auto"`, `True`, or `False` (strict `bool` check; integers raise `ValueError`):
+    - `"auto"` (default): `float32` accumulation uses dense 2D GEMM if `n_ctrl <= 256` and `N * (deriv_order + 1) * n_ctrl <= 1_048_576`, else single-`torch.bmm` permuted block-banded SpMM; `float64` uses dense if `n_ctrl <= 128` and `N * (deriv_order + 1) * n_ctrl <= 262_144`, else block-banded. `.float()` / `.double()` automatically re-plan `"auto"` layers in `_apply`.
+    - `False`: forces dense up to `4_194_304` elements, else chunked.
+    - `True`: forces block-banded when `<= 64` blocks and `<= 2_097_152` elements, else dense/chunked.
+  - All buffers registered with `persistent=False` (`layer.state_dict() == {}`).
+  - Autocast-safe forward AND backward on CPU, CUDA, and Apple MPS (`v0.3.4`, `RTGEOMDL-143`).
+  - Input: `ctrlpts` `(..., M, D)` or `(..., Nu, Nv, D)`, optional broadcastable `weights`.
+  - Output: curve `(..., N, D)` if `deriv_order == 0` else `(..., N, deriv_order + 1, D)`; surface `(..., Mu, Mv, D)` if `grid=True` else `(..., M, D)`.
+  - Supports CPU, CUDA, MPS, `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`, and 2nd-order AD (`create_graph=True`) when `validate_weights=False`.
+- **Tier 1 JAX**:
+  - `make_curve_eval_fn(knots, degree, params, *, deriv_order=0, out_dtype=None) -> Callable[..., jax.Array]`
+  - `make_surface_eval_fn(knots_u, knots_v, degree_u, degree_v, us, vs, *, grid=True, out_dtype=None) -> Callable[..., jax.Array]`
+  - Pure JAX (`jax.jit`, `jax.vmap`, `jax.hessian`, no host callbacks).
+- **Tier 2 Dynamic Eval (`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`)**:
+  - 1st-order AD only (`create_graph=True` in PyTorch raises `NotImplementedError`).
+  - Arbitrary `(*batch, ...)`, `B=0`, shared `(M,)` and singleton `(1, M)` weights pack into one Rust call. Heterogeneous `(B, M)` (`B > 1`) weights loop in Python (`2.0x–2.75x` overhead).
+- **Tier 2 Projection (`project_curve_distance`, `project_surface_distance`, `project_curve`, `project_surface`)**:
+  - **Single unbatched curve `(M, D)` / surface `(Nu, Nv, D)` only**; `targets` `(N_targets, D)`.
+  - `project_curve` returns `(params, points, distances)`; `project_surface` returns `(params_u, params_v, points, distances)`.
+  - `squared=False` returns Clarke zero subgradient (`0.0`) at $d \le 10^{-14} \cdot \text{scale}$.
+- **Tier 2 Linear LSQ (`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan`)**:
+  - `fit_curve_lsq` returns **`(ctrlpts, knots, params)`** (`knots` before `params`).
+  - `fit_surface_lsq` returns **`(ctrlpts, knots_u, knots_v, params_u, params_v)`**.
+  - Full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, knots, and `smoothing_lambda`. `*_with_plan` differentiates linearly at fixed `(params, knots)`.
+
+## Top Gotchas for AI Agents
+
+1. **`state_dict()` is `{}` (`RTGEOMDL-141`)**: Persist `(knots, degree, params, ...)` metadata separately. Load `<= v0.3.2` checkpoints with `strict=False`.
+2. **`validate_weights=True` is eager-only (`RTGEOMDL-133`)**: Raises `ValueError` on `w <= 0`/`NaN`/`Inf`, and raises `RuntimeError` immediately inside `torch.cuda.graph`, `torch.compile`, or `torch.func` (`vmap`/`jvp`). In training loops, keep `validate_weights=False` + `F.softplus(raw_w) + 1e-4`.
+3. **`block_basis` strict type (`RTGEOMDL-145`)**: Pass `"auto"`, `True`, or `False` (never `0` or `1`).
+4. **`float16` high-order overflow**: Rational `deriv_order >= 2` and non-rational `deg=7, order=4` can exceed `fp16` max `65,504`. `out_dtype=torch.float32` protects forward outputs only — if trainable `weights` are `float16`, `w.grad` can overflow to `inf`. Use `bfloat16` or `float32` master weights under `torch.amp.autocast` (autocast backward is safe in `v0.3.4`, `RTGEOMDL-143`).
+5. **Apple MPS limits**: No `float64` (`TypeError`), no sparse CSR (`basis_matrix_torch_csr` raises `NotImplementedError`), and `LBFGS(..., line_search_fn="strong_wolfe")` triggers host-sync overhead.
+6. **Tier 2 `create_graph=True`**: Raises `NotImplementedError` on all 10 Tier 2 PyTorch ops. Use Tier 1 for 2nd-order AD.
+7. **Tier 2 `project_*` is unbatched**: Never pass `(B, M, D)` control points.
+8. **`fit_curve_lsq` return order**: Unpack as `ctrlpts, knots, params = fit_curve_lsq(...)`.
+9. **JAX Linux GPU & `B=0`**: `rtgeomdl[jax]` installs CPU-only `jaxlib` on Linux (use `jax-cuda12`/`jax-cuda13`). Inside `jax.jit`, invalid `B=0` raises `JaxRuntimeError`. Enable 64-bit with `jax.config.update("jax_enable_x64", True)`.
+10. **Contiguity & `float64`**: Wrap slices/transposes with `np.ascontiguousarray(arr, dtype=np.float64)`.
+11. **`arc_length` keyword `tol=`**: Never write `curve.arc_length(1e-10)` (sets `u0=1e-10`). Write `curve.arc_length(tol=1e-10)`.
+12. **`UnsupportedRationalError`**: `derivative_curve` and `to_scipy_bspline` reject rational curves. Use `eval_ders_batch`.
+13. **PyVista extra**: `rtgeomdl[mesh]` installs `trimesh` and `meshio` only, not `pyvista`.
+14. **Rust crate-root imports**: Use `use rtgeomdl_core::{NurbsCurve, curve_eval_vjp};` (internal modules are `pub(crate)`).
+
+## Canonical Runnable Recipes
+
+### 1. Curve Eval & Rational Fitting (NumPy)
+```python
+import numpy as np
+import rtgeomdl as rg
+
+theta = np.linspace(0.0, np.pi / 2.0, 100, dtype=np.float64)
+pts = np.ascontiguousarray(np.column_stack([np.cos(theta), np.sin(theta)]), dtype=np.float64)
+fit = rg.fit_rational_curve(pts, degree=2, num_ctrlpts=3, strategy="auto", reparam="schur_odr")
+u = np.linspace(0.0, 1.0, 1000, dtype=np.float64)
+eval_pts = fit.curve.eval_batch(u)
+```
+
+### 2. Surface Eval & Adaptive Tessellation
+```python
+import math
+import numpy as np
+import rtgeomdl as rg
+
+prof_pts = np.array([[1.0, 0.0, 0.0], [1.4, 0.0, 0.8], [1.1, 0.0, 1.8], [0.9, 0.0, 3.0]], dtype=np.float64)
+profile = rg.NurbsCurve(3, prof_pts, rg.generate_uniform_knots(3, len(prof_pts)))
+surf = rg.make_revolved_surface(profile, np.zeros(3, dtype=np.float64), np.array([0.0, 0.0, 1.0]), 2.0 * math.pi)
+mesh = surf.tessellate_adaptive(chord_tol=1e-2, max_depth=6)
+```
+
+### 3. PyTorch Tier 1 + Tier 2 Optimization
+```python
+import numpy as np
+import torch
+import torch.nn.functional as F
+import rtgeomdl as rg
+from rtgeomdl.torch import NurbsCurveLayer, fit_curve_lsq, project_curve_distance
+
+knots = rg.generate_uniform_knots(2, 3)
+layer = NurbsCurveLayer(knots, degree=2, params=np.linspace(0.0, 1.0, 32), deriv_order=2, block_basis="auto")
+ctrlpts = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float32, requires_grad=True)
+raw_w = torch.zeros(3, dtype=torch.float32, requires_grad=True)
+w = F.softplus(raw_w) + 1e-4
+
+ders = layer(ctrlpts, w)  # (32, 3, 2) -> [C(u), C'(u), C''(u)]
+targets = torch.tensor([[0.7, 0.7], [0.2, 0.9]], dtype=torch.float32)
+loss = project_curve_distance(targets, ctrlpts, knots, 2, weights=w, squared=True).mean() + 1e-4 * ders[:, 2, :].pow(2).mean()
+loss.backward()
+
+t = np.linspace(0.0, 1.0, 20, dtype=np.float64)
+noisy = torch.tensor(np.column_stack([t, np.sin(3.0 * t)]), dtype=torch.float64, requires_grad=True)
+fitted_p, fitted_knots, fitted_params = fit_curve_lsq(noisy, degree=3, num_ctrlpts=8, method="centripetal")
+```
+
+### 4. JAX Tier 1 + Tier 2 (`jit` + `grad`)
+```python
+import jax
+import jax.numpy as jnp
+import numpy as np
+import rtgeomdl as rg
+from rtgeomdl import jax as rtj
+
+jax.config.update("jax_enable_x64", True)
+knots = rg.generate_uniform_knots(2, 3)
+eval_fn = rtj.make_curve_eval_fn(knots, degree=2, params=np.linspace(0.0, 1.0, 32))
+ctrlpts = jnp.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=jnp.float64)
+weights = jnp.array([1.0, np.sqrt(0.5), 1.0], dtype=jnp.float64)
+targets = jnp.array([[0.7, 0.7], [0.2, 0.9]], dtype=jnp.float64)
+grad_p, grad_w = jax.jit(jax.grad(
+    lambda p, w: jnp.mean(rtj.project_curve_distance(targets, p, knots, 2, w, squared=True)) + 1e-4 * jnp.mean(eval_fn(p, w) ** 2),
+    argnums=(0, 1),
+))(ctrlpts, weights)
+```
+
+### 5. Framework-Free NumPy Core VJP
+```python
+import numpy as np
+import rtgeomdl as rg
+
+knots = rg.generate_uniform_knots(2, 3)
+ctrlpts = np.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+curve = rg.NurbsCurve(2, ctrlpts, knots)
+targets = np.array([[0.6, 0.6], [0.2, 0.8]], dtype=np.float64)
+proj = curve.project_points_batch(targets)
+vjp = rg.project_curve_distance_vjp(curve, targets, proj.params, np.ones(len(targets), dtype=np.float64), squared=True)
+```
+
+## Documentation URLs
+
+- [Getting Started](https://kye9216789.github.io/rtgeomdl/)
+- [Core Concepts & Contracts](https://kye9216789.github.io/rtgeomdl/concepts/)
+- [Differentiable NURBS](https://kye9216789.github.io/rtgeomdl/differentiable/)
+- [Benchmarks](https://kye9216789.github.io/rtgeomdl/benchmarks/)
+- [API Reference](https://kye9216789.github.io/rtgeomdl/api/)
+- [Migrating from `geomdl`](https://kye9216789.github.io/rtgeomdl/migration-geomdl/)
+- [Upgrading from SciPy](https://kye9216789.github.io/rtgeomdl/migration-scipy/)
+- [Showcases & Mesh Adapters](https://kye9216789.github.io/rtgeomdl/showcases/)
+- [Troubleshooting & FAQ](https://kye9216789.github.io/rtgeomdl/troubleshooting/)
+- [Rust API (`docs.rs`)](https://docs.rs/rtgeomdl-core)
+- [Scope & Non-Goals](https://github.com/kye9216789/rtgeomdl/blob/main/SCOPE.md)
+- [Changelog](https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md)

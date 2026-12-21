@@ -1,89 +1,196 @@
-# Differentiable NURBS (PyTorch & JAX)
+# Differentiable NURBS (`v0.3.4`)
 
-`rtgeomdl` ships a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) together with optional thin autograd bridges for **PyTorch** (`rtgeomdl.torch`) and **JAX** (`rtgeomdl.jax`).
+`rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
+
+All kernels backpropagate exact analytic derivatives through rational NURBS evaluation, arbitrary-order derivatives, closest-point projection, and linear least-squares fitting.
+
+---
 
 ## Installation
 
 ```bash
-pip install "rtgeomdl[torch]"        # PyTorch >= 2.2
-pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU)
+pip install "rtgeomdl[torch]"        # PyTorch >= 2.2 (CPU, CUDA, Apple MPS)
+pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU; installs CPU-only jaxlib on Linux)
 pip install "rtgeomdl[jax-cuda12]"   # JAX on Linux NVIDIA CUDA 12
 pip install "rtgeomdl[jax-cuda13]"   # JAX on Linux NVIDIA CUDA 13
 ```
 
-Neither `torch` nor `jax` is a hard dependency of `rtgeomdl`. Core users pay zero import or wheel overhead. On Linux CUDA hosts, `rtgeomdl[jax]` installs CPU-only `jaxlib`; use `rtgeomdl[jax-cuda12]` or `rtgeomdl[jax-cuda13]` to enable NVIDIA GPU execution.
+Neither `torch` nor `jax` is a required dependency. Framework-free analytic VJP/JVP functions are always available in `rtgeomdl` (NumPy) and `rtgeomdl-core` (Rust).
+
+---
+
+## API Selection Matrix
+
+| Use Case | API | Differentiable Inputs | Execution & Compilers | AD Order | Key Contracts (`v0.3.4`) |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| Fixed evaluation grid `(u, v)`; neural decoders, PINNs, batched GPU/MPS training, HVP/Hessians | **Tier 1:**<br>Torch: `NurbsCurveLayer`, `NurbsSurfaceLayer`<br>JAX: `make_curve_eval_fn`, `make_surface_eval_fn` | `ctrlpts`, `weights` | Native CPU, CUDA, Apple MPS; `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`; `jax.jit`, `jax.vmap`, `jax.lax.scan` | 1st & 2nd | Dtype-aware `block_basis="auto" | True | False` (Torch); `persistent=False` (`state_dict() == {}`); autocast-safe forward & backward (`v0.3.4`) |
+| Sparse B-spline linear operators (non-rational) | **Sparse Basis:**<br>SciPy: `basis_matrix`<br>Torch: `basis_matrix_torch_csr`<br>JAX: `basis_matrix_jax_bcoo` | `ctrlpts` (via sparse matmul) | Torch CPU/CUDA eager only; JAX BCOO; SciPy CSR | Framework native | `basis_matrix_torch_csr` raises `NotImplementedError` on MPS and `RuntimeError` during CUDA Graph capture |
+| Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: host Rust `f64` VJP<br>JAX: `pure_callback(vmap_method="sequential")` + `custom_vjp` | 1st (`create_graph=True` raises `NotImplementedError`) | Supports arbitrary `(*batch, ...)`, `B=0`, and packed shared/singleton `(1, M)` weights; heterogeneous `(B, M)` weights use an internal Python loop |
+| Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Single unbatched curve `(M, D)` / surface `(Nu, Nv, D)` only**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
+| Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Single unbatched curve/surface only**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
+| Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | Same as Tier 2 Eval | 1st | `fit_curve_lsq` returns `(ctrlpts, knots, params)` with exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization and knots; `*_with_plan` differentiates linearly at fixed `(params, knots)` |
+| Framework-free optimization (SciPy `L-BFGS-B`, IPOPT, Rust) | **Core VJP/JVP:**<br>`curve_eval_vjp`, `project_curve_distance_vjp`, `CurveLsqDiffPlan`, etc. | `u`, `v`, `ctrlpts`, `weights`, `targets`, `points` | Pure Rust / NumPy CPU `float64` | 1st (JVP + VJP) | No PyTorch or JAX dependency |
 
 ---
 
 ## Two-Tier Architecture
 
-Differentiable NURBS workloads split naturally into two execution tiers:
+```mermaid
+flowchart TB
+    subgraph T1["Tier 1: Fixed-Parameter Accelerator Layers (1st & 2nd-Order AD)"]
+        B["Precompute exact basis via basis_matrix_csr"] --> M["Dtype-Aware Dispatch: Packed 2D GEMM or Single-bmm Permuted Block-Banded SpMM (block_basis='auto'|True|False)"]
+        M --> R["Packed Homogeneous Eval + Leibniz Quotient (deriv_order >= 0)"]
+    end
 
-| Tier | Entry Points | Differentiable Inputs | Device / Compiler Support | Higher-Order AD | Best For |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1** *(Fixed-parameter layers)* | **PyTorch:** `NurbsCurveLayer`, `NurbsSurfaceLayer`, `basis_matrix_torch_csr`<br>**JAX:** `make_curve_eval_fn`, `make_surface_eval_fn`, `basis_matrix_jax_bcoo` | Control points `P`, rational weights `w` | **Native CPU, CUDA, Apple Silicon MPS**; full `jax.jit` & `jax.vmap` (zero host callbacks) | **1st & 2nd order** (`gradgradcheck`, `jax.hessian`) | Neural shape decoders, PINNs, inverse design, batched GPU training loops |
-| **Tier 2** *(Dynamic-parameter, projection & LSQ ops)* | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `project_curve_distance`, `project_surface_distance`, `project_curve`, `project_surface`, `fit_curve_lsq*`, `fit_surface_lsq*` | Evaluation params `(u, v)`, control points `P`, weights `w`, target points `x`, fitting points `Q` | **PyTorch:** CPU / GPU tensors (bridges to Rust `f64` VJP on host)<br>**JAX:** `jax.pure_callback` (`vmap_method="sequential"`) + `jax.custom_vjp` (works inside `jax.jit` and `jax.vmap` via **CPU host** callbacks; not accelerator-native) | **1st order** | Dynamic parameter optimization, point-to-NURBS distance losses, differentiable CAD fitting layers |
+    subgraph T2["Tier 2 & Core: Analytic Rust Kernels (1st-Order AD, float64)"]
+        E["Eval / Ders VJP & JVP (batched, B=0, singleton weights)"]
+        P["Projection: Envelope Theorem + 4-State KKT-IFT (unbatched)"]
+        L["Differentiable Linear LSQ (exact implicit VJP + *_with_plan)"]
+    end
 
-Tier 1 precomputes exact banded B-spline basis tables of fixed width $p + 1$ per evaluation point using `rtgeomdl.basis_matrix_csr`, then evaluates curves and tensor-product surfaces via packed 2D GEMM (automatically selected up to `M <= 256` / `<= 1M` elements in `float32` and `M <= 128` / `<= 256K` elements in `float64`, with an optional `block_basis="auto" | True | False` override), zero-activation-memory batched `torch.bmm` block-banded GEMM (for larger control counts, including automatically permuted unsorted parameter sets via bijective `index_select`, batch-chunked low-VRAM backward on large separated-derivative gradients, and a variable-width fallback for heavily non-uniform knots), or chunked banded contraction (for very sparse/scattered queries) followed by the exact rational Leibniz quotient recurrence (supporting `deriv_order > degree` on rational curves). Because it avoids sparse-CSR backend restrictions, disables ambient `torch.amp.autocast` across both forward and backward contractions (CPU, CUDA, and MPS), and stores precomputed basis buffers at accumulation precision (`float32`/`float64`) with `persistent=False`, Tier 1 runs identically on CPU, CUDA (including `torch.cuda.graph` capture and `torch.compile(fullgraph=True)`), and Apple Silicon MPS (including deterministic mode), without polluting model `state_dict()` checkpoints.
-
-> **Backend, Precision & Weight Notes**
-> - **Sparse CSR (`basis_matrix_torch_csr`):** PyTorch does not support sparse CSR on Apple MPS (`NotImplementedError` is raised even when `device=None` under `torch.set_default_device("mps")`), and PyTorch's CUDA sparse CSR backward triggers host synchronization incompatible with `torch.cuda.graph` capture. Use `NurbsCurveLayer` / `NurbsSurfaceLayer` for MPS and CUDA Graphs.
-> - **Checkpoints (`state_dict`), Dispatch & Compilation:** All precomputed basis, window, and permutation buffers on `NurbsCurveLayer` and `NurbsSurfaceLayer` are registered with `persistent=False` because they are deterministic functions of the layer constructor arguments (`knots`, `degree`, `params`) rather than learnable weights. `state_dict()` therefore stays empty (zero checkpoint bloat, seamless `load_state_dict(..., strict=True)` across sorted/unsorted or re-gridded evaluation layers). Pass `block_basis=True` or `block_basis=False` to override the dtype-aware `"auto"` dispatch between dense 2D GEMM and block-banded `torch.bmm`. For maximum GPU throughput at large `M`, wrap training steps with `torch.compile(fullgraph=True)` or `torch.cuda.graph` to amortize eager dispatch overhead.
-> - **Rational weights (`w > 0`):** NURBS weights must be strictly positive (e.g., `F.softplus(raw_w) + 1e-4`). Tier 1 layers omit per-step host checks by default (`validate_weights=False`) to preserve `torch.compile(fullgraph=True)`, `torch.func.vmap`, and CUDA Graph compatibility. Passing `validate_weights=True` performs an **eager-only** single-pass `torch.aminmax` check that raises `ValueError` on non-positive or non-finite weights; calling a `validate_weights=True` layer inside `torch.cuda.graph` capture, `torch.compile`, or `torch.func.vmap` fails fast with `RuntimeError` before performing any host sync (avoiding CUDA stream-capture poisoning).
-> - **`float16`, `autocast` & high-order derivatives (`deriv_order >= 2`):** Tier 1 disables ambient `torch.amp.autocast` inside both forward and backward contractions so `float32` master parameters remain finite even when `.backward()` is called inside `torch.amp.autocast("mps" | "cuda" | "cpu", dtype=...)`. True $k$-th spline derivatives scale as $O(p^k / h^k)$ and can exceed IEEE-754 `float16`'s maximum finite value (`65,504`) in outputs (e.g., non-rational `deg=7, deriv_order=4` minimum-snap trajectories or rational `deriv_order >= 2`). Pass `out_dtype=torch.float32` (or `out_dtype=jnp.float32` in JAX) to keep high-dynamic-range **forward** outputs in `float32` with zero extra compute. Note that `out_dtype=float32` protects the forward output tensor only: if trainable `ctrlpts`/`weights` parameters are themselves stored in `float16`, PyTorch/JAX still cast their backward parameter gradients back to `float16`, which can overflow on unscaled high-order losses. For end-to-end mixed-precision training with `deriv_order >= 2`, prefer `bfloat16` (exponent range `3.4e38`), `float32` master parameters under `torch.amp.autocast`, or explicit loss scaling (`torch.amp.GradScaler`).
-> - **Tier 2 higher-order AD & batching:** Tier 2 PyTorch ops support 1st-order autograd only and raise `NotImplementedError` immediately when `create_graph=True` is requested (directing callers to Tier 1). Tier 2 `eval_curve`, `eval_curve_ders`, `eval_surface`, and `eval_surface_grid` accept arbitrary leading batch dimensions `(*batch, ...)` (including empty batches `B=0` and broadcast singleton weights `(1, N)`) in both `rtgeomdl.torch` and `rtgeomdl.jax` with a single host transfer; `project_*` and `fit_*` operate on unbatched `(M, D)` control grids in `v0.3.x`.
+    T1 -->|"Zero host sync · persistent=False · autocast-safe"| Acc["PyTorch (CPU/CUDA/MPS) & JAX (jit/vmap)"]
+    T2 -->|"Host Rust float64 VJP bridge"| Acc
+```
 
 ---
 
-## PyTorch Quickstart (`rtgeomdl.torch`)
+## Backend and Feature Compatibility Matrix
 
-### Tier 1: GPU/MPS-Native Differentiable Curve & Surface Layers
+| Capability | Tier 1 PyTorch | Tier 1 JAX | Tier 2 PyTorch | Tier 2 JAX |
+| :--- | :---: | :---: | :---: | :---: |
+| CPU `float32` / `float64` | Yes | Yes (`x32` / `x64`) | Yes | Yes (`x32` / `x64`) |
+| NVIDIA CUDA | Native | Native (`jax-cuda12`/`13`) | Host `f64` VJP | Host `pure_callback` |
+| Apple Silicon MPS | Native (`fp32`/`fp16`/`bf16`; no `fp64`) | N/A | Host bridge (no `fp64`) | N/A |
+| `torch.cuda.graph` | Yes (`validate_weights=False`) | N/A | No | N/A |
+| `torch.compile(fullgraph=True)` | Yes (`validate_weights=False`) | N/A | Graph break | N/A |
+| `torch.func.vmap` / `jax.vmap` | Yes (`validate_weights=False`) | Native | No | `vmap_method="sequential"` |
+| `torch.amp.autocast` (fwd + bwd inside block) | Yes (`v0.3.4`, CPU/CUDA/MPS) | N/A | Host `f64` | N/A |
+| 2nd-order AD (`create_graph=True`, `jax.hessian`) | Yes | Yes | Raises `NotImplementedError` | No (1st-order `custom_vjp`) |
+| Arbitrary leading batch `(*batch, ...)` & `B=0` | Yes | Yes | `eval_*`: Yes<br>`project_*` / `fit_*`: No | `eval_*`: Yes (`B=0` invalid raises `JaxRuntimeError` in `jit`)<br>`project_*` / `fit_*`: No |
+
+---
+
+## Operational Contracts (`v0.3.4`)
+
+### 1. `block_basis` Dispatch and Automatic Re-Planning (`RTGEOMDL-145`)
+
+`NurbsCurveLayer` and `NurbsSurfaceLayer` accept `block_basis: bool | Literal["auto"] = "auto"`:
+
+- **`block_basis="auto"` (default):** Selects the contraction kernel from accumulation precision:
+  - `float32` accumulation (`float32`, `float16`, `bfloat16`): uses packed 2D dense GEMM if `n_ctrl <= 256` and `N * (deriv_order + 1) * n_ctrl <= 1_048_576` (`4 MiB`); otherwise uses single-`torch.bmm` permuted block-banded SpMM (for both sorted and unsorted `params`), with variable-width block and chunked fallbacks for irregular knots or extreme dimensions.
+  - `float64` accumulation: uses packed 2D dense GEMM if `n_ctrl <= 128` and `N * (deriv_order + 1) * n_ctrl <= 262_144` (`2 MiB`); otherwise uses block-banded SpMM.
+  - Calling `.float()` or `.double()` on an `"auto"` layer re-plans buffers inside `_apply` automatically without adding persistent keys to `state_dict()`.
+- **`block_basis=False`:** Forces packed 2D dense GEMM up to `4_194_304` elements; falls back to chunked contraction above that limit.
+- **`block_basis=True`:** Forces block-banded SpMM when block limits hold (`<= 64` blocks and `<= 2_097_152` elements); falls back to dense or chunked contraction otherwise.
+- Passing any value other than `"auto"`, `True`, or `False` (including integers `0` or `1`) raises `ValueError`.
+- `_BlockBandedBmmBwd` (`v0.3.4`, `RTGEOMDL-144`) uses a zero-copy fast path on contiguous gradients and chunks non-contiguous/separated-derivative gradients larger than `2 MiB` (up to 4 chunks), reducing RTX 4090 `fp64` separated-derivative peak VRAM (`M=256, N=1024, B=64, D=7`) from `42.2 MB` to `36.3 MB`.
+
+### 2. Checkpoints and `state_dict()` (`RTGEOMDL-141`)
+
+All precomputed buffers on `NurbsCurveLayer` and `NurbsSurfaceLayer` are registered with `persistent=False`.
+
+- **`layer.state_dict()` is `{}` (empty).**
+- Persist layer constructor metadata `(knots, degree, params, deriv_order, ...)` separately from `model.state_dict()`.
+- Reconstruct the layer from saved metadata before calling `model.load_state_dict(...)`.
+- **Migrating `<= v0.3.2` checkpoints:** Checkpoints saved with `rtgeomdl <= 0.3.2` contain 4 or more legacy buffer keys per NURBS layer. Load them with `strict=False`:
+
+```python
+missing, unexpected = model.load_state_dict(old_state_dict, strict=False)
+```
+
+Within `v0.3.3+`, `load_state_dict(..., strict=True)` succeeds across re-gridded or sorted/unsorted layers.
+
+### 3. Mixed Precision (`float16`, `bfloat16`), `out_dtype`, and `torch.amp.autocast` (`RTGEOMDL-143`)
+
+- **Autocast-safe forward and backward (`v0.3.4`):** Tier 1 wraps dense `torch.mm`/`torch.matmul` contractions in double-backward-safe `_NoAutocastMm` / `_NoAutocastMatmulLeft2D` and guards all custom contraction kernels with `torch.amp.autocast(..., enabled=False)`. Calling `.backward()` inside `torch.amp.autocast("mps" | "cuda" | "cpu", dtype=...)` keeps `float32` master parameter gradients finite and avoids `index_add_`/`addmm_` dtype mismatch errors. (On `v0.3.3`, calling `.backward()` inside `autocast("mps", dtype=torch.float16)` produced `w.grad = NaN`; upgrade to `v0.3.4`.)
+- **High-order `float16` overflow (`deriv_order >= 2`):** Spline derivatives scale as $O(p^k / h^k)$. Rational `deriv_order >= 2` and high-degree non-rational derivatives (such as `deg=7, deriv_order=4`) exceed `float16`'s maximum finite value (`65,504`) and overflow to `inf`.
+- **`out_dtype=torch.float32` (or `jnp.float32`):** Keeps the **forward** output tensor in `float32` at zero extra compute. It does not change the dtype of backward gradients for parameters stored in `float16`.
+- **Training rule for `deriv_order >= 2`:** Use `bfloat16` (max finite value `3.4e38`), keep trainable `ctrlpts`/`weights` in `float32` master parameters under `torch.amp.autocast`, or apply `torch.amp.GradScaler`.
+
+### 4. Positive Weights and `validate_weights` (`RTGEOMDL-133`)
+
+Every rational weight must satisfy $0 < w_i < \infty$.
+
+- **`validate_weights=False` (default):** Performs no host sync. Compatible with `torch.cuda.graph`, `torch.compile(fullgraph=True)`, and `torch.func.vmap`/`jvp`. Enforce positivity via `weights = F.softplus(raw_w) + 1e-4`.
+- **`validate_weights=True` (eager-only):** Runs a single-pass `torch.aminmax(weights)` check and raises `ValueError` if any weight is `<= 0`, `NaN`, or `Inf`.
+  - Raises `RuntimeError` immediately before syncing if invoked inside `torch.cuda.graph` capture, `torch.compile`, or `torch.func` transforms (`vmap`/`jvp`).
+  - Adds host-sync overhead in eager mode: `1.33×` (`+0.32 ms`) on Apple MPS and `1.04×–1.43×` on CUDA eager.
+
+### 5. Tier 2 Batching, Return Order, and Platform Limits
+
+- **Tier 2 `eval_*` weights:** Arbitrary leading batch dims `(*batch, M, D)`, empty batches `B=0`, shared weights `(M,)`, and broadcast singleton weights `(1, M)` dispatch through a single packed Rust call (`11.74×` speedup on Apple MPS at `B=16`). Multi-batch heterogeneous weights `w(B, M)` (`B > 1`) iterate in an internal Python loop (`2.0×–2.75×` overhead); use Tier 1 layers for batched heterogeneous weights.
+- **Tier 2 `project_*` is unbatched:** `project_curve_distance`, `project_surface_distance`, `project_curve`, and `project_surface` accept a single curve `(M, D)` or single surface `(Nu, Nv, D)` with `targets` of shape `(N_targets, D)`.
+- **Tier 2 `fit_*_lsq` return order:**
+  - `fit_curve_lsq` returns `(ctrlpts, knots, params)`.
+  - `fit_surface_lsq` returns `(ctrlpts, knots_u, knots_v, params_u, params_v)`.
+  - Both propagate exact implicit gradients through `chord`, `centripetal`, and `uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda`.
+- **Tier 2 `create_graph=True`:** All 10 Tier 2 PyTorch functions raise `NotImplementedError` when `create_graph=True` is active. Use Tier 1 for 2nd-order AD.
+- **JAX `B=0` validation inside `jax.jit`:** Concrete eager `B=0` inputs raise `DomainError` or `NurbsError` directly; traced `B=0` inputs inside `jax.jit`/`jax.grad`/`jax.vmap` validate via `jax.debug.callback` and raise `JaxRuntimeError`.
+- **Apple MPS limits:** MPS does not support `torch.float64` (`TypeError`) or sparse CSR (`basis_matrix_torch_csr` raises `NotImplementedError`). PyTorch's `LBFGS(..., line_search_fn="strong_wolfe")` triggers repeated host syncs on MPS; use Adam/AdamW on MPS or run L-BFGS on CPU/CUDA.
+
+---
+
+## Tutorials
+
+### PyTorch Tier 1 (1st & 2nd-Order AD)
 
 ```python
 import numpy as np
 import torch
-from rtgeomdl.torch import NurbsCurveLayer, NurbsSurfaceLayer
+import torch.nn.functional as F
+from rtgeomdl.torch import NurbsCurveLayer
 
 knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
 u_grid = np.linspace(0.0, 1.0, 64, dtype=np.float64)
 
-# Supports arbitrary leading batch dims (..., n_ctrl, dim) and deriv_order >= 0
-layer = NurbsCurveLayer(knots, degree=2, params=u_grid, deriv_order=1)
+layer = NurbsCurveLayer(
+    knots,
+    degree=2,
+    params=u_grid,
+    deriv_order=2,
+    dtype=torch.float64,
+    block_basis="auto",
+)
 
-ctrlpts = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float64, requires_grad=True)
-weights = torch.tensor([1.0, 0.7071067811865476, 1.0], dtype=torch.float64, requires_grad=True)
+ctrlpts = torch.tensor(
+    [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    dtype=torch.float64,
+    requires_grad=True,
+)
+raw_w = torch.zeros(3, dtype=torch.float64, requires_grad=True)
+weights = F.softplus(raw_w) + 1e-4
 
-ders = layer(ctrlpts, weights)  # shape: (64, 2, 2) -> [C(u), C'(u)]
-loss = (ders[:, 0, :].norm(dim=-1) - 1.0).pow(2).mean()
-loss.backward()
+ders = layer(ctrlpts, weights)  # shape: (64, 3, 2) -> [C(u), C'(u), C''(u)]
+loss = (ders[:, 0, :].norm(dim=-1) - 1.0).pow(2).mean() + 1e-3 * ders[:, 2, :].pow(2).mean()
+
+(g_p,) = torch.autograd.grad(loss, ctrlpts, create_graph=True)
+g_p.pow(2).sum().backward()
 ```
 
-### Tier 2: Differentiable Projection Distance & Linear LSQ Layer
+### PyTorch Tier 2 (Projection Distance and Linear LSQ)
 
 ```python
 import numpy as np
 import torch
 from rtgeomdl.torch import fit_curve_lsq, project_curve_distance
 
-# 1) Envelope-theorem point-to-curve distance gradient (no IFT linear solve needed)
+knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+ctrlpts = torch.tensor([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=torch.float64, requires_grad=True)
+weights = torch.tensor([1.0, np.sqrt(0.5), 1.0], dtype=torch.float64, requires_grad=True)
+
 targets = torch.randn(32, 2, dtype=torch.float64, requires_grad=True)
 dist_sq = project_curve_distance(targets, ctrlpts, knots, degree=2, weights=weights, squared=True)
 dist_sq.mean().backward()
 
-# 2) Differentiable linear B-spline LSQ fitting (exact adjoint through banded LU / Cholesky)
 t = np.linspace(0.0, 1.0, 20, dtype=np.float64)
 noisy_pts = torch.tensor(np.column_stack([t, np.sin(3.0 * t)]), dtype=torch.float64, requires_grad=True)
 fitted_ctrlpts, fitted_knots, fitted_params = fit_curve_lsq(
-    noisy_pts, degree=3, num_ctrlpts=8, pin_endpoints=True, smoothing_lambda=1e-2
+    noisy_pts, degree=3, num_ctrlpts=8, method="centripetal", pin_endpoints=True, smoothing_lambda=1e-2
 )
 fitted_ctrlpts.pow(2).sum().backward()
 ```
 
-For repeated fits with fixed `(params, knots)`, build a `rtgeomdl.CurveLsqDiffPlan` or `rtgeomdl.SurfaceLsqDiffPlan` once and pass it to `fit_curve_lsq_with_plan` / `fit_surface_lsq_with_plan` to reuse a single banded factorization across all forward and backward passes.
-
----
-
-## JAX Quickstart (`rtgeomdl.jax`)
+### JAX Tier 1 and Tier 2 (`jit` + `grad`)
 
 ```python
 import jax
@@ -94,15 +201,15 @@ from rtgeomdl import jax as rtj
 jax.config.update("jax_enable_x64", True)
 
 knots = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
-eval_fn = jax.jit(rtj.make_curve_eval_fn(knots, degree=2, params=np.linspace(0.0, 1.0, 64)))
+eval_fn = jax.jit(
+    rtj.make_curve_eval_fn(knots, degree=2, params=np.linspace(0.0, 1.0, 64), deriv_order=1)
+)
 
 ctrlpts = jnp.array([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=jnp.float64)
 weights = jnp.array([1.0, np.sqrt(0.5), 1.0], dtype=jnp.float64)
 
-# Tier 1: pure JAX — jit, vmap, and 2nd-order derivatives all work natively
 grad_p, grad_w = jax.grad(lambda p, w: jnp.sum(eval_fn(p, w) ** 2), argnums=(0, 1))(ctrlpts, weights)
 
-# Tier 2: dynamic u, projection, and LSQ via pure_callback + custom_vjp
 targets = jnp.array([[0.3, 0.4], [1.4, 0.9]], dtype=jnp.float64)
 g_x, g_p, g_w = jax.jit(
     jax.grad(
@@ -110,36 +217,99 @@ g_x, g_p, g_w = jax.jit(
         argnums=(0, 1, 2),
     )
 )(targets, ctrlpts, weights)
+
+t = np.linspace(0.0, 1.0, 20, dtype=np.float64)
+noisy = jnp.asarray(np.column_stack([t, np.sin(3.0 * t)]), dtype=jnp.float64)
+g_noisy = jax.grad(lambda q: jnp.sum(rtj.fit_curve_lsq(q, 3, 8, method="chord")[0] ** 2))(noisy)
+```
+
+### Framework-Free NumPy + SciPy `L-BFGS-B`
+
+```python
+import numpy as np
+from scipy.optimize import minimize
+import rtgeomdl as rg
+
+degree = 3
+n_ctrl = 7
+knots = rg.generate_uniform_knots(degree, n_ctrl)
+start = np.array([0.0, 0.0], dtype=np.float64)
+end = np.array([4.0, 0.0], dtype=np.float64)
+obstacles = np.array([[2.0, 0.0]], dtype=np.float64)
+min_radius = 0.8
+u_sample = np.linspace(0.0, 1.0, 64, dtype=np.float64)
+
+def assemble_ctrlpts(x_flat: np.ndarray) -> np.ndarray:
+    inner = x_flat.reshape(n_ctrl - 2, 2)
+    return np.ascontiguousarray(np.vstack([start, inner, end]), dtype=np.float64)
+
+def obj_and_grad(x_flat: np.ndarray) -> tuple[float, np.ndarray]:
+    ctrl = assemble_ctrlpts(x_flat)
+    curve = rg.NurbsCurve(degree, ctrl, knots)
+
+    smooth_weight = 1e-2
+    ders = curve.eval_ders_batch(u_sample, 2)
+    accel = ders[:, 2, :]
+    smooth_loss = float(smooth_weight * np.mean(np.sum(accel * accel, axis=-1)))
+    grad_ders = np.zeros_like(ders)
+    grad_ders[:, 2, :] = (2.0 * smooth_weight / len(u_sample)) * accel
+    smooth_vjp = rg.curve_eval_ders_vjp(curve, u_sample, 2, grad_ders)
+
+    proj = curve.project_points_batch(obstacles)
+    pen = np.maximum(0.0, min_radius - proj.distances)
+    obs_loss = float(50.0 * np.sum(pen * pen))
+    grad_d = np.ascontiguousarray(-100.0 * pen, dtype=np.float64)
+    obs_vjp = rg.project_curve_distance_vjp(curve, obstacles, proj.params, grad_d, squared=False)
+
+    total_grad_ctrl = smooth_vjp.grad_ctrlpts + obs_vjp.grad_ctrlpts
+    return smooth_loss + obs_loss, total_grad_ctrl[1:-1].ravel().copy()
+
+x0 = np.column_stack([np.linspace(0.6, 3.4, n_ctrl - 2), np.full(n_ctrl - 2, 0.15)]).ravel()
+res = minimize(obj_and_grad, x0, jac=True, method="L-BFGS-B")
+opt_curve = rg.NurbsCurve(degree, assemble_ctrlpts(res.x), knots)
+clearance = opt_curve.project_points_batch(obstacles).distances[0]
+assert clearance > 0.75
 ```
 
 ---
 
-## Mathematical & Singular-Set Contract
+## Mathematical and Singular-Set Contracts
 
-`rtgeomdl`'s differentiation kernels guarantee **zero `NaN` / `Inf` propagation** on singular geometries by implementing explicit geometric subgradient and KKT contracts:
+All differentiation kernels prevent `NaN` and `Inf` propagation on singular geometries:
 
 1. **Rational Higher-Order Derivatives (`deriv_order > degree`):**
-   - B-spline basis functions vanish identically for derivative order $k > p$, but rational curves $C(u) = A(u)/w(u)$ still have nonzero derivatives for all $k > p$. Both Rust (`curve_eval_ders_vjp`/`jvp`) and Tier 1 PyTorch/JAX layers propagate exact reverse-mode adjoints through the full Leibniz quotient recurrence.
+   Polynomial B-spline basis functions vanish for $k > p$, while rational derivatives $C^{(k)}(u)$ remain nonzero for all $k > p$ via the Leibniz quotient recurrence:
+   $$
+   C^{(k)}(u) = \frac{1}{w(u)} \left( A^{(k)}(u) - \sum_{i=1}^{k} \binom{k}{i} w^{(i)}(u)\, C^{(k-i)}(u) \right)
+   $$
+   Both Rust (`curve_eval_ders_vjp` / `jvp`) and Tier 1 PyTorch/JAX layers propagate exact adjoints through the full recurrence.
+
 2. **Projection Distance via Envelope Theorem (`project_*_distance`):**
-   - For $f(x, \theta) = \min_{u} \|C(u; \theta) - x\|_2^2$, Danskin's / Envelope Theorem gives $\nabla_x f = 2(x - C(u^*))$ and $\nabla_\theta f = 2(C(u^*) - x)^\top \partial_\theta C(u^*)$ without computing $\partial u^*/\partial(x, \theta)$ or second derivatives.
-   - When $d = \|C(u^*) - x\|_2 \le 10^{-14} \cdot \text{scale}$ and `squared=False`, the non-smooth Euclidean norm gradient returns the **Clarke zero subgradient** (`0.0`) rather than dividing by zero.
-3. **Foot-Point & Parameter Sensitivity via KKT Implicit Function Theorem (`project_curve`, `project_surface`):**
-   - Differentiating the first-order optimality condition $\langle C(u^*) - x, C'(u^*) \rangle = 0$ (and the $2 \times 2$ surface system) solves the exact scalar or $2 \times 2$ Hessian along the active constraint face:
-     - **Active boundary clamping** ($u^* \in \{u_{\min}, u_{\max}\}$ or surface edges/corners): the constrained parameter sensitivity is clamped to zero along the active face (`clamped`, `clamped_u`, `clamped_v` masks).
-     - **Interior $C^0$ kinks** (knots of multiplicity $\ge p$): treated identically to active parameter boundaries; one-sided derivatives follow the `Side::Right` convention.
-     - **Degree-2 interior $C^1$ knots:** The second derivative $C''$ (or $S_{uu}, S_{vv}$) has a genuine jump discontinuity across simple interior knots of quadratic splines, so the IFT parameter gradient $\partial u^*/\partial x$ is one-sided (`Side::Right`) there while the Envelope distance gradient remains $C^1$-smooth.
-     - **Focal points & medial axis:** When the reduced Hessian becomes singular or indefinite (e.g., center of curvature of a circular arc where $H = \|C'\|^2 + \langle C - x, C'' \rangle \le 0$, or a target equidistant from two lobes on the medial axis), the IFT parameter sensitivity is explicitly zeroed and flagged in the `singular` mask so downstream optimizers never receive `NaN`/`Inf`.
-4. **Differentiable Linear LSQ (`fit_*_lsq*`):**
-   - Backpropagates exact analytic sensitivities $\partial P / \partial Q$ through the banded LU (`m == n`, $\lambda = 0$), banded Cholesky, or stacked thin-QR solves (both unpinned and endpoint-pinned with exact endpoint cross-coupling).
-   - `fit_curve_lsq` and `fit_surface_lsq` include the **full exact implicit derivative** through data-dependent chord/centripetal parameterization (`parameterize_points` / `parameterize_grid`), auto-generated knot vectors (`average_knots` / `approx_knots`), and the fairing energy matrix (`smoothing_lambda > 0`), matching central finite differences (`torch.autograd.gradcheck` and `jax.test_util.check_grads`).
-   - `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` differentiate linearly at the pre-built plan's fixed `(params, knots)`.
+   For $f(x, \theta) = \min_{u} \|C(u; \theta) - x\|_2^2$:
+   $$
+   \nabla_x f = 2\bigl(x - C(u^*)\bigr), \qquad \nabla_\theta f = 2\bigl(C(u^*) - x\bigr)^\top \partial_\theta C(u^*)
+   $$
+   When $d = \|C(u^*) - x\|_2 \le 10^{-14} \cdot \text{scale}$ and `squared=False`, the kernel returns the Clarke zero subgradient (`0.0`).
+
+3. **Foot-Point and Parameter Sensitivity via 4-State KKT IFT (`project_curve`, `project_surface`):**
+   - **Active boundaries** ($u^* \in \{u_{\min}, u_{\max}\}$ or surface edges/corners): parameter sensitivity is zeroed along the active constraint face (`clamped`, `clamped_u`, `clamped_v`).
+   - **Interior $C^0$ kinks** (knot multiplicity $= p$): treated identically to active boundaries; one-sided derivatives use `Side::Right`.
+   - **Interior $C^{-1}$ jumps** (knot multiplicity $\ge p + 1$): evaluates the actual closest branch (`Side::Left` or `Side::Right`).
+   - **Degree-2 interior $C^1$ knots:** $C''$ (or $S_{uu}, S_{vv}$) has a jump discontinuity; IFT parameter sensitivity uses `Side::Right` while the Envelope distance gradient remains $C^1$-smooth.
+   - **Focal points and medial axis:** When the reduced Hessian is singular or indefinite ($H = \|C'\|^2 + \langle C - x, C'' \rangle \le 0$), parameter sensitivity is zeroed and flagged in `singular`.
+
+4. **Differentiable Linear LSQ (`fit_*_lsq*`, `CurveLsqDiffPlan`, `SurfaceLsqDiffPlan`):**
+   - Backpropagates exact $\partial P / \partial Q$ through banded LU ($m = n, \lambda = 0$), banded Cholesky ($m > n$ or $\lambda > 0$, unpinned and endpoint-pinned), or `ThinQrPlan` ($\lambda \ge 10^{12}$).
+   - `fit_curve_lsq` and `fit_surface_lsq` include the full implicit derivative through data-dependent parameterization, auto-generated knots, and `smoothing_lambda`.
+   - `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` differentiate linearly at the plan's fixed `(params, knots)`.
 
 ---
 
 ## Pure-Rust Core API (`rtgeomdl_core`)
 
-All analytic kernels are gated behind the Cargo `diff` feature (`default = ["parallel", "diff"]`), so they are enabled by default in `rtgeomdl-core` and can be omitted in minimal Rust builds with `default-features = false` (or `default-features = false, features = ["parallel"]`):
+All analytic differentiation kernels are exported at the crate root of `rtgeomdl_core` behind the default `diff` Cargo feature (`default = ["parallel", "diff"]`; omit with `default-features = false` or `default-features = false, features = ["parallel"]` for minimal geometry-only Rust builds):
 
 - **Evaluation & Derivatives:** `curve_eval_vjp`, `curve_eval_jvp`, `curve_eval_ders_vjp`, `curve_eval_ders_jvp`, `surface_eval_vjp`, `surface_eval_jvp`, `surface_eval_grid_vjp`, `surface_eval_ders1_vjp`
 - **Projection:** `project_curve_distance_vjp`, `project_curve_vjp`, `project_surface_distance_vjp`, `project_surface_vjp`
 - **Differentiable LSQ:** `CurveLsqDiffPlan`, `SurfaceLsqDiffPlan`
+- **Result Types:** `CurveEvalVjp`, `SurfaceEvalVjp`, `ProjectDistanceVjp`, `CurveProjectVjp`, `SurfaceProjectVjp`
