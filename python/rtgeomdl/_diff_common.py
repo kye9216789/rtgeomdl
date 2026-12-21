@@ -251,6 +251,16 @@ def broadcast_project_shapes(
     return batch, shared_geom
 
 
+def validate_finite_f64(arr: np.ndarray, context: str) -> None:
+    if arr.size > 0 and not bool(np.all(np.isfinite(arr))):
+        raise NurbsError(f"non-finite value encountered in {context}")
+
+
+def validate_positive_weights_f64(arr: np.ndarray) -> None:
+    if arr.size > 0 and not bool(np.all(np.isfinite(arr) & (arr > 0.0))):
+        raise NurbsError("non-positive or non-finite weight encountered in weights")
+
+
 def validate_empty_project_curve(
     t_np: np.ndarray | None,
     p_np: np.ndarray | None,
@@ -265,14 +275,14 @@ def validate_empty_project_curve(
     cosine_tol: float,
     max_iter: int,
 ) -> None:
-    if t_np is not None and t_np.size > 0 and not bool(np.all(np.isfinite(t_np))):
-        raise NurbsError("non-finite value encountered in target_point")
-    if p_np is not None and p_np.size > 0 and not bool(np.all(np.isfinite(p_np))):
-        raise NurbsError("non-finite value encountered in ctrlpts")
-    if w_np is not None and w_np.size > 0 and not bool(np.all(np.isfinite(w_np) & (w_np > 0.0))):
-        raise NurbsError("non-positive or non-finite weight encountered in weights")
-    if init_u_np is not None and init_u_np.size > 0 and not bool(np.all(np.isfinite(init_u_np))):
-        raise NurbsError("non-finite value encountered in init_u")
+    if t_np is not None:
+        validate_finite_f64(t_np, "target_point")
+    if p_np is not None:
+        validate_finite_f64(p_np, "ctrlpts")
+    if w_np is not None:
+        validate_positive_weights_f64(w_np)
+    if init_u_np is not None:
+        validate_finite_f64(init_u_np, "init_u")
     w_struct = np.ones((n_ctrl,), dtype=np.float64) if has_weights else None
     dummy = NurbsCurve(degree, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_struct)
     dummy.project_points_batch(
@@ -300,12 +310,12 @@ def validate_empty_project_surface(
     cosine_tol: float,
     max_iter: int,
 ) -> None:
-    if t_np is not None and t_np.size > 0 and not bool(np.all(np.isfinite(t_np))):
-        raise NurbsError("non-finite value encountered in target_point")
-    if p_np is not None and p_np.size > 0 and not bool(np.all(np.isfinite(p_np))):
-        raise NurbsError("non-finite value encountered in ctrlpts")
-    if w_np is not None and w_np.size > 0 and not bool(np.all(np.isfinite(w_np) & (w_np > 0.0))):
-        raise NurbsError("non-positive or non-finite weight encountered in weights")
+    if t_np is not None:
+        validate_finite_f64(t_np, "target_point")
+    if p_np is not None:
+        validate_finite_f64(p_np, "ctrlpts")
+    if w_np is not None:
+        validate_positive_weights_f64(w_np)
     w_struct = np.ones((nu, nv), dtype=np.float64) if has_weights else None
     dummy = NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_struct)
     dummy.project_points_batch(

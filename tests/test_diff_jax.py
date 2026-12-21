@@ -1320,3 +1320,123 @@ def test_jax_batched_project_curve_and_surface_jit_vmap_check_grads_and_empty() 
         jax.jit(lambda u0_: rtj.project_curve_distance(t1_j, cp_b[0], knots, deg, init_u=u0_))(
             jnp.array(0.5)
         )
+
+    with pytest.raises(rt.DomainError):
+        jax.vmap(
+            jax.grad(
+                lambda t_, p_: jnp.sum(rtj.project_curve_distance(t_, p_, knots, deg, max_iter=0)),
+                argnums=(0, 1),
+            )
+        )(t_v0, p_v0)
+    with pytest.raises(rt.NurbsError):
+        jax.jit(
+            jax.vmap(
+                jax.grad(
+                    lambda t_, p_: jnp.sum(rtj.project_curve_distance(t_, p_, bad_knots, deg)),
+                    argnums=(0, 1),
+                )
+            )
+        )(t_v0, p_v0)
+    p_nan0 = p_nan[0]
+    with pytest.raises(rt.NurbsError):
+        jax.jit(
+            jax.vmap(jax.grad(lambda t_: jnp.sum(rtj.project_curve_distance(t_, p_nan0, knots, deg))))
+        )(t_v0)
+    with pytest.raises(Exception):
+        jax.jit(
+            lambda pb: jax.vmap(
+                jax.grad(lambda t_: jnp.sum(rtj.project_curve_distance(t_, pb, knots, deg)))
+            )(t_v0)
+        )(p_nan[0]).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(
+            lambda wb: jax.vmap(
+                jax.grad(
+                    lambda t_, p_: jnp.sum(
+                        rtj.project_curve_distance(t_, p_, knots, deg, weights=wb)
+                    ),
+                    argnums=(0, 1),
+                )
+            )(t_v0, p_v0)
+        )(w_neg[0]).block_until_ready()
+    with pytest.raises(rt.DomainError):
+        jax.vmap(jax.jit(lambda t_, p_: rtj.project_curve_distance(t_, p_, knots, deg, max_iter=0)))(
+            t_v0, p_v0
+        )
+    with pytest.raises(rt.NurbsError):
+        jax.vmap(jax.jit(lambda t_: rtj.project_curve_distance(t_, p_nan0, knots, deg)))(t_v0)
+    with pytest.raises(rt.DomainError):
+        jax.jit(
+            jax.vmap(
+                jax.grad(
+                    lambda t_, p_: jnp.sum(
+                        rtj.project_surface_distance(t_, p_, ku, kv, pu, pv, max_iter=0)
+                    ),
+                    argnums=(0, 1),
+                )
+            )
+        )(st_v0, sp_v0)
+    with pytest.raises(Exception):
+        jax.jit(
+            lambda pb: jax.vmap(
+                jax.grad(lambda t_: jnp.sum(rtj.project_surface(t_, pb, ku, kv, pu, pv)[3]))
+            )(st_v0)
+        )(sp_nan[0]).block_until_ready()
+
+    with pytest.raises(Exception):
+        jax.jit(
+            lambda pb: jax.vmap(
+                lambda ti: jax.vmap(lambda pi: rtj.project_curve_distance(ti, pi, knots, deg))(pb)
+            )(t_v0)
+        )(p_nan).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(
+            lambda tb: jax.vmap(
+                lambda ti: jax.vmap(lambda pi: rtj.project_curve_distance(ti, pi, knots, deg))(p_v0)
+            )(tb)
+        )(jnp.full((2, 4, dim), jnp.nan, dtype=jnp.float64)).block_until_ready()
+    with pytest.raises(Exception):
+        jax.jit(
+            lambda tb, pb: jax.vmap(
+                lambda ti, pi: jax.vmap(lambda tij: rtj.project_curve_distance(tij, pi, knots, deg))(
+                    ti
+                )
+            )(tb, pb)
+        )(jnp.empty((2, 0, 4, dim), dtype=jnp.float64), p_nan).block_until_ready()
+
+    import rtgeomdl.jax._common as _jc
+
+    rt_calls = [0]
+    orig_fin = _jc._validate_finite_f64
+    orig_wt = _jc._validate_positive_weights_f64
+    orig_emp = _jc._validate_empty_project_curve
+    try:
+        _jc._validate_finite_f64 = lambda *a, **kw: (
+            rt_calls.__setitem__(0, rt_calls[0] + 1),
+            orig_fin(*a, **kw),
+        )[1]
+        _jc._validate_positive_weights_f64 = lambda *a, **kw: (
+            rt_calls.__setitem__(0, rt_calls[0] + 1),
+            orig_wt(*a, **kw),
+        )[1]
+        _jc._validate_empty_project_curve = lambda *a, **kw: (
+            rt_calls.__setitem__(0, rt_calls[0] + 1),
+            orig_emp(*a, **kw),
+        )[1]
+        fn_vg = jax.jit(
+            jax.vmap(
+                jax.grad(
+                    lambda t_, p_: jnp.sum(rtj.project_curve_distance(t_, p_, knots, deg)),
+                    argnums=0,
+                ),
+                in_axes=(0, 0),
+            )
+        )
+        _ = fn_vg(t_b, cp_b).block_until_ready()
+        rt_calls[0] = 0
+        _ = fn_vg(t_b, cp_b).block_until_ready()
+        assert rt_calls[0] == 0
+    finally:
+        _jc._validate_finite_f64 = orig_fin
+        _jc._validate_positive_weights_f64 = orig_wt
+        _jc._validate_empty_project_curve = orig_emp
