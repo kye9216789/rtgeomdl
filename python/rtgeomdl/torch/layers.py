@@ -7,9 +7,11 @@ import numpy.typing as npt
 import torch
 from torch import Tensor, nn
 
-from rtgeomdl._diff_common import build_dense_basis_chunk as _build_dense_basis_chunk
+from rtgeomdl._diff_common import (
+    DENSE_BASIS_MAX_ELEMS as _DENSE_BASIS_MAX_ELEMS,
+    build_dense_basis_chunk as _build_dense_basis_chunk,
+)
 from rtgeomdl.torch._common import (
-    _DENSE_BASIS_MAX_ELEMS,
     _accum_dtype,
     _extract_banded_basis,
     _is_functorch_tensor,

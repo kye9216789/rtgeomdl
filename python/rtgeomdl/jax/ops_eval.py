@@ -29,13 +29,11 @@ from rtgeomdl.jax._common import (
     _check_empty_surface_jax,
     _ensure_float_array,
     _host_f64,
-    _pack_f64,
     _promote_jax_dtype,
     _pure_callback,
     _require_min_ndim,
     _require_ndim,
     _snap_params_to_domain,
-    _unpack_f64,
 )
 
 

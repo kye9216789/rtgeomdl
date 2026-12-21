@@ -9,10 +9,7 @@ from torch import Tensor
 
 from rtgeomdl._core import basis_matrix_csr
 from rtgeomdl._diff_common import (
-    DENSE_BASIS_MAX_CTRL as _DENSE_BASIS_MAX_CTRL,
-    DENSE_BASIS_MAX_ELEMS as _DENSE_BASIS_MAX_ELEMS,
     extract_banded_basis as _extract_banded_basis_np,
-    reduce_broadcast_grad as _reduce_broadcast_grad,
     snap_params_to_domain as _snap_params_to_domain_np,
 )
 

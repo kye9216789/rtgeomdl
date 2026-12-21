@@ -30,5 +30,5 @@ assert np.allclose(B @ fit.curve.ctrlpts, pts)
 ## Rust Core (`rtgeomdl-core`)
 
 - `#![forbid(unsafe_code)]` across the entire core crate.
-- Optional `parallel` Cargo feature (`default = ["parallel"]`): disable with `--no-default-features` for single-threaded or WASM/embedded builds.
+- Optional `parallel` and `diff` Cargo features (`default = ["parallel", "diff"]`): disable with `--no-default-features` for single-threaded, geometry-only, or WASM/embedded builds.
 - Curated flat public facade (`rtgeomdl_core::*`) guarded by snapshot tests and `cargo-deny`.

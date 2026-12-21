@@ -8,8 +8,9 @@ import torch
 from torch import Tensor
 
 from rtgeomdl._diff_common import (
+    DENSE_BASIS_MAX_CTRL as _DENSE_BASIS_MAX_CTRL,
+    DENSE_BASIS_MAX_ELEMS as _DENSE_BASIS_MAX_ELEMS,
     build_dense_basis as _build_dense_basis,
-    build_dense_basis_chunk as _build_dense_basis_chunk,
 )
 from rtgeomdl.torch._common import (
     _BLOCK_BASIS_MAX_BLOCKS,
@@ -19,9 +20,7 @@ from rtgeomdl.torch._common import (
     _BMM_BWD_CHUNK_TARGET_BYTES,
     _BMM_BWD_MAX_CHUNKS,
     _DENSE_BASIS_FORCED_MAX_ELEMS,
-    _DENSE_BASIS_MAX_CTRL,
     _DENSE_BASIS_MAX_CTRL_F32,
-    _DENSE_BASIS_MAX_ELEMS,
     _DENSE_BASIS_MAX_ELEMS_F32,
     _accum_dtype,
     _autocast_disabled_active,

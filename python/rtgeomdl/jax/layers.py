@@ -5,7 +5,6 @@ from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import numpy.typing as npt
 
 from rtgeomdl._diff_common import build_dense_basis as _build_dense_basis
