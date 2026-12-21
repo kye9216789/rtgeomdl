@@ -27,7 +27,7 @@ use rtgeomdl_core::{
     surface_eval_jvp as core_surface_eval_jvp, surface_eval_vjp as core_surface_eval_vjp,
     surface_eval_vjp_batch as core_surface_eval_vjp_batch, CurveEvalVjp as CoreCurveEvalVjp,
     CurveLsqDiffPlan as CoreCurveLsqDiffPlan, CurveProjectVjp as CoreCurveProjectVjp,
-    NurbsError as CoreNurbsError, ProjectDistanceVjp as CoreProjectDistanceVjp,
+    ProjectDistanceVjp as CoreProjectDistanceVjp,
     SurfaceEvalVjp as CoreSurfaceEvalVjp, SurfaceLsqDiffPlan as CoreSurfaceLsqDiffPlan,
     SurfaceProjectVjp as CoreSurfaceProjectVjp,
 };
@@ -1425,10 +1425,10 @@ fn extract_curve_vjp_weights<'py>(
         Some(obj) => {
             if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
                 if arr1.shape()[0] != num_ctrlpts {
-                    return Err(to_py_err(CoreNurbsError::InvalidWeightsLength {
-                        expected: num_ctrlpts,
-                        actual: arr1.shape()[0],
-                    }));
+                    return Err(PyValueError::new_err(format!(
+                        "weights must have shape ({num_ctrlpts},) or ({batch_size}, {num_ctrlpts}), got ({},)",
+                        arr1.shape()[0]
+                    )));
                 }
                 Ok((Some(CurveVjpWeightGuard::OneD(arr1)), true))
             } else if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {

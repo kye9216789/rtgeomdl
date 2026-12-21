@@ -9,7 +9,10 @@ use crate::basis::{
     MAX_SURFACE_DERIV_ORDER,
 };
 use crate::error::NurbsError;
-use crate::homog::{pow2_max_scale, rat_deriv_quotient_2d_unchecked};
+use crate::homog::{
+    cp_needs_weight_norm, cp_scale_bounds, pow2_ceil_scale, pow2_max_scale,
+    rat_deriv_quotient_2d_unchecked,
+};
 use crate::knot::validate_knot_vector;
 #[cfg(feature = "parallel")]
 use crate::parallel::plan_parallel_chunk;
@@ -78,6 +81,57 @@ fn div_pow_kl(mut val: f64, hu: f64, k: usize, hv: f64, l: usize) -> f64 {
 }
 
 #[inline]
+fn active_patch_weight_scale_opt(
+    bu: &[f64],
+    bv: &[f64],
+    weights: &[f64],
+    first_u: usize,
+    first_v: usize,
+    nv: usize,
+    force_w_norm: bool,
+) -> Option<(f64, bool)> {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (l, &nu_l) in bu.iter().enumerate() {
+        if nu_l == 0.0 {
+            continue;
+        }
+        let row_base = (first_u + l) * nv + first_v;
+        for (k, &nv_k) in bv.iter().enumerate() {
+            if nv_k == 0.0 {
+                continue;
+            }
+            let a = weights[row_base + k].abs();
+            if a < w_min {
+                w_min = a;
+            }
+            if a > w_max {
+                w_max = a;
+            }
+        }
+    }
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
+    }
+    if !force_w_norm && w_min >= 1e-30 && w_max <= 1e30 {
+        Some((1.0, false))
+    } else {
+        let (s, extra_half, _) = pow2_ceil_scale(w_max);
+        Some((s, extra_half))
+    }
+}
+
+#[inline]
+fn scale_w_ceil(w: f64, divisor: f64, extra_half: bool) -> f64 {
+    let v = if divisor == 1.0 { w } else { w / divisor };
+    if extra_half {
+        v * 0.5
+    } else {
+        v
+    }
+}
+
+#[inline]
 fn scale_w(w: f64, divisor: f64) -> f64 {
     if divisor == 1.0 {
         w
@@ -87,7 +141,11 @@ fn scale_w(w: f64, divisor: f64) -> f64 {
 }
 
 #[inline]
-fn global_weight_scale_if_safe(weights: &[f64]) -> Option<f64> {
+fn global_weight_scale_if_safe(
+    weights: &[f64],
+    max_abs_cp: f64,
+    min_nz_cp: f64,
+) -> Option<f64> {
     let mut w_max = 0.0_f64;
     let mut w_min = f64::INFINITY;
     for &w in weights {
@@ -99,15 +157,34 @@ fn global_weight_scale_if_safe(weights: &[f64]) -> Option<f64> {
             w_min = a;
         }
     }
-    if w_min >= 1e-30 && w_max <= 1e30 {
-        return Some(1.0);
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
     }
-    let ws = pow2_max_scale(w_max);
-    if w_min / ws >= 1e-250 && w_max / ws <= 1e250 {
-        Some(ws)
+    let force = cp_needs_weight_norm(max_abs_cp, min_nz_cp);
+    let ws = if !force && w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
     } else {
-        None
+        let (s, extra_half, _) = pow2_ceil_scale(w_max);
+        if extra_half {
+            return None;
+        }
+        s
+    };
+    let w_min_s = w_min / ws;
+    let w_max_s = w_max / ws;
+    if w_min_s < 1e-250 || w_max_s > 1e250 {
+        return None;
     }
+    if max_abs_cp > 0.0 {
+        let prod = w_max_s * max_abs_cp;
+        if !prod.is_finite() || prod > 1e250 {
+            return None;
+        }
+    }
+    if min_nz_cp.is_finite() && w_min_s * min_nz_cp < 1e-280 {
+        return None;
+    }
+    Some(ws)
 }
 
 impl NurbsSurface {
@@ -700,6 +777,8 @@ impl NurbsSurface {
             let mut patch = [[0.0_f64; 4]; 16];
             let mut w_min = f64::INFINITY;
             let mut w_max = 0.0_f64;
+            let mut cp_max = 0.0_f64;
+            let mut cp_min_nz = f64::INFINITY;
             for l in 0..p1 {
                 let row = (first_u + l) * nv + first_v;
                 for k in 0..q1 {
@@ -712,15 +791,24 @@ impl NurbsSurface {
                     if a > w_max {
                         w_max = a;
                     }
+                    for &c in &pt[..3] {
+                        let ac = c.abs();
+                        if ac > cp_max {
+                            cp_max = ac;
+                        }
+                        if ac > 0.0 && ac < cp_min_nz {
+                            cp_min_nz = ac;
+                        }
+                    }
                 }
             }
             let rational = self.weights.is_some();
-            if rational && (w_min < 1e-30 || w_max > 1e30) {
-                let ws = pow2_max_scale(w_max);
-                if ws != 1.0 {
+            if rational && (w_min < 1e-30 || w_max > 1e30 || cp_needs_weight_norm(cp_max, cp_min_nz)) {
+                let (ws, extra_half, _) = pow2_ceil_scale(w_max);
+                if ws != 1.0 || extra_half {
                     for l in 0..p1 {
                         for k in 0..q1 {
-                            patch[l * 4 + k][3] /= ws;
+                            patch[l * 4 + k][3] = scale_w_ceil(patch[l * 4 + k][3], ws, extra_half);
                         }
                     }
                 }
@@ -1118,25 +1206,33 @@ impl NurbsSurface {
 
         let row_stride = r_u * ncomp;
         let work_per_item = self.grid_contract_work_per_item(nu_eval, r_u);
+        let (max_abs_cp, min_nz_cp) = cp_scale_bounds(&self.ctrlpts);
+        let force_w_norm = cp_needs_weight_norm(max_abs_cp, min_nz_cp);
         let grid_w_scale = match self.weights.as_deref() {
-            Some(w) => global_weight_scale_if_safe(w),
+            Some(w) => global_weight_scale_if_safe(w, max_abs_cp, min_nz_cp),
             None => Some(1.0),
         };
 
         if grid_w_scale.is_none() {
             for iu in 0..nu_eval {
                 let bu = &nu_vals[iu * p1..(iu + 1) * p1];
-                let su = spans_u[iu];
+                let first_u = spans_u[iu] - p;
                 let u_val = us[iu];
                 for jv in 0..nv_eval {
                     let bv = &nv_vals[jv * q1..(jv + 1) * q1];
                     let off = (iu * nv_eval + jv) * dim;
-                    self.contract_point(
-                        su,
+                    contract_surface_point_precomputed(
+                        &self.ctrlpts,
+                        self.weights.as_deref(),
+                        self.num_ctrlpts_v,
+                        dim,
+                        first_u,
+                        spans_v[jv] - self.degree_v,
                         bu,
-                        spans_v[jv],
                         bv,
                         u_val,
+                        force_w_norm,
+                        "NurbsSurface::eval_grid_into",
                         &mut out[off..off + dim],
                     )?;
                 }
@@ -1888,7 +1984,32 @@ impl NurbsSurface {
                 Ok(())
             }
             (Some(weights), 3) => {
-                let Some(ws) = active_patch_weight_scale(bu, bv, weights, first_u, first_v, nv)
+                let mut cp_max = 0.0_f64;
+                let mut cp_min_nz = f64::INFINITY;
+                for (l, &nu_l) in bu.iter().enumerate() {
+                    if nu_l == 0.0 {
+                        continue;
+                    }
+                    let row_base = (first_u + l) * nv + first_v;
+                    for (k, &nv_k) in bv.iter().enumerate() {
+                        if nv_k == 0.0 {
+                            continue;
+                        }
+                        let off = (row_base + k) * 3;
+                        for &c in &self.ctrlpts[off..off + 3] {
+                            let ac = c.abs();
+                            if ac > cp_max {
+                                cp_max = ac;
+                            }
+                            if ac > 0.0 && ac < cp_min_nz {
+                                cp_min_nz = ac;
+                            }
+                        }
+                    }
+                }
+                let force = cp_needs_weight_norm(cp_max, cp_min_nz);
+                let Some((ws, extra_half)) =
+                    active_patch_weight_scale_opt(bu, bv, weights, first_u, first_v, nv, force)
                 else {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 };
@@ -1904,7 +2025,7 @@ impl NurbsSurface {
                             continue;
                         }
                         let cp_idx = row_base + k;
-                        let bw = nv_k * scale_w(weights[cp_idx], ws);
+                        let bw = nv_k * scale_w_ceil(weights[cp_idx], ws, extra_half);
                         rw += bw;
                         let off = cp_idx * 3;
                         rx += bw * self.ctrlpts[off];
@@ -1932,7 +2053,32 @@ impl NurbsSurface {
                 Ok(())
             }
             (Some(weights), _) => {
-                let Some(ws) = active_patch_weight_scale(bu, bv, weights, first_u, first_v, nv)
+                let mut cp_max = 0.0_f64;
+                let mut cp_min_nz = f64::INFINITY;
+                for (l, &nu_l) in bu.iter().enumerate() {
+                    if nu_l == 0.0 {
+                        continue;
+                    }
+                    let row_base = (first_u + l) * nv + first_v;
+                    for (k, &nv_k) in bv.iter().enumerate() {
+                        if nv_k == 0.0 {
+                            continue;
+                        }
+                        let off = (row_base + k) * dim;
+                        for &c in &self.ctrlpts[off..off + dim] {
+                            let ac = c.abs();
+                            if ac > cp_max {
+                                cp_max = ac;
+                            }
+                            if ac > 0.0 && ac < cp_min_nz {
+                                cp_min_nz = ac;
+                            }
+                        }
+                    }
+                }
+                let force = cp_needs_weight_norm(cp_max, cp_min_nz);
+                let Some((ws, extra_half)) =
+                    active_patch_weight_scale_opt(bu, bv, weights, first_u, first_v, nv, force)
                 else {
                     return Err(NurbsError::ZeroRationalDenominator { u });
                 };
@@ -1958,7 +2104,7 @@ impl NurbsSurface {
                             continue;
                         }
                         let cp_idx = row_base + k;
-                        let bw = nv_k * scale_w(weights[cp_idx], ws);
+                        let bw = nv_k * scale_w_ceil(weights[cp_idx], ws, extra_half);
                         rw += bw;
                         let off = cp_idx * dim;
                         let cp = &self.ctrlpts[off..off + dim];
@@ -2121,7 +2267,7 @@ struct ValidatedSurfaceBatch<'a> {
     n_ctrl: usize,
     surf_cp_len: usize,
     w_layout: SurfaceBatchWeights<'a>,
-    surf_max_abs_cp: Vec<f64>,
+    surf_cp_bounds: Vec<(f64, f64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2212,10 +2358,11 @@ fn validate_surface_batch_inputs<'a>(
         }
     };
 
-    let mut surf_max_abs_cp = vec![0.0_f64; batch_size];
-    for (b, slot) in surf_max_abs_cp.iter_mut().enumerate() {
+    let mut surf_cp_bounds = vec![(0.0_f64, f64::INFINITY); batch_size];
+    for (b, slot) in surf_cp_bounds.iter_mut().enumerate() {
         let base = b * surf_cp_len;
         let mut max_v = 0.0_f64;
+        let mut min_nz = f64::INFINITY;
         for (local_idx, &value) in ctrlpts_batch[base..base + surf_cp_len].iter().enumerate() {
             if !value.is_finite() {
                 return Err(NurbsError::NonFiniteValue {
@@ -2228,8 +2375,11 @@ fn validate_surface_batch_inputs<'a>(
             if a > max_v {
                 max_v = a;
             }
+            if a > 0.0 && a < min_nz {
+                min_nz = a;
+            }
         }
-        *slot = max_v;
+        *slot = (max_v, min_nz);
     }
 
     for &u in us {
@@ -2255,7 +2405,7 @@ fn validate_surface_batch_inputs<'a>(
         n_ctrl,
         surf_cp_len,
         w_layout,
-        surf_max_abs_cp,
+        surf_cp_bounds,
     })
 }
 
@@ -2343,29 +2493,9 @@ fn contract_surface_point_precomputed(
             Ok(())
         }
         Some(ws) => {
-            let mut scale = active_patch_weight_scale(bu, bv, ws, first_u, first_v, nv)
-                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
-            if force_w_norm && scale == 1.0 {
-                let mut w_max = 0.0_f64;
-                for (l, &nu_l) in bu.iter().enumerate() {
-                    if nu_l == 0.0 {
-                        continue;
-                    }
-                    let row_base = (first_u + l) * nv + first_v;
-                    for (k, &nv_k) in bv.iter().enumerate() {
-                        if nv_k == 0.0 {
-                            continue;
-                        }
-                        let a = ws[row_base + k].abs();
-                        if a > w_max {
-                            w_max = a;
-                        }
-                    }
-                }
-                if w_max > 0.0 && w_max.is_finite() {
-                    scale = pow2_max_scale(w_max);
-                }
-            }
+            let (scale, extra_half) =
+                active_patch_weight_scale_opt(bu, bv, ws, first_u, first_v, nv, force_w_norm)
+                    .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let base0 = (first_u * nv + first_v) * dim;
             let cp0 = &ctrlpts[base0..base0 + dim];
             let mut shift_ok = true;
@@ -2404,7 +2534,7 @@ fn contract_surface_point_precomputed(
                         continue;
                     }
                     let cidx = row_base + k;
-                    let w_ij = scale_w(ws[cidx], scale);
+                    let w_ij = scale_w_ceil(ws[cidx], scale, extra_half);
                     let coeff = (nu_l * nv_k) * w_ij;
                     w_sum += coeff;
                     let off = cidx * dim;
@@ -2513,7 +2643,8 @@ pub fn eval_surfaces_batch(
                 let b = start_b + local_b;
                 let cp_b = &ctrlpts_batch[b * validated.surf_cp_len..(b + 1) * validated.surf_cp_len];
                 let w_b = validated.w_layout.for_surface(b, validated.n_ctrl);
-                let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                let (max_cp, min_nz_cp) = validated.surf_cp_bounds[b];
+                let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                 let surf_out =
                     &mut out_chunk[local_b * surf_out_stride..(local_b + 1) * surf_out_stride];
                 for i in 0..m {
@@ -2638,17 +2769,14 @@ pub fn eval_surfaces_grid_batch(
                 let b = start_b + local_b;
                 let cp_b = &ctrlpts_batch[b * validated.surf_cp_len..(b + 1) * validated.surf_cp_len];
                 let w_b = validated.w_layout.for_surface(b, validated.n_ctrl);
-                let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                let (max_cp, min_nz_cp) = validated.surf_cp_bounds[b];
+                let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                 let surf_out =
                     &mut out_chunk[local_b * surf_out_stride..(local_b + 1) * surf_out_stride];
 
-                let safe_w_scale = if force_w_norm {
-                    None
-                } else {
-                    match w_b {
-                        None => Some(1.0),
-                        Some(ws) => global_weight_scale_if_safe(ws),
-                    }
+                let safe_w_scale = match w_b {
+                    None => (!force_w_norm).then_some(1.0),
+                    Some(ws) => global_weight_scale_if_safe(ws, max_cp, min_nz_cp),
                 };
 
                 if let Some(w_scale) = safe_w_scale {

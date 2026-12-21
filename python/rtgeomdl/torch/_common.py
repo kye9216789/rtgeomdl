@@ -7,7 +7,7 @@ import numpy.typing as npt
 import torch
 from torch import Tensor
 
-from rtgeomdl._core import basis_matrix_csr
+from rtgeomdl._core import NurbsError, basis_matrix_csr
 from rtgeomdl._diff_common import (
     extract_banded_basis as _extract_banded_basis_np,
     snap_params_to_domain as _snap_params_to_domain_np,
@@ -225,6 +225,11 @@ def _broadcast_np_batch(
     if w_np is None:
         return p_batch, p_batch, None, True
     w_nd = ctrl_nd - 1
+    if w_np.shape[-w_nd:] != p_np.shape[-ctrl_nd:-1]:
+        raise NurbsError(
+            f"weights control-point shape {w_np.shape[-w_nd:]} does not match "
+            f"ctrlpts shape {p_np.shape[-ctrl_nd:-1]}"
+        )
     w_batch = w_np.shape[:-w_nd]
     batch = np.broadcast_shapes(p_batch, w_batch)
     shared_w = all(d == 1 for d in w_batch)

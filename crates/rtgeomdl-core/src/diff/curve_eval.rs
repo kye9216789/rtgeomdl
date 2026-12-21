@@ -6,7 +6,10 @@ use crate::basis::{
 use crate::bezier::binomial;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::homog::{pow2_max_scale, rat_deriv_quotient_1d_unchecked};
+use crate::homog::{
+    binary_exp, cp_needs_weight_norm, cp_scale_bounds, pow2_ceil_scale, pow2_max_scale,
+    rat_deriv_quotient_1d_unchecked, scale_pow2_i64,
+};
 use crate::knot::validate_knot_vector;
 use crate::parallel::{
     try_for_each_indexed_chunk_mut_2, try_for_each_indexed_chunk_mut_3, try_map_range_chunks,
@@ -36,21 +39,42 @@ fn curve_vjp_work_per_item(curve: &NurbsCurve, order: usize) -> usize {
         .saturating_add(64)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WeightDiv {
+    pub(super) div: f64,
+    pub(super) half: bool,
+    pub(super) exp2: i32,
+}
+
+impl WeightDiv {
+    pub(super) const ONE: Self = Self {
+        div: 1.0,
+        half: false,
+        exp2: 0,
+    };
+
+    #[inline]
+    pub(super) fn from_w_max(w_max: f64) -> Self {
+        let (div, half, exp2) = pow2_ceil_scale(w_max);
+        Self { div, half, exp2 }
+    }
+}
+
+#[inline]
+pub(super) fn scale_w_div(val: f64, wd: WeightDiv) -> f64 {
+    let v = if wd.div == 1.0 { val } else { val / wd.div };
+    if wd.half {
+        v * 0.5
+    } else {
+        v
+    }
+}
+
 #[inline]
 pub(super) fn active_curve_weight_divisor(
     basis0: &[f64],
     weights: &[f64],
     first: usize,
-) -> Option<f64> {
-    active_curve_weight_divisor_opt(basis0, weights, first, false)
-}
-
-#[inline]
-fn active_curve_weight_divisor_opt(
-    basis0: &[f64],
-    weights: &[f64],
-    first: usize,
-    force_w_norm: bool,
 ) -> Option<f64> {
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
@@ -69,7 +93,7 @@ fn active_curve_weight_divisor_opt(
     if !w_max.is_finite() || w_max <= 0.0 {
         return None;
     }
-    Some(if !force_w_norm && w_min >= 1e-30 && w_max <= 1e30 {
+    Some(if w_min >= 1e-30 && w_max <= 1e30 {
         1.0
     } else {
         pow2_max_scale(w_max)
@@ -77,11 +101,47 @@ fn active_curve_weight_divisor_opt(
 }
 
 #[inline]
-pub(super) fn safe_rat_weighted_term(coeff: f64, w_raw: f64, w_div: f64, w0: f64) -> f64 {
+fn active_curve_weight_div_opt(
+    basis0: &[f64],
+    weights: &[f64],
+    first: usize,
+    force_w_norm: bool,
+) -> Option<WeightDiv> {
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (j, &nb) in basis0.iter().enumerate() {
+        if nb == 0.0 {
+            continue;
+        }
+        let a = weights[first + j].abs();
+        if a < w_min {
+            w_min = a;
+        }
+        if a > w_max {
+            w_max = a;
+        }
+    }
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
+    }
+    Some(if !force_w_norm && w_min >= 1e-30 && w_max <= 1e30 {
+        WeightDiv::ONE
+    } else {
+        WeightDiv::from_w_max(w_max)
+    })
+}
+
+#[inline]
+pub(super) fn safe_rat_weighted_term_div(
+    coeff: f64,
+    w_raw: f64,
+    wd: WeightDiv,
+    w0: f64,
+) -> f64 {
     if coeff == 0.0 || w_raw == 0.0 {
         return 0.0;
     }
-    let wj = scale_w(w_raw, w_div);
+    let wj = scale_w_div(w_raw, wd);
     if wj.is_finite() {
         let ratio = wj / w0;
         if ratio.is_finite() {
@@ -98,13 +158,113 @@ pub(super) fn safe_rat_weighted_term(coeff: f64, w_raw: f64, w_div: f64, w0: f64
     }
     let w_scale = pow2_max_scale(w_raw.abs());
     let w_norm = w_raw / w_scale;
-    let ratio_scale = w_scale / w_div;
+    let ratio_scale = w_scale / wd.div;
     let c_scaled = if ratio_scale.is_finite() {
         coeff * ratio_scale
     } else {
-        (coeff / w_div) * w_scale
+        (coeff / wd.div) * w_scale
     };
     (c_scaled / w0) * w_norm
+}
+
+#[inline]
+pub(super) fn safe_rat_weighted_term(coeff: f64, w_raw: f64, w_div: f64, w0: f64) -> f64 {
+    safe_rat_weighted_term_div(
+        coeff,
+        w_raw,
+        WeightDiv {
+            div: w_div,
+            half: false,
+            exp2: 0,
+        },
+        w0,
+    )
+}
+
+#[inline]
+pub(super) fn mul_div_pow_k(mut a: f64, mut b: f64, h: f64, k: usize) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    if h == 1.0 || k == 0 {
+        return a * b;
+    }
+    let prod = a * b;
+    if prod.is_normal() {
+        return div_pow_k(prod, h, k);
+    }
+    let mut rem = k;
+    if h > 1.0 {
+        while rem > 0 {
+            if a.abs() >= b.abs() {
+                a /= h;
+            } else {
+                b /= h;
+            }
+            rem -= 1;
+            let p = a * b;
+            if p.is_normal() {
+                return div_pow_k(p, h, rem);
+            }
+        }
+    } else {
+        while rem > 0 {
+            if a.abs() <= b.abs() {
+                a /= h;
+            } else {
+                b /= h;
+            }
+            rem -= 1;
+            let p = a * b;
+            if p.is_normal() {
+                return div_pow_k(p, h, rem);
+            }
+        }
+    }
+    a * b
+}
+
+#[inline]
+fn div_pow_k_pow2(val: f64, h: f64, k: usize, exp2: i64) -> f64 {
+    if val == 0.0 || !val.is_finite() {
+        return val;
+    }
+    if h == 1.0 || k == 0 {
+        return scale_pow2_i64(val, exp2);
+    }
+    let v_exp = binary_exp(val.abs()) as i64;
+    let mut acc = scale_pow2_i64(val, -v_exp);
+    let h_exp = binary_exp(h) as i64;
+    let h_mant = scale_pow2_i64(h, -h_exp);
+    let mut total_exp = v_exp + exp2 - (k as i64) * h_exp;
+    for _ in 0..k {
+        acc /= h_mant;
+        let ae = binary_exp(acc.abs());
+        if ae.abs() > 256 {
+            acc = scale_pow2_i64(acc, -(ae as i64));
+            total_exp += ae as i64;
+        }
+    }
+    scale_pow2_i64(acc, total_exp)
+}
+
+#[inline]
+fn mul_div_pow_k_pow2(a: f64, b: f64, h: f64, k: usize, exp2: i64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return a * b;
+    }
+    let prod = a * b;
+    if prod.is_normal() {
+        return div_pow_k_pow2(prod, h, k, exp2);
+    }
+    let ea = binary_exp(a.abs()) as i64;
+    let eb = binary_exp(b.abs()) as i64;
+    let ma = scale_pow2_i64(a, -ea);
+    let mb = scale_pow2_i64(b, -eb);
+    div_pow_k_pow2(ma * mb, h, k, exp2 + ea + eb)
 }
 
 #[inline]
@@ -152,7 +312,7 @@ fn accumulate_curve_point_vjp_precomputed(
 
     match weights {
         None => {
-            let shift = (scale_h != 1.0 || force_w_norm) && span_shift_finite(ctrlpts, first, p1, dim);
+            let shift = span_shift_finite(ctrlpts, first, p1, dim);
             let mut du_acc = 0.0_f64;
             for (d, &gd) in grad_c.iter().enumerate() {
                 let mut c1_d = 0.0_f64;
@@ -166,20 +326,20 @@ fn accumulate_curve_point_vjp_precomputed(
                         grad_ctrlpts[cp_idx] += n0[j] * gd;
                     }
                 }
-                du_acc += gd * c1_d;
+                du_acc += mul_div_pow_k(gd, c1_d, scale_h, 1);
             }
-            Ok(div_pow_k(du_acc, scale_h, 1))
+            Ok(du_acc)
         }
         Some(weights) => {
             let shift = span_shift_finite(ctrlpts, first, p1, dim);
-            let w_div = active_curve_weight_divisor_opt(n0, weights, first, force_w_norm)
+            let w_div = active_curve_weight_div_opt(n0, weights, first, force_w_norm)
                 .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let mut w0 = 0.0_f64;
             for (j, &nb0) in n0.iter().enumerate() {
                 if nb0 == 0.0 {
                     continue;
                 }
-                w0 += nb0 * scale_w(weights[first + j], w_div);
+                w0 += nb0 * scale_w_div(weights[first + j], w_div);
             }
             if !w0.is_finite() || w0 == 0.0 {
                 return Err(NurbsError::ZeroRationalDenominator { u });
@@ -193,7 +353,7 @@ fn accumulate_curve_point_vjp_precomputed(
                         continue;
                     }
                     let idx = first + j;
-                    let wj = scale_w(weights[idx], w_div);
+                    let wj = scale_w_div(weights[idx], w_div);
                     let p_d = ctrlpts[idx * dim + d] - base_d;
                     a0_d += (nb0 * wj) * p_d;
                 }
@@ -212,7 +372,7 @@ fn accumulate_curve_point_vjp_precomputed(
                 }
                 let w_raw = weights[idx];
                 if nb0 != 0.0 {
-                    let rj = safe_rat_weighted_term(nb0, w_raw, w_div, w0);
+                    let rj = safe_rat_weighted_term_div(nb0, w_raw, w_div, w0);
                     for (d, &gd) in grad_c.iter().enumerate() {
                         grad_ctrlpts[base + d] += rj * gd;
                     }
@@ -228,18 +388,30 @@ fn accumulate_curve_point_vjp_precomputed(
                 }
                 if g_dot_diff != 0.0 {
                     if nb1 != 0.0 {
-                        du_acc += safe_rat_weighted_term(nb1 * g_dot_diff, w_raw, w_div, w0);
+                        let prod = nb1 * g_dot_diff;
+                        if prod.is_normal() {
+                            let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
+                            if term.is_finite() {
+                                du_acc += div_pow_k(term, scale_h, 1);
+                            } else {
+                                let rn = safe_rat_weighted_term_div(nb1, w_raw, w_div, w0);
+                                du_acc += mul_div_pow_k(rn, g_dot_diff, scale_h, 1);
+                            }
+                        } else {
+                            let rn = safe_rat_weighted_term_div(nb1, w_raw, w_div, w0);
+                            du_acc += mul_div_pow_k(rn, g_dot_diff, scale_h, 1);
+                        }
                     }
                     if nb0 != 0.0 {
                         if let Some(gw) = gw_opt.as_deref_mut() {
                             let num = nb0 * g_dot_diff;
-                            gw[idx] += scale_w(num / w0, w_div);
+                            gw[idx] += scale_w_div(num / w0, w_div);
                         }
                     }
                 }
             }
 
-            Ok(div_pow_k(du_acc, scale_h, 1))
+            Ok(du_acc)
         }
     }
 }
@@ -249,6 +421,7 @@ pub(crate) fn accumulate_curve_point_vjp(
     curve: &NurbsCurve,
     u: f64,
     grad_c: &[f64],
+    force_w_norm: bool,
     scratch: &mut DersBasisScratch,
     nders: &mut [f64],
     hint: &mut usize,
@@ -277,7 +450,7 @@ pub(crate) fn accumulate_curve_point_vjp(
         n1,
         scale_h,
         u,
-        false,
+        force_w_norm,
         grad_c,
         &mut c_pt,
         grad_ctrlpts,
@@ -506,6 +679,8 @@ pub fn curve_eval_vjp(
     let p = curve.degree();
     let p1 = p + 1;
     let work = curve_vjp_work_per_item(curve, 0);
+    let (max_cp, min_nz_cp) = cp_scale_bounds(curve.ctrlpts());
+    let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
 
     let partials = try_map_range_chunks(m, work, |start, end| {
         let count = end - start;
@@ -523,6 +698,7 @@ pub fn curve_eval_vjp(
                 curve,
                 params[idx],
                 gc,
+                force_w_norm,
                 &mut scratch,
                 &mut nders,
                 &mut hint,
@@ -735,7 +911,7 @@ fn accumulate_curve_ders_point_vjp_precomputed(
     p1: usize,
     order: usize,
     du_eval: usize,
-    du_vjp: usize,
+    _du_vjp: usize,
     nders: &[f64],
     h_scale: f64,
     u: f64,
@@ -750,36 +926,63 @@ fn accumulate_curve_ders_point_vjp_precomputed(
     grad_p: &mut [f64],
     grad_w: Option<&mut [f64]>,
 ) -> Result<f64, NurbsError> {
-    let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
-
-    for k in 0..=order {
-        let dst = &mut bar_c[k * dim..(k + 1) * dim];
-        let src = &g_sample[k * dim..(k + 1) * dim];
-        for d in 0..dim {
-            dst[d] = div_pow_k(src[d], h_scale, k);
+    let mut eff_order_opt = None;
+    for k in (0..=order).rev() {
+        if g_sample[k * dim..(k + 1) * dim].iter().any(|&v| v != 0.0) {
+            eff_order_opt = Some(k);
+            break;
         }
     }
+    let Some(eff_order) = eff_order_opt else {
+        return Ok(0.0);
+    };
+    if eff_order == 0 && du_eval >= 1 {
+        let c_pt_slice = if weights.is_some() {
+            &mut cd[..dim]
+        } else {
+            &mut cd[..0]
+        };
+        return accumulate_curve_point_vjp_precomputed(
+            ctrlpts,
+            weights,
+            dim,
+            first,
+            &nders[0..p1],
+            &nders[p1..2 * p1],
+            h_scale,
+            u,
+            force_w_norm,
+            &g_sample[..dim],
+            c_pt_slice,
+            grad_p,
+            grad_w,
+        );
+    }
+
+    let deg = p1 - 1;
+    let eff_du_vjp = eff_order.min(deg);
+    let eff_du_eval = (eff_order + 1).min(deg);
+    let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
 
     match weights {
         None => {
-            let shift = (h_scale != 1.0 || force_w_norm) && span_shift_finite(ctrlpts, first, p1, dim);
+            let shift = span_shift_finite(ctrlpts, first, p1, dim);
             let mut gu_tau = 0.0_f64;
-            for k in 0..=du_vjp {
-                let gk = &bar_c[k * dim..(k + 1) * dim];
+            for k in 0..=eff_du_vjp {
                 let src_k = &g_sample[k * dim..(k + 1) * dim];
                 let nk = &nders[k * p1..(k + 1) * p1];
-                for (j, &nb) in nk.iter().enumerate() {
-                    if nb == 0.0 {
+                for (d, &gd_raw) in src_k.iter().enumerate() {
+                    if gd_raw == 0.0 {
                         continue;
                     }
-                    let base = (first + j) * dim;
-                    for (d, &gd) in gk.iter().enumerate() {
-                        if gd != 0.0 {
-                            grad_p[base + d] += nb * gd;
+                    let gd = div_pow_k(gd_raw, h_scale, k);
+                    for (j, &nb) in nk.iter().enumerate() {
+                        if nb != 0.0 {
+                            grad_p[(first + j) * dim + d] += nb * gd;
                         }
                     }
                 }
-                if k < du_eval {
+                if k < eff_du_eval {
                     let nk1 = &nders[(k + 1) * p1..(k + 2) * p1];
                     for (d, &gd_raw) in src_k.iter().enumerate() {
                         if gd_raw == 0.0 {
@@ -792,7 +995,7 @@ fn accumulate_curve_ders_point_vjp_precomputed(
                                 ck1_d += nb1 * (ctrlpts[(first + j) * dim + d] - base_d);
                             }
                         }
-                        gu_tau += div_pow_k(gd_raw * ck1_d, h_scale, k + 1);
+                        gu_tau += mul_div_pow_k(gd_raw, ck1_d, h_scale, k + 1);
                     }
                 }
             }
@@ -800,11 +1003,31 @@ fn accumulate_curve_ders_point_vjp_precomputed(
         }
         Some(ws) => {
             let shift = span_shift_finite(ctrlpts, first, p1, dim);
-            let w_div = active_curve_weight_divisor_opt(&nders[0..p1], ws, first, force_w_norm)
+            let w_div = active_curve_weight_div_opt(&nders[0..p1], ws, first, force_w_norm)
                 .ok_or(NurbsError::ZeroRationalDenominator { u })?;
-            ad.fill(0.0);
-            wd.fill(0.0);
-            for k in 0..=du_eval {
+            let mut max_shifted_cp = 0.0_f64;
+            for j in 0..p1 {
+                let cp = &ctrlpts[(first + j) * dim..(first + j + 1) * dim];
+                for d in 0..dim {
+                    let base_d = if shift { cp0[d] } else { 0.0 };
+                    let a = (cp[d] - base_d).abs();
+                    if a > max_shifted_cp {
+                        max_shifted_cp = a;
+                    }
+                }
+            }
+            let cp_exp: i64 = if max_shifted_cp > 0.0
+                && (h_scale != 1.0 || !(1e-100..=1e100).contains(&max_shifted_cp))
+            {
+                binary_exp(max_shifted_cp) as i64
+            } else {
+                0
+            };
+
+            let rows_eval = eff_order + 2;
+            ad[..rows_eval * dim].fill(0.0);
+            wd[..rows_eval].fill(0.0);
+            for k in 0..=eff_du_eval {
                 let nk = &nders[k * p1..(k + 1) * p1];
                 let mut wk = 0.0_f64;
                 let ad_row = &mut ad[k * dim..(k + 1) * dim];
@@ -813,81 +1036,157 @@ fn accumulate_curve_ders_point_vjp_precomputed(
                         continue;
                     }
                     let cidx = first + j;
-                    let nw = nb * scale_w(ws[cidx], w_div);
+                    let nw = nb * scale_w_div(ws[cidx], w_div);
                     wk += nw;
                     let cp = &ctrlpts[cidx * dim..(cidx + 1) * dim];
                     for d in 0..dim {
                         let base_d = if shift { cp0[d] } else { 0.0 };
-                        ad_row[d] += nw * (cp[d] - base_d);
+                        let dp = cp[d] - base_d;
+                        if dp != 0.0 {
+                            let dp_norm = scale_pow2_i64(dp, -cp_exp);
+                            ad_row[d] += nw * dp_norm;
+                        }
                     }
                 }
                 wd[k] = wk;
             }
 
-            rat_deriv_quotient_1d_unchecked(ad, wd, dim, order + 1, u, cd)?;
+            rat_deriv_quotient_1d_unchecked(
+                &ad[..rows_eval * dim],
+                &wd[..rows_eval],
+                dim,
+                eff_order + 1,
+                u,
+                &mut cd[..rows_eval * dim],
+            )?;
             let inv_w0 = 1.0 / wd[0];
             let use_inv = inv_w0.is_finite();
 
             let mut gu_tau = 0.0_f64;
-            for k in 0..=order {
+            let mut max_g = 0.0_f64;
+            let mut min_nz_g = f64::INFINITY;
+            for k in 0..=eff_order {
                 let src_k = &g_sample[k * dim..(k + 1) * dim];
                 let ck1 = &cd[(k + 1) * dim..(k + 2) * dim];
                 for (&gd_raw, &c1d) in src_k.iter().zip(ck1.iter()) {
                     if gd_raw != 0.0 {
-                        gu_tau += div_pow_k(gd_raw * c1d, h_scale, k + 1);
+                        let ag = gd_raw.abs();
+                        if ag > max_g {
+                            max_g = ag;
+                        }
+                        if ag < min_nz_g {
+                            min_nz_g = ag;
+                        }
+                        if c1d != 0.0 {
+                            gu_tau += mul_div_pow_k_pow2(gd_raw, c1d, h_scale, k + 1, cp_exp);
+                        }
                     }
                 }
             }
 
-            bar_a.fill(0.0);
-            bar_w.fill(0.0);
+            let need_adj_scale =
+                h_scale != 1.0 || cp_exp != 0 || max_g > 1e100 || (min_nz_g.is_finite() && min_nz_g < 1e-100);
+            let e_adj: i64 = if need_adj_scale {
+                let h_exp = if h_scale == 1.0 {
+                    0i64
+                } else {
+                    binary_exp(h_scale) as i64
+                };
+                let mut e_max = i64::MIN;
+                for k in 0..=eff_order {
+                    let src_k = &g_sample[k * dim..(k + 1) * dim];
+                    for &gv in src_k {
+                        if gv != 0.0 {
+                            let e = (binary_exp(gv.abs()) as i64) - (k as i64) * h_exp;
+                            if e > e_max {
+                                e_max = e;
+                            }
+                        }
+                    }
+                }
+                if e_max == i64::MIN { 0 } else { -e_max }
+            } else {
+                0
+            };
 
-            for k in (0..=order).rev() {
+            for k in 0..=eff_order {
+                let dst = &mut bar_c[k * dim..(k + 1) * dim];
+                let src = &g_sample[k * dim..(k + 1) * dim];
+                for d in 0..dim {
+                    dst[d] = div_pow_k_pow2(src[d], h_scale, k, e_adj);
+                }
+            }
+
+            bar_a[..(eff_du_vjp + 1) * dim].fill(0.0);
+            bar_w[..=eff_du_vjp].fill(0.0);
+
+            for k in (0..=eff_order).rev() {
                 let ck_off = k * dim;
                 let mut dot_k = 0.0_f64;
                 for d in 0..dim {
                     let bc_d = bar_c[ck_off + d];
-                    if k <= du_vjp {
+                    if bc_d == 0.0 {
+                        continue;
+                    }
+                    if k <= eff_du_vjp {
                         bar_a[ck_off + d] += if use_inv {
                             bc_d * inv_w0
                         } else {
                             bc_d / wd[0]
                         };
                     }
-                    dot_k += bc_d * cd[ck_off + d];
+                    let c_d = cd[ck_off + d];
+                    if c_d != 0.0 {
+                        dot_k += bc_d * c_d;
+                    }
                 }
-                bar_w[0] -= if use_inv { dot_k * inv_w0 } else { dot_k / wd[0] };
+                if dot_k != 0.0 {
+                    bar_w[0] -= if use_inv { dot_k * inv_w0 } else { dot_k / wd[0] };
+                }
 
-                let i_max = k.min(du_vjp);
+                let i_max = k.min(eff_du_vjp);
                 for i in 1..=i_max {
                     let binom = binomial(k, i);
                     let prev_off = (k - i) * dim;
                     let mut dot_ki = 0.0_f64;
-                    let scale = if use_inv {
+                    let scale = if wd[i] == 0.0 {
+                        0.0
+                    } else if use_inv {
                         binom * wd[i] * inv_w0
                     } else {
                         (binom * wd[i]) / wd[0]
                     };
                     for d in 0..dim {
                         let bc_d = bar_c[ck_off + d];
-                        dot_ki += bc_d * cd[prev_off + d];
-                        bar_c[prev_off + d] -= scale * bc_d;
+                        if bc_d == 0.0 {
+                            continue;
+                        }
+                        let c_prev = cd[prev_off + d];
+                        if c_prev != 0.0 {
+                            dot_ki += bc_d * c_prev;
+                        }
+                        if scale != 0.0 {
+                            bar_c[prev_off + d] -= scale * bc_d;
+                        }
                     }
-                    bar_w[i] -= if use_inv {
-                        (binom * inv_w0) * dot_ki
-                    } else {
-                        (binom * dot_ki) / wd[0]
-                    };
+                    if dot_ki != 0.0 {
+                        bar_w[i] -= if use_inv {
+                            (binom * inv_w0) * dot_ki
+                        } else {
+                            (binom * dot_ki) / wd[0]
+                        };
+                    }
                 }
             }
 
             let gw = grad_w.expect("rational curve VJP requires grad_w");
+            let gw_exp = cp_exp - e_adj - (w_div.exp2 as i64);
             for j in 0..p1 {
                 let cidx = first + j;
                 let base = cidx * dim;
-                let wj = scale_w(ws[cidx], w_div);
+                let wj = scale_w_div(ws[cidx], w_div);
                 let mut gw_acc = 0.0_f64;
-                for k in 0..=du_vjp {
+                for k in 0..=eff_du_vjp {
                     let nb = nders[k * p1 + j];
                     if nb == 0.0 {
                         continue;
@@ -899,12 +1198,20 @@ fn accumulate_curve_ders_point_vjp_precomputed(
                             continue;
                         }
                         let base_d = if shift { cp0[d] } else { 0.0 };
-                        grad_p[base + d] += (wj * nb) * ba_d;
-                        dot_ap += ba_d * (ctrlpts[base + d] - base_d);
+                        grad_p[base + d] += scale_pow2_i64((wj * nb) * ba_d, -e_adj);
+                        let dp = ctrlpts[base + d] - base_d;
+                        if dp != 0.0 {
+                            dot_ap += ba_d * scale_pow2_i64(dp, -cp_exp);
+                        }
                     }
-                    gw_acc += nb * (dot_ap + bar_w[k]);
+                    let term_w = dot_ap + bar_w[k];
+                    if term_w != 0.0 {
+                        gw_acc += nb * term_w;
+                    }
                 }
-                gw[cidx] += scale_w(gw_acc, w_div);
+                if gw_acc != 0.0 {
+                    gw[cidx] += scale_pow2_i64(gw_acc, gw_exp);
+                }
             }
             Ok(gu_tau)
         }
@@ -920,7 +1227,7 @@ pub fn curve_eval_ders_vjp(
     if order == 0 {
         return curve_eval_vjp(curve, params, grad_out);
     }
-    if order >= MAX_DERIV_ORDER {
+    if order > MAX_DERIV_ORDER {
         return Err(NurbsError::InvalidRange {
             reason: "derivative order exceeds maximum supported order for VJP",
         });
@@ -959,6 +1266,8 @@ pub fn curve_eval_ders_vjp(
     let ctrlpts = curve.ctrlpts();
     let weights = curve.weights();
     let work = curve_vjp_work_per_item(curve, order);
+    let (max_cp, min_nz_cp) = cp_scale_bounds(ctrlpts);
+    let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
 
     let partials = try_map_range_chunks(m, work, |start, end| {
         let count = end - start;
@@ -1004,7 +1313,7 @@ pub fn curve_eval_ders_vjp(
                 &nders,
                 h_scale,
                 u,
-                false,
+                force_w_norm,
                 g_sample,
                 &mut ad,
                 &mut wd,
@@ -1059,7 +1368,7 @@ pub fn curve_eval_ders_jvp(
     if order == 0 {
         return curve_eval_jvp(curve, params, tan_u, tan_ctrlpts, tan_weights);
     }
-    if order >= MAX_DERIV_ORDER {
+    if order > MAX_DERIV_ORDER {
         return Err(NurbsError::InvalidRange {
             reason: "derivative order exceeds maximum supported order for JVP",
         });
@@ -1291,7 +1600,7 @@ struct ValidatedCurveVjpBatch<'a> {
     sample_stride: usize,
     curve_g_stride: usize,
     w_layout: CurveVjpWeights<'a>,
-    curve_max_abs_cp: Vec<f64>,
+    curve_cp_bounds: Vec<(f64, f64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1313,7 +1622,7 @@ fn validate_curve_vjp_batch_inputs<'a>(
     if num_ctrlpts == 0 {
         return Err(NurbsError::EmptyControlPoints);
     }
-    if order >= MAX_DERIV_ORDER {
+    if order > MAX_DERIV_ORDER {
         return Err(NurbsError::InvalidRange {
             reason: "derivative order exceeds maximum supported order for VJP",
         });
@@ -1389,10 +1698,11 @@ fn validate_curve_vjp_batch_inputs<'a>(
         }
     };
 
-    let mut curve_max_abs_cp = vec![0.0_f64; batch_size];
-    for (b, slot) in curve_max_abs_cp.iter_mut().enumerate() {
+    let mut curve_cp_bounds = vec![(0.0_f64, f64::INFINITY); batch_size];
+    for (b, slot) in curve_cp_bounds.iter_mut().enumerate() {
         let base = b * curve_cp_len;
         let mut max_v = 0.0_f64;
+        let mut min_nz = f64::INFINITY;
         for (local_idx, &value) in ctrlpts_batch[base..base + curve_cp_len].iter().enumerate() {
             if !value.is_finite() {
                 return Err(NurbsError::NonFiniteValue {
@@ -1405,8 +1715,11 @@ fn validate_curve_vjp_batch_inputs<'a>(
             if a > max_v {
                 max_v = a;
             }
+            if a > 0.0 && a < min_nz {
+                min_nz = a;
+            }
         }
-        *slot = max_v;
+        *slot = (max_v, min_nz);
     }
 
     for &u in params {
@@ -1425,7 +1738,7 @@ fn validate_curve_vjp_batch_inputs<'a>(
         sample_stride,
         curve_g_stride,
         w_layout,
-        curve_max_abs_cp,
+        curve_cp_bounds,
     })
 }
 
@@ -1559,7 +1872,8 @@ pub fn curve_eval_vjp_batch(
                         for local_b in 0..n_curves {
                             let b = start_b + local_b;
                             let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
-                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let (max_cp, min_nz_cp) = validated.curve_cp_bounds[b];
+                            let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                             let gp_b =
                                 &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
                             let gu_b = &mut gu_chunk[local_b * tile_len..(local_b + 1) * tile_len];
@@ -1605,7 +1919,8 @@ pub fn curve_eval_vjp_batch(
                             let b = start_b + local_b;
                             let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
                             let w_b = validated.w_layout.for_curve(b, num_ctrlpts);
-                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let (max_cp, min_nz_cp) = validated.curve_cp_bounds[b];
+                            let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                             let gp_b =
                                 &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
                             let gw_b =
@@ -1830,7 +2145,8 @@ pub fn curve_eval_ders_vjp_batch(
                         for local_b in 0..n_curves {
                             let b = start_b + local_b;
                             let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
-                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let (max_cp, min_nz_cp) = validated.curve_cp_bounds[b];
+                            let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                             let gp_b =
                                 &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
                             let gu_b = &mut gu_chunk[local_b * tile_len..(local_b + 1) * tile_len];
@@ -1890,7 +2206,8 @@ pub fn curve_eval_ders_vjp_batch(
                             let b = start_b + local_b;
                             let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
                             let w_b = validated.w_layout.for_curve(b, num_ctrlpts);
-                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let (max_cp, min_nz_cp) = validated.curve_cp_bounds[b];
+                            let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                             let gp_b =
                                 &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
                             let gw_b =

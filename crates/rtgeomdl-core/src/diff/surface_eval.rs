@@ -1,4 +1,7 @@
-use super::curve_eval::{safe_rat_weighted_term, scale_w};
+use super::curve_eval::{
+    mul_div_pow_k, safe_rat_weighted_term, safe_rat_weighted_term_div, scale_w, scale_w_div,
+    WeightDiv,
+};
 use super::{
     checked_product_2, checked_product_3, validate_finite_slice, validate_tangent_inputs,
     SurfaceEvalVjp,
@@ -8,7 +11,7 @@ use crate::basis::{
     DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
-use crate::homog::pow2_max_scale;
+use crate::homog::{cp_needs_weight_norm, cp_scale_bounds, pow2_ceil_scale, pow2_max_scale};
 use crate::knot::validate_knot_vector;
 use crate::parallel::{
     try_for_each_indexed_chunk_mut_2, try_for_each_indexed_chunk_mut_3, try_map_range_chunks,
@@ -62,11 +65,38 @@ pub(super) fn active_patch_weight_divisor(
     first_v: usize,
     nv: usize,
 ) -> Option<f64> {
-    active_patch_weight_divisor_opt(nu0, nv0, weights, first_u, first_v, nv, false)
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    for (a, &na) in nu0.iter().enumerate() {
+        if na == 0.0 {
+            continue;
+        }
+        let row_base = (first_u + a) * nv + first_v;
+        for (b, &mb) in nv0.iter().enumerate() {
+            if mb == 0.0 {
+                continue;
+            }
+            let av = weights[row_base + b].abs();
+            if av < w_min {
+                w_min = av;
+            }
+            if av > w_max {
+                w_max = av;
+            }
+        }
+    }
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
+    }
+    Some(if w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
+    } else {
+        pow2_max_scale(w_max)
+    })
 }
 
 #[inline]
-fn active_patch_weight_divisor_opt(
+fn active_patch_weight_div_opt(
     nu0: &[f64],
     nv0: &[f64],
     weights: &[f64],
@@ -74,7 +104,7 @@ fn active_patch_weight_divisor_opt(
     first_v: usize,
     nv: usize,
     force_w_norm: bool,
-) -> Option<f64> {
+) -> Option<WeightDiv> {
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
     for (a, &na) in nu0.iter().enumerate() {
@@ -99,9 +129,9 @@ fn active_patch_weight_divisor_opt(
         return None;
     }
     Some(if !force_w_norm && w_min >= 1e-30 && w_max <= 1e30 {
-        1.0
+        WeightDiv::ONE
     } else {
-        pow2_max_scale(w_max)
+        WeightDiv::from_w_max(w_max)
     })
 }
 
@@ -153,7 +183,15 @@ fn patch_shift_finite(
 }
 
 #[inline]
-fn strip_weight_divisor_if_safe(weights: &[f64], first_u: usize, pu1: usize, nv: usize) -> Option<f64> {
+fn strip_weight_divisor_if_safe(
+    weights: &[f64],
+    first_u: usize,
+    pu1: usize,
+    nv: usize,
+    max_shifted_cp: f64,
+    min_nz_shifted_cp: f64,
+    max_abs_grad: f64,
+) -> Option<f64> {
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
     for a in 0..pu1 {
@@ -168,15 +206,47 @@ fn strip_weight_divisor_if_safe(weights: &[f64], first_u: usize, pu1: usize, nv:
             }
         }
     }
-    if w_min >= 1e-30 && w_max <= 1e30 {
-        return Some(1.0);
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return None;
     }
-    let ws = pow2_max_scale(w_max);
-    if w_min / ws >= 1e-100 && w_max / ws <= 1e250 {
-        Some(ws)
+    let force = cp_needs_weight_norm(max_shifted_cp, min_nz_shifted_cp);
+    let ws = if !force && w_min >= 1e-30 && w_max <= 1e30 {
+        1.0
     } else {
-        None
+        let (s, extra_half, _) = pow2_ceil_scale(w_max);
+        if extra_half {
+            return None;
+        }
+        s
+    };
+    let w_min_s = w_min / ws;
+    let w_max_s = w_max / ws;
+    if w_min_s < 1e-100 || w_max_s > 1e250 {
+        return None;
     }
+    if max_shifted_cp > 0.0 {
+        let prod = w_max_s * max_shifted_cp;
+        if !prod.is_finite() || prod > 1e240 {
+            return None;
+        }
+    }
+    if min_nz_shifted_cp.is_finite() && w_min_s * min_nz_shifted_cp < 1e-280 {
+        return None;
+    }
+    if max_abs_grad > 0.0 {
+        let g_over_w = max_abs_grad / w_min_s;
+        if !g_over_w.is_finite() || g_over_w > 1e240 {
+            return None;
+        }
+        if max_shifted_cp > 0.0 {
+            let g_cp = g_over_w * max_shifted_cp;
+            let g_cp_ratio = g_cp * (w_max_s / w_min_s);
+            if !g_cp.is_finite() || g_cp > 1e240 || !g_cp_ratio.is_finite() || g_cp_ratio > 1e240 {
+                return None;
+            }
+        }
+    }
+    Some(ws)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,8 +277,7 @@ fn accumulate_surface_point_vjp_precomputed(
 
     match weights {
         None => {
-            let shift = (scale_hu != 1.0 || scale_hv != 1.0 || force_w_norm)
-                && patch_shift_finite(ctrlpts, first_u, first_v, pu1, pv1, nv, dim);
+            let shift = patch_shift_finite(ctrlpts, first_u, first_v, pu1, pv1, nv, dim);
             let mut du_acc = 0.0_f64;
             let mut dv_acc = 0.0_f64;
             for (d, &gd) in grad_s.iter().enumerate() {
@@ -242,18 +311,15 @@ fn accumulate_surface_point_vjp_precomputed(
                         sv_d += n_a0 * rv1;
                     }
                 }
-                du_acc += gd * su_d;
-                dv_acc += gd * sv_d;
+                du_acc += mul_div_pow_k(gd, su_d, scale_hu, 1);
+                dv_acc += mul_div_pow_k(gd, sv_d, scale_hv, 1);
             }
-            Ok((
-                div_pow_k(du_acc, scale_hu, 1),
-                div_pow_k(dv_acc, scale_hv, 1),
-            ))
+            Ok((du_acc, dv_acc))
         }
         Some(weights) => {
             let shift = patch_shift_finite(ctrlpts, first_u, first_v, pu1, pv1, nv, dim);
             let w_div =
-                active_patch_weight_divisor_opt(nu0, nv0, weights, first_u, first_v, nv, force_w_norm)
+                active_patch_weight_div_opt(nu0, nv0, weights, first_u, first_v, nv, force_w_norm)
                     .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let mut w0 = 0.0_f64;
             for (a, &n_a0) in nu0.iter().enumerate() {
@@ -266,7 +332,7 @@ fn accumulate_surface_point_vjp_precomputed(
                     if m_b0 == 0.0 {
                         continue;
                     }
-                    let w_ij = scale_w(weights[row * nv + first_v + b], w_div);
+                    let w_ij = scale_w_div(weights[row * nv + first_v + b], w_div);
                     rw0 += m_b0 * w_ij;
                 }
                 w0 += n_a0 * rw0;
@@ -289,7 +355,8 @@ fn accumulate_surface_point_vjp_precomputed(
                             continue;
                         }
                         let cidx = row * nv + first_v + b;
-                        let wp = scale_w(weights[cidx], w_div) * (ctrlpts[cidx * dim + d] - base_d);
+                        let wp =
+                            scale_w_div(weights[cidx], w_div) * (ctrlpts[cidx * dim + d] - base_d);
                         ra0 += m_b0 * wp;
                     }
                     a0_d += n_a0 * ra0;
@@ -321,7 +388,7 @@ fn accumulate_surface_point_vjp_precomputed(
                     let base = cidx * dim;
                     let w_raw = weights[cidx];
                     if n00 != 0.0 {
-                        let r_ab = safe_rat_weighted_term(n00, w_raw, w_div, w0);
+                        let r_ab = safe_rat_weighted_term_div(n00, w_raw, w_div, w0);
                         for (d, &gd) in grad_s.iter().enumerate() {
                             grad_ctrlpts[base + d] += r_ab * gd;
                         }
@@ -336,24 +403,45 @@ fn accumulate_surface_point_vjp_precomputed(
                     }
                     if g_dot_diff != 0.0 {
                         if n10 != 0.0 {
-                            du_acc += safe_rat_weighted_term(n10 * g_dot_diff, w_raw, w_div, w0);
+                            let prod = n10 * g_dot_diff;
+                            if prod.is_normal() {
+                                let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
+                                if term.is_finite() {
+                                    du_acc += div_pow_k(term, scale_hu, 1);
+                                } else {
+                                    let rn = safe_rat_weighted_term_div(n10, w_raw, w_div, w0);
+                                    du_acc += mul_div_pow_k(rn, g_dot_diff, scale_hu, 1);
+                                }
+                            } else {
+                                let rn = safe_rat_weighted_term_div(n10, w_raw, w_div, w0);
+                                du_acc += mul_div_pow_k(rn, g_dot_diff, scale_hu, 1);
+                            }
                         }
                         if n01 != 0.0 {
-                            dv_acc += safe_rat_weighted_term(n01 * g_dot_diff, w_raw, w_div, w0);
+                            let prod = n01 * g_dot_diff;
+                            if prod.is_normal() {
+                                let term = safe_rat_weighted_term_div(prod, w_raw, w_div, w0);
+                                if term.is_finite() {
+                                    dv_acc += div_pow_k(term, scale_hv, 1);
+                                } else {
+                                    let rn = safe_rat_weighted_term_div(n01, w_raw, w_div, w0);
+                                    dv_acc += mul_div_pow_k(rn, g_dot_diff, scale_hv, 1);
+                                }
+                            } else {
+                                let rn = safe_rat_weighted_term_div(n01, w_raw, w_div, w0);
+                                dv_acc += mul_div_pow_k(rn, g_dot_diff, scale_hv, 1);
+                            }
                         }
                         if n00 != 0.0 {
                             if let Some(gw) = gw_opt.as_deref_mut() {
-                                gw[cidx] += scale_w((n00 * g_dot_diff) / w0, w_div);
+                                gw[cidx] += scale_w_div((n00 * g_dot_diff) / w0, w_div);
                             }
                         }
                     }
                 }
             }
 
-            Ok((
-                div_pow_k(du_acc, scale_hu, 1),
-                div_pow_k(dv_acc, scale_hv, 1),
-            ))
+            Ok((du_acc, dv_acc))
         }
     }
 }
@@ -364,6 +452,7 @@ pub(crate) fn accumulate_surface_point_vjp(
     u: f64,
     v: f64,
     grad_s: &[f64],
+    force_w_norm: bool,
     scratch_u: &mut DersBasisScratch,
     scratch_v: &mut DersBasisScratch,
     nders_u: &mut [f64],
@@ -413,7 +502,7 @@ pub(crate) fn accumulate_surface_point_vjp(
         scale_hu,
         scale_hv,
         u,
-        false,
+        force_w_norm,
         grad_s,
         &mut s_pt,
         grad_ctrlpts,
@@ -758,6 +847,8 @@ pub fn surface_eval_vjp(
     let pu = surface.degree_u();
     let pv = surface.degree_v();
     let work = surface_vjp_work_per_item(surface);
+    let (max_cp, min_nz_cp) = cp_scale_bounds(surface.ctrlpts());
+    let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
 
     let partials = try_map_range_chunks(m, work, |start, end| {
         let count = end - start;
@@ -780,6 +871,7 @@ pub fn surface_eval_vjp(
                 us[idx],
                 vs[idx],
                 gs,
+                force_w_norm,
                 &mut scratch_u,
                 &mut scratch_v,
                 &mut nders_u,
@@ -1203,6 +1295,8 @@ pub fn surface_eval_grid_vjp(
         .saturating_add(nv.saturating_mul(pu1).saturating_mul(ncomp + 2))
         .saturating_add(64);
     let row_g_stride = mv * dim;
+    let (max_cp, min_nz_cp) = cp_scale_bounds(ctrlpts);
+    let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
 
     let partials = try_map_range_chunks(mu, work_per_u_row, |r_start, r_end| {
         let row_count = r_end - r_start;
@@ -1241,7 +1335,7 @@ pub fn surface_eval_grid_vjp(
                 &v_scales,
                 &v_ders,
                 has_extreme_v_scale,
-                false,
+                force_w_norm,
                 g_row,
                 &mut r0,
                 &mut r1,
@@ -1486,7 +1580,7 @@ struct ValidatedSurfaceVjpBatch<'a> {
     surf_cp_len: usize,
     surf_g_stride: usize,
     w_layout: SurfaceVjpWeights<'a>,
-    surf_max_abs_cp: Vec<f64>,
+    surf_cp_bounds: Vec<(f64, f64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1602,10 +1696,11 @@ fn validate_surface_vjp_batch_inputs<'a>(
         }
     };
 
-    let mut surf_max_abs_cp = vec![0.0_f64; batch_size];
-    for (b, slot) in surf_max_abs_cp.iter_mut().enumerate() {
+    let mut surf_cp_bounds = vec![(0.0_f64, f64::INFINITY); batch_size];
+    for (b, slot) in surf_cp_bounds.iter_mut().enumerate() {
         let base = b * surf_cp_len;
         let mut max_v = 0.0_f64;
+        let mut min_nz = f64::INFINITY;
         for (local_idx, &value) in ctrlpts_batch[base..base + surf_cp_len].iter().enumerate() {
             if !value.is_finite() {
                 return Err(NurbsError::NonFiniteValue {
@@ -1618,8 +1713,11 @@ fn validate_surface_vjp_batch_inputs<'a>(
             if a > max_v {
                 max_v = a;
             }
+            if a > 0.0 && a < min_nz {
+                min_nz = a;
+            }
         }
-        *slot = max_v;
+        *slot = (max_v, min_nz);
     }
 
     for &u in us {
@@ -1647,7 +1745,7 @@ fn validate_surface_vjp_batch_inputs<'a>(
         surf_cp_len,
         surf_g_stride,
         w_layout,
-        surf_max_abs_cp,
+        surf_cp_bounds,
     })
 }
 
@@ -1697,13 +1795,71 @@ fn surface_grid_row_vjp_precomputed(
     let ncomp = dim + usize::from(is_rat);
     let first_u = span_u - pu;
 
-    let strip_w_div = if force_w_norm {
+    let cp_ref = &ctrlpts[(first_u * nv) * dim..(first_u * nv) * dim + dim];
+    let mut strip_shift_ok = true;
+    let mut max_shifted_cp = 0.0_f64;
+    let mut min_nz_shifted_cp = f64::INFINITY;
+    for a in 0..pu1 {
+        let row = first_u + a;
+        let row_slice = &ctrlpts[row * nv * dim..(row + 1) * nv * dim];
+        for j in 0..nv {
+            let base = j * dim;
+            for d in 0..dim {
+                let diff = row_slice[base + d] - cp_ref[d];
+                if !diff.is_finite() {
+                    strip_shift_ok = false;
+                    break;
+                }
+                let ad = diff.abs();
+                if ad > max_shifted_cp {
+                    max_shifted_cp = ad;
+                }
+                if ad > 0.0 && ad < min_nz_shifted_cp {
+                    min_nz_shifted_cp = ad;
+                }
+            }
+            if !strip_shift_ok {
+                break;
+            }
+        }
+        if !strip_shift_ok {
+            break;
+        }
+    }
+
+    let mut max_abs_grad = 0.0_f64;
+    for &g in grad_out_row {
+        let ag = g.abs();
+        if ag > max_abs_grad {
+            max_abs_grad = ag;
+        }
+    }
+
+    let strip_w_div = if !strip_shift_ok {
         None
     } else {
-        weights.and_then(|ws| strip_weight_divisor_if_safe(ws, first_u, pu1, nv))
+        weights.and_then(|ws| {
+            strip_weight_divisor_if_safe(
+                ws,
+                first_u,
+                pu1,
+                nv,
+                max_shifted_cp,
+                min_nz_shifted_cp,
+                max_abs_grad,
+            )
+        })
     };
+    let nonrat_prod = max_shifted_cp * max_abs_grad;
+    let nonrat_overflow_risk =
+        !is_rat && max_shifted_cp > 0.0 && max_abs_grad > 0.0 && (!nonrat_prod.is_finite() || nonrat_prod > 1e240);
 
-    if scale_hu != 1.0 || has_extreme_v_scale || force_w_norm || (is_rat && strip_w_div.is_none()) {
+    if scale_hu != 1.0
+        || has_extreme_v_scale
+        || !strip_shift_ok
+        || nonrat_overflow_risk
+        || (is_rat && strip_w_div.is_none())
+    {
         let mut gu_r = 0.0_f64;
         for c in 0..mv {
             let first_v = v_spans[c] - pv;
@@ -1747,10 +1903,13 @@ fn surface_grid_row_vjp_precomputed(
                 let n0_a = nu0[a];
                 let n1_a = nu1[a];
                 let row_slice = &ctrlpts[row * nv * dim..(row + 1) * nv * dim];
-                for k in 0..nv * dim {
-                    let val = row_slice[k];
-                    r0[k] += n0_a * val;
-                    r1[k] += n1_a * val;
+                for j in 0..nv {
+                    let base = j * dim;
+                    for d in 0..dim {
+                        let val = row_slice[base + d] - cp_ref[d];
+                        r0[base + d] += n0_a * val;
+                        r1[base + d] += n1_a * val;
+                    }
                 }
             }
         }
@@ -1765,7 +1924,7 @@ fn surface_grid_row_vjp_precomputed(
                     let dst_off = j * ncomp;
                     let src_off = cidx * dim;
                     for d in 0..dim {
-                        let wp = w_ij * ctrlpts[src_off + d];
+                        let wp = w_ij * (ctrlpts[src_off + d] - cp_ref[d]);
                         r0[dst_off + d] += n0_a * wp;
                         r1[dst_off + d] += n1_a * wp;
                     }
@@ -1857,6 +2016,9 @@ fn surface_grid_row_vjp_precomputed(
             }
             grad_v[c] += gv_c;
             for (b, &m0) in nv0.iter().enumerate() {
+                if m0 == 0.0 {
+                    continue;
+                }
                 let j = first_v + b;
                 let off = j * dim;
                 for (d, &gt) in s_buf.iter().enumerate() {
@@ -1890,7 +2052,7 @@ fn surface_grid_row_vjp_precomputed(
                     for d in 0..dim {
                         let t_d = ta[ta_off + d];
                         grad_p[base + d] += (n0_a * w_ij) * t_d;
-                        dot_tp += t_d * ctrlpts[base + d];
+                        dot_tp += t_d * (ctrlpts[base + d] - cp_ref[d]);
                     }
                     gw[cidx] += scale_w(n0_a * (dot_tp + tw_j), w_div);
                 }
@@ -2064,7 +2226,8 @@ pub fn surface_eval_vjp_batch(
                         for local_b in 0..n_surfs {
                             let b = start_b + local_b;
                             let cp_b = &ctrlpts_batch[b * surf_cp_len..(b + 1) * surf_cp_len];
-                            let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                            let (max_cp, min_nz_cp) = validated.surf_cp_bounds[b];
+                            let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                             let gp_b = &mut gp_chunk[local_b * surf_cp_len..(local_b + 1) * surf_cp_len];
                             let guv_b = &mut guv_chunk[local_b * guv_stride..(local_b + 1) * guv_stride];
                             let g_base = b * surf_g_stride;
@@ -2116,7 +2279,8 @@ pub fn surface_eval_vjp_batch(
                             let b = start_b + local_b;
                             let cp_b = &ctrlpts_batch[b * surf_cp_len..(b + 1) * surf_cp_len];
                             let w_b = validated.w_layout.for_surface(b, n_ctrl);
-                            let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                            let (max_cp, min_nz_cp) = validated.surf_cp_bounds[b];
+                            let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                             let gp_b = &mut gp_chunk[local_b * surf_cp_len..(local_b + 1) * surf_cp_len];
                             let gw_b = &mut gw_chunk[local_b * n_ctrl..(local_b + 1) * n_ctrl];
                             let guv_b = &mut guv_chunk[local_b * guv_stride..(local_b + 1) * guv_stride];
@@ -2375,7 +2539,8 @@ pub fn surface_eval_grid_vjp_batch(
                     for local_b in 0..n_surfs {
                         let b = start_b + local_b;
                         let cp_b = &ctrlpts_batch[b * surf_cp_len..(b + 1) * surf_cp_len];
-                        let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                        let (max_cp, min_nz_cp) = validated.surf_cp_bounds[b];
+                        let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                         let gp_b = &mut gp_chunk[local_b * surf_cp_len..(local_b + 1) * surf_cp_len];
                         let (gu_b, gv_b) =
                             guv_chunk[local_b * guv_stride..(local_b + 1) * guv_stride].split_at_mut(mu);
@@ -2443,7 +2608,8 @@ pub fn surface_eval_grid_vjp_batch(
                         let b = start_b + local_b;
                         let cp_b = &ctrlpts_batch[b * surf_cp_len..(b + 1) * surf_cp_len];
                         let w_b = validated.w_layout.for_surface(b, n_ctrl);
-                        let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                        let (max_cp, min_nz_cp) = validated.surf_cp_bounds[b];
+                        let force_w_norm = cp_needs_weight_norm(max_cp, min_nz_cp);
                         let gp_b = &mut gp_chunk[local_b * surf_cp_len..(local_b + 1) * surf_cp_len];
                         let gw_b = &mut gw_chunk[local_b * n_ctrl..(local_b + 1) * n_ctrl];
                         let (gu_b, gv_b) =

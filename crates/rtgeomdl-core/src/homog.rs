@@ -86,7 +86,7 @@ pub(crate) fn exact_pow2(exp: i32) -> f64 {
 }
 
 #[inline]
-fn binary_exp(x: f64) -> i32 {
+pub(crate) fn binary_exp(x: f64) -> i32 {
     let bits = x.to_bits();
     let biased = ((bits >> 52) & 0x7ff) as i32;
     if biased != 0 {
@@ -117,6 +117,89 @@ pub(crate) fn pow2_max_scale(w_max: f64) -> f64 {
         return 1.0;
     }
     exact_pow2(binary_exp(w_max))
+}
+
+#[inline]
+pub(crate) fn pow2_ceil_scale(w_max: f64) -> (f64, bool, i32) {
+    if w_max <= 0.0 || !w_max.is_finite() {
+        return (1.0, false, 0);
+    }
+    let e = binary_exp(w_max);
+    let s = exact_pow2(e);
+    if w_max > s {
+        if e < 1023 {
+            (exact_pow2(e + 1), false, e + 1)
+        } else {
+            (s, true, e + 1)
+        }
+    } else {
+        (s, false, e)
+    }
+}
+
+#[cfg(feature = "diff")]
+#[inline]
+pub(crate) fn scale_pow2(mut val: f64, mut exp2: i32) -> f64 {
+    if val == 0.0 || exp2 == 0 || !val.is_finite() {
+        return val;
+    }
+    while exp2 > 0 {
+        let step = exp2.min(1023);
+        val *= exact_pow2(step);
+        exp2 -= step;
+        if !val.is_finite() {
+            return val;
+        }
+    }
+    while exp2 < 0 {
+        let step = exp2.max(-1022);
+        val *= exact_pow2(step);
+        exp2 -= step;
+        if val == 0.0 {
+            return 0.0;
+        }
+    }
+    val
+}
+
+#[cfg(feature = "diff")]
+#[inline]
+pub(crate) fn scale_pow2_i64(val: f64, exp2: i64) -> f64 {
+    if val == 0.0 || exp2 == 0 || !val.is_finite() {
+        return val;
+    }
+    if exp2 > 2200 {
+        return if val.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if exp2 < -2200 {
+        return 0.0;
+    }
+    scale_pow2(val, exp2 as i32)
+}
+
+#[inline]
+pub(crate) fn cp_scale_bounds(ctrlpts: &[f64]) -> (f64, f64) {
+    let mut max_abs = 0.0_f64;
+    let mut min_nz = f64::INFINITY;
+    for &v in ctrlpts {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+        if a > 0.0 && a < min_nz {
+            min_nz = a;
+        }
+    }
+    (max_abs, min_nz)
+}
+
+#[inline]
+pub(crate) fn cp_needs_weight_norm(max_abs: f64, min_nz: f64) -> bool {
+    max_abs > 1e100 || (min_nz.is_finite() && min_nz < 1e-200)
 }
 
 #[inline]
@@ -302,11 +385,17 @@ fn rat_deriv_quotient_1d_fixed<const D: usize, const R: usize>(
         let row_k = k * D;
         let mut acc: [f64; D] = std::array::from_fn(|d| ad_flat[row_k + d]);
         for (i_m1, &wi) in wd[1..=k].iter().enumerate() {
+            if wi == 0.0 {
+                continue;
+            }
             let i = i_m1 + 1;
             let coeff = pascal_row[i] * wi;
             let prev = (k - i) * D;
             for d in 0..D {
-                acc[d] -= coeff * out[prev + d];
+                let p = out[prev + d];
+                if p != 0.0 {
+                    acc[d] -= coeff * p;
+                }
             }
         }
         for d in 0..D {

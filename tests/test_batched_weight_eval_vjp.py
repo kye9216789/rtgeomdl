@@ -322,3 +322,189 @@ print(h.hexdigest())
         out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True).strip()
         digests.append(out)
     assert len(set(digests)) == 1, f"Non-deterministic across threads: {digests}"
+
+
+def test_batched_weight_r1_extreme_scale_translation_and_error_regressions():
+    rng = np.random.default_rng(4201)
+
+    knots_lin = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    cp_tiny = np.array([[[1e-300], [3e-300]]], dtype=np.float64)
+    w_mod = np.array([[1e-30, 3e-30]], dtype=np.float64)
+    vjp_tiny = curve_eval_vjp_batch(
+        knots_lin, 1, cp_tiny, np.array([0.5]), np.array([[[1e300]]]), weights=w_mod
+    )
+    np.testing.assert_allclose(vjp_tiny.grad_u, [1.5], rtol=1e-13)
+    np.testing.assert_allclose(vjp_tiny.grad_weights, [[-3.75e29, 1.25e29]], rtol=1e-13)
+    assert abs(float(np.sum(w_mod[0] * vjp_tiny.grad_weights[0]))) < 1e-13
+
+    ku2 = np.array([0.0, 0.0, 0.5, 1.0, 1.0], dtype=np.float64)
+    kv2 = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    scp_tiny = np.full((1, 3, 2, 1), 1e-100, dtype=np.float64)
+    sw_mixed = np.full((1, 3, 2), 1e-250, dtype=np.float64)
+    sw_mixed[0, 0, 0] = 1.0
+    sb = eval_surfaces_batch(
+        ku2, kv2, 1, 1, scp_tiny, np.array([0.75]), np.array([0.5]), weights=sw_mixed
+    )
+    sg = eval_surfaces_grid_batch(
+        ku2, kv2, 1, 1, scp_tiny, np.array([0.75]), np.array([0.5]), weights=sw_mixed
+    )
+    np.testing.assert_allclose(sb, 1e-100, rtol=1e-14)
+    np.testing.assert_allclose(sg, 1e-100, rtol=1e-14)
+
+    ku = kv = np.array([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_sub = rng.uniform(-1.0, 1.0, (1, 4, 4, 3)) * 1e-300
+    w_sub = np.full((1, 4, 4), 1e-25, dtype=np.float64)
+    us = np.array([0.25, 0.5, 0.75])
+    vs = np.array([0.2, 0.6, 0.8])
+    uu, vv = np.meshgrid(us, vs, indexing="ij")
+    uf = np.ascontiguousarray(uu.ravel())
+    vf = np.ascontiguousarray(vv.ravel())
+    gh = rng.uniform(-1.0, 1.0, (1, 3, 3, 3))
+    eg = eval_surfaces_grid_batch(ku, kv, 2, 2, cp_sub, us, vs, weights=w_sub)
+    ep = eval_surfaces_batch(ku, kv, 2, 2, cp_sub, uf, vf, weights=w_sub).reshape(1, 3, 3, 3)
+    s_single = NurbsSurface(2, 2, cp_sub[0], ku, kv, w_sub[0])
+    np.testing.assert_allclose(eg, ep, rtol=1e-13, atol=0.0)
+    np.testing.assert_allclose(s_single.eval_grid(us, vs), ep[0], rtol=1e-13, atol=0.0)
+    np.testing.assert_allclose(
+        s_single.eval_batch(uf, vf).reshape(3, 3, 3), ep[0], rtol=1e-13, atol=0.0
+    )
+    assert np.max(np.abs(eg)) > 1e-301
+    rgv = surface_eval_grid_vjp_batch(ku, kv, 2, 2, cp_sub, us, vs, gh, weights=w_sub)
+    rpv = surface_eval_vjp_batch(
+        ku, kv, 2, 2, cp_sub, uf, vf, np.ascontiguousarray(gh.reshape(1, 9, 3)), weights=w_sub
+    )
+    np.testing.assert_allclose(rgv.grad_u, rpv.grad_u.reshape(3, 3).sum(axis=1), rtol=1e-13, atol=0.0)
+    np.testing.assert_allclose(rgv.grad_v, rpv.grad_v.reshape(3, 3).sum(axis=0), rtol=1e-13, atol=0.0)
+    np.testing.assert_allclose(rgv.grad_weights, rpv.grad_weights, rtol=1e-12, atol=0.0)
+
+    pu, pv, nu, nv = 3, 3, 5, 5
+    ku3 = generate_uniform_knots(pu, nu)
+    kv3 = generate_uniform_knots(pv, nv)
+    base_cp = rng.uniform(0.0, 1.0, size=(2, nu, nv, 3))
+    sw = np.exp(rng.uniform(-0.4, 0.4, size=(2, nu, nv)))
+    us3 = np.array([0.15, 0.5, 0.85])
+    vs3 = np.array([0.25, 0.75])
+    gg = rng.normal(size=(2, 3, 2, 3))
+    cp12 = base_cp + 1e12
+    g12 = surface_eval_grid_vjp_batch(ku3, kv3, pu, pv, cp12, us3, vs3, gg, weights=sw)
+    ref12 = surface_eval_grid_vjp_batch(
+        ku3, kv3, pu, pv, cp12 - cp12[:, :1, :1, :], us3, vs3, gg, weights=sw
+    )
+    np.testing.assert_array_equal(g12.grad_weights, ref12.grad_weights)
+    g16 = surface_eval_grid_vjp_batch(
+        ku3, kv3, pu, pv, np.full_like(base_cp, 1e16), us3, vs3, gg, weights=sw
+    )
+    assert np.all(g16.grad_weights == 0.0)
+    assert np.all(g16.grad_u == 0.0) and np.all(g16.grad_v == 0.0)
+    r20 = surface_eval_grid_vjp_batch(
+        ku3, kv3, pu, pv, 1e20 + base_cp, us3, vs3, np.full((2, 3, 2, 3), 1e300), weights=sw
+    )
+    assert np.all(np.isfinite(r20.grad_weights)) and np.all(np.isfinite(r20.grad_u))
+
+    cp_c = np.full((1, 4, 4, 3), 1e90, dtype=np.float64)
+    r_ca = surface_eval_grid_vjp_batch(
+        ku, kv, 2, 2, cp_c, us, vs, np.full((1, 3, 3, 3), 1e300), weights=np.full((1, 4, 4), 1e30)
+    )
+    r_cb = surface_eval_grid_vjp_batch(
+        ku, kv, 2, 2, cp_c, us, vs, np.full((1, 3, 3, 3), 1e220), weights=np.ones((1, 4, 4))
+    )
+    assert np.all(r_ca.grad_weights == 0.0) and np.all(r_cb.grad_weights == 0.0)
+
+    kc3 = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    uc = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    cp_c12 = 1e12 + rng.uniform(0.0, 1.0, (1, 5, 3))
+    cp_c0 = cp_c12 - cp_c12[0, 0]
+    gc = rng.uniform(-1.0, 1.0, (1, 5, 3))
+    gd2 = rng.uniform(-1.0, 1.0, (1, 5, 3, 3))
+    np.testing.assert_array_equal(
+        curve_eval_vjp_batch(kc3, 3, cp_c12, uc, gc).grad_u,
+        curve_eval_vjp_batch(kc3, 3, cp_c0, uc, gc).grad_u,
+    )
+    np.testing.assert_array_equal(
+        curve_eval_ders_vjp_batch(kc3, 3, cp_c12, uc, 2, gd2).grad_u,
+        curve_eval_ders_vjp_batch(kc3, 3, cp_c0, uc, 2, gd2).grad_u,
+    )
+
+    g3 = np.zeros((1, 1, 4, 1), dtype=np.float64)
+    g3[0, 0, 3, 0] = 1.0
+    res_h = curve_eval_ders_vjp_batch(
+        np.array([0.0, 0.0, 1e110, 1e110]),
+        1,
+        np.array([[[0.0], [1e300]]]),
+        np.array([0.5e110]),
+        3,
+        g3,
+        weights=np.array([[1.0, 2.0]]),
+    )
+    np.testing.assert_allclose(
+        res_h.grad_weights, [[-5.530864197530864e-30, 2.765432098765432e-30]], rtol=1e-12
+    )
+
+    knots_q = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_q = np.array([[[5.0], [5.0], [6.0]]], dtype=np.float64)
+    w_q = np.array([[1e-200, 1e200, 1e-200]], dtype=np.float64)
+    r0 = curve_eval_vjp_batch(knots_q, 2, cp_q, np.array([0.0]), np.array([[[1.0]]]), weights=w_q)
+    r1 = curve_eval_ders_vjp_batch(
+        knots_q, 2, cp_q, np.array([0.0]), 1, np.array([[[[1.0], [0.0]]]]), weights=w_q
+    )
+    np.testing.assert_array_equal(r0.grad_u, r1.grad_u)
+    np.testing.assert_array_equal(r0.grad_weights, r1.grad_weights)
+
+    g2_tiny = np.zeros((1, 1, 3, 1), dtype=np.float64)
+    g2_tiny[0, 0, 2, 0] = 1e-50
+    r4c = curve_eval_ders_vjp_batch(
+        np.array([0.0, 0.0, 1e-200, 1e-200]),
+        1,
+        np.array([[[0.0], [1e-200]]]),
+        np.array([0.5e-200]),
+        2,
+        g2_tiny,
+        weights=np.array([[1.0, 1.0]]),
+    )
+    np.testing.assert_allclose(r4c.grad_weights, [[2e150, -2e150]], rtol=1e-12)
+    r4c_nr = curve_eval_vjp_batch(
+        np.array([0.0, 0.0, 1e200, 1e200]),
+        1,
+        np.array([[[0.0], [1e200]]]),
+        np.array([0.5e200]),
+        np.array([[[1e200]]]),
+    )
+    np.testing.assert_allclose(r4c_nr.grad_u, [1e200], rtol=1e-12)
+
+    scp_max = np.array([[[[1.5e308], [1.5e308]], [[-1.5e308], [-1.5e308]]]], dtype=np.float64)
+    sw_19 = np.full((1, 2, 2), 1.9, dtype=np.float64)
+    np.testing.assert_allclose(
+        eval_surfaces_batch(
+            knots_lin, knots_lin, 1, 1, scp_max, np.array([0.01]), np.array([0.01]), weights=sw_19
+        ),
+        1.47e308,
+        rtol=1e-13,
+    )
+    np.testing.assert_allclose(
+        eval_surfaces_grid_batch(
+            knots_lin, knots_lin, 1, 1, scp_max, np.array([0.01]), np.array([0.01]), weights=sw_19
+        ),
+        1.47e308,
+        rtol=1e-13,
+    )
+
+    cp300 = rng.uniform(-1.0, 1.0, (1, 5, 3)) * 1e300
+    w10 = np.full((1, 5), 1e10, dtype=np.float64)
+    g5 = rng.uniform(-1.0, 1.0, (1, 5, 3))
+    c300 = NurbsCurve(3, cp300[0], kc3, w10[0])
+    assert np.all(np.isfinite(curve_eval_vjp(c300, uc, g5[0]).grad_u))
+    assert np.all(
+        np.isfinite(curve_eval_ders_vjp(c300, uc, 2, np.ones((5, 3, 3)) * 1e-290).grad_u)
+    )
+    cp_s300 = rng.uniform(-1.0, 1.0, (4, 4, 3)) * 1e300
+    w_s10 = np.full((4, 4), 1e10, dtype=np.float64)
+    s300 = NurbsSurface(2, 2, cp_s300, ku, kv, w_s10)
+    assert np.all(np.isfinite(surface_eval_vjp(s300, uf, vf, np.ones((9, 3)) * 1e-290).grad_u))
+    assert np.all(
+        np.isfinite(surface_eval_grid_vjp(s300, us, vs, np.ones((3, 3, 3)) * 1e-290).grad_u)
+    )
+
+    with pytest.raises(ValueError):
+        curve_eval_vjp_batch(
+            kc3, 3, np.zeros((2, 5, 3)), np.array([0.5]), np.zeros((2, 1, 3)), weights=np.ones(2)
+        )

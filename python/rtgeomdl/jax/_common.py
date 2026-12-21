@@ -9,7 +9,7 @@ from jax.experimental import sparse as jsparse
 import numpy as np
 import numpy.typing as npt
 
-from rtgeomdl._core import NurbsCurve, NurbsSurface, basis_matrix_csr
+from rtgeomdl._core import NurbsCurve, NurbsError, NurbsSurface, basis_matrix_csr
 from rtgeomdl._diff_common import (
     extract_banded_basis as _extract_banded_basis_np,
     snap_params_to_domain as _snap_params_to_domain_np,
@@ -95,7 +95,13 @@ def _broadcast_np_batch(
     p_batch = p_shape[:-ctrl_nd]
     if w_shape is None:
         return p_batch, True
-    w_batch = w_shape[: -(ctrl_nd - 1)]
+    w_nd = ctrl_nd - 1
+    if w_shape[-w_nd:] != p_shape[-ctrl_nd:-1]:
+        raise NurbsError(
+            f"weights control-point shape {w_shape[-w_nd:]} does not match "
+            f"ctrlpts shape {p_shape[-ctrl_nd:-1]}"
+        )
+    w_batch = w_shape[:-w_nd]
     return np.broadcast_shapes(p_batch, w_batch), all(d == 1 for d in w_batch)
 
 
@@ -151,8 +157,7 @@ def _snap_params_to_domain(
 
 def _check_empty_curve_jax(
     u: jax.Array,
-    n_ctrl: int,
-    dim: int,
+    ctrlpts: jax.Array,
     weights: jax.Array | None,
     w_shape: tuple[int, ...] | None,
     shared_w: bool,
@@ -162,41 +167,52 @@ def _check_empty_curve_jax(
 ) -> None:
     if order is not None and order < 0:
         raise ValueError(f"order must be non-negative, got {order}")
+    n_ctrl, dim = ctrlpts.shape[-2], ctrlpts.shape[-1]
     w_struct = None if w_shape is None else np.ones((w_shape[-1],), dtype=np.float64)
-    NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_struct)
-    w_val = weights if (weights is not None and shared_w) else None
+    dummy = NurbsCurve(deg, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_struct)
+    if order is not None:
+        dummy.eval_ders_batch(np.empty(0, dtype=np.float64), order)
+    p_val = ctrlpts if ctrlpts.size > 0 else None
+    w_val = weights if (weights is not None and weights.size > 0) else None
     u_traced = isinstance(u, jax.core.Tracer)
+    p_traced = p_val is not None and isinstance(p_val, jax.core.Tracer)
     w_traced = w_val is not None and isinstance(w_val, jax.core.Tracer)
-    if not u_traced and not w_traced:
+    if not u_traced and not p_traced and not w_traced:
         u_s = _snap_params_to_domain(_host_f64(u), knots_np, deg, u.dtype)
+        p_np = None if p_val is None else _host_f64(p_val)
         w_np = None if w_val is None else _host_f64(w_val)
-        _validate_empty_curve_batch(u_s, n_ctrl, dim, w_np, True, knots_np, deg, order)
+        _validate_empty_curve_batch(
+            u_s, n_ctrl, dim, w_np, shared_w, knots_np, deg, order, p_np
+        )
         return
     u_dtype = u.dtype
-    if w_val is None:
+    cb_args: list[jax.Array] = [jax.lax.stop_gradient(u)]
+    has_p = p_val is not None
+    has_w = w_val is not None
+    if p_val is not None:
+        cb_args.append(jax.lax.stop_gradient(p_val))
+    if w_val is not None:
+        cb_args.append(jax.lax.stop_gradient(w_val))
 
-        def _cb_u(u_h: Any) -> None:
-            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_dtype)
-            _validate_empty_curve_batch(u_s, n_ctrl, dim, None, True, knots_np, deg, order)
+    def _cb(*vals: Any) -> None:
+        idx = 1
+        u_s = _snap_params_to_domain(_host_f64(vals[0]), knots_np, deg, u_dtype)
+        p_np = None
+        if has_p:
+            p_np = _host_f64(vals[idx])
+            idx += 1
+        w_np = _host_f64(vals[idx]) if has_w else None
+        _validate_empty_curve_batch(
+            u_s, n_ctrl, dim, w_np, shared_w, knots_np, deg, order, p_np
+        )
 
-        jax.debug.callback(_cb_u, jax.lax.stop_gradient(u))
-    else:
-
-        def _cb_uw(u_h: Any, w_h: Any) -> None:
-            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_dtype)
-            _validate_empty_curve_batch(
-                u_s, n_ctrl, dim, _host_f64(w_h), True, knots_np, deg, order
-            )
-
-        jax.debug.callback(_cb_uw, jax.lax.stop_gradient(u), jax.lax.stop_gradient(w_val))
+    jax.debug.callback(_cb, *cb_args)
 
 
 def _check_empty_surface_jax(
     u: jax.Array,
     v: jax.Array,
-    nu: int,
-    nv: int,
-    dim: int,
+    ctrlpts: jax.Array,
     weights: jax.Array | None,
     w_shape: tuple[int, ...] | None,
     shared_w: bool,
@@ -208,44 +224,45 @@ def _check_empty_surface_jax(
 ) -> None:
     if not is_grid and u.shape[0] != v.shape[0]:
         raise ValueError(f"expected len(u) == len(v), got {u.shape[0]} vs {v.shape[0]}")
+    nu, nv, dim = ctrlpts.shape[-3], ctrlpts.shape[-2], ctrlpts.shape[-1]
     w_struct = None if w_shape is None else np.ones((w_shape[-2], w_shape[-1]), dtype=np.float64)
     NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_struct)
-    w_val = weights if (weights is not None and shared_w) else None
+    p_val = ctrlpts if ctrlpts.size > 0 else None
+    w_val = weights if (weights is not None and weights.size > 0) else None
     u_traced = isinstance(u, jax.core.Tracer)
     v_traced = isinstance(v, jax.core.Tracer)
+    p_traced = p_val is not None and isinstance(p_val, jax.core.Tracer)
     w_traced = w_val is not None and isinstance(w_val, jax.core.Tracer)
-    if not u_traced and not v_traced and not w_traced:
+    if not u_traced and not v_traced and not p_traced and not w_traced:
         u_s = _snap_params_to_domain(_host_f64(u), ku_np, pu, u.dtype)
         v_s = _snap_params_to_domain(_host_f64(v), kv_np, pv, v.dtype)
+        p_np = None if p_val is None else _host_f64(p_val)
         w_np = None if w_val is None else _host_f64(w_val)
         _validate_empty_surface_batch(
-            u_s, v_s, nu, nv, dim, w_np, True, ku_np, kv_np, pu, pv, is_grid
+            u_s, v_s, nu, nv, dim, w_np, shared_w, ku_np, kv_np, pu, pv, is_grid, p_np
         )
         return
     u_dtype = u.dtype
     v_dtype = v.dtype
-    if w_val is None:
+    cb_args: list[jax.Array] = [jax.lax.stop_gradient(u), jax.lax.stop_gradient(v)]
+    has_p = p_val is not None
+    has_w = w_val is not None
+    if p_val is not None:
+        cb_args.append(jax.lax.stop_gradient(p_val))
+    if w_val is not None:
+        cb_args.append(jax.lax.stop_gradient(w_val))
 
-        def _cb_uv(u_h: Any, v_h: Any) -> None:
-            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_dtype)
-            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_dtype)
-            _validate_empty_surface_batch(
-                u_s, v_s, nu, nv, dim, None, True, ku_np, kv_np, pu, pv, is_grid
-            )
-
-        jax.debug.callback(_cb_uv, jax.lax.stop_gradient(u), jax.lax.stop_gradient(v))
-    else:
-
-        def _cb_uvw(u_h: Any, v_h: Any, w_h: Any) -> None:
-            u_s = _snap_params_to_domain(_host_f64(u_h), ku_np, pu, u_dtype)
-            v_s = _snap_params_to_domain(_host_f64(v_h), kv_np, pv, v_dtype)
-            _validate_empty_surface_batch(
-                u_s, v_s, nu, nv, dim, _host_f64(w_h), True, ku_np, kv_np, pu, pv, is_grid
-            )
-
-        jax.debug.callback(
-            _cb_uvw,
-            jax.lax.stop_gradient(u),
-            jax.lax.stop_gradient(v),
-            jax.lax.stop_gradient(w_val),
+    def _cb(*vals: Any) -> None:
+        idx = 2
+        u_s = _snap_params_to_domain(_host_f64(vals[0]), ku_np, pu, u_dtype)
+        v_s = _snap_params_to_domain(_host_f64(vals[1]), kv_np, pv, v_dtype)
+        p_np = None
+        if has_p:
+            p_np = _host_f64(vals[idx])
+            idx += 1
+        w_np = _host_f64(vals[idx]) if has_w else None
+        _validate_empty_surface_batch(
+            u_s, v_s, nu, nv, dim, w_np, shared_w, ku_np, kv_np, pu, pv, is_grid, p_np
         )
+
+    jax.debug.callback(_cb, *cb_args)

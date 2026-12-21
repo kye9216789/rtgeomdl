@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from rtgeomdl._core import NurbsCurve, NurbsSurface, basis_matrix_csr
+from rtgeomdl._core import NurbsCurve, NurbsError, NurbsSurface, basis_matrix_csr
 
 DENSE_BASIS_MAX_CTRL = 128
 DENSE_BASIS_MAX_ELEMS = 262_144
@@ -127,18 +127,25 @@ def validate_empty_curve_batch(
     knots_np: np.ndarray,
     degree: int,
     order: int | None = None,
+    p_np: np.ndarray | None = None,
 ) -> None:
     if u_np.ndim != 1:
         raise ValueError(f"expected 1D u, got shape {u_np.shape}")
     if order is not None and order < 0:
         raise ValueError(f"order must be non-negative, got {order}")
+    if p_np is not None and p_np.size > 0 and not bool(np.all(np.isfinite(p_np))):
+        raise NurbsError("non-finite value encountered in ctrlpts")
     w_check: np.ndarray | None = None
     if w_np is not None:
         if shared_w:
             w_check = np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
         else:
+            if w_np.size > 0 and not bool(np.all(np.isfinite(w_np) & (w_np > 0.0))):
+                raise NurbsError("non-positive or non-finite weight encountered in weights")
             w_check = np.ones((w_np.shape[-1],), dtype=np.float64)
     dummy = NurbsCurve(degree, np.zeros((n_ctrl, dim), dtype=np.float64), knots_np, w_check)
+    if order is not None:
+        dummy.eval_ders_batch(np.empty(0, dtype=np.float64), order)
     if u_np.size > 0:
         u_min = float(knots_np[degree])
         u_max = float(knots_np[n_ctrl])
@@ -159,6 +166,7 @@ def validate_empty_surface_batch(
     pu: int,
     pv: int,
     is_grid: bool,
+    p_np: np.ndarray | None = None,
 ) -> None:
     if u_np.ndim != 1:
         raise ValueError(f"expected 1D u, got shape {u_np.shape}")
@@ -166,11 +174,15 @@ def validate_empty_surface_batch(
         raise ValueError(f"expected 1D v, got shape {v_np.shape}")
     if not is_grid and u_np.shape[0] != v_np.shape[0]:
         raise ValueError(f"expected len(u) == len(v), got {u_np.shape[0]} vs {v_np.shape[0]}")
+    if p_np is not None and p_np.size > 0 and not bool(np.all(np.isfinite(p_np))):
+        raise NurbsError("non-finite value encountered in ctrlpts")
     w_check: np.ndarray | None = None
     if w_np is not None:
         if shared_w:
             w_check = np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
         else:
+            if w_np.size > 0 and not bool(np.all(np.isfinite(w_np) & (w_np > 0.0))):
+                raise NurbsError("non-positive or non-finite weight encountered in weights")
             w_check = np.ones((w_np.shape[-2], w_np.shape[-1]), dtype=np.float64)
     dummy = NurbsSurface(pu, pv, np.zeros((nu, nv, dim), dtype=np.float64), ku_np, kv_np, w_check)
     u_min, u_max = float(ku_np[pu]), float(ku_np[nu])

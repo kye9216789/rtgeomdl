@@ -1027,3 +1027,65 @@ def test_jax_tier2_empty_batch_and_singleton_weights() -> None:
         atol=1e-5,
         rtol=1e-4,
     )
+
+
+def test_jax_tier2_batch_weight_shape_empty_and_order_validation():
+    deg, n_ctrl, dim = 3, 6, 3
+    knots = rt.generate_uniform_knots(deg, n_ctrl)
+    u = jnp.linspace(0.0, 1.0, 5, dtype=jnp.float64)
+    p = jnp.ones((2, n_ctrl, dim), dtype=jnp.float64)
+
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve(u, p, knots, deg, weights=jnp.ones((2, 1), dtype=jnp.float64))
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve_ders(u, p, knots, deg, 1, weights=jnp.ones((2, 1), dtype=jnp.float64))
+
+    pu, pv, nu, nv = 2, 2, 4, 5
+    ku = rt.generate_uniform_knots(pu, nu)
+    kv = rt.generate_uniform_knots(pv, nv)
+    sp = jnp.ones((2, nu, nv, dim), dtype=jnp.float64)
+    for bad_sw in ((2, 1, nv), (2, nu, 1), (2, 1, 1)):
+        with pytest.raises(rt.NurbsError):
+            rtj.eval_surface(u, u, sp, ku, kv, pu, pv, weights=jnp.ones(bad_sw, dtype=jnp.float64))
+        with pytest.raises(rt.NurbsError):
+            rtj.eval_surface_grid(
+                u, u, sp, ku, kv, pu, pv, weights=jnp.ones(bad_sw, dtype=jnp.float64)
+            )
+
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve(
+            u,
+            jnp.empty((0, 1, n_ctrl, dim), dtype=jnp.float64),
+            knots,
+            deg,
+            weights=jnp.full((1, 2, n_ctrl), -1.0, dtype=jnp.float64),
+        )
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve(
+            u,
+            jnp.full((1, 2, n_ctrl, dim), jnp.nan, dtype=jnp.float64),
+            knots,
+            deg,
+            weights=jnp.empty((0, 1, n_ctrl), dtype=jnp.float64),
+        )
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_surface(
+            u,
+            u,
+            jnp.empty((0, 1, nu, nv, dim), dtype=jnp.float64),
+            ku,
+            kv,
+            pu,
+            pv,
+            weights=jnp.full((1, 2, nu, nv), -1.0, dtype=jnp.float64),
+        )
+    with pytest.raises(Exception):
+        jax.jit(lambda u_, p_, w_: rtj.eval_curve(u_, p_, knots, deg, w_))(
+            u,
+            jnp.empty((0, 1, n_ctrl, dim), dtype=jnp.float64),
+            jnp.full((1, 2, n_ctrl), -1.0, dtype=jnp.float64),
+        ).block_until_ready()
+    with pytest.raises(rt.NurbsError):
+        rtj.eval_curve_ders(
+            u, jnp.empty((0, n_ctrl, dim), dtype=jnp.float64), knots, deg, order=1025
+        )

@@ -51,6 +51,8 @@ class _EvalCurveFn(torch.autograd.Function):
         knots_np: np.ndarray,
         degree: int,
     ) -> Tensor:
+        if u.ndim != 1:
+            raise ValueError(f"expected 1D u, got shape {tuple(u.shape)}")
         if ctrlpts.ndim < 2:
             raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
         if weights is not None and weights.ndim < 1:
@@ -81,7 +83,9 @@ class _EvalCurveFn(torch.autograd.Function):
 
         b_size = math.prod(batch)
         if b_size == 0:
-            _validate_empty_curve_batch(u_np, n_ctrl, dim, w_np, shared_w, knots_np, degree)
+            _validate_empty_curve_batch(
+                u_np, n_ctrl, dim, w_np, shared_w, knots_np, degree, None, p_np
+            )
             ctx.curve = None
             ctx.curves = None
             return ctrlpts.new_empty((*batch, u_np.shape[0], dim), dtype=out_dtype)
@@ -172,6 +176,8 @@ class _EvalCurveDersFn(torch.autograd.Function):
         degree: int,
         order: int,
     ) -> Tensor:
+        if u.ndim != 1:
+            raise ValueError(f"expected 1D u, got shape {tuple(u.shape)}")
         if ctrlpts.ndim < 2:
             raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
         if weights is not None and weights.ndim < 1:
@@ -204,7 +210,9 @@ class _EvalCurveDersFn(torch.autograd.Function):
 
         b_size = math.prod(batch)
         if b_size == 0:
-            _validate_empty_curve_batch(u_np, n_ctrl, dim, w_np, shared_w, knots_np, degree, order)
+            _validate_empty_curve_batch(
+                u_np, n_ctrl, dim, w_np, shared_w, knots_np, degree, order, p_np
+            )
             ctx.curve = None
             ctx.curves = None
             return ctrlpts.new_empty((*batch, u_np.shape[0], k1, dim), dtype=out_dtype)
@@ -298,6 +306,10 @@ class _EvalSurfaceFn(torch.autograd.Function):
         degree_u: int,
         degree_v: int,
     ) -> Tensor:
+        if u.ndim != 1:
+            raise ValueError(f"expected 1D u, got shape {tuple(u.shape)}")
+        if v.ndim != 1:
+            raise ValueError(f"expected 1D v, got shape {tuple(v.shape)}")
         if ctrlpts.ndim < 3:
             raise ValueError(f"expected ctrlpts with ndim >= 3, got shape {tuple(ctrlpts.shape)}")
         if weights is not None and weights.ndim < 2:
@@ -332,7 +344,19 @@ class _EvalSurfaceFn(torch.autograd.Function):
         b_size = math.prod(batch)
         if b_size == 0:
             _validate_empty_surface_batch(
-                u_np, v_np, nu, nv, dim, w_np, shared_w, knots_u_np, knots_v_np, degree_u, degree_v, False
+                u_np,
+                v_np,
+                nu,
+                nv,
+                dim,
+                w_np,
+                shared_w,
+                knots_u_np,
+                knots_v_np,
+                degree_u,
+                degree_v,
+                False,
+                p_np,
             )
             ctx.surf = None
             ctx.surfs = None
@@ -439,6 +463,10 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
         degree_u: int,
         degree_v: int,
     ) -> Tensor:
+        if us.ndim != 1:
+            raise ValueError(f"expected 1D us, got shape {tuple(us.shape)}")
+        if vs.ndim != 1:
+            raise ValueError(f"expected 1D vs, got shape {tuple(vs.shape)}")
         if ctrlpts.ndim < 3:
             raise ValueError(f"expected ctrlpts with ndim >= 3, got shape {tuple(ctrlpts.shape)}")
         if weights is not None and weights.ndim < 2:
@@ -474,7 +502,19 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
         b_size = math.prod(batch)
         if b_size == 0:
             _validate_empty_surface_batch(
-                u_np, v_np, nu, nv, dim, w_np, shared_w, knots_u_np, knots_v_np, degree_u, degree_v, True
+                u_np,
+                v_np,
+                nu,
+                nv,
+                dim,
+                w_np,
+                shared_w,
+                knots_u_np,
+                knots_v_np,
+                degree_u,
+                degree_v,
+                True,
+                p_np,
             )
             ctx.surf = None
             ctx.surfs = None

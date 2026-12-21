@@ -61,7 +61,7 @@ def _host_eval_curve(
         return crv.eval_batch(u_s) if order is None else crv.eval_ders_batch(u_s, order)
     b_size = math.prod(batch)
     if b_size == 0:
-        _validate_empty_curve_batch(u_s, n_ctrl, dim, w_np, shared_w, knots_np, deg, order)
+        _validate_empty_curve_batch(u_s, n_ctrl, dim, w_np, shared_w, knots_np, deg, order, p_np)
         tail = (m, dim) if order is None else (m, order + 1, dim)
         return np.empty((*batch, *tail), dtype=np.float64)
     p_b = np.ascontiguousarray(
@@ -165,7 +165,7 @@ def _host_eval_surface(
     b_size = math.prod(batch)
     if b_size == 0:
         _validate_empty_surface_batch(
-            u_s, v_s, nu, nv, dim, w_np, shared_w, ku_np, kv_np, pu, pv, is_grid
+            u_s, v_s, nu, nv, dim, w_np, shared_w, ku_np, kv_np, pu, pv, is_grid, p_np
         )
         tail = (mu, mv, dim) if is_grid else (mu, dim)
         return np.empty((*batch, *tail), dtype=np.float64)
@@ -283,7 +283,7 @@ def eval_curve(
     n_ctrl, dim = p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
     if batch and math.prod(batch) == 0:
-        _check_empty_curve_jax(u, n_ctrl, dim, weights, w_shape, shared_w, knots_np, deg)
+        _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg)
         return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
@@ -425,7 +425,7 @@ def eval_curve_ders(
         raise ValueError(f"order must be non-negative, got {k_order}")
     out_shape = (*batch, m, k_order + 1, dim)
     if batch and math.prod(batch) == 0:
-        _check_empty_curve_jax(u, n_ctrl, dim, weights, w_shape, shared_w, knots_np, deg, k_order)
+        _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg, k_order)
         return jnp.empty(out_shape, dtype=out_dtype)
 
     if weights is None:
@@ -570,7 +570,7 @@ def eval_surface(
     out_shape = (*batch, m, dim)
     if batch and math.prod(batch) == 0:
         _check_empty_surface_jax(
-            u, v, nu, nv, dim, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
+            u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
         )
         return jnp.empty(out_shape, dtype=out_dtype)
 
@@ -761,7 +761,7 @@ def eval_surface_grid(
     out_shape = (*batch, mu, mv, dim)
     if batch and math.prod(batch) == 0:
         _check_empty_surface_jax(
-            us, vs, nu, nv, dim, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
+            us, vs, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
         )
         return jnp.empty(out_shape, dtype=out_dtype)
 
