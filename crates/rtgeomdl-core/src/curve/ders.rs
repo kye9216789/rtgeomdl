@@ -626,6 +626,9 @@ impl NurbsCurve {
                 wd_buf.fill(0.0);
                 let mut deriv_overflow = false;
                 let mut overflow_idx = 0usize;
+                let span_weights_equal = weights[first_cp..first_cp + basis_stride]
+                    .iter()
+                    .all(|&w| w == weights[first_cp]);
                 for k in 0..=du {
                     let ad_row = &mut ad_buf[k * dim..(k + 1) * dim];
                     let ders_row = &ders_buf[k * basis_stride..(k + 1) * basis_stride];
@@ -642,7 +645,9 @@ impl NurbsCurve {
                             overflow_idx = cp_idx;
                             break;
                         }
-                        w_k += nw;
+                        if k == 0 || !span_weights_equal {
+                            w_k += nw;
+                        }
                         let cp_off = cp_idx * dim;
                         let cp = &self.ctrlpts[cp_off..cp_off + dim];
                         if rat_shift_ok {
@@ -1221,6 +1226,10 @@ fn eval_curve_tile_rational(
         let mut deriv_overflow = false;
         let mut overflow_idx = 0usize;
 
+        let span_weights_equal = weights[first_cp..first_cp + basis_stride]
+            .iter()
+            .all(|&w| w == weights[first_cp]);
+
         for k in 0..=du {
             let ad_row = &mut ad_buf[k * dim..(k + 1) * dim];
             let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
@@ -1237,7 +1246,9 @@ fn eval_curve_tile_rational(
                     overflow_idx = cp_idx;
                     break;
                 }
-                w_k += nw;
+                if k == 0 || !span_weights_equal {
+                    w_k += nw;
+                }
                 let cp_off = cp_idx * dim;
                 let cp = &ctrlpts[cp_off..cp_off + dim];
                 if shift_ok {

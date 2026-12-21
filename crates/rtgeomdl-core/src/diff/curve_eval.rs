@@ -253,6 +253,12 @@ pub(super) fn add_scaled_f64(acc_m: &mut f64, acc_e: &mut i64, val: f64, exp: i6
     if val == 0.0 {
         return;
     }
+    if !acc_m.is_finite() {
+        if !val.is_finite() {
+            *acc_m += val;
+        }
+        return;
+    }
     if !val.is_finite() {
         *acc_m = val;
         *acc_e = 0;
@@ -579,6 +585,8 @@ fn accumulate_curve_point_vjp_precomputed(
                 c_pt_buf[d] = a0_norm / w0;
             }
 
+            let w0_e = binary_exp(w0.abs()) as i64;
+            let w0_m = scale_pow2_i64(w0, -w0_e);
             let mut du_m = 0.0_f64;
             let mut du_e = 0i64;
             let mut gw_opt = grad_weights;
@@ -613,14 +621,20 @@ fn accumulate_curve_point_vjp_precomputed(
                     let w_raw = weights[idx];
                     let we = binary_exp(w_raw.abs()) as i64;
                     let wm = scale_pow2_i64(w_raw, -we);
-                    let term_m = ((nb1 * wm) / w0) * dot_m;
-                    let term_e = (we - (w_div.exp2 as i64)) + dot_e;
+                    let nb1_e = binary_exp(nb1.abs()) as i64;
+                    let nb1_m = scale_pow2_i64(nb1, -nb1_e);
+                    let term_m = ((nb1_m * wm) / w0_m) * dot_m;
+                    let term_e = (we + nb1_e - w0_e - (w_div.exp2 as i64)) + dot_e;
                     add_scaled_f64(&mut du_m, &mut du_e, term_m, term_e);
                 }
                 if nb0 != 0.0 {
                     if let Some(gw) = gw_opt.as_deref_mut() {
-                        gw[idx] +=
-                            scale_pow2_i64((nb0 * dot_m) / w0, dot_e - (w_div.exp2 as i64));
+                        let nb0_e = binary_exp(nb0.abs()) as i64;
+                        let nb0_m = scale_pow2_i64(nb0, -nb0_e);
+                        gw[idx] += scale_pow2_i64(
+                            (nb0_m * dot_m) / w0_m,
+                            dot_e + nb0_e - w0_e - (w_div.exp2 as i64),
+                        );
                     }
                 }
             }
@@ -1198,18 +1212,65 @@ fn accumulate_curve_ders_point_vjp_precomputed(
                 }
                 if k < eff_du_eval {
                     let nk1 = &nders[(k + 1) * p1..(k + 2) * p1];
+                    let mut km = 0.0_f64;
+                    let mut ke = 0i64;
                     for (d, &gd_raw) in src_k.iter().enumerate() {
                         if gd_raw == 0.0 {
                             continue;
                         }
                         let base_d = if shift { cp0[d] } else { 0.0 };
-                        let mut ck1_d = 0.0_f64;
+                        let mut max_d = 0.0_f64;
                         for (j, &nb1) in nk1.iter().enumerate() {
                             if nb1 != 0.0 {
-                                ck1_d += nb1 * (ctrlpts[(first + j) * dim + d] - base_d);
+                                let a = (ctrlpts[(first + j) * dim + d] - base_d).abs();
+                                if a > max_d {
+                                    max_d = a;
+                                }
                             }
                         }
-                        gu_tau += mul_div_pow_k(gd_raw, ck1_d, h_scale, k + 1);
+                        if max_d == 0.0 {
+                            continue;
+                        }
+                        let cp_exp_d: i64 = if !shift || !(1e-140..=1e140).contains(&max_d) {
+                            binary_exp(max_d) as i64
+                        } else {
+                            0
+                        };
+                        let g_exp_d: i64 = if !(1e-140..=1e140).contains(&gd_raw.abs()) {
+                            binary_exp(gd_raw.abs()) as i64
+                        } else {
+                            0
+                        };
+                        if cp_exp_d == 0 && g_exp_d == 0 {
+                            let mut ck1_d = 0.0_f64;
+                            for (j, &nb1) in nk1.iter().enumerate() {
+                                if nb1 != 0.0 {
+                                    ck1_d += nb1 * (ctrlpts[(first + j) * dim + d] - base_d);
+                                }
+                            }
+                            gu_tau += mul_div_pow_k(gd_raw, ck1_d, h_scale, k + 1);
+                        } else {
+                            let gd_norm = scale_pow2_i64(gd_raw, -g_exp_d);
+                            let mut ck1_norm = 0.0_f64;
+                            for (j, &nb1) in nk1.iter().enumerate() {
+                                if nb1 != 0.0 {
+                                    let p_norm = scale_pow2_i64(
+                                        ctrlpts[(first + j) * dim + d] - base_d,
+                                        -cp_exp_d,
+                                    );
+                                    ck1_norm += nb1 * p_norm;
+                                }
+                            }
+                            add_scaled_f64(
+                                &mut km,
+                                &mut ke,
+                                gd_norm * ck1_norm,
+                                g_exp_d + cp_exp_d,
+                            );
+                        }
+                    }
+                    if km != 0.0 {
+                        gu_tau += mul_div_pow_k_pow2(km, 1.0, h_scale, k + 1, ke);
                     }
                 }
             }

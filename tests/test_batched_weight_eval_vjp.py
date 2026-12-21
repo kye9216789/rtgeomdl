@@ -13,6 +13,7 @@ from rtgeomdl import (
     curve_eval_ders_vjp_batch,
     curve_eval_vjp,
     curve_eval_vjp_batch,
+    eval_ders_curves_batch,
     eval_surfaces_batch,
     eval_surfaces_grid_batch,
     generate_uniform_knots,
@@ -680,3 +681,43 @@ def test_r2_per_dim_order_decoupling_active_strip_and_high_n_binomial() -> None:
     )
     np.testing.assert_allclose(sr_ext.grad_u, r_ext_ref.grad_u, rtol=1e-13, atol=1e194)
     np.testing.assert_allclose(sg_ext.grad_u, r_ext_ref.grad_u, rtol=1e-13, atol=1e194)
+
+    g_ext2 = np.full((1, 5, 3, 1), 1e-100, dtype=np.float64)
+    r_ext2_rat = curve_eval_ders_vjp_batch(
+        knots_q, 2, cp_ext, u_ext, 2, g_ext2, weights=np.ones((1, 3))
+    )
+    r_ext2_nr = curve_eval_ders_vjp_batch(knots_q, 2, cp_ext, u_ext, 2, g_ext2)
+    np.testing.assert_allclose(r_ext2_nr.grad_u, r_ext2_rat.grad_u, rtol=1e-13, atol=0.0)
+
+    knots_inf = np.array([0.0, 0.0, 0.0, 1e200, 1e200, 1e200], dtype=np.float64)
+    u_inf = np.array([0.5e-108], dtype=np.float64)
+    w_inf = np.array([[0.9, 1.5e308, 1.5e308]], dtype=np.float64)
+    cp_inf = np.array([[[0.0, 0.0], [1.0, 0.0], [1.0, 1e170]]], dtype=np.float64)
+    g_inf = np.array([[[1e40, 1e170]]], dtype=np.float64)
+    ders_inf = eval_ders_curves_batch(knots_inf, 2, cp_inf, u_inf, 1, weights=w_inf)
+    true_gu = float(np.dot(g_inf[0, 0], ders_inf[0, 0, 1]))
+    res_c_inf = curve_eval_vjp_batch(knots_inf, 2, cp_inf, u_inf, g_inf, weights=w_inf)
+    scp_inf = np.repeat(cp_inf[:, :, None, :], 2, axis=2)
+    sw_inf = np.repeat(w_inf[:, :, None], 2, axis=2)
+    res_sp_inf = surface_eval_vjp_batch(
+        knots_inf, knots_u, 2, 1, scp_inf, u_inf, np.array([0.0]), g_inf, weights=sw_inf
+    )
+    res_sg_inf = surface_eval_grid_vjp_batch(
+        knots_inf, knots_u, 2, 1, scp_inf, u_inf, np.array([0.0]), g_inf[:, :, None, :], weights=sw_inf
+    )
+    np.testing.assert_allclose(res_c_inf.grad_u, [true_gu], rtol=1e-12)
+    np.testing.assert_allclose(res_sp_inf.grad_u, [true_gu], rtol=1e-12)
+    np.testing.assert_allclose(res_sg_inf.grad_u, [true_gu], rtol=1e-12)
+
+    kc10 = generate_uniform_knots(10, 11)
+    cp10 = np.linspace(0.0, 1.0, 11, dtype=np.float64)[None, :, None]
+    w10_u = np.full((1, 11), 2.0, dtype=np.float64)
+    d10_batch = eval_ders_curves_batch(kc10, 10, cp10, np.array([0.37]), 1024, weights=w10_u)
+    assert np.all(np.isfinite(d10_batch))
+    np.testing.assert_allclose(d10_batch[0, 0, 0, 0], 0.37, rtol=1e-13)
+    np.testing.assert_allclose(d10_batch[0, 0, 1, 0], 1.0, rtol=1e-12)
+    assert np.max(np.abs(d10_batch[0, 0, 11:, 0])) == 0.0
+    c10_single = NurbsCurve(10, cp10[0], kc10, w10_u[0])
+    d10_single = c10_single.eval_ders(0.37, 1024)
+    assert np.all(np.isfinite(d10_single))
+    assert np.max(np.abs(d10_single[11:, 0])) == 0.0

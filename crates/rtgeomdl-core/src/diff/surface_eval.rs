@@ -602,6 +602,8 @@ fn accumulate_surface_point_vjp_precomputed(
                 s_pt_buf[d] = a0_norm / w0;
             }
 
+            let w0_e = binary_exp(w0.abs()) as i64;
+            let w0_m = scale_pow2_i64(w0, -w0_e);
             let mut du_m = 0.0_f64;
             let mut du_e = 0i64;
             let mut dv_m = 0.0_f64;
@@ -617,10 +619,10 @@ fn accumulate_surface_point_vjp_precomputed(
                 for b in 0..pv1 {
                     let m_b0 = nv0[b];
                     let m_b1 = nv1[b];
-                    let n00 = n_a0 * m_b0;
-                    let n10 = n_a1 * m_b0;
-                    let n01 = n_a0 * m_b1;
-                    if n00 == 0.0 && n10 == 0.0 && n01 == 0.0 {
+                    let has_00 = n_a0 != 0.0 && m_b0 != 0.0;
+                    let has_10 = n_a1 != 0.0 && m_b0 != 0.0;
+                    let has_01 = n_a0 != 0.0 && m_b1 != 0.0;
+                    if !has_00 && !has_10 && !has_01 {
                         continue;
                     }
                     let cidx = row * nv + first_v + b;
@@ -650,21 +652,42 @@ fn accumulate_surface_point_vjp_precomputed(
                         continue;
                     }
                     let w_raw = weights[cidx];
-                    if n10 != 0.0 || n01 != 0.0 {
+                    if has_10 || has_01 {
                         let we = binary_exp(w_raw.abs()) as i64;
                         let wm = scale_pow2_i64(w_raw, -we);
-                        let term_e = (we - (w_div.exp2 as i64)) + dot_e;
-                        if n10 != 0.0 {
-                            add_scaled_f64(&mut du_m, &mut du_e, ((n10 * wm) / w0) * dot_m, term_e);
+                        let base_e = (we - w0_e - (w_div.exp2 as i64)) + dot_e;
+                        if has_10 {
+                            let e_a1 = binary_exp(n_a1.abs()) as i64;
+                            let e_b0 = binary_exp(m_b0.abs()) as i64;
+                            let m10 = scale_pow2_i64(n_a1, -e_a1) * scale_pow2_i64(m_b0, -e_b0);
+                            add_scaled_f64(
+                                &mut du_m,
+                                &mut du_e,
+                                ((m10 * wm) / w0_m) * dot_m,
+                                base_e + e_a1 + e_b0,
+                            );
                         }
-                        if n01 != 0.0 {
-                            add_scaled_f64(&mut dv_m, &mut dv_e, ((n01 * wm) / w0) * dot_m, term_e);
+                        if has_01 {
+                            let e_a0 = binary_exp(n_a0.abs()) as i64;
+                            let e_b1 = binary_exp(m_b1.abs()) as i64;
+                            let m01 = scale_pow2_i64(n_a0, -e_a0) * scale_pow2_i64(m_b1, -e_b1);
+                            add_scaled_f64(
+                                &mut dv_m,
+                                &mut dv_e,
+                                ((m01 * wm) / w0_m) * dot_m,
+                                base_e + e_a0 + e_b1,
+                            );
                         }
                     }
-                    if n00 != 0.0 {
+                    if has_00 {
                         if let Some(gw) = gw_opt.as_deref_mut() {
-                            gw[cidx] +=
-                                scale_pow2_i64((n00 * dot_m) / w0, dot_e - (w_div.exp2 as i64));
+                            let e_a0 = binary_exp(n_a0.abs()) as i64;
+                            let e_b0 = binary_exp(m_b0.abs()) as i64;
+                            let m00 = scale_pow2_i64(n_a0, -e_a0) * scale_pow2_i64(m_b0, -e_b0);
+                            gw[cidx] += scale_pow2_i64(
+                                (m00 * dot_m) / w0_m,
+                                dot_e + e_a0 + e_b0 - w0_e - (w_div.exp2 as i64),
+                            );
                         }
                     }
                 }
