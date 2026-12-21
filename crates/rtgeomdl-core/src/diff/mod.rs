@@ -8,7 +8,8 @@ mod tests;
 use crate::error::NurbsError;
 
 pub use curve_eval::{
-    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_jvp, curve_eval_vjp,
+    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_ders_vjp_batch, curve_eval_jvp,
+    curve_eval_vjp, curve_eval_vjp_batch,
 };
 pub use fit::{CurveLsqDiffPlan, SurfaceLsqDiffPlan};
 pub use project::{
@@ -16,7 +17,8 @@ pub use project::{
     project_surface_vjp,
 };
 pub use surface_eval::{
-    surface_eval_ders1_vjp, surface_eval_grid_vjp, surface_eval_jvp, surface_eval_vjp,
+    surface_eval_ders1_vjp, surface_eval_grid_vjp, surface_eval_grid_vjp_batch, surface_eval_jvp,
+    surface_eval_vjp, surface_eval_vjp_batch,
 };
 
 #[derive(Debug, Clone, PartialEq)]

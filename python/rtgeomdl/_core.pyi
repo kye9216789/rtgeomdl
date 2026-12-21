@@ -1444,7 +1444,25 @@ class CurveEvalVjp:
     @property
     def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
 
+class CurveEvalBatchVjp:
+    @property
+    def grad_u(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+
 class SurfaceEvalVjp:
+    @property
+    def grad_u(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_v(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_ctrlpts(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def grad_weights(self) -> Optional[npt.NDArray[np.float64]]: ...
+
+class SurfaceEvalBatchVjp:
     @property
     def grad_u(self) -> npt.NDArray[np.float64]: ...
     @property
@@ -1616,11 +1634,42 @@ class SurfaceLsqDiffPlan:
         grad_knots_v: Optional[npt.NDArray[np.float64]] = None,
     ) -> npt.NDArray[np.float64]: ...
 
+def eval_surfaces_batch(
+    knots_u: npt.NDArray[np.float64],
+    knots_v: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    ctrlpts_batch: npt.NDArray[np.float64],
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    weights: Optional[npt.NDArray[np.float64]] = None,
+) -> npt.NDArray[np.float64]: ...
+
+def eval_surfaces_grid_batch(
+    knots_u: npt.NDArray[np.float64],
+    knots_v: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    ctrlpts_batch: npt.NDArray[np.float64],
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    weights: Optional[npt.NDArray[np.float64]] = None,
+) -> npt.NDArray[np.float64]: ...
+
 def curve_eval_vjp(
     curve: NurbsCurve,
     params: npt.NDArray[np.float64],
     grad_out: npt.NDArray[np.float64],
 ) -> CurveEvalVjp: ...
+
+def curve_eval_vjp_batch(
+    knots: npt.NDArray[np.float64],
+    degree: int,
+    ctrlpts_batch: npt.NDArray[np.float64],
+    params: npt.NDArray[np.float64],
+    grad_out: npt.NDArray[np.float64],
+    weights: Optional[npt.NDArray[np.float64]] = None,
+) -> CurveEvalBatchVjp: ...
 
 def curve_eval_jvp(
     curve: NurbsCurve,
@@ -1636,6 +1685,16 @@ def curve_eval_ders_vjp(
     order: int,
     grad_out: npt.NDArray[np.float64],
 ) -> CurveEvalVjp: ...
+
+def curve_eval_ders_vjp_batch(
+    knots: npt.NDArray[np.float64],
+    degree: int,
+    ctrlpts_batch: npt.NDArray[np.float64],
+    params: npt.NDArray[np.float64],
+    order: int,
+    grad_out: npt.NDArray[np.float64],
+    weights: Optional[npt.NDArray[np.float64]] = None,
+) -> CurveEvalBatchVjp: ...
 
 def curve_eval_ders_jvp(
     curve: NurbsCurve,
@@ -1653,6 +1712,18 @@ def surface_eval_vjp(
     grad_out: npt.NDArray[np.float64],
 ) -> SurfaceEvalVjp: ...
 
+def surface_eval_vjp_batch(
+    knots_u: npt.NDArray[np.float64],
+    knots_v: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    ctrlpts_batch: npt.NDArray[np.float64],
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    grad_out: npt.NDArray[np.float64],
+    weights: Optional[npt.NDArray[np.float64]] = None,
+) -> SurfaceEvalBatchVjp: ...
+
 def surface_eval_jvp(
     surface: NurbsSurface,
     us: npt.NDArray[np.float64],
@@ -1669,6 +1740,18 @@ def surface_eval_grid_vjp(
     vs: npt.NDArray[np.float64],
     grad_out: npt.NDArray[np.float64],
 ) -> SurfaceEvalVjp: ...
+
+def surface_eval_grid_vjp_batch(
+    knots_u: npt.NDArray[np.float64],
+    knots_v: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    ctrlpts_batch: npt.NDArray[np.float64],
+    us: npt.NDArray[np.float64],
+    vs: npt.NDArray[np.float64],
+    grad_out: npt.NDArray[np.float64],
+    weights: Optional[npt.NDArray[np.float64]] = None,
+) -> SurfaceEvalBatchVjp: ...
 
 def surface_eval_ders1_vjp(
     surface: NurbsSurface,

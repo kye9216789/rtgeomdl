@@ -2344,3 +2344,363 @@ fn test_lsq_vjp_full_matches_fd_all_modes_curve_and_surface() {
         }
     }
 }
+
+#[test]
+fn test_batched_eval_and_vjp_parity_shared_per_item_and_edges() {
+    use crate::surface::{eval_surfaces_batch, eval_surfaces_grid_batch};
+
+    let degree = 3;
+    let n_ctrl = 7;
+    let dim = 3;
+    let knots = crate::knot::generate_uniform(degree, n_ctrl).unwrap();
+    let batch_size = 5;
+    let params: Vec<f64> = (0..13).map(|i| i as f64 / 12.0).collect();
+
+    let mut cp_batch = Vec::with_capacity(batch_size * n_ctrl * dim);
+    let mut w_batch = Vec::with_capacity(batch_size * n_ctrl);
+    let mut w_shared = Vec::with_capacity(n_ctrl);
+    for j in 0..n_ctrl {
+        w_shared.push(0.7 + 0.3 * (j as f64 * 0.8).sin().abs());
+    }
+    for b in 0..batch_size {
+        for j in 0..n_ctrl {
+            let t = j as f64 / (n_ctrl - 1) as f64;
+            cp_batch.push(t + 0.1 * (b as f64));
+            cp_batch.push(((b + 1) as f64 * 0.5 + t * 2.0).sin());
+            cp_batch.push(((b + 2) as f64 * 0.3 - t).cos());
+            w_batch.push(0.5 + 0.4 * ((b * n_ctrl + j + 1) as f64 * 0.7).sin().abs());
+        }
+    }
+
+    let g_c: Vec<f64> = (0..batch_size * params.len() * dim)
+        .map(|i| ((i + 1) as f64 * 0.41).sin())
+        .collect();
+    for mode in 0..3 {
+        let w_opt = match mode {
+            0 => None,
+            1 => Some(w_shared.as_slice()),
+            _ => Some(w_batch.as_slice()),
+        };
+        let vjp = curve_eval_vjp_batch(
+            &knots,
+            degree,
+            &cp_batch,
+            batch_size,
+            n_ctrl,
+            dim,
+            w_opt,
+            &params,
+            &g_c,
+        )
+        .unwrap();
+        let mut ref_gu = vec![0.0_f64; params.len()];
+        let mut ref_gp = Vec::with_capacity(cp_batch.len());
+        let mut ref_gw = if mode == 1 {
+            vec![0.0_f64; n_ctrl]
+        } else {
+            Vec::new()
+        };
+        for b in 0..batch_size {
+            let cp_b = cp_batch[b * n_ctrl * dim..(b + 1) * n_ctrl * dim].to_vec();
+            let w_b = match mode {
+                0 => None,
+                1 => Some(w_shared.clone()),
+                _ => Some(w_batch[b * n_ctrl..(b + 1) * n_ctrl].to_vec()),
+            };
+            let crv = NurbsCurve::new(degree, dim, cp_b, knots.clone(), w_b).unwrap();
+            let gb = &g_c[b * params.len() * dim..(b + 1) * params.len() * dim];
+            let r = curve_eval_vjp(&crv, &params, gb).unwrap();
+            for (dst, &src) in ref_gu.iter_mut().zip(r.grad_u.iter()) {
+                *dst += src;
+            }
+            ref_gp.extend_from_slice(&r.grad_ctrlpts);
+            if mode == 1 {
+                for (dst, &src) in ref_gw.iter_mut().zip(r.grad_weights.as_ref().unwrap().iter()) {
+                    *dst += src;
+                }
+            } else if mode == 2 {
+                ref_gw.extend_from_slice(r.grad_weights.as_ref().unwrap());
+            }
+        }
+        for (a, b) in vjp.grad_u.iter().zip(ref_gu.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        for (a, b) in vjp.grad_ctrlpts.iter().zip(ref_gp.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        if mode == 0 {
+            assert!(vjp.grad_weights.is_none());
+        } else {
+            let gw = vjp.grad_weights.as_ref().unwrap();
+            assert_eq!(gw.len(), ref_gw.len());
+            for (a, b) in gw.iter().zip(ref_gw.iter()) {
+                assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+            }
+        }
+
+        for order in [0usize, 1, 2, 4] {
+            let g_d: Vec<f64> = (0..batch_size * params.len() * (order + 1) * dim)
+                .map(|i| ((i + 3) as f64 * 0.29).cos())
+                .collect();
+            let dvjp = curve_eval_ders_vjp_batch(
+                &knots,
+                degree,
+                &cp_batch,
+                batch_size,
+                n_ctrl,
+                dim,
+                w_opt,
+                &params,
+                order,
+                &g_d,
+            )
+            .unwrap();
+            let mut d_ref_gu = vec![0.0_f64; params.len()];
+            let mut d_ref_gp = Vec::with_capacity(cp_batch.len());
+            let mut d_ref_gw = if mode == 1 {
+                vec![0.0_f64; n_ctrl]
+            } else {
+                Vec::new()
+            };
+            let stride_b = params.len() * (order + 1) * dim;
+            for b in 0..batch_size {
+                let cp_b = cp_batch[b * n_ctrl * dim..(b + 1) * n_ctrl * dim].to_vec();
+                let w_b = match mode {
+                    0 => None,
+                    1 => Some(w_shared.clone()),
+                    _ => Some(w_batch[b * n_ctrl..(b + 1) * n_ctrl].to_vec()),
+                };
+                let crv = NurbsCurve::new(degree, dim, cp_b, knots.clone(), w_b).unwrap();
+                let r = curve_eval_ders_vjp(
+                    &crv,
+                    &params,
+                    order,
+                    &g_d[b * stride_b..(b + 1) * stride_b],
+                )
+                .unwrap();
+                for (dst, &src) in d_ref_gu.iter_mut().zip(r.grad_u.iter()) {
+                    *dst += src;
+                }
+                d_ref_gp.extend_from_slice(&r.grad_ctrlpts);
+                if mode == 1 {
+                    for (dst, &src) in d_ref_gw
+                        .iter_mut()
+                        .zip(r.grad_weights.as_ref().unwrap().iter())
+                    {
+                        *dst += src;
+                    }
+                } else if mode == 2 {
+                    d_ref_gw.extend_from_slice(r.grad_weights.as_ref().unwrap());
+                }
+            }
+            for (a, b) in dvjp.grad_u.iter().zip(d_ref_gu.iter()) {
+                assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0));
+            }
+            for (a, b) in dvjp.grad_ctrlpts.iter().zip(d_ref_gp.iter()) {
+                assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0));
+            }
+            if mode > 0 {
+                let gw = dvjp.grad_weights.as_ref().unwrap();
+                assert_eq!(gw.len(), d_ref_gw.len());
+                for (a, b) in gw.iter().zip(d_ref_gw.iter()) {
+                    assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0));
+                }
+            }
+        }
+    }
+
+    let pu = 2;
+    let pv = 3;
+    let nu = 5;
+    let nv = 6;
+    let ku = crate::knot::generate_uniform(pu, nu).unwrap();
+    let kv = crate::knot::generate_uniform(pv, nv).unwrap();
+    let s_batch = 4;
+    let us: Vec<f64> = (0..7).map(|i| i as f64 / 6.0).collect();
+    let vs: Vec<f64> = (0..7).map(|i| (i as f64 / 6.0).powf(1.1)).collect();
+    let vs_grid: Vec<f64> = (0..5).map(|i| i as f64 / 4.0).collect();
+
+    let mut scp_batch = Vec::with_capacity(s_batch * nu * nv * dim);
+    let mut sw_batch = Vec::with_capacity(s_batch * nu * nv);
+    let mut sw_shared = Vec::with_capacity(nu * nv);
+    for idx in 0..nu * nv {
+        sw_shared.push(0.6 + 0.5 * ((idx + 1) as f64 * 0.43).sin().abs());
+    }
+    for b in 0..s_batch {
+        for i in 0..nu {
+            for j in 0..nv {
+                scp_batch.push(i as f64 * 0.4 + 0.1 * b as f64);
+                scp_batch.push(j as f64 * 0.35 - 0.05 * b as f64);
+                scp_batch.push(((b + 1) as f64 * 0.3 + i as f64 * 0.5 + j as f64 * 0.2).sin());
+                sw_batch.push(0.4 + 0.8 * (((b * nu * nv + i * nv + j + 1) as f64) * 0.53).cos().abs());
+            }
+        }
+    }
+    let gs_pts: Vec<f64> = (0..s_batch * us.len() * dim)
+        .map(|i| ((i + 2) as f64 * 0.37).sin())
+        .collect();
+    let gs_grid: Vec<f64> = (0..s_batch * us.len() * vs_grid.len() * dim)
+        .map(|i| ((i + 5) as f64 * 0.31).cos())
+        .collect();
+
+    for mode in 0..3 {
+        let w_opt = match mode {
+            0 => None,
+            1 => Some(sw_shared.as_slice()),
+            _ => Some(sw_batch.as_slice()),
+        };
+        let pts_b = eval_surfaces_batch(
+            &ku, &kv, pu, pv, &scp_batch, s_batch, nu, nv, dim, w_opt, &us, &vs,
+        )
+        .unwrap();
+        let grid_b = eval_surfaces_grid_batch(
+            &ku, &kv, pu, pv, &scp_batch, s_batch, nu, nv, dim, w_opt, &us, &vs_grid,
+        )
+        .unwrap();
+        let vjp_pts = surface_eval_vjp_batch(
+            &ku, &kv, pu, pv, &scp_batch, s_batch, nu, nv, dim, w_opt, &us, &vs, &gs_pts,
+        )
+        .unwrap();
+        let vjp_grid = surface_eval_grid_vjp_batch(
+            &ku, &kv, pu, pv, &scp_batch, s_batch, nu, nv, dim, w_opt, &us, &vs_grid, &gs_grid,
+        )
+        .unwrap();
+
+        let mut ref_pts = Vec::new();
+        let mut ref_grid = Vec::new();
+        let mut ref_pu = vec![0.0_f64; us.len()];
+        let mut ref_pv = vec![0.0_f64; vs.len()];
+        let mut ref_pp = Vec::new();
+        let mut ref_pw = if mode == 1 { vec![0.0; nu * nv] } else { Vec::new() };
+        let mut ref_gu = vec![0.0_f64; us.len()];
+        let mut ref_gv = vec![0.0_f64; vs_grid.len()];
+        let mut ref_gp = Vec::new();
+        let mut ref_gw = if mode == 1 { vec![0.0; nu * nv] } else { Vec::new() };
+
+        for b in 0..s_batch {
+            let cp_b = scp_batch[b * nu * nv * dim..(b + 1) * nu * nv * dim].to_vec();
+            let w_b = match mode {
+                0 => None,
+                1 => Some(sw_shared.clone()),
+                _ => Some(sw_batch[b * nu * nv..(b + 1) * nu * nv].to_vec()),
+            };
+            let surf = NurbsSurface::new(pu, pv, nu, nv, dim, cp_b, ku.clone(), kv.clone(), w_b)
+                .unwrap();
+            ref_pts.extend_from_slice(&surf.eval_batch(&us, &vs).unwrap());
+            ref_grid.extend_from_slice(&surf.eval_grid(&us, &vs_grid).unwrap());
+            let vp = surface_eval_vjp(
+                &surf,
+                &us,
+                &vs,
+                &gs_pts[b * us.len() * dim..(b + 1) * us.len() * dim],
+            )
+            .unwrap();
+            for i in 0..us.len() {
+                ref_pu[i] += vp.grad_u[i];
+                ref_pv[i] += vp.grad_v[i];
+            }
+            ref_pp.extend_from_slice(&vp.grad_ctrlpts);
+            if mode == 1 {
+                for (dst, &src) in ref_pw.iter_mut().zip(vp.grad_weights.as_ref().unwrap().iter()) {
+                    *dst += src;
+                }
+            } else if mode == 2 {
+                ref_pw.extend_from_slice(vp.grad_weights.as_ref().unwrap());
+            }
+
+            let vg = surface_eval_grid_vjp(
+                &surf,
+                &us,
+                &vs_grid,
+                &gs_grid[b * us.len() * vs_grid.len() * dim..(b + 1) * us.len() * vs_grid.len() * dim],
+            )
+            .unwrap();
+            for (dst, &src) in ref_gu.iter_mut().zip(vg.grad_u.iter()) {
+                *dst += src;
+            }
+            for (dst, &src) in ref_gv.iter_mut().zip(vg.grad_v.iter()) {
+                *dst += src;
+            }
+            ref_gp.extend_from_slice(&vg.grad_ctrlpts);
+            if mode == 1 {
+                for (dst, &src) in ref_gw.iter_mut().zip(vg.grad_weights.as_ref().unwrap().iter()) {
+                    *dst += src;
+                }
+            } else if mode == 2 {
+                ref_gw.extend_from_slice(vg.grad_weights.as_ref().unwrap());
+            }
+        }
+
+        for (a, b) in pts_b.iter().zip(ref_pts.iter()) {
+            assert!((a - b).abs() <= 1e-13 * b.abs().max(1.0));
+        }
+        for (a, b) in grid_b.iter().zip(ref_grid.iter()) {
+            assert!((a - b).abs() <= 1e-13 * b.abs().max(1.0));
+        }
+        for (a, b) in vjp_pts.grad_u.iter().zip(ref_pu.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        for (a, b) in vjp_pts.grad_v.iter().zip(ref_pv.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        for (a, b) in vjp_pts.grad_ctrlpts.iter().zip(ref_pp.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        for (a, b) in vjp_grid.grad_u.iter().zip(ref_gu.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        for (a, b) in vjp_grid.grad_v.iter().zip(ref_gv.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        for (a, b) in vjp_grid.grad_ctrlpts.iter().zip(ref_gp.iter()) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        if mode > 0 {
+            for (a, b) in vjp_pts.grad_weights.as_ref().unwrap().iter().zip(ref_pw.iter()) {
+                assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+            }
+            for (a, b) in vjp_grid.grad_weights.as_ref().unwrap().iter().zip(ref_gw.iter()) {
+                assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+            }
+        }
+    }
+
+    let empty_c = curve_eval_vjp_batch(&knots, degree, &[], 0, n_ctrl, dim, Some(&[]), &params, &[]).unwrap();
+    assert_eq!(empty_c.grad_u, vec![0.0; params.len()]);
+    assert!(empty_c.grad_ctrlpts.is_empty());
+    assert_eq!(empty_c.grad_weights, Some(Vec::new()));
+
+    let empty_c_sh =
+        curve_eval_vjp_batch(&knots, degree, &[], 0, n_ctrl, dim, Some(&w_shared), &params, &[]).unwrap();
+    assert_eq!(empty_c_sh.grad_weights, Some(vec![0.0; n_ctrl]));
+
+    let empty_s =
+        eval_surfaces_batch(&ku, &kv, pu, pv, &[], 0, nu, nv, dim, Some(&[]), &us, &vs).unwrap();
+    assert!(empty_s.is_empty());
+
+    let empty_sg = surface_eval_grid_vjp_batch(
+        &ku, &kv, pu, pv, &[], 0, nu, nv, dim, Some(&sw_shared), &us, &vs_grid, &[],
+    )
+    .unwrap();
+    assert_eq!(empty_sg.grad_u, vec![0.0; us.len()]);
+    assert_eq!(empty_sg.grad_v, vec![0.0; vs_grid.len()]);
+    assert!(empty_sg.grad_ctrlpts.is_empty());
+    assert_eq!(empty_sg.grad_weights, Some(vec![0.0; nu * nv]));
+
+    assert!(curve_eval_vjp_batch(
+        &knots,
+        degree,
+        &cp_batch,
+        batch_size,
+        n_ctrl,
+        dim,
+        Some(&vec![-1.0; batch_size * n_ctrl]),
+        &params,
+        &g_c,
+    )
+    .is_err());
+    assert!(eval_surfaces_batch(
+        &ku, &kv, pu, pv, &scp_batch, s_batch, nu, nv, dim, None, &us, &vs_grid,
+    )
+    .is_err());
+}

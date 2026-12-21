@@ -10,9 +10,10 @@ use crate::basis::{
 };
 use crate::error::NurbsError;
 use crate::homog::{pow2_max_scale, rat_deriv_quotient_2d_unchecked};
+use crate::knot::validate_knot_vector;
 #[cfg(feature = "parallel")]
 use crate::parallel::plan_parallel_chunk;
-use crate::parallel::try_for_each_chunk_2;
+use crate::parallel::{try_for_each_chunk_2, try_for_each_indexed_chunk_mut};
 use crate::simd::{contract_grid_tile_cubic_bs_d3, contract_grid_tile_cubic_rat_d3};
 
 const GRID_V_TILE: usize = 64;
@@ -2092,4 +2093,691 @@ fn precompute_basis_1d(
     }
 
     Ok((spans, vals))
+}
+
+enum SurfaceBatchWeights<'a> {
+    None,
+    Shared(&'a [f64]),
+    PerSurface(&'a [f64]),
+}
+
+impl<'a> SurfaceBatchWeights<'a> {
+    #[inline]
+    fn for_surface(&self, idx: usize, n_ctrl: usize) -> Option<&'a [f64]> {
+        match *self {
+            Self::None => None,
+            Self::Shared(w) => Some(w),
+            Self::PerSurface(w) => Some(&w[idx * n_ctrl..(idx + 1) * n_ctrl]),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+struct ValidatedSurfaceBatch<'a> {
+    n_ctrl: usize,
+    surf_cp_len: usize,
+    w_layout: SurfaceBatchWeights<'a>,
+    surf_max_abs_cp: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_surface_batch_inputs<'a>(
+    knots_u: &[f64],
+    knots_v: &[f64],
+    degree_u: usize,
+    degree_v: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    nu: usize,
+    nv: usize,
+    dim: usize,
+    weights: Option<&'a [f64]>,
+    us: &[f64],
+    vs: &[f64],
+    require_same_uv_len: bool,
+) -> Result<ValidatedSurfaceBatch<'a>, NurbsError> {
+    if dim == 0 {
+        return Err(NurbsError::InvalidDimension { dim });
+    }
+    if nu == 0 || nv == 0 {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    if require_same_uv_len && us.len() != vs.len() {
+        return Err(NurbsError::InvalidParameters {
+            reason: "u and v parameter slices must have equal length",
+        });
+    }
+    if nu
+        .checked_add(degree_u)
+        .and_then(|v| v.checked_add(1))
+        .is_none()
+        || nv
+            .checked_add(degree_v)
+            .and_then(|v| v.checked_add(1))
+            .is_none()
+    {
+        return Err(NurbsError::InvalidRange {
+            reason: "knot vector length overflows usize",
+        });
+    }
+    let (u_min, u_max) = validate_knot_vector(knots_u, degree_u, nu, false, true)?;
+    let (v_min, v_max) = validate_knot_vector(knots_v, degree_v, nv, false, true)?;
+
+    let n_ctrl = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
+        reason: "surface control point count overflows usize",
+    })?;
+    let surf_cp_len = n_ctrl.checked_mul(dim).ok_or(NurbsError::InvalidRange {
+        reason: "surface control points size overflows usize",
+    })?;
+    let expected_cp_len = batch_size
+        .checked_mul(surf_cp_len)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "surface control points batch size overflows usize",
+        })?;
+    if ctrlpts_batch.len() != expected_cp_len {
+        return Err(NurbsError::ControlPointsShapeMismatch {
+            dim,
+            actual: ctrlpts_batch.len(),
+        });
+    }
+
+    let w_layout = match weights {
+        None => SurfaceBatchWeights::None,
+        Some(w) => {
+            let layout = if w.len() == n_ctrl {
+                SurfaceBatchWeights::Shared(w)
+            } else if batch_size.checked_mul(n_ctrl) == Some(w.len()) {
+                SurfaceBatchWeights::PerSurface(w)
+            } else {
+                let expected = if batch_size == 0 {
+                    n_ctrl
+                } else {
+                    batch_size.saturating_mul(n_ctrl)
+                };
+                return Err(NurbsError::InvalidWeightsLength {
+                    expected,
+                    actual: w.len(),
+                });
+            };
+            for (index, &weight) in w.iter().enumerate() {
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(NurbsError::NonPositiveWeight { index, weight });
+                }
+            }
+            layout
+        }
+    };
+
+    let mut surf_max_abs_cp = vec![0.0_f64; batch_size];
+    for (b, slot) in surf_max_abs_cp.iter_mut().enumerate() {
+        let base = b * surf_cp_len;
+        let mut max_v = 0.0_f64;
+        for (local_idx, &value) in ctrlpts_batch[base..base + surf_cp_len].iter().enumerate() {
+            if !value.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "ctrlpts",
+                    index: base + local_idx,
+                    value,
+                });
+            }
+            let a = value.abs();
+            if a > max_v {
+                max_v = a;
+            }
+        }
+        *slot = max_v;
+    }
+
+    for &u in us {
+        if !(u >= u_min && u <= u_max) {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u,
+                start: u_min,
+                end: u_max,
+            });
+        }
+    }
+    for &v in vs {
+        if !(v >= v_min && v <= v_max) {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u: v,
+                start: v_min,
+                end: v_max,
+            });
+        }
+    }
+
+    Ok(ValidatedSurfaceBatch {
+        n_ctrl,
+        surf_cp_len,
+        w_layout,
+        surf_max_abs_cp,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn contract_surface_point_precomputed(
+    ctrlpts: &[f64],
+    weights: Option<&[f64]>,
+    nv: usize,
+    dim: usize,
+    first_u: usize,
+    first_v: usize,
+    bu: &[f64],
+    bv: &[f64],
+    u: f64,
+    force_w_norm: bool,
+    context: &'static str,
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    out.fill(0.0);
+    match weights {
+        None => {
+            let base0 = (first_u * nv + first_v) * dim;
+            let cp0 = &ctrlpts[base0..base0 + dim];
+            let mut shift_ok = force_w_norm;
+            if shift_ok {
+                for (l, &nu_l) in bu.iter().enumerate() {
+                    if nu_l == 0.0 {
+                        continue;
+                    }
+                    let row_base = (first_u + l) * nv + first_v;
+                    for (k, &nv_k) in bv.iter().enumerate() {
+                        if nv_k == 0.0 {
+                            continue;
+                        }
+                        let off = (row_base + k) * dim;
+                        for d in 0..dim {
+                            if !(ctrlpts[off + d] - cp0[d]).is_finite() {
+                                shift_ok = false;
+                                break;
+                            }
+                        }
+                        if !shift_ok {
+                            break;
+                        }
+                    }
+                    if !shift_ok {
+                        break;
+                    }
+                }
+            }
+            for (l, &nu_l) in bu.iter().enumerate() {
+                if nu_l == 0.0 {
+                    continue;
+                }
+                let row_base = (first_u + l) * nv + first_v;
+                for (k, &nv_k) in bv.iter().enumerate() {
+                    if nv_k == 0.0 {
+                        continue;
+                    }
+                    let coeff = nu_l * nv_k;
+                    let off = (row_base + k) * dim;
+                    if shift_ok {
+                        for d in 0..dim {
+                            out[d] += coeff * (ctrlpts[off + d] - cp0[d]);
+                        }
+                    } else {
+                        for d in 0..dim {
+                            out[d] += coeff * ctrlpts[off + d];
+                        }
+                    }
+                }
+            }
+            for (d, slot) in out.iter_mut().enumerate() {
+                if shift_ok {
+                    *slot += cp0[d];
+                }
+                if !slot.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context,
+                        index: d,
+                        value: *slot,
+                    });
+                }
+            }
+            Ok(())
+        }
+        Some(ws) => {
+            let mut scale = active_patch_weight_scale(bu, bv, ws, first_u, first_v, nv)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
+            if force_w_norm && scale == 1.0 {
+                let mut w_max = 0.0_f64;
+                for (l, &nu_l) in bu.iter().enumerate() {
+                    if nu_l == 0.0 {
+                        continue;
+                    }
+                    let row_base = (first_u + l) * nv + first_v;
+                    for (k, &nv_k) in bv.iter().enumerate() {
+                        if nv_k == 0.0 {
+                            continue;
+                        }
+                        let a = ws[row_base + k].abs();
+                        if a > w_max {
+                            w_max = a;
+                        }
+                    }
+                }
+                if w_max > 0.0 && w_max.is_finite() {
+                    scale = pow2_max_scale(w_max);
+                }
+            }
+            let base0 = (first_u * nv + first_v) * dim;
+            let cp0 = &ctrlpts[base0..base0 + dim];
+            let mut shift_ok = true;
+            for (l, &nu_l) in bu.iter().enumerate() {
+                if nu_l == 0.0 {
+                    continue;
+                }
+                let row_base = (first_u + l) * nv + first_v;
+                for (k, &nv_k) in bv.iter().enumerate() {
+                    if nv_k == 0.0 {
+                        continue;
+                    }
+                    let off = (row_base + k) * dim;
+                    for d in 0..dim {
+                        if !(ctrlpts[off + d] - cp0[d]).is_finite() {
+                            shift_ok = false;
+                            break;
+                        }
+                    }
+                    if !shift_ok {
+                        break;
+                    }
+                }
+                if !shift_ok {
+                    break;
+                }
+            }
+            let mut w_sum = 0.0_f64;
+            for (l, &nu_l) in bu.iter().enumerate() {
+                if nu_l == 0.0 {
+                    continue;
+                }
+                let row_base = (first_u + l) * nv + first_v;
+                for (k, &nv_k) in bv.iter().enumerate() {
+                    if nv_k == 0.0 {
+                        continue;
+                    }
+                    let cidx = row_base + k;
+                    let w_ij = scale_w(ws[cidx], scale);
+                    let coeff = (nu_l * nv_k) * w_ij;
+                    w_sum += coeff;
+                    let off = cidx * dim;
+                    if shift_ok {
+                        for d in 0..dim {
+                            out[d] += coeff * (ctrlpts[off + d] - cp0[d]);
+                        }
+                    } else {
+                        for d in 0..dim {
+                            out[d] += coeff * ctrlpts[off + d];
+                        }
+                    }
+                }
+            }
+            if !w_sum.is_finite() || w_sum == 0.0 {
+                return Err(NurbsError::ZeroRationalDenominator { u });
+            }
+            for (d, slot) in out.iter_mut().enumerate() {
+                let mut val = *slot / w_sum;
+                if shift_ok {
+                    val += cp0[d];
+                }
+                if !val.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context,
+                        index: d,
+                        value: val,
+                    });
+                }
+                *slot = val;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_surfaces_batch(
+    knots_u: &[f64],
+    knots_v: &[f64],
+    degree_u: usize,
+    degree_v: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    nu: usize,
+    nv: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+    us: &[f64],
+    vs: &[f64],
+) -> Result<Vec<f64>, NurbsError> {
+    let validated = validate_surface_batch_inputs(
+        knots_u,
+        knots_v,
+        degree_u,
+        degree_v,
+        ctrlpts_batch,
+        batch_size,
+        nu,
+        nv,
+        dim,
+        weights,
+        us,
+        vs,
+        true,
+    )?;
+    let m = us.len();
+    let surf_out_stride = m.checked_mul(dim).ok_or(NurbsError::InvalidRange {
+        reason: "surface batch output size overflows usize",
+    })?;
+    let total = batch_size
+        .checked_mul(surf_out_stride)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "surface batch output size overflows usize",
+        })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "surface batch output allocation exceeds available capacity",
+        })?;
+    out.resize(total, 0.0_f64);
+    if batch_size == 0 || m == 0 {
+        return Ok(out);
+    }
+
+    let p1 = degree_u + 1;
+    let q1 = degree_v + 1;
+    let (u_spans, u_vals) = precompute_basis_1d(us, nu, degree_u, knots_u)?;
+    let (v_spans, v_vals) = precompute_basis_1d(vs, nv, degree_v, knots_v)?;
+
+    let r = usize::from(validated.w_layout.is_some());
+    let work_per_surf = m
+        .saturating_mul(p1)
+        .saturating_mul(q1)
+        .saturating_mul(dim.saturating_add(r))
+        .saturating_add(32);
+
+    try_for_each_indexed_chunk_mut(
+        batch_size,
+        &mut out,
+        surf_out_stride,
+        work_per_surf,
+        |start_b, out_chunk| {
+            let n_surfs = out_chunk.len() / surf_out_stride;
+            for local_b in 0..n_surfs {
+                let b = start_b + local_b;
+                let cp_b = &ctrlpts_batch[b * validated.surf_cp_len..(b + 1) * validated.surf_cp_len];
+                let w_b = validated.w_layout.for_surface(b, validated.n_ctrl);
+                let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                let surf_out =
+                    &mut out_chunk[local_b * surf_out_stride..(local_b + 1) * surf_out_stride];
+                for i in 0..m {
+                    let first_u = u_spans[i] - degree_u;
+                    let first_v = v_spans[i] - degree_v;
+                    let bu = &u_vals[i * p1..(i + 1) * p1];
+                    let bv = &v_vals[i * q1..(i + 1) * q1];
+                    contract_surface_point_precomputed(
+                        cp_b,
+                        w_b,
+                        nv,
+                        dim,
+                        first_u,
+                        first_v,
+                        bu,
+                        bv,
+                        us[i],
+                        force_w_norm,
+                        "eval_surfaces_batch",
+                        &mut surf_out[i * dim..(i + 1) * dim],
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_surfaces_grid_batch(
+    knots_u: &[f64],
+    knots_v: &[f64],
+    degree_u: usize,
+    degree_v: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    nu: usize,
+    nv: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+    us: &[f64],
+    vs: &[f64],
+) -> Result<Vec<f64>, NurbsError> {
+    let validated = validate_surface_batch_inputs(
+        knots_u,
+        knots_v,
+        degree_u,
+        degree_v,
+        ctrlpts_batch,
+        batch_size,
+        nu,
+        nv,
+        dim,
+        weights,
+        us,
+        vs,
+        false,
+    )?;
+    let mu = us.len();
+    let mv = vs.len();
+    let surf_out_stride = mu
+        .checked_mul(mv)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "surface grid batch output size overflows usize",
+        })?;
+    let total = batch_size
+        .checked_mul(surf_out_stride)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "surface grid batch output size overflows usize",
+        })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "surface grid batch output allocation exceeds available capacity",
+        })?;
+    out.resize(total, 0.0_f64);
+    if batch_size == 0 || mu == 0 || mv == 0 {
+        return Ok(out);
+    }
+
+    let p1 = degree_u + 1;
+    let q1 = degree_v + 1;
+    let (u_spans, u_vals) = precompute_basis_1d(us, nu, degree_u, knots_u)?;
+    let (v_spans, v_vals) = precompute_basis_1d(vs, nv, degree_v, knots_v)?;
+
+    let mut row_touched = vec![false; nu];
+    for &su in &u_spans {
+        let first_u = su - degree_u;
+        row_touched[first_u..first_u + p1].fill(true);
+    }
+    let mut compact_rows = Vec::with_capacity(nu);
+    let mut row_to_compact = vec![0usize; nu];
+    for (row, &touched) in row_touched.iter().enumerate() {
+        if touched {
+            row_to_compact[row] = compact_rows.len();
+            compact_rows.push(row);
+        }
+    }
+    let n_compact = compact_rows.len();
+
+    let is_rat = validated.w_layout.is_some();
+    let ncomp = dim + usize::from(is_rat);
+    let work_per_surf = n_compact
+        .saturating_mul(mv)
+        .saturating_mul(q1)
+        .saturating_mul(ncomp)
+        .saturating_add(mu.saturating_mul(mv).saturating_mul(p1).saturating_mul(ncomp))
+        .saturating_add(32);
+
+    try_for_each_indexed_chunk_mut(
+        batch_size,
+        &mut out,
+        surf_out_stride,
+        work_per_surf,
+        |start_b, out_chunk| {
+            let n_surfs = out_chunk.len() / surf_out_stride;
+            let mut r_buf = vec![0.0_f64; n_compact * mv * ncomp];
+            let mut acc = vec![0.0_f64; ncomp];
+            for local_b in 0..n_surfs {
+                let b = start_b + local_b;
+                let cp_b = &ctrlpts_batch[b * validated.surf_cp_len..(b + 1) * validated.surf_cp_len];
+                let w_b = validated.w_layout.for_surface(b, validated.n_ctrl);
+                let force_w_norm = validated.surf_max_abs_cp[b] > 1e100;
+                let surf_out =
+                    &mut out_chunk[local_b * surf_out_stride..(local_b + 1) * surf_out_stride];
+
+                let safe_w_scale = if force_w_norm {
+                    None
+                } else {
+                    match w_b {
+                        None => Some(1.0),
+                        Some(ws) => global_weight_scale_if_safe(ws),
+                    }
+                };
+
+                if let Some(w_scale) = safe_w_scale {
+                    r_buf.fill(0.0);
+                    match w_b {
+                        None => {
+                            for (ci, &row) in compact_rows.iter().enumerate() {
+                                let row_off = row * nv;
+                                let r_row_base = ci * mv * dim;
+                                for c in 0..mv {
+                                    let first_v = v_spans[c] - degree_v;
+                                    let bv = &v_vals[c * q1..(c + 1) * q1];
+                                    let dst = &mut r_buf[r_row_base + c * dim..r_row_base + (c + 1) * dim];
+                                    for (k, &nv_k) in bv.iter().enumerate() {
+                                        if nv_k == 0.0 {
+                                            continue;
+                                        }
+                                        let cp_off = (row_off + first_v + k) * dim;
+                                        for d in 0..dim {
+                                            dst[d] += nv_k * cp_b[cp_off + d];
+                                        }
+                                    }
+                                }
+                            }
+                            for r_idx in 0..mu {
+                                let first_u = u_spans[r_idx] - degree_u;
+                                let bu = &u_vals[r_idx * p1..(r_idx + 1) * p1];
+                                let out_row = &mut surf_out[r_idx * mv * dim..(r_idx + 1) * mv * dim];
+                                out_row.fill(0.0);
+                                for (l, &nu_l) in bu.iter().enumerate() {
+                                    if nu_l == 0.0 {
+                                        continue;
+                                    }
+                                    let ci = row_to_compact[first_u + l];
+                                    let r_slice = &r_buf[ci * mv * dim..(ci + 1) * mv * dim];
+                                    for (dst_v, &src_v) in out_row.iter_mut().zip(r_slice.iter()) {
+                                        *dst_v += nu_l * src_v;
+                                    }
+                                }
+                            }
+                        }
+                        Some(ws) => {
+                            for (ci, &row) in compact_rows.iter().enumerate() {
+                                let row_off = row * nv;
+                                let r_row_base = ci * mv * ncomp;
+                                for c in 0..mv {
+                                    let first_v = v_spans[c] - degree_v;
+                                    let bv = &v_vals[c * q1..(c + 1) * q1];
+                                    let dst = &mut r_buf[r_row_base + c * ncomp..r_row_base + (c + 1) * ncomp];
+                                    for (k, &nv_k) in bv.iter().enumerate() {
+                                        if nv_k == 0.0 {
+                                            continue;
+                                        }
+                                        let cidx = row_off + first_v + k;
+                                        let w_scaled = scale_w(ws[cidx], w_scale);
+                                        let nw = nv_k * w_scaled;
+                                        let cp_off = cidx * dim;
+                                        for d in 0..dim {
+                                            dst[d] += nw * cp_b[cp_off + d];
+                                        }
+                                        dst[dim] += nw;
+                                    }
+                                }
+                            }
+                            for r_idx in 0..mu {
+                                let first_u = u_spans[r_idx] - degree_u;
+                                let bu = &u_vals[r_idx * p1..(r_idx + 1) * p1];
+                                for c in 0..mv {
+                                    acc.fill(0.0);
+                                    for (l, &nu_l) in bu.iter().enumerate() {
+                                        if nu_l == 0.0 {
+                                            continue;
+                                        }
+                                        let ci = row_to_compact[first_u + l];
+                                        let src = &r_buf[(ci * mv + c) * ncomp..(ci * mv + c + 1) * ncomp];
+                                        for d in 0..ncomp {
+                                            acc[d] += nu_l * src[d];
+                                        }
+                                    }
+                                    let w0 = acc[dim];
+                                    if !w0.is_finite() || w0 == 0.0 {
+                                        return Err(NurbsError::ZeroRationalDenominator {
+                                            u: us[r_idx],
+                                        });
+                                    }
+                                    let dst = &mut surf_out[(r_idx * mv + c) * dim..(r_idx * mv + c + 1) * dim];
+                                    for d in 0..dim {
+                                        let val = acc[d] / w0;
+                                        if !val.is_finite() {
+                                            return Err(NurbsError::NonFiniteValue {
+                                                context: "eval_surfaces_grid_batch",
+                                                index: d,
+                                                value: val,
+                                            });
+                                        }
+                                        dst[d] = val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for r_idx in 0..mu {
+                        let first_u = u_spans[r_idx] - degree_u;
+                        let bu = &u_vals[r_idx * p1..(r_idx + 1) * p1];
+                        for c in 0..mv {
+                            let first_v = v_spans[c] - degree_v;
+                            let bv = &v_vals[c * q1..(c + 1) * q1];
+                            contract_surface_point_precomputed(
+                                cp_b,
+                                w_b,
+                                nv,
+                                dim,
+                                first_u,
+                                first_v,
+                                bu,
+                                bv,
+                                us[r_idx],
+                                force_w_norm,
+                                "eval_surfaces_grid_batch",
+                                &mut surf_out[(r_idx * mv + c) * dim..(r_idx * mv + c + 1) * dim],
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    Ok(out)
 }

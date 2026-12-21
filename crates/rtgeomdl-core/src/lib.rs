@@ -44,10 +44,11 @@ pub use curve::{
 pub use curve_ops::make_compatible;
 #[cfg(feature = "diff")]
 pub use diff::{
-    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_jvp, curve_eval_vjp,
-    project_curve_distance_vjp, project_curve_vjp, project_surface_distance_vjp,
-    project_surface_vjp, surface_eval_ders1_vjp, surface_eval_grid_vjp, surface_eval_jvp,
-    surface_eval_vjp, CurveEvalVjp, CurveLsqDiffPlan, CurveProjectVjp, ProjectDistanceVjp,
+    curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_ders_vjp_batch, curve_eval_jvp,
+    curve_eval_vjp, curve_eval_vjp_batch, project_curve_distance_vjp, project_curve_vjp,
+    project_surface_distance_vjp, project_surface_vjp, surface_eval_ders1_vjp,
+    surface_eval_grid_vjp, surface_eval_grid_vjp_batch, surface_eval_jvp, surface_eval_vjp,
+    surface_eval_vjp_batch, CurveEvalVjp, CurveLsqDiffPlan, CurveProjectVjp, ProjectDistanceVjp,
     SurfaceEvalVjp, SurfaceLsqDiffPlan, SurfaceProjectVjp,
 };
 pub use error::NurbsError;
@@ -100,8 +101,9 @@ pub use query::{
     ProjectionResult,
 };
 pub use surface::{
-    BatchSurfaceProjection, NurbsSurface, SurfaceCurvature, SurfaceProjectionOptions,
-    SurfaceProjectionResult, SurfaceTangentInversion, TriangleMesh,
+    eval_surfaces_batch, eval_surfaces_grid_batch, BatchSurfaceProjection, NurbsSurface,
+    SurfaceCurvature, SurfaceProjectionOptions, SurfaceProjectionResult, SurfaceTangentInversion,
+    TriangleMesh,
 };
 pub use surface_construct::{
     loft_curves, make_bilinear_surface, make_coons_surface, make_extruded_surface,

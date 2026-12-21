@@ -136,6 +136,84 @@ where
 }
 
 #[cfg(feature = "diff")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn try_for_each_indexed_chunk_mut_2<U1, U2, E, F>(
+    count: usize,
+    out1: &mut [U1],
+    stride1: usize,
+    out2: &mut [U2],
+    stride2: usize,
+    work_per_item: usize,
+    f: F,
+) -> Result<(), E>
+where
+    U1: Send,
+    U2: Send,
+    E: Send,
+    F: Fn(usize, &mut [U1], &mut [U2]) -> Result<(), E> + Sync,
+{
+    if count == 0 {
+        return Ok(());
+    }
+    #[cfg(feature = "parallel")]
+    if stride1 > 0 && stride2 > 0 {
+        if let Some(chunk_size) = plan_parallel_chunk(count, work_per_item) {
+            return out1
+                .par_chunks_mut(chunk_size * stride1)
+                .zip(out2.par_chunks_mut(chunk_size * stride2))
+                .enumerate()
+                .try_for_each(|(chunk_idx, (c1, c2))| f(chunk_idx * chunk_size, c1, c2));
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = (stride1, stride2, work_per_item);
+    f(0, out1, out2)
+}
+
+#[cfg(feature = "diff")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn try_for_each_indexed_chunk_mut_3<U1, U2, U3, E, F>(
+    count: usize,
+    out1: &mut [U1],
+    stride1: usize,
+    out2: &mut [U2],
+    stride2: usize,
+    out3: &mut [U3],
+    stride3: usize,
+    work_per_item: usize,
+    f: F,
+) -> Result<(), E>
+where
+    U1: Send,
+    U2: Send,
+    U3: Send,
+    E: Send,
+    F: Fn(usize, &mut [U1], &mut [U2], &mut [U3]) -> Result<(), E> + Sync,
+{
+    if count == 0 {
+        return Ok(());
+    }
+    #[cfg(feature = "parallel")]
+    if stride1 > 0 && stride2 > 0 && stride3 > 0 {
+        if let Some(chunk_size) = plan_parallel_chunk(count, work_per_item) {
+            return out1
+                .par_chunks_mut(chunk_size * stride1)
+                .zip(out2.par_chunks_mut(chunk_size * stride2))
+                .zip(out3.par_chunks_mut(chunk_size * stride3))
+                .enumerate()
+                .try_for_each(|(chunk_idx, ((c1, c2), c3))| {
+                    f(chunk_idx * chunk_size, c1, c2, c3)
+                });
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = (stride1, stride2, stride3, work_per_item);
+    f(0, out1, out2, out3)
+}
+
+#[cfg(feature = "diff")]
 #[inline]
 pub fn try_map_range_chunks<R, E, F>(
     len: usize,

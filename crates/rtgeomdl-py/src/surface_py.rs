@@ -1,7 +1,7 @@
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_mut_2d, as_c_slice_mut_3d,
-    csr_to_py_tuple, opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3,
-    PyCsrTuple,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_4d, as_c_slice_mut_2d,
+    as_c_slice_mut_3d, csr_to_py_tuple, opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2,
+    vec_to_pyarray3, vec_to_pyarray4, PyCsrTuple,
 };
 use crate::curve_py::PyNurbsCurve;
 use crate::query_py::{aabb_geom_scale, default_relative_tol, PyAabb};
@@ -12,11 +12,13 @@ use crate::surface_types_py::{
 use numpy::ndarray::Array4;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+    PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
+    eval_surfaces_batch as core_eval_surfaces_batch,
+    eval_surfaces_grid_batch as core_eval_surfaces_grid_batch,
     NurbsSurface as CoreNurbsSurface, SurfaceProjectionOptions as CoreSurfaceProjectionOptions,
 };
 
@@ -824,7 +826,129 @@ impl PyNurbsSurface {
     }
 }
 
+enum SurfWeightGuard<'py> {
+    TwoD(PyReadonlyArray2<'py, f64>),
+    ThreeD(PyReadonlyArray3<'py, f64>),
+}
+
+fn extract_surface_batch_weights<'py>(
+    weights: Option<Bound<'py, PyAny>>,
+    batch_size: usize,
+    nu: usize,
+    nv: usize,
+) -> PyResult<Option<SurfWeightGuard<'py>>> {
+    match weights {
+        None => Ok(None),
+        Some(obj) => {
+            if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+                let ws = arr2.shape();
+                if ws[0] != nu || ws[1] != nv {
+                    return Err(PyValueError::new_err(format!(
+                        "weights must have shape ({nu}, {nv}) or ({batch_size}, {nu}, {nv}), got ({}, {})",
+                        ws[0], ws[1]
+                    )));
+                }
+                Ok(Some(SurfWeightGuard::TwoD(arr2)))
+            } else if let Ok(arr3) = obj.extract::<PyReadonlyArray3<'py, f64>>() {
+                let ws = arr3.shape();
+                if ws[0] != batch_size || ws[1] != nu || ws[2] != nv {
+                    return Err(PyValueError::new_err(format!(
+                        "weights must have shape ({nu}, {nv}) or ({batch_size}, {nu}, {nv}), got ({}, {}, {})",
+                        ws[0], ws[1], ws[2]
+                    )));
+                }
+                Ok(Some(SurfWeightGuard::ThreeD(arr3)))
+            } else {
+                Err(PyValueError::new_err(
+                    "weights must be a 2D (nu, nv) or 3D (batch_size, nu, nv) C-contiguous float64 numpy.ndarray",
+                ))
+            }
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, weights = None))]
+#[allow(clippy::too_many_arguments)]
+fn eval_surfaces_batch<'py>(
+    py: Python<'py>,
+    knots_u: PyReadonlyArray1<'py, f64>,
+    knots_v: PyReadonlyArray1<'py, f64>,
+    degree_u: usize,
+    degree_v: usize,
+    ctrlpts_batch: PyReadonlyArray4<'py, f64>,
+    us: PyReadonlyArray1<'py, f64>,
+    vs: PyReadonlyArray1<'py, f64>,
+    weights: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let ku_slice = as_c_slice_1d(&knots_u, "knots_u")?;
+    let kv_slice = as_c_slice_1d(&knots_v, "knots_v")?;
+    let cp_shape = ctrlpts_batch.shape();
+    let (batch_size, nu, nv, dim) = (cp_shape[0], cp_shape[1], cp_shape[2], cp_shape[3]);
+    let cp_slice = as_c_slice_4d(&ctrlpts_batch, "ctrlpts_batch")?;
+    let u_slice = as_c_slice_1d(&us, "us")?;
+    let v_slice = as_c_slice_1d(&vs, "vs")?;
+    let w_guard = extract_surface_batch_weights(weights, batch_size, nu, nv)?;
+    let w_slice: Option<&[f64]> = match &w_guard {
+        None => None,
+        Some(SurfWeightGuard::TwoD(a)) => Some(as_c_slice_2d(a, "weights")?),
+        Some(SurfWeightGuard::ThreeD(a)) => Some(as_c_slice_3d(a, "weights")?),
+    };
+    let n_samples = u_slice.len();
+    let flat = py
+        .detach(|| {
+            core_eval_surfaces_batch(
+                ku_slice, kv_slice, degree_u, degree_v, cp_slice, batch_size, nu, nv, dim, w_slice,
+                u_slice, v_slice,
+            )
+        })
+        .map_err(to_py_err)?;
+    vec_to_pyarray3(py, (batch_size, n_samples, dim), flat)
+}
+
+#[pyfunction]
+#[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, weights = None))]
+#[allow(clippy::too_many_arguments)]
+fn eval_surfaces_grid_batch<'py>(
+    py: Python<'py>,
+    knots_u: PyReadonlyArray1<'py, f64>,
+    knots_v: PyReadonlyArray1<'py, f64>,
+    degree_u: usize,
+    degree_v: usize,
+    ctrlpts_batch: PyReadonlyArray4<'py, f64>,
+    us: PyReadonlyArray1<'py, f64>,
+    vs: PyReadonlyArray1<'py, f64>,
+    weights: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyArray4<f64>>> {
+    let ku_slice = as_c_slice_1d(&knots_u, "knots_u")?;
+    let kv_slice = as_c_slice_1d(&knots_v, "knots_v")?;
+    let cp_shape = ctrlpts_batch.shape();
+    let (batch_size, nu, nv, dim) = (cp_shape[0], cp_shape[1], cp_shape[2], cp_shape[3]);
+    let cp_slice = as_c_slice_4d(&ctrlpts_batch, "ctrlpts_batch")?;
+    let u_slice = as_c_slice_1d(&us, "us")?;
+    let v_slice = as_c_slice_1d(&vs, "vs")?;
+    let w_guard = extract_surface_batch_weights(weights, batch_size, nu, nv)?;
+    let w_slice: Option<&[f64]> = match &w_guard {
+        None => None,
+        Some(SurfWeightGuard::TwoD(a)) => Some(as_c_slice_2d(a, "weights")?),
+        Some(SurfWeightGuard::ThreeD(a)) => Some(as_c_slice_3d(a, "weights")?),
+    };
+    let mu = u_slice.len();
+    let mv = v_slice.len();
+    let flat = py
+        .detach(|| {
+            core_eval_surfaces_grid_batch(
+                ku_slice, kv_slice, degree_u, degree_v, cp_slice, batch_size, nu, nv, dim, w_slice,
+                u_slice, v_slice,
+            )
+        })
+        .map_err(to_py_err)?;
+    vec_to_pyarray4(py, (batch_size, mu, mv, dim), flat)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNurbsSurface>()?;
+    m.add_function(wrap_pyfunction!(eval_surfaces_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_surfaces_grid_batch, m)?)?;
     Ok(())
 }

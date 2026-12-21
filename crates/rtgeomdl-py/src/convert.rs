@@ -1,8 +1,8 @@
 use numpy::ndarray::{Array2, Array3, Array4, Dimension};
 use numpy::{
     Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods,
-    PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadwriteArray2, PyReadwriteArray3,
-    PyReadwriteArray4, PyUntypedArrayMethods,
+    PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyReadwriteArray2,
+    PyReadwriteArray3, PyReadwriteArray4, PyUntypedArrayMethods,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
@@ -115,6 +115,24 @@ pub(crate) fn as_c_slice_3d<'a>(
     arr.as_slice().map_err(|_| {
         PyValueError::new_err(format!(
             "{name} must be a C-contiguous 3D float64 numpy.ndarray"
+        ))
+    })
+}
+
+#[inline]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn as_c_slice_4d<'a>(
+    arr: &'a PyReadonlyArray4<'_, f64>,
+    name: &str,
+) -> PyResult<&'a [f64]> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 4D float64 numpy.ndarray"
+        )));
+    }
+    arr.as_slice().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{name} must be a C-contiguous 4D float64 numpy.ndarray"
         ))
     })
 }

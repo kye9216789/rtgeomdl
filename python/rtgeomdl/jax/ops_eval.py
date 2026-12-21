@@ -12,9 +12,16 @@ from rtgeomdl._core import (
     NurbsCurve,
     NurbsSurface,
     curve_eval_ders_vjp,
+    curve_eval_ders_vjp_batch,
     curve_eval_vjp,
+    curve_eval_vjp_batch,
+    eval_ders_curves_batch,
+    eval_surfaces_batch,
+    eval_surfaces_grid_batch,
     surface_eval_grid_vjp,
+    surface_eval_grid_vjp_batch,
     surface_eval_vjp,
+    surface_eval_vjp_batch,
 )
 from rtgeomdl._diff_common import (
     reduce_broadcast_grad as _reduce_broadcast_grad,
@@ -57,29 +64,24 @@ def _host_eval_curve(
         _validate_empty_curve_batch(u_s, n_ctrl, dim, w_np, shared_w, knots_np, deg, order)
         tail = (m, dim) if order is None else (m, order + 1, dim)
         return np.empty((*batch, *tail), dtype=np.float64)
-    p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
-    if shared_w:
-        w_shared = None if w_np is None else np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
-        p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
-        crv = NurbsCurve(deg, p_pack, knots_np, w_shared)
-        if order is None:
-            raw = crv.eval_batch(u_s)
-            return np.ascontiguousarray(
-                raw.reshape(m, b_size, dim).transpose(1, 0, 2).reshape(*batch, m, dim)
+    p_b = np.ascontiguousarray(
+        np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
+    )
+    w_in = (
+        None
+        if w_np is None
+        else (
+            np.ascontiguousarray(w_np.reshape(n_ctrl))
+            if shared_w
+            else np.ascontiguousarray(
+                np.broadcast_to(w_np, (*batch, n_ctrl)).reshape(b_size, n_ctrl)
             )
-        k1 = order + 1
-        raw = crv.eval_ders_batch(u_s, order)
-        return np.ascontiguousarray(
-            raw.reshape(m, k1, b_size, dim).transpose(2, 0, 1, 3).reshape(*batch, m, k1, dim)
         )
-    assert w_np is not None
-    w_b = np.broadcast_to(w_np, (*batch, n_ctrl)).reshape(b_size, n_ctrl)
-    outs = []
-    for bi in range(b_size):
-        crv = NurbsCurve(deg, np.ascontiguousarray(p_b[bi]), knots_np, np.ascontiguousarray(w_b[bi]))
-        outs.append(crv.eval_batch(u_s) if order is None else crv.eval_ders_batch(u_s, order))
+    )
+    k = 0 if order is None else order
+    raw = eval_ders_curves_batch(knots_np, deg, p_b, u_s, k, weights=w_in)
     tail = (m, dim) if order is None else (m, order + 1, dim)
-    return np.stack(outs, axis=0).reshape(*batch, *tail)
+    return raw.reshape(*batch, *tail)
 
 
 def _host_eval_curve_vjp(
@@ -112,61 +114,34 @@ def _host_eval_curve_vjp(
             np.zeros(p_shape, dtype=np.float64),
             None if w_shape is None else np.zeros(w_shape, dtype=np.float64),
         )
-    p_b = np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
-    if shared_w:
-        w_shared = None if w_np is None else np.ascontiguousarray(w_np.reshape(w_np.shape[-1]))
-        p_pack = np.ascontiguousarray(p_b.transpose(1, 0, 2).reshape(n_ctrl, b_size * dim))
-        crv = NurbsCurve(deg, p_pack, knots_np, w_shared)
-        if order is None:
-            g_pack = np.ascontiguousarray(
-                g_np.reshape(b_size, m, dim).transpose(1, 0, 2).reshape(m, b_size * dim)
-            )
-            vjp = curve_eval_vjp(crv, u_s, g_pack)
-        else:
-            k1 = order + 1
-            g_pack = np.ascontiguousarray(
-                g_np.reshape(b_size, m, k1, dim).transpose(1, 2, 0, 3).reshape(m, k1, b_size * dim)
-            )
-            vjp = curve_eval_ders_vjp(crv, u_s, order, g_pack)
-        gp_full = (
-            vjp.grad_ctrlpts.reshape(n_ctrl, b_size, dim)
-            .transpose(1, 0, 2)
-            .reshape(*batch, n_ctrl, dim)
-        )
-        gw_out = (
-            None
-            if vjp.grad_weights is None or w_shape is None
-            else np.ascontiguousarray(vjp.grad_weights.reshape(w_shape), dtype=np.float64)
-        )
-        return vjp.grad_u, _reduce_broadcast_grad(gp_full, p_shape), gw_out
-    assert w_np is not None and w_shape is not None
-    w_b = np.broadcast_to(w_np, (*batch, n_ctrl)).reshape(b_size, n_ctrl)
-    g_b = (
-        g_np.reshape(b_size, m, dim)
-        if order is None
-        else g_np.reshape(b_size, m, order + 1, dim)
+    p_b = np.ascontiguousarray(
+        np.broadcast_to(p_np, (*batch, n_ctrl, dim)).reshape(b_size, n_ctrl, dim)
     )
-    gu_acc = np.zeros_like(u_s)
-    gp_list: list[np.ndarray] = []
-    gw_list: list[np.ndarray] = []
-    for bi in range(b_size):
-        crv = NurbsCurve(deg, np.ascontiguousarray(p_b[bi]), knots_np, np.ascontiguousarray(w_b[bi]))
-        vjp = (
-            curve_eval_vjp(crv, u_s, np.ascontiguousarray(g_b[bi]))
-            if order is None
-            else curve_eval_ders_vjp(crv, u_s, order, np.ascontiguousarray(g_b[bi]))
+    w_in = (
+        None
+        if w_np is None
+        else (
+            np.ascontiguousarray(w_np.reshape(n_ctrl))
+            if shared_w
+            else np.ascontiguousarray(
+                np.broadcast_to(w_np, (*batch, n_ctrl)).reshape(b_size, n_ctrl)
+            )
         )
-        gu_acc += vjp.grad_u
-        gp_list.append(vjp.grad_ctrlpts)
-        assert vjp.grad_weights is not None
-        gw_list.append(vjp.grad_weights)
-    gp_full = np.stack(gp_list, axis=0).reshape(*batch, n_ctrl, dim)
-    gw_full = np.stack(gw_list, axis=0).reshape(*batch, n_ctrl)
-    return (
-        gu_acc,
-        _reduce_broadcast_grad(gp_full, p_shape),
-        _reduce_broadcast_grad(gw_full, w_shape),
     )
+    if order is None:
+        g_b = np.ascontiguousarray(g_np.reshape(b_size, m, dim))
+        vjp = curve_eval_vjp_batch(knots_np, deg, p_b, u_s, g_b, weights=w_in)
+    else:
+        g_b = np.ascontiguousarray(g_np.reshape(b_size, m, order + 1, dim))
+        vjp = curve_eval_ders_vjp_batch(knots_np, deg, p_b, u_s, order, g_b, weights=w_in)
+    gp_full = vjp.grad_ctrlpts.reshape(*batch, n_ctrl, dim)
+    if vjp.grad_weights is None or w_shape is None:
+        gw_out = None
+    elif shared_w:
+        gw_out = np.ascontiguousarray(vjp.grad_weights.reshape(w_shape), dtype=np.float64)
+    else:
+        gw_out = _reduce_broadcast_grad(vjp.grad_weights.reshape(*batch, n_ctrl), w_shape)
+    return vjp.grad_u, _reduce_broadcast_grad(gp_full, p_shape), gw_out
 
 
 def _host_eval_surface(
@@ -194,34 +169,27 @@ def _host_eval_surface(
         )
         tail = (mu, mv, dim) if is_grid else (mu, dim)
         return np.empty((*batch, *tail), dtype=np.float64)
-    p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
-    if shared_w:
-        w_shared = (
-            None
-            if w_np is None
-            else np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
-        )
-        p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
-        surf = NurbsSurface(pu, pv, p_pack, ku_np, kv_np, w_shared)
-        if is_grid:
-            raw = surf.eval_grid(u_s, v_s)
-            return np.ascontiguousarray(
-                raw.reshape(mu, mv, b_size, dim).transpose(2, 0, 1, 3).reshape(*batch, mu, mv, dim)
+    p_b = np.ascontiguousarray(
+        np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
+    )
+    w_in = (
+        None
+        if w_np is None
+        else (
+            np.ascontiguousarray(w_np.reshape(nu, nv))
+            if shared_w
+            else np.ascontiguousarray(
+                np.broadcast_to(w_np, (*batch, nu, nv)).reshape(b_size, nu, nv)
             )
-        raw = surf.eval_batch(u_s, v_s)
-        return np.ascontiguousarray(
-            raw.reshape(mu, b_size, dim).transpose(1, 0, 2).reshape(*batch, mu, dim)
         )
-    assert w_np is not None
-    w_b = np.broadcast_to(w_np, (*batch, nu, nv)).reshape(b_size, nu, nv)
-    outs = []
-    for bi in range(b_size):
-        s = NurbsSurface(
-            pu, pv, np.ascontiguousarray(p_b[bi]), ku_np, kv_np, np.ascontiguousarray(w_b[bi])
-        )
-        outs.append(s.eval_grid(u_s, v_s) if is_grid else s.eval_batch(u_s, v_s))
-    tail = (mu, mv, dim) if is_grid else (mu, dim)
-    return np.stack(outs, axis=0).reshape(*batch, *tail)
+    )
+    if is_grid:
+        return eval_surfaces_grid_batch(
+            ku_np, kv_np, pu, pv, p_b, u_s, v_s, weights=w_in
+        ).reshape(*batch, mu, mv, dim)
+    return eval_surfaces_batch(ku_np, kv_np, pu, pv, p_b, u_s, v_s, weights=w_in).reshape(
+        *batch, mu, dim
+    )
 
 
 def _host_eval_surface_vjp(
@@ -258,69 +226,36 @@ def _host_eval_surface_vjp(
             np.zeros(p_shape, dtype=np.float64),
             None if w_shape is None else np.zeros(w_shape, dtype=np.float64),
         )
-    p_b = np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
-    if shared_w:
-        w_shared = (
-            None
-            if w_np is None
-            else np.ascontiguousarray(w_np.reshape(w_np.shape[-2], w_np.shape[-1]))
-        )
-        p_pack = np.ascontiguousarray(p_b.transpose(1, 2, 0, 3).reshape(nu, nv, b_size * dim))
-        surf = NurbsSurface(pu, pv, p_pack, ku_np, kv_np, w_shared)
-        if is_grid:
-            g_pack = np.ascontiguousarray(
-                g_np.reshape(b_size, mu, mv, dim).transpose(1, 2, 0, 3).reshape(mu, mv, b_size * dim)
-            )
-            vjp = surface_eval_grid_vjp(surf, u_s, v_s, g_pack)
-        else:
-            g_pack = np.ascontiguousarray(
-                g_np.reshape(b_size, mu, dim).transpose(1, 0, 2).reshape(mu, b_size * dim)
-            )
-            vjp = surface_eval_vjp(surf, u_s, v_s, g_pack)
-        gp_full = (
-            vjp.grad_ctrlpts.reshape(nu, nv, b_size, dim)
-            .transpose(2, 0, 1, 3)
-            .reshape(*batch, nu, nv, dim)
-        )
-        gw_out = (
-            None
-            if vjp.grad_weights is None or w_shape is None
-            else np.ascontiguousarray(vjp.grad_weights.reshape(w_shape), dtype=np.float64)
-        )
-        return vjp.grad_u, vjp.grad_v, _reduce_broadcast_grad(gp_full, p_shape), gw_out
-    assert w_np is not None and w_shape is not None
-    w_b = np.broadcast_to(w_np, (*batch, nu, nv)).reshape(b_size, nu, nv)
-    g_b = (
-        g_np.reshape(b_size, mu, mv, dim)
-        if is_grid
-        else g_np.reshape(b_size, mu, dim)
+    p_b = np.ascontiguousarray(
+        np.broadcast_to(p_np, (*batch, nu, nv, dim)).reshape(b_size, nu, nv, dim)
     )
-    gu_acc = np.zeros_like(u_s)
-    gv_acc = np.zeros_like(v_s)
-    gp_list: list[np.ndarray] = []
-    gw_list: list[np.ndarray] = []
-    for bi in range(b_size):
-        s = NurbsSurface(
-            pu, pv, np.ascontiguousarray(p_b[bi]), ku_np, kv_np, np.ascontiguousarray(w_b[bi])
+    w_in = (
+        None
+        if w_np is None
+        else (
+            np.ascontiguousarray(w_np.reshape(nu, nv))
+            if shared_w
+            else np.ascontiguousarray(
+                np.broadcast_to(w_np, (*batch, nu, nv)).reshape(b_size, nu, nv)
+            )
         )
-        vjp = (
-            surface_eval_grid_vjp(s, u_s, v_s, np.ascontiguousarray(g_b[bi]))
-            if is_grid
-            else surface_eval_vjp(s, u_s, v_s, np.ascontiguousarray(g_b[bi]))
-        )
-        gu_acc += vjp.grad_u
-        gv_acc += vjp.grad_v
-        gp_list.append(vjp.grad_ctrlpts)
-        assert vjp.grad_weights is not None
-        gw_list.append(vjp.grad_weights)
-    gp_full = np.stack(gp_list, axis=0).reshape(*batch, nu, nv, dim)
-    gw_full = np.stack(gw_list, axis=0).reshape(*batch, nu, nv)
-    return (
-        gu_acc,
-        gv_acc,
-        _reduce_broadcast_grad(gp_full, p_shape),
-        _reduce_broadcast_grad(gw_full, w_shape),
     )
+    if is_grid:
+        g_b = np.ascontiguousarray(g_np.reshape(b_size, mu, mv, dim))
+        vjp = surface_eval_grid_vjp_batch(
+            ku_np, kv_np, pu, pv, p_b, u_s, v_s, g_b, weights=w_in
+        )
+    else:
+        g_b = np.ascontiguousarray(g_np.reshape(b_size, mu, dim))
+        vjp = surface_eval_vjp_batch(ku_np, kv_np, pu, pv, p_b, u_s, v_s, g_b, weights=w_in)
+    gp_full = vjp.grad_ctrlpts.reshape(*batch, nu, nv, dim)
+    if vjp.grad_weights is None or w_shape is None:
+        gw_out = None
+    elif shared_w:
+        gw_out = np.ascontiguousarray(vjp.grad_weights.reshape(w_shape), dtype=np.float64)
+    else:
+        gw_out = _reduce_broadcast_grad(vjp.grad_weights.reshape(*batch, nu, nv), w_shape)
+    return vjp.grad_u, vjp.grad_v, _reduce_broadcast_grad(gp_full, p_shape), gw_out
 
 
 def eval_curve(

@@ -65,8 +65,10 @@ constrained_modify
 constrained_modify_surface
 curve_eval_ders_jvp
 curve_eval_ders_vjp
+curve_eval_ders_vjp_batch
 curve_eval_jvp
 curve_eval_vjp
+curve_eval_vjp_batch
 de_casteljau1
 de_casteljau2
 deduplicate_consecutive_points
@@ -77,6 +79,8 @@ eval_ders_curves_batch
 eval_ders_curves_batch_into
 eval_ders_curves_batch_side
 eval_implicit_conic
+eval_surfaces_batch
+eval_surfaces_grid_batch
 find_span
 find_span_mult
 find_span_side
@@ -151,8 +155,10 @@ scale_surface_nonuniform
 solve_tridiagonal
 surface_eval_ders1_vjp
 surface_eval_grid_vjp
+surface_eval_grid_vjp_batch
 surface_eval_jvp
 surface_eval_vjp
+surface_eval_vjp_batch
 unique_knots_and_mults
 warp_curve
 warp_surface

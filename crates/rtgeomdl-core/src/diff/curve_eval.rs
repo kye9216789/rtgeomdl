@@ -7,7 +7,10 @@ use crate::bezier::binomial;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::homog::{pow2_max_scale, rat_deriv_quotient_1d_unchecked};
-use crate::parallel::try_map_range_chunks;
+use crate::knot::validate_knot_vector;
+use crate::parallel::{
+    try_for_each_indexed_chunk_mut_2, try_for_each_indexed_chunk_mut_3, try_map_range_chunks,
+};
 
 fn validate_curve_domain_params(curve: &NurbsCurve, params: &[f64]) -> Result<(), NurbsError> {
     let (u_min, u_max) = curve.domain();
@@ -39,6 +42,16 @@ pub(super) fn active_curve_weight_divisor(
     weights: &[f64],
     first: usize,
 ) -> Option<f64> {
+    active_curve_weight_divisor_opt(basis0, weights, first, false)
+}
+
+#[inline]
+fn active_curve_weight_divisor_opt(
+    basis0: &[f64],
+    weights: &[f64],
+    first: usize,
+    force_w_norm: bool,
+) -> Option<f64> {
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
     for (j, &nb) in basis0.iter().enumerate() {
@@ -56,7 +69,7 @@ pub(super) fn active_curve_weight_divisor(
     if !w_max.is_finite() || w_max <= 0.0 {
         return None;
     }
-    Some(if w_min >= 1e-30 && w_max <= 1e30 {
+    Some(if !force_w_norm && w_min >= 1e-30 && w_max <= 1e30 {
         1.0
     } else {
         pow2_max_scale(w_max)
@@ -119,34 +132,27 @@ pub(super) fn scale_w(w: f64, divisor: f64) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn accumulate_curve_point_vjp(
-    curve: &NurbsCurve,
+fn accumulate_curve_point_vjp_precomputed(
+    ctrlpts: &[f64],
+    weights: Option<&[f64]>,
+    dim: usize,
+    first: usize,
+    n0: &[f64],
+    n1: &[f64],
+    scale_h: f64,
     u: f64,
+    force_w_norm: bool,
     grad_c: &[f64],
-    scratch: &mut DersBasisScratch,
-    nders: &mut [f64],
-    hint: &mut usize,
+    c_pt_buf: &mut [f64],
     grad_ctrlpts: &mut [f64],
     grad_weights: Option<&mut [f64]>,
 ) -> Result<f64, NurbsError> {
-    let p = curve.degree();
-    let p1 = p + 1;
-    let dim = curve.dim();
-    let n = curve.num_ctrlpts() - 1;
-    let knots = curve.knots();
-    let ctrlpts = curve.ctrlpts();
-
-    let span = find_span_from_hint(n, p, u, knots, *hint);
-    *hint = span;
-    let scale_h = ders_basis_funs_rescaled_with_scratch(span, u, p, 1, knots, nders, scratch);
-    let first = span - p;
-    let n0 = &nders[0..p1];
-    let n1 = &nders[p1..2 * p1];
-    let shift = scale_h != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
+    let p1 = n0.len();
     let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
 
-    match curve.weights() {
+    match weights {
         None => {
+            let shift = (scale_h != 1.0 || force_w_norm) && span_shift_finite(ctrlpts, first, p1, dim);
             let mut du_acc = 0.0_f64;
             for (d, &gd) in grad_c.iter().enumerate() {
                 let mut c1_d = 0.0_f64;
@@ -165,7 +171,8 @@ pub(crate) fn accumulate_curve_point_vjp(
             Ok(div_pow_k(du_acc, scale_h, 1))
         }
         Some(weights) => {
-            let w_div = active_curve_weight_divisor(n0, weights, first)
+            let shift = span_shift_finite(ctrlpts, first, p1, dim);
+            let w_div = active_curve_weight_divisor_opt(n0, weights, first, force_w_norm)
                 .ok_or(NurbsError::ZeroRationalDenominator { u })?;
             let mut w0 = 0.0_f64;
             for (j, &nb0) in n0.iter().enumerate() {
@@ -178,8 +185,7 @@ pub(crate) fn accumulate_curve_point_vjp(
                 return Err(NurbsError::ZeroRationalDenominator { u });
             }
 
-            let mut c_pt = vec![0.0_f64; dim];
-            for (d, c_d) in c_pt.iter_mut().enumerate() {
+            for (d, c_d) in c_pt_buf.iter_mut().enumerate() {
                 let base_d = if shift { cp0[d] } else { 0.0 };
                 let mut a0_d = 0.0_f64;
                 for (j, &nb0) in n0.iter().enumerate() {
@@ -217,7 +223,7 @@ pub(crate) fn accumulate_curve_point_vjp(
                         continue;
                     }
                     let base_d = if shift { cp0[d] } else { 0.0 };
-                    let diff_d = (ctrlpts[base + d] - base_d) - c_pt[d];
+                    let diff_d = (ctrlpts[base + d] - base_d) - c_pt_buf[d];
                     g_dot_diff += gd * diff_d;
                 }
                 if g_dot_diff != 0.0 {
@@ -236,6 +242,47 @@ pub(crate) fn accumulate_curve_point_vjp(
             Ok(div_pow_k(du_acc, scale_h, 1))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accumulate_curve_point_vjp(
+    curve: &NurbsCurve,
+    u: f64,
+    grad_c: &[f64],
+    scratch: &mut DersBasisScratch,
+    nders: &mut [f64],
+    hint: &mut usize,
+    grad_ctrlpts: &mut [f64],
+    grad_weights: Option<&mut [f64]>,
+) -> Result<f64, NurbsError> {
+    let p = curve.degree();
+    let p1 = p + 1;
+    let dim = curve.dim();
+    let n = curve.num_ctrlpts() - 1;
+    let knots = curve.knots();
+
+    let span = find_span_from_hint(n, p, u, knots, *hint);
+    *hint = span;
+    let scale_h = ders_basis_funs_rescaled_with_scratch(span, u, p, 1, knots, nders, scratch);
+    let first = span - p;
+    let n0 = &nders[0..p1];
+    let n1 = &nders[p1..2 * p1];
+    let mut c_pt = vec![0.0_f64; dim];
+    accumulate_curve_point_vjp_precomputed(
+        curve.ctrlpts(),
+        curve.weights(),
+        dim,
+        first,
+        n0,
+        n1,
+        scale_h,
+        u,
+        false,
+        grad_c,
+        &mut c_pt,
+        grad_ctrlpts,
+        grad_weights,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -679,6 +726,191 @@ pub fn curve_eval_jvp(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn accumulate_curve_ders_point_vjp_precomputed(
+    ctrlpts: &[f64],
+    weights: Option<&[f64]>,
+    dim: usize,
+    first: usize,
+    p1: usize,
+    order: usize,
+    du_eval: usize,
+    du_vjp: usize,
+    nders: &[f64],
+    h_scale: f64,
+    u: f64,
+    force_w_norm: bool,
+    g_sample: &[f64],
+    ad: &mut [f64],
+    wd: &mut [f64],
+    cd: &mut [f64],
+    bar_c: &mut [f64],
+    bar_a: &mut [f64],
+    bar_w: &mut [f64],
+    grad_p: &mut [f64],
+    grad_w: Option<&mut [f64]>,
+) -> Result<f64, NurbsError> {
+    let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
+
+    for k in 0..=order {
+        let dst = &mut bar_c[k * dim..(k + 1) * dim];
+        let src = &g_sample[k * dim..(k + 1) * dim];
+        for d in 0..dim {
+            dst[d] = div_pow_k(src[d], h_scale, k);
+        }
+    }
+
+    match weights {
+        None => {
+            let shift = (h_scale != 1.0 || force_w_norm) && span_shift_finite(ctrlpts, first, p1, dim);
+            let mut gu_tau = 0.0_f64;
+            for k in 0..=du_vjp {
+                let gk = &bar_c[k * dim..(k + 1) * dim];
+                let src_k = &g_sample[k * dim..(k + 1) * dim];
+                let nk = &nders[k * p1..(k + 1) * p1];
+                for (j, &nb) in nk.iter().enumerate() {
+                    if nb == 0.0 {
+                        continue;
+                    }
+                    let base = (first + j) * dim;
+                    for (d, &gd) in gk.iter().enumerate() {
+                        if gd != 0.0 {
+                            grad_p[base + d] += nb * gd;
+                        }
+                    }
+                }
+                if k < du_eval {
+                    let nk1 = &nders[(k + 1) * p1..(k + 2) * p1];
+                    for (d, &gd_raw) in src_k.iter().enumerate() {
+                        if gd_raw == 0.0 {
+                            continue;
+                        }
+                        let base_d = if shift { cp0[d] } else { 0.0 };
+                        let mut ck1_d = 0.0_f64;
+                        for (j, &nb1) in nk1.iter().enumerate() {
+                            if nb1 != 0.0 {
+                                ck1_d += nb1 * (ctrlpts[(first + j) * dim + d] - base_d);
+                            }
+                        }
+                        gu_tau += div_pow_k(gd_raw * ck1_d, h_scale, k + 1);
+                    }
+                }
+            }
+            Ok(gu_tau)
+        }
+        Some(ws) => {
+            let shift = span_shift_finite(ctrlpts, first, p1, dim);
+            let w_div = active_curve_weight_divisor_opt(&nders[0..p1], ws, first, force_w_norm)
+                .ok_or(NurbsError::ZeroRationalDenominator { u })?;
+            ad.fill(0.0);
+            wd.fill(0.0);
+            for k in 0..=du_eval {
+                let nk = &nders[k * p1..(k + 1) * p1];
+                let mut wk = 0.0_f64;
+                let ad_row = &mut ad[k * dim..(k + 1) * dim];
+                for (j, &nb) in nk.iter().enumerate() {
+                    if nb == 0.0 {
+                        continue;
+                    }
+                    let cidx = first + j;
+                    let nw = nb * scale_w(ws[cidx], w_div);
+                    wk += nw;
+                    let cp = &ctrlpts[cidx * dim..(cidx + 1) * dim];
+                    for d in 0..dim {
+                        let base_d = if shift { cp0[d] } else { 0.0 };
+                        ad_row[d] += nw * (cp[d] - base_d);
+                    }
+                }
+                wd[k] = wk;
+            }
+
+            rat_deriv_quotient_1d_unchecked(ad, wd, dim, order + 1, u, cd)?;
+            let inv_w0 = 1.0 / wd[0];
+            let use_inv = inv_w0.is_finite();
+
+            let mut gu_tau = 0.0_f64;
+            for k in 0..=order {
+                let src_k = &g_sample[k * dim..(k + 1) * dim];
+                let ck1 = &cd[(k + 1) * dim..(k + 2) * dim];
+                for (&gd_raw, &c1d) in src_k.iter().zip(ck1.iter()) {
+                    if gd_raw != 0.0 {
+                        gu_tau += div_pow_k(gd_raw * c1d, h_scale, k + 1);
+                    }
+                }
+            }
+
+            bar_a.fill(0.0);
+            bar_w.fill(0.0);
+
+            for k in (0..=order).rev() {
+                let ck_off = k * dim;
+                let mut dot_k = 0.0_f64;
+                for d in 0..dim {
+                    let bc_d = bar_c[ck_off + d];
+                    if k <= du_vjp {
+                        bar_a[ck_off + d] += if use_inv {
+                            bc_d * inv_w0
+                        } else {
+                            bc_d / wd[0]
+                        };
+                    }
+                    dot_k += bc_d * cd[ck_off + d];
+                }
+                bar_w[0] -= if use_inv { dot_k * inv_w0 } else { dot_k / wd[0] };
+
+                let i_max = k.min(du_vjp);
+                for i in 1..=i_max {
+                    let binom = binomial(k, i);
+                    let prev_off = (k - i) * dim;
+                    let mut dot_ki = 0.0_f64;
+                    let scale = if use_inv {
+                        binom * wd[i] * inv_w0
+                    } else {
+                        (binom * wd[i]) / wd[0]
+                    };
+                    for d in 0..dim {
+                        let bc_d = bar_c[ck_off + d];
+                        dot_ki += bc_d * cd[prev_off + d];
+                        bar_c[prev_off + d] -= scale * bc_d;
+                    }
+                    bar_w[i] -= if use_inv {
+                        (binom * inv_w0) * dot_ki
+                    } else {
+                        (binom * dot_ki) / wd[0]
+                    };
+                }
+            }
+
+            let gw = grad_w.expect("rational curve VJP requires grad_w");
+            for j in 0..p1 {
+                let cidx = first + j;
+                let base = cidx * dim;
+                let wj = scale_w(ws[cidx], w_div);
+                let mut gw_acc = 0.0_f64;
+                for k in 0..=du_vjp {
+                    let nb = nders[k * p1 + j];
+                    if nb == 0.0 {
+                        continue;
+                    }
+                    let ba_row = &bar_a[k * dim..(k + 1) * dim];
+                    let mut dot_ap = 0.0_f64;
+                    for (d, &ba_d) in ba_row.iter().enumerate() {
+                        if ba_d == 0.0 {
+                            continue;
+                        }
+                        let base_d = if shift { cp0[d] } else { 0.0 };
+                        grad_p[base + d] += (wj * nb) * ba_d;
+                        dot_ap += ba_d * (ctrlpts[base + d] - base_d);
+                    }
+                    gw_acc += nb * (dot_ap + bar_w[k]);
+                }
+                gw[cidx] += scale_w(gw_acc, w_div);
+            }
+            Ok(gu_tau)
+        }
+    }
+}
+
 pub fn curve_eval_ders_vjp(
     curve: &NurbsCurve,
     params: &[f64],
@@ -760,164 +992,29 @@ pub fn curve_eval_ders_vjp(
                 &mut scratch,
             );
             let first = span - p;
-            let shift = h_scale != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
-            let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
-
-            for k in 0..=order {
-                let dst = &mut bar_c[k * dim..(k + 1) * dim];
-                let src = &g_sample[k * dim..(k + 1) * dim];
-                for d in 0..dim {
-                    dst[d] = div_pow_k(src[d], h_scale, k);
-                }
-            }
-
-            match weights {
-                None => {
-                    let mut gu_tau = 0.0_f64;
-                    for k in 0..=du_vjp {
-                        let gk = &bar_c[k * dim..(k + 1) * dim];
-                        let src_k = &g_sample[k * dim..(k + 1) * dim];
-                        let nk = &nders[k * p1..(k + 1) * p1];
-                        for (j, &nb) in nk.iter().enumerate() {
-                            if nb == 0.0 {
-                                continue;
-                            }
-                            let base = (first + j) * dim;
-                            for (d, &gd) in gk.iter().enumerate() {
-                                if gd != 0.0 {
-                                    grad_p[base + d] += nb * gd;
-                                }
-                            }
-                        }
-                        if k < du_eval {
-                            let nk1 = &nders[(k + 1) * p1..(k + 2) * p1];
-                            for (d, &gd_raw) in src_k.iter().enumerate() {
-                                if gd_raw == 0.0 {
-                                    continue;
-                                }
-                                let base_d = if shift { cp0[d] } else { 0.0 };
-                                let mut ck1_d = 0.0_f64;
-                                for (j, &nb1) in nk1.iter().enumerate() {
-                                    if nb1 != 0.0 {
-                                        ck1_d += nb1 * (ctrlpts[(first + j) * dim + d] - base_d);
-                                    }
-                                }
-                                gu_tau += div_pow_k(gd_raw * ck1_d, h_scale, k + 1);
-                            }
-                        }
-                    }
-                    *gu_slot = gu_tau;
-                }
-                Some(ws) => {
-                    let w_div = active_curve_weight_divisor(&nders[0..p1], ws, first)
-                        .ok_or(NurbsError::ZeroRationalDenominator { u })?;
-                    ad.fill(0.0);
-                    wd.fill(0.0);
-                    for k in 0..=du_eval {
-                        let nk = &nders[k * p1..(k + 1) * p1];
-                        let mut wk = 0.0_f64;
-                        let ad_row = &mut ad[k * dim..(k + 1) * dim];
-                        for (j, &nb) in nk.iter().enumerate() {
-                            if nb == 0.0 {
-                                continue;
-                            }
-                            let cidx = first + j;
-                            let nw = nb * scale_w(ws[cidx], w_div);
-                            wk += nw;
-                            let cp = &ctrlpts[cidx * dim..(cidx + 1) * dim];
-                            for d in 0..dim {
-                                let base_d = if shift { cp0[d] } else { 0.0 };
-                                ad_row[d] += nw * (cp[d] - base_d);
-                            }
-                        }
-                        wd[k] = wk;
-                    }
-
-                    rat_deriv_quotient_1d_unchecked(&ad, &wd, dim, order + 1, u, &mut cd)?;
-                    let inv_w0 = 1.0 / wd[0];
-                    let use_inv = inv_w0.is_finite();
-
-                    let mut gu_tau = 0.0_f64;
-                    for k in 0..=order {
-                        let src_k = &g_sample[k * dim..(k + 1) * dim];
-                        let ck1 = &cd[(k + 1) * dim..(k + 2) * dim];
-                        for (&gd_raw, &c1d) in src_k.iter().zip(ck1.iter()) {
-                            if gd_raw != 0.0 {
-                                gu_tau += div_pow_k(gd_raw * c1d, h_scale, k + 1);
-                            }
-                        }
-                    }
-                    *gu_slot = gu_tau;
-
-                    bar_a.fill(0.0);
-                    bar_w.fill(0.0);
-
-                    for k in (0..=order).rev() {
-                        let ck_off = k * dim;
-                        let mut dot_k = 0.0_f64;
-                        for d in 0..dim {
-                            let bc_d = bar_c[ck_off + d];
-                            if k <= du_vjp {
-                                bar_a[ck_off + d] += if use_inv {
-                                    bc_d * inv_w0
-                                } else {
-                                    bc_d / wd[0]
-                                };
-                            }
-                            dot_k += bc_d * cd[ck_off + d];
-                        }
-                        bar_w[0] -= if use_inv { dot_k * inv_w0 } else { dot_k / wd[0] };
-
-                        let i_max = k.min(du_vjp);
-                        for i in 1..=i_max {
-                            let binom = binomial(k, i);
-                            let prev_off = (k - i) * dim;
-                            let mut dot_ki = 0.0_f64;
-                            let scale = if use_inv {
-                                binom * wd[i] * inv_w0
-                            } else {
-                                (binom * wd[i]) / wd[0]
-                            };
-                            for d in 0..dim {
-                                let bc_d = bar_c[ck_off + d];
-                                dot_ki += bc_d * cd[prev_off + d];
-                                bar_c[prev_off + d] -= scale * bc_d;
-                            }
-                            bar_w[i] -= if use_inv {
-                                (binom * inv_w0) * dot_ki
-                            } else {
-                                (binom * dot_ki) / wd[0]
-                            };
-                        }
-                    }
-
-                    let gw = grad_w.as_deref_mut().unwrap();
-                    for j in 0..p1 {
-                        let cidx = first + j;
-                        let base = cidx * dim;
-                        let wj = scale_w(ws[cidx], w_div);
-                        let mut gw_acc = 0.0_f64;
-                        for k in 0..=du_vjp {
-                            let nb = nders[k * p1 + j];
-                            if nb == 0.0 {
-                                continue;
-                            }
-                            let ba_row = &bar_a[k * dim..(k + 1) * dim];
-                            let mut dot_ap = 0.0_f64;
-                            for (d, &ba_d) in ba_row.iter().enumerate() {
-                                if ba_d == 0.0 {
-                                    continue;
-                                }
-                                let base_d = if shift { cp0[d] } else { 0.0 };
-                                grad_p[base + d] += (wj * nb) * ba_d;
-                                dot_ap += ba_d * (ctrlpts[base + d] - base_d);
-                            }
-                            gw_acc += nb * (dot_ap + bar_w[k]);
-                        }
-                        gw[cidx] += scale_w(gw_acc, w_div);
-                    }
-                }
-            }
+            *gu_slot = accumulate_curve_ders_point_vjp_precomputed(
+                ctrlpts,
+                weights,
+                dim,
+                first,
+                p1,
+                order,
+                du_eval,
+                du_vjp,
+                &nders,
+                h_scale,
+                u,
+                false,
+                g_sample,
+                &mut ad,
+                &mut wd,
+                &mut cd,
+                &mut bar_c,
+                &mut bar_a,
+                &mut bar_w,
+                &mut grad_p,
+                grad_w.as_deref_mut(),
+            )?;
         }
         Ok((grad_u, grad_p, grad_w))
     })?;
@@ -1160,4 +1257,720 @@ pub fn curve_eval_ders_jvp(
     }
     validate_finite_slice(&out, "jvp_out")?;
     Ok(out)
+}
+
+enum CurveVjpWeights<'a> {
+    None,
+    Shared(&'a [f64]),
+    PerCurve(&'a [f64]),
+}
+
+impl<'a> CurveVjpWeights<'a> {
+    #[inline]
+    fn for_curve(&self, idx: usize, num_ctrlpts: usize) -> Option<&'a [f64]> {
+        match *self {
+            Self::None => None,
+            Self::Shared(w) => Some(w),
+            Self::PerCurve(w) => Some(&w[idx * num_ctrlpts..(idx + 1) * num_ctrlpts]),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+}
+
+struct ValidatedCurveVjpBatch<'a> {
+    curve_cp_len: usize,
+    sample_stride: usize,
+    curve_g_stride: usize,
+    w_layout: CurveVjpWeights<'a>,
+    curve_max_abs_cp: Vec<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_curve_vjp_batch_inputs<'a>(
+    knots: &[f64],
+    degree: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    num_ctrlpts: usize,
+    dim: usize,
+    weights: Option<&'a [f64]>,
+    params: &[f64],
+    order: usize,
+    grad_out: &[f64],
+) -> Result<ValidatedCurveVjpBatch<'a>, NurbsError> {
+    if dim == 0 {
+        return Err(NurbsError::InvalidDimension { dim });
+    }
+    if num_ctrlpts == 0 {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    if order >= MAX_DERIV_ORDER {
+        return Err(NurbsError::InvalidRange {
+            reason: "derivative order exceeds maximum supported order for VJP",
+        });
+    }
+    if num_ctrlpts
+        .checked_add(degree)
+        .and_then(|v| v.checked_add(1))
+        .is_none()
+    {
+        return Err(NurbsError::InvalidRange {
+            reason: "knot vector length overflows usize",
+        });
+    }
+    let (u_min, u_max) = validate_knot_vector(knots, degree, num_ctrlpts, false, true)?;
+
+    let curve_cp_len =
+        checked_product_2(num_ctrlpts, dim, "curve control points size overflows usize")?;
+    let expected_cp_len = checked_product_2(
+        batch_size,
+        curve_cp_len,
+        "curve control points batch size overflows usize",
+    )?;
+    if ctrlpts_batch.len() != expected_cp_len {
+        return Err(NurbsError::ControlPointsShapeMismatch {
+            dim,
+            actual: ctrlpts_batch.len(),
+        });
+    }
+
+    let order1 = order + 1;
+    let sample_stride = checked_product_2(order1, dim, "curve VJP batch stride overflows usize")?;
+    let curve_g_stride = checked_product_2(
+        params.len(),
+        sample_stride,
+        "curve VJP batch output size overflows usize",
+    )?;
+    let expected_g = checked_product_2(
+        batch_size,
+        curve_g_stride,
+        "curve VJP batch grad_out size overflows usize",
+    )?;
+    if grad_out.len() != expected_g {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected: expected_g,
+            actual: grad_out.len(),
+        });
+    }
+
+    let w_layout = match weights {
+        None => CurveVjpWeights::None,
+        Some(w) => {
+            let layout = if w.len() == num_ctrlpts {
+                CurveVjpWeights::Shared(w)
+            } else if batch_size.checked_mul(num_ctrlpts) == Some(w.len()) {
+                CurveVjpWeights::PerCurve(w)
+            } else {
+                let expected = if batch_size == 0 {
+                    num_ctrlpts
+                } else {
+                    batch_size.saturating_mul(num_ctrlpts)
+                };
+                return Err(NurbsError::InvalidWeightsLength {
+                    expected,
+                    actual: w.len(),
+                });
+            };
+            for (index, &weight) in w.iter().enumerate() {
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(NurbsError::NonPositiveWeight { index, weight });
+                }
+            }
+            layout
+        }
+    };
+
+    let mut curve_max_abs_cp = vec![0.0_f64; batch_size];
+    for (b, slot) in curve_max_abs_cp.iter_mut().enumerate() {
+        let base = b * curve_cp_len;
+        let mut max_v = 0.0_f64;
+        for (local_idx, &value) in ctrlpts_batch[base..base + curve_cp_len].iter().enumerate() {
+            if !value.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context: "ctrlpts",
+                    index: base + local_idx,
+                    value,
+                });
+            }
+            let a = value.abs();
+            if a > max_v {
+                max_v = a;
+            }
+        }
+        *slot = max_v;
+    }
+
+    for &u in params {
+        if !(u >= u_min && u <= u_max) {
+            return Err(NurbsError::ParameterOutOfDomain {
+                u,
+                start: u_min,
+                end: u_max,
+            });
+        }
+    }
+    validate_finite_slice(grad_out, "grad_out")?;
+
+    Ok(ValidatedCurveVjpBatch {
+        curve_cp_len,
+        sample_stride,
+        curve_g_stride,
+        w_layout,
+        curve_max_abs_cp,
+    })
+}
+
+fn alloc_zero_vec(len: usize, reason: &'static str) -> Result<Vec<f64>, NurbsError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| NurbsError::InvalidRange { reason })?;
+    v.resize(len, 0.0_f64);
+    Ok(v)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn curve_eval_vjp_batch(
+    knots: &[f64],
+    degree: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    num_ctrlpts: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+    params: &[f64],
+    grad_out: &[f64],
+) -> Result<CurveEvalVjp, NurbsError> {
+    let validated = validate_curve_vjp_batch_inputs(
+        knots,
+        degree,
+        ctrlpts_batch,
+        batch_size,
+        num_ctrlpts,
+        dim,
+        weights,
+        params,
+        0,
+        grad_out,
+    )?;
+
+    let m = params.len();
+    let is_rat = validated.w_layout.is_some();
+    let curve_cp_len = validated.curve_cp_len;
+    let curve_g_stride = validated.curve_g_stride;
+
+    let mut grad_u = alloc_zero_vec(m, "curve_eval_vjp_batch grad_u allocation failed")?;
+    let mut grad_ctrlpts = alloc_zero_vec(
+        batch_size * curve_cp_len,
+        "curve_eval_vjp_batch grad_ctrlpts allocation failed",
+    )?;
+    let mut grad_weights_work = if is_rat {
+        Some(alloc_zero_vec(
+            batch_size * num_ctrlpts,
+            "curve_eval_vjp_batch grad_weights allocation failed",
+        )?)
+    } else {
+        None
+    };
+
+    if batch_size == 0 || m == 0 {
+        let grad_weights = if is_rat {
+            if validated.w_layout.is_shared() {
+                Some(alloc_zero_vec(
+                    num_ctrlpts,
+                    "curve_eval_vjp_batch grad_weights allocation failed",
+                )?)
+            } else {
+                grad_weights_work
+            }
+        } else {
+            None
+        };
+        return Ok(CurveEvalVjp {
+            grad_u,
+            grad_ctrlpts,
+            grad_weights,
+        });
+    }
+
+    let p1 = degree + 1;
+    let n = num_ctrlpts - 1;
+    let tile_cap = (262_144 / batch_size.max(1)).clamp(1, 512).min(m);
+    let mut spans = vec![0usize; tile_cap];
+    let mut scales_h = vec![1.0_f64; tile_cap];
+    let mut nders_tile = vec![0.0_f64; tile_cap * 2 * p1];
+    let mut scratch = DersBasisScratch::new(degree);
+    let mut hint = degree;
+
+    let mut per_curve_gu = alloc_zero_vec(
+        batch_size * tile_cap,
+        "curve_eval_vjp_batch scratch allocation failed",
+    )?;
+
+    let r = usize::from(is_rat);
+    let mut tile_start = 0usize;
+    while tile_start < m {
+        let tile_len = tile_cap.min(m - tile_start);
+        for t in 0..tile_len {
+            let u = params[tile_start + t];
+            let span = find_span_from_hint(n, degree, u, knots, hint);
+            hint = span;
+            spans[t] = span;
+            scales_h[t] = ders_basis_funs_rescaled_with_scratch(
+                span,
+                u,
+                degree,
+                1,
+                knots,
+                &mut nders_tile[t * 2 * p1..(t + 1) * 2 * p1],
+                &mut scratch,
+            );
+        }
+
+        let gu_active = &mut per_curve_gu[..batch_size * tile_len];
+        let work_per_curve = tile_len
+            .saturating_mul(p1)
+            .saturating_mul(dim.saturating_add(r).saturating_add(2))
+            .saturating_add(64);
+        let spans_s = &spans[..tile_len];
+        let scales_s = &scales_h[..tile_len];
+        let nders_s = &nders_tile[..tile_len * 2 * p1];
+
+        match grad_weights_work.as_mut() {
+            None => {
+                try_for_each_indexed_chunk_mut_2(
+                    batch_size,
+                    &mut grad_ctrlpts,
+                    curve_cp_len,
+                    gu_active,
+                    tile_len,
+                    work_per_curve,
+                    |start_b, gp_chunk, gu_chunk| {
+                        let n_curves = gp_chunk.len() / curve_cp_len;
+                        let mut c_pt_buf = vec![0.0_f64; dim];
+                        for local_b in 0..n_curves {
+                            let b = start_b + local_b;
+                            let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
+                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let gp_b =
+                                &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
+                            let gu_b = &mut gu_chunk[local_b * tile_len..(local_b + 1) * tile_len];
+                            let g_base = b * curve_g_stride;
+                            for t in 0..tile_len {
+                                let idx = tile_start + t;
+                                let gc = &grad_out[g_base + idx * dim..g_base + (idx + 1) * dim];
+                                gu_b[t] = accumulate_curve_point_vjp_precomputed(
+                                    cp_b,
+                                    None,
+                                    dim,
+                                    spans_s[t] - degree,
+                                    &nders_s[t * 2 * p1..t * 2 * p1 + p1],
+                                    &nders_s[t * 2 * p1 + p1..(t + 1) * 2 * p1],
+                                    scales_s[t],
+                                    params[idx],
+                                    force_w_norm,
+                                    gc,
+                                    &mut c_pt_buf,
+                                    gp_b,
+                                    None,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            Some(gw_work) => {
+                try_for_each_indexed_chunk_mut_3(
+                    batch_size,
+                    &mut grad_ctrlpts,
+                    curve_cp_len,
+                    gw_work,
+                    num_ctrlpts,
+                    gu_active,
+                    tile_len,
+                    work_per_curve,
+                    |start_b, gp_chunk, gw_chunk, gu_chunk| {
+                        let n_curves = gp_chunk.len() / curve_cp_len;
+                        let mut c_pt_buf = vec![0.0_f64; dim];
+                        for local_b in 0..n_curves {
+                            let b = start_b + local_b;
+                            let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
+                            let w_b = validated.w_layout.for_curve(b, num_ctrlpts);
+                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let gp_b =
+                                &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
+                            let gw_b =
+                                &mut gw_chunk[local_b * num_ctrlpts..(local_b + 1) * num_ctrlpts];
+                            let gu_b = &mut gu_chunk[local_b * tile_len..(local_b + 1) * tile_len];
+                            let g_base = b * curve_g_stride;
+                            for t in 0..tile_len {
+                                let idx = tile_start + t;
+                                let gc = &grad_out[g_base + idx * dim..g_base + (idx + 1) * dim];
+                                gu_b[t] = accumulate_curve_point_vjp_precomputed(
+                                    cp_b,
+                                    w_b,
+                                    dim,
+                                    spans_s[t] - degree,
+                                    &nders_s[t * 2 * p1..t * 2 * p1 + p1],
+                                    &nders_s[t * 2 * p1 + p1..(t + 1) * 2 * p1],
+                                    scales_s[t],
+                                    params[idx],
+                                    force_w_norm,
+                                    gc,
+                                    &mut c_pt_buf,
+                                    gp_b,
+                                    Some(gw_b),
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+
+        for b in 0..batch_size {
+            let gu_b = &gu_active[b * tile_len..(b + 1) * tile_len];
+            for t in 0..tile_len {
+                grad_u[tile_start + t] += gu_b[t];
+            }
+        }
+        tile_start += tile_len;
+    }
+
+    let grad_weights = match grad_weights_work {
+        None => None,
+        Some(gw_work) => {
+            if validated.w_layout.is_shared() && batch_size > 1 {
+                let mut reduced = alloc_zero_vec(
+                    num_ctrlpts,
+                    "curve_eval_vjp_batch grad_weights allocation failed",
+                )?;
+                for b in 0..batch_size {
+                    let src = &gw_work[b * num_ctrlpts..(b + 1) * num_ctrlpts];
+                    for (dst, &val) in reduced.iter_mut().zip(src.iter()) {
+                        *dst += val;
+                    }
+                }
+                Some(reduced)
+            } else {
+                Some(gw_work)
+            }
+        }
+    };
+
+    validate_finite_slice(&grad_u, "grad_u")?;
+    validate_finite_slice(&grad_ctrlpts, "grad_ctrlpts")?;
+    if let Some(ref gw) = grad_weights {
+        validate_finite_slice(gw, "grad_weights")?;
+    }
+
+    Ok(CurveEvalVjp {
+        grad_u,
+        grad_ctrlpts,
+        grad_weights,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn curve_eval_ders_vjp_batch(
+    knots: &[f64],
+    degree: usize,
+    ctrlpts_batch: &[f64],
+    batch_size: usize,
+    num_ctrlpts: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+    params: &[f64],
+    order: usize,
+    grad_out: &[f64],
+) -> Result<CurveEvalVjp, NurbsError> {
+    if order == 0 {
+        return curve_eval_vjp_batch(
+            knots,
+            degree,
+            ctrlpts_batch,
+            batch_size,
+            num_ctrlpts,
+            dim,
+            weights,
+            params,
+            grad_out,
+        );
+    }
+
+    let validated = validate_curve_vjp_batch_inputs(
+        knots,
+        degree,
+        ctrlpts_batch,
+        batch_size,
+        num_ctrlpts,
+        dim,
+        weights,
+        params,
+        order,
+        grad_out,
+    )?;
+
+    let m = params.len();
+    let is_rat = validated.w_layout.is_some();
+    let curve_cp_len = validated.curve_cp_len;
+    let sample_stride = validated.sample_stride;
+    let curve_g_stride = validated.curve_g_stride;
+
+    let mut grad_u = alloc_zero_vec(m, "curve_eval_ders_vjp_batch grad_u allocation failed")?;
+    let mut grad_ctrlpts = alloc_zero_vec(
+        batch_size * curve_cp_len,
+        "curve_eval_ders_vjp_batch grad_ctrlpts allocation failed",
+    )?;
+    let mut grad_weights_work = if is_rat {
+        Some(alloc_zero_vec(
+            batch_size * num_ctrlpts,
+            "curve_eval_ders_vjp_batch grad_weights allocation failed",
+        )?)
+    } else {
+        None
+    };
+
+    if batch_size == 0 || m == 0 {
+        let grad_weights = if is_rat {
+            if validated.w_layout.is_shared() {
+                Some(alloc_zero_vec(
+                    num_ctrlpts,
+                    "curve_eval_ders_vjp_batch grad_weights allocation failed",
+                )?)
+            } else {
+                grad_weights_work
+            }
+        } else {
+            None
+        };
+        return Ok(CurveEvalVjp {
+            grad_u,
+            grad_ctrlpts,
+            grad_weights,
+        });
+    }
+
+    let p1 = degree + 1;
+    let n = num_ctrlpts - 1;
+    let du_eval = (order + 1).min(degree);
+    let du_vjp = order.min(degree);
+    let order1 = order + 1;
+    let nders_row_len = (du_eval + 1) * p1;
+
+    let tile_cap = (262_144 / batch_size.max(1)).clamp(1, 512).min(m);
+    let mut spans = vec![0usize; tile_cap];
+    let mut scales_h = vec![1.0_f64; tile_cap];
+    let mut nders_tile = vec![0.0_f64; tile_cap * nders_row_len];
+    let mut scratch = DersBasisScratch::new(degree);
+    let mut hint = degree;
+
+    let mut per_curve_gu = alloc_zero_vec(
+        batch_size * tile_cap,
+        "curve_eval_ders_vjp_batch scratch allocation failed",
+    )?;
+
+    let r = usize::from(is_rat);
+    let mut tile_start = 0usize;
+    while tile_start < m {
+        let tile_len = tile_cap.min(m - tile_start);
+        for t in 0..tile_len {
+            let u = params[tile_start + t];
+            let span = find_span_from_hint(n, degree, u, knots, hint);
+            hint = span;
+            spans[t] = span;
+            scales_h[t] = ders_basis_funs_rescaled_with_scratch(
+                span,
+                u,
+                degree,
+                du_eval,
+                knots,
+                &mut nders_tile[t * nders_row_len..(t + 1) * nders_row_len],
+                &mut scratch,
+            );
+        }
+
+        let gu_active = &mut per_curve_gu[..batch_size * tile_len];
+        let work_per_curve = tile_len
+            .saturating_mul(du_eval + 1)
+            .saturating_mul(p1)
+            .saturating_mul(dim.saturating_add(r).saturating_add(2))
+            .saturating_add(64);
+        let spans_s = &spans[..tile_len];
+        let scales_s = &scales_h[..tile_len];
+        let nders_s = &nders_tile[..tile_len * nders_row_len];
+
+        match grad_weights_work.as_mut() {
+            None => {
+                try_for_each_indexed_chunk_mut_2(
+                    batch_size,
+                    &mut grad_ctrlpts,
+                    curve_cp_len,
+                    gu_active,
+                    tile_len,
+                    work_per_curve,
+                    |start_b, gp_chunk, gu_chunk| {
+                        let n_curves = gp_chunk.len() / curve_cp_len;
+                        let mut ad = Vec::new();
+                        let mut wd = Vec::new();
+                        let mut cd = Vec::new();
+                        let mut bar_c = vec![0.0_f64; order1 * dim];
+                        let mut bar_a = Vec::new();
+                        let mut bar_w = Vec::new();
+                        for local_b in 0..n_curves {
+                            let b = start_b + local_b;
+                            let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
+                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let gp_b =
+                                &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
+                            let gu_b = &mut gu_chunk[local_b * tile_len..(local_b + 1) * tile_len];
+                            let g_base = b * curve_g_stride;
+                            for t in 0..tile_len {
+                                let idx = tile_start + t;
+                                let g_sample = &grad_out
+                                    [g_base + idx * sample_stride..g_base + (idx + 1) * sample_stride];
+                                gu_b[t] = accumulate_curve_ders_point_vjp_precomputed(
+                                    cp_b,
+                                    None,
+                                    dim,
+                                    spans_s[t] - degree,
+                                    p1,
+                                    order,
+                                    du_eval,
+                                    du_vjp,
+                                    &nders_s[t * nders_row_len..(t + 1) * nders_row_len],
+                                    scales_s[t],
+                                    params[idx],
+                                    force_w_norm,
+                                    g_sample,
+                                    &mut ad,
+                                    &mut wd,
+                                    &mut cd,
+                                    &mut bar_c,
+                                    &mut bar_a,
+                                    &mut bar_w,
+                                    gp_b,
+                                    None,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            Some(gw_work) => {
+                try_for_each_indexed_chunk_mut_3(
+                    batch_size,
+                    &mut grad_ctrlpts,
+                    curve_cp_len,
+                    gw_work,
+                    num_ctrlpts,
+                    gu_active,
+                    tile_len,
+                    work_per_curve,
+                    |start_b, gp_chunk, gw_chunk, gu_chunk| {
+                        let n_curves = gp_chunk.len() / curve_cp_len;
+                        let mut ad = vec![0.0_f64; (order + 2) * dim];
+                        let mut wd = vec![0.0_f64; order + 2];
+                        let mut cd = vec![0.0_f64; (order + 2) * dim];
+                        let mut bar_c = vec![0.0_f64; order1 * dim];
+                        let mut bar_a = vec![0.0_f64; (du_vjp + 1) * dim];
+                        let mut bar_w = vec![0.0_f64; du_vjp + 1];
+                        for local_b in 0..n_curves {
+                            let b = start_b + local_b;
+                            let cp_b = &ctrlpts_batch[b * curve_cp_len..(b + 1) * curve_cp_len];
+                            let w_b = validated.w_layout.for_curve(b, num_ctrlpts);
+                            let force_w_norm = validated.curve_max_abs_cp[b] > 1e100;
+                            let gp_b =
+                                &mut gp_chunk[local_b * curve_cp_len..(local_b + 1) * curve_cp_len];
+                            let gw_b =
+                                &mut gw_chunk[local_b * num_ctrlpts..(local_b + 1) * num_ctrlpts];
+                            let gu_b = &mut gu_chunk[local_b * tile_len..(local_b + 1) * tile_len];
+                            let g_base = b * curve_g_stride;
+                            for t in 0..tile_len {
+                                let idx = tile_start + t;
+                                let g_sample = &grad_out
+                                    [g_base + idx * sample_stride..g_base + (idx + 1) * sample_stride];
+                                gu_b[t] = accumulate_curve_ders_point_vjp_precomputed(
+                                    cp_b,
+                                    w_b,
+                                    dim,
+                                    spans_s[t] - degree,
+                                    p1,
+                                    order,
+                                    du_eval,
+                                    du_vjp,
+                                    &nders_s[t * nders_row_len..(t + 1) * nders_row_len],
+                                    scales_s[t],
+                                    params[idx],
+                                    force_w_norm,
+                                    g_sample,
+                                    &mut ad,
+                                    &mut wd,
+                                    &mut cd,
+                                    &mut bar_c,
+                                    &mut bar_a,
+                                    &mut bar_w,
+                                    gp_b,
+                                    Some(gw_b),
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+
+        for b in 0..batch_size {
+            let gu_b = &gu_active[b * tile_len..(b + 1) * tile_len];
+            for t in 0..tile_len {
+                grad_u[tile_start + t] += gu_b[t];
+            }
+        }
+        tile_start += tile_len;
+    }
+
+    let grad_weights = match grad_weights_work {
+        None => None,
+        Some(gw_work) => {
+            if validated.w_layout.is_shared() && batch_size > 1 {
+                let mut reduced = alloc_zero_vec(
+                    num_ctrlpts,
+                    "curve_eval_ders_vjp_batch grad_weights allocation failed",
+                )?;
+                for b in 0..batch_size {
+                    let src = &gw_work[b * num_ctrlpts..(b + 1) * num_ctrlpts];
+                    for (dst, &val) in reduced.iter_mut().zip(src.iter()) {
+                        *dst += val;
+                    }
+                }
+                Some(reduced)
+            } else {
+                Some(gw_work)
+            }
+        }
+    };
+
+    validate_finite_slice(&grad_u, "grad_u")?;
+    validate_finite_slice(&grad_ctrlpts, "grad_ctrlpts")?;
+    if let Some(ref gw) = grad_weights {
+        validate_finite_slice(gw, "grad_weights")?;
+    }
+
+    Ok(CurveEvalVjp {
+        grad_u,
+        grad_ctrlpts,
+        grad_weights,
+    })
 }

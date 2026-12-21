@@ -5,6 +5,8 @@ mod tessellate;
 #[cfg(test)]
 mod tests;
 
+pub use eval::{eval_surfaces_batch, eval_surfaces_grid_batch};
+
 use crate::basis::DersBasisScratch;
 use crate::error::NurbsError;
 use crate::knot::{is_clamped, validate_knot_vector};

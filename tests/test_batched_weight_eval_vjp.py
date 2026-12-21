@@ -1,0 +1,324 @@
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import rtgeomdl
+from rtgeomdl import (
+    NurbsCurve,
+    NurbsSurface,
+    curve_eval_ders_vjp,
+    curve_eval_ders_vjp_batch,
+    curve_eval_vjp,
+    curve_eval_vjp_batch,
+    eval_surfaces_batch,
+    eval_surfaces_grid_batch,
+    generate_uniform_knots,
+    surface_eval_grid_vjp,
+    surface_eval_grid_vjp_batch,
+    surface_eval_vjp,
+    surface_eval_vjp_batch,
+)
+
+
+def _make_curve_batch(rng: np.random.Generator, batch: int, n_ctrl: int, dim: int, deg: int):
+    knots = generate_uniform_knots(deg, n_ctrl)
+    ctrlpts = rng.normal(size=(batch, n_ctrl, dim)).astype(np.float64)
+    w_shared = np.exp(rng.uniform(-0.7, 0.7, size=(n_ctrl,))).astype(np.float64)
+    w_batch = np.exp(rng.uniform(-0.7, 0.7, size=(batch, n_ctrl))).astype(np.float64)
+    return knots, ctrlpts, w_shared, w_batch
+
+
+def _make_surface_batch(
+    rng: np.random.Generator, batch: int, nu: int, nv: int, dim: int, pu: int, pv: int
+):
+    ku = generate_uniform_knots(pu, nu)
+    kv = generate_uniform_knots(pv, nv)
+    ctrlpts = rng.normal(size=(batch, nu, nv, dim)).astype(np.float64)
+    w_shared = np.exp(rng.uniform(-0.7, 0.7, size=(nu, nv))).astype(np.float64)
+    w_batch = np.exp(rng.uniform(-0.7, 0.7, size=(batch, nu, nv))).astype(np.float64)
+    return ku, kv, ctrlpts, w_shared, w_batch
+
+
+@pytest.mark.parametrize("w_mode", ["none", "shared", "per_curve"])
+@pytest.mark.parametrize("batch", [1, 6])
+def test_curve_eval_vjp_batch_and_ders_parity(w_mode: str, batch: int):
+    rng = np.random.default_rng(13601)
+    deg, n_ctrl, dim, m = 3, 9, 4, 21
+    knots, ctrlpts, w_shared, w_batch = _make_curve_batch(rng, batch, n_ctrl, dim, deg)
+    params = np.linspace(0.0, 1.0, m, dtype=np.float64)
+    weights = None if w_mode == "none" else (w_shared if w_mode == "shared" else w_batch)
+
+    g_eval = rng.normal(size=(batch, m, dim)).astype(np.float64)
+    vjp = curve_eval_vjp_batch(knots, deg, ctrlpts, params, g_eval, weights=weights)
+    assert vjp.grad_u.shape == (m,)
+    assert vjp.grad_ctrlpts.shape == (batch, n_ctrl, dim)
+    assert not vjp.grad_u.flags.writeable
+    assert not vjp.grad_ctrlpts.flags.writeable
+
+    ref_gu = np.zeros(m, dtype=np.float64)
+    ref_gp = np.zeros_like(ctrlpts)
+    ref_gw = (
+        None
+        if w_mode == "none"
+        else np.zeros((n_ctrl,) if w_mode == "shared" else (batch, n_ctrl), dtype=np.float64)
+    )
+    for b in range(batch):
+        wb = None if w_mode == "none" else (w_shared if w_mode == "shared" else w_batch[b])
+        crv = NurbsCurve(deg, ctrlpts[b], knots, wb)
+        r = curve_eval_vjp(crv, params, g_eval[b])
+        ref_gu += r.grad_u
+        ref_gp[b] = r.grad_ctrlpts
+        if w_mode == "shared":
+            ref_gw += r.grad_weights
+        elif w_mode == "per_curve":
+            ref_gw[b] = r.grad_weights
+
+    np.testing.assert_allclose(vjp.grad_u, ref_gu, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vjp.grad_ctrlpts, ref_gp, rtol=1e-12, atol=1e-12)
+    if w_mode == "none":
+        assert vjp.grad_weights is None
+    else:
+        assert vjp.grad_weights is not None
+        assert not vjp.grad_weights.flags.writeable
+        assert vjp.grad_weights.shape == ref_gw.shape
+        np.testing.assert_allclose(vjp.grad_weights, ref_gw, rtol=1e-12, atol=1e-12)
+
+    for order in (0, 1, 2, 4):
+        g_ders = rng.normal(size=(batch, m, order + 1, dim)).astype(np.float64)
+        dvjp = curve_eval_ders_vjp_batch(
+            knots, deg, ctrlpts, params, order, g_ders, weights=weights
+        )
+        d_gu = np.zeros(m, dtype=np.float64)
+        d_gp = np.zeros_like(ctrlpts)
+        d_gw = None if ref_gw is None else np.zeros_like(ref_gw)
+        for b in range(batch):
+            wb = None if w_mode == "none" else (w_shared if w_mode == "shared" else w_batch[b])
+            crv = NurbsCurve(deg, ctrlpts[b], knots, wb)
+            r = curve_eval_ders_vjp(crv, params, order, g_ders[b])
+            d_gu += r.grad_u
+            d_gp[b] = r.grad_ctrlpts
+            if w_mode == "shared":
+                d_gw += r.grad_weights
+            elif w_mode == "per_curve":
+                d_gw[b] = r.grad_weights
+        np.testing.assert_allclose(dvjp.grad_u, d_gu, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(dvjp.grad_ctrlpts, d_gp, rtol=1e-11, atol=1e-11)
+        if w_mode == "none":
+            assert dvjp.grad_weights is None
+        else:
+            assert dvjp.grad_weights is not None
+            assert dvjp.grad_weights.shape == d_gw.shape
+            np.testing.assert_allclose(dvjp.grad_weights, d_gw, rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.parametrize("w_mode", ["none", "shared", "per_surface"])
+@pytest.mark.parametrize("batch", [1, 5])
+def test_surface_batch_eval_and_vjp_parity(w_mode: str, batch: int):
+    rng = np.random.default_rng(13602)
+    pu, pv, nu, nv, dim = 2, 3, 6, 7, 3
+    ku, kv, ctrlpts, w_shared, w_batch = _make_surface_batch(rng, batch, nu, nv, dim, pu, pv)
+    us = np.linspace(0.0, 1.0, 11, dtype=np.float64)
+    vs = np.linspace(0.0, 1.0, 11, dtype=np.float64) ** 1.15
+    vs_grid = np.linspace(0.0, 1.0, 9, dtype=np.float64)
+    weights = None if w_mode == "none" else (w_shared if w_mode == "shared" else w_batch)
+
+    pts = eval_surfaces_batch(ku, kv, pu, pv, ctrlpts, us, vs, weights=weights)
+    grid = eval_surfaces_grid_batch(ku, kv, pu, pv, ctrlpts, us, vs_grid, weights=weights)
+    assert pts.shape == (batch, len(us), dim)
+    assert grid.shape == (batch, len(us), len(vs_grid), dim)
+
+    g_pts = rng.normal(size=pts.shape).astype(np.float64)
+    g_grid = rng.normal(size=grid.shape).astype(np.float64)
+    vp = surface_eval_vjp_batch(ku, kv, pu, pv, ctrlpts, us, vs, g_pts, weights=weights)
+    vg = surface_eval_grid_vjp_batch(ku, kv, pu, pv, ctrlpts, us, vs_grid, g_grid, weights=weights)
+
+    ref_pts = np.zeros_like(pts)
+    ref_grid = np.zeros_like(grid)
+    ref_pu = np.zeros_like(us)
+    ref_pv = np.zeros_like(vs)
+    ref_pp = np.zeros_like(ctrlpts)
+    ref_pw = (
+        None
+        if w_mode == "none"
+        else np.zeros((nu, nv) if w_mode == "shared" else (batch, nu, nv), dtype=np.float64)
+    )
+    ref_gu = np.zeros_like(us)
+    ref_gv = np.zeros_like(vs_grid)
+    ref_gp = np.zeros_like(ctrlpts)
+    ref_gw = None if ref_pw is None else np.zeros_like(ref_pw)
+
+    for b in range(batch):
+        wb = None if w_mode == "none" else (w_shared if w_mode == "shared" else w_batch[b])
+        s = NurbsSurface(pu, pv, ctrlpts[b], ku, kv, wb)
+        ref_pts[b] = s.eval_batch(us, vs)
+        ref_grid[b] = s.eval_grid(us, vs_grid)
+        rp = surface_eval_vjp(s, us, vs, g_pts[b])
+        ref_pu += rp.grad_u
+        ref_pv += rp.grad_v
+        ref_pp[b] = rp.grad_ctrlpts
+        rg = surface_eval_grid_vjp(s, us, vs_grid, g_grid[b])
+        ref_gu += rg.grad_u
+        ref_gv += rg.grad_v
+        ref_gp[b] = rg.grad_ctrlpts
+        if w_mode == "shared":
+            ref_pw += rp.grad_weights
+            ref_gw += rg.grad_weights
+        elif w_mode == "per_surface":
+            ref_pw[b] = rp.grad_weights
+            ref_gw[b] = rg.grad_weights
+
+    np.testing.assert_allclose(pts, ref_pts, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(grid, ref_grid, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(vp.grad_u, ref_pu, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vp.grad_v, ref_pv, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vp.grad_ctrlpts, ref_pp, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vg.grad_u, ref_gu, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vg.grad_v, ref_gv, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vg.grad_ctrlpts, ref_gp, rtol=1e-12, atol=1e-12)
+    if w_mode == "none":
+        assert vp.grad_weights is None
+        assert vg.grad_weights is None
+    else:
+        assert vp.grad_weights is not None and vg.grad_weights is not None
+        assert vp.grad_weights.shape == ref_pw.shape
+        assert vg.grad_weights.shape == ref_gw.shape
+        np.testing.assert_allclose(vp.grad_weights, ref_pw, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(vg.grad_weights, ref_gw, rtol=1e-12, atol=1e-12)
+
+
+def test_batched_empty_extreme_scales_and_validation_errors():
+    deg, n_ctrl, dim = 3, 6, 3
+    knots = generate_uniform_knots(deg, n_ctrl)
+    params = np.linspace(0.0, 1.0, 5, dtype=np.float64)
+    w_sh = np.ones((n_ctrl,), dtype=np.float64)
+
+    res0 = curve_eval_vjp_batch(
+        knots,
+        deg,
+        np.empty((0, n_ctrl, dim)),
+        params,
+        np.empty((0, 5, dim)),
+        weights=np.empty((0, n_ctrl)),
+    )
+    assert res0.grad_u.shape == (5,)
+    assert res0.grad_ctrlpts.shape == (0, n_ctrl, dim)
+    assert res0.grad_weights is not None and res0.grad_weights.shape == (0, n_ctrl)
+
+    res0_sh = curve_eval_vjp_batch(
+        knots, deg, np.empty((0, n_ctrl, dim)), params, np.empty((0, 5, dim)), weights=w_sh
+    )
+    assert res0_sh.grad_weights is not None and res0_sh.grad_weights.shape == (n_ctrl,)
+
+    res_m0 = curve_eval_ders_vjp_batch(
+        knots,
+        deg,
+        np.ones((2, n_ctrl, dim)),
+        np.empty((0,), dtype=np.float64),
+        2,
+        np.empty((2, 0, 3, dim)),
+        weights=np.ones((2, n_ctrl)),
+    )
+    assert res_m0.grad_u.shape == (0,)
+    assert res_m0.grad_ctrlpts.shape == (2, n_ctrl, dim)
+    assert res_m0.grad_weights is not None and res_m0.grad_weights.shape == (2, n_ctrl)
+
+    cp_huge = np.full((2, n_ctrl, dim), 1e300, dtype=np.float64)
+    cp_huge[:, :, 0] += np.arange(n_ctrl, dtype=np.float64) * 1e290
+    w_huge = np.full((2, n_ctrl), 1e10, dtype=np.float64)
+    g_tiny = np.full((2, 5, dim), 1e-290, dtype=np.float64)
+    v_huge = curve_eval_vjp_batch(knots, deg, cp_huge, params, g_tiny, weights=w_huge)
+    assert np.all(np.isfinite(v_huge.grad_u))
+    assert np.all(np.isfinite(v_huge.grad_ctrlpts))
+    assert v_huge.grad_weights is not None and np.all(np.isfinite(v_huge.grad_weights))
+
+    pu, pv, nu, nv = 2, 2, 4, 4
+    ku = generate_uniform_knots(pu, nu)
+    kv = generate_uniform_knots(pv, nv)
+    cp_s_huge = np.full((2, nu, nv, dim), 1e300, dtype=np.float64)
+    w_s_huge = np.full((2, nu, nv), 1e10, dtype=np.float64)
+    pts_s = eval_surfaces_batch(ku, kv, pu, pv, cp_s_huge, params, params, weights=w_s_huge)
+    grid_s = eval_surfaces_grid_batch(ku, kv, pu, pv, cp_s_huge, params, params, weights=w_s_huge)
+    assert np.all(np.isfinite(pts_s))
+    assert np.all(np.isfinite(grid_s))
+    np.testing.assert_allclose(pts_s, 1e300, rtol=1e-14)
+    np.testing.assert_allclose(grid_s, 1e300, rtol=1e-14)
+
+    with pytest.raises(ValueError):
+        eval_surfaces_batch(
+            ku, kv, pu, pv, np.ones((2, nu, nv, dim))[::1, :, :, ::-1], params, params
+        )
+    with pytest.raises(ValueError):
+        curve_eval_vjp_batch(
+            knots, deg, np.ones((2, n_ctrl, dim)), params, np.ones((2, 4, dim))
+        )
+    with pytest.raises(rtgeomdl.NurbsError):
+        surface_eval_grid_vjp_batch(
+            ku,
+            kv,
+            pu,
+            pv,
+            np.ones((2, nu, nv, dim)),
+            params,
+            params,
+            np.ones((2, 5, 5, dim)),
+            weights=-np.ones((2, nu, nv)),
+        )
+
+
+def test_batched_vjp_bitwise_thread_determinism():
+    script = """
+import numpy as np
+import rtgeomdl as rg
+
+rng = np.random.default_rng(777)
+B, n_ctrl, dim, M = 64, 12, 3, 64
+deg = 3
+knots = rg.generate_uniform_knots(deg, n_ctrl)
+cp = rng.normal(size=(B, n_ctrl, dim))
+w_b = np.exp(rng.uniform(-0.5, 0.5, size=(B, n_ctrl)))
+w_s = w_b[0].copy()
+u = np.linspace(0.0, 1.0, M)
+g_c = rng.normal(size=(B, M, dim))
+g_d = rng.normal(size=(B, M, 3, dim))
+
+vc = rg.curve_eval_vjp_batch(knots, deg, cp, u, g_c, weights=w_s)
+vd = rg.curve_eval_ders_vjp_batch(knots, deg, cp, u, 2, g_d, weights=w_b)
+
+pu, pv, nu, nv = 3, 3, 6, 6
+ku = rg.generate_uniform_knots(pu, nu)
+kv = rg.generate_uniform_knots(pv, nv)
+scp = rng.normal(size=(B, nu, nv, dim))
+sw_b = np.exp(rng.uniform(-0.5, 0.5, size=(B, nu, nv)))
+sw_s = sw_b[0].copy()
+us = np.linspace(0.0, 1.0, 16)
+vs = np.linspace(0.0, 1.0, 16)
+g_sp = rng.normal(size=(B, 16, dim))
+g_sg = rng.normal(size=(B, 16, 16, dim))
+
+sp = rg.eval_surfaces_batch(ku, kv, pu, pv, scp, us, vs, weights=sw_b)
+sg = rg.eval_surfaces_grid_batch(ku, kv, pu, pv, scp, us, vs, weights=sw_b)
+vsp = rg.surface_eval_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_sp, weights=sw_s)
+vsg = rg.surface_eval_grid_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_sg, weights=sw_s)
+
+import hashlib
+h = hashlib.sha256()
+for arr in (
+    vc.grad_u, vc.grad_ctrlpts, vc.grad_weights,
+    vd.grad_u, vd.grad_ctrlpts, vd.grad_weights,
+    sp, sg,
+    vsp.grad_u, vsp.grad_v, vsp.grad_ctrlpts, vsp.grad_weights,
+    vsg.grad_u, vsg.grad_v, vsg.grad_ctrlpts, vsg.grad_weights,
+):
+    h.update(np.ascontiguousarray(arr).tobytes())
+print(h.hexdigest())
+"""
+    digests = []
+    for threads in ("1", "2", "4", "8"):
+        env = os.environ.copy()
+        env["RAYON_NUM_THREADS"] = threads
+        out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True).strip()
+        digests.append(out)
+    assert len(set(digests)) == 1, f"Non-deterministic across threads: {digests}"

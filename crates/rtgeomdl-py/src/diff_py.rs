@@ -1,29 +1,35 @@
 use crate::convert::{
-    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, freeze_array, opt_c_slice_1d, opt_c_slice_2d,
-    opt_c_slice_3d, parse_param_method, to_py_err, vec_to_pyarray2, vec_to_pyarray3,
+    as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_4d, freeze_array, opt_c_slice_1d,
+    opt_c_slice_2d, opt_c_slice_3d, parse_param_method, to_py_err, vec_to_pyarray2,
+    vec_to_pyarray3, vec_to_pyarray4,
 };
 use crate::curve_py::PyNurbsCurve;
 use crate::surface_py::PyNurbsSurface;
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
-    PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArray3, PyArray4, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyReadonlyArray4, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
     curve_eval_ders_jvp as core_curve_eval_ders_jvp,
-    curve_eval_ders_vjp as core_curve_eval_ders_vjp, curve_eval_jvp as core_curve_eval_jvp,
-    curve_eval_vjp as core_curve_eval_vjp,
+    curve_eval_ders_vjp as core_curve_eval_ders_vjp,
+    curve_eval_ders_vjp_batch as core_curve_eval_ders_vjp_batch,
+    curve_eval_jvp as core_curve_eval_jvp, curve_eval_vjp as core_curve_eval_vjp,
+    curve_eval_vjp_batch as core_curve_eval_vjp_batch,
     project_curve_distance_vjp as core_project_curve_distance_vjp,
     project_curve_vjp as core_project_curve_vjp,
     project_surface_distance_vjp as core_project_surface_distance_vjp,
     project_surface_vjp as core_project_surface_vjp,
     surface_eval_ders1_vjp as core_surface_eval_ders1_vjp,
-    surface_eval_grid_vjp as core_surface_eval_grid_vjp, surface_eval_jvp as core_surface_eval_jvp,
-    surface_eval_vjp as core_surface_eval_vjp, CurveEvalVjp as CoreCurveEvalVjp,
+    surface_eval_grid_vjp as core_surface_eval_grid_vjp,
+    surface_eval_grid_vjp_batch as core_surface_eval_grid_vjp_batch,
+    surface_eval_jvp as core_surface_eval_jvp, surface_eval_vjp as core_surface_eval_vjp,
+    surface_eval_vjp_batch as core_surface_eval_vjp_batch, CurveEvalVjp as CoreCurveEvalVjp,
     CurveLsqDiffPlan as CoreCurveLsqDiffPlan, CurveProjectVjp as CoreCurveProjectVjp,
-    ProjectDistanceVjp as CoreProjectDistanceVjp, SurfaceEvalVjp as CoreSurfaceEvalVjp,
-    SurfaceLsqDiffPlan as CoreSurfaceLsqDiffPlan, SurfaceProjectVjp as CoreSurfaceProjectVjp,
+    NurbsError as CoreNurbsError, ProjectDistanceVjp as CoreProjectDistanceVjp,
+    SurfaceEvalVjp as CoreSurfaceEvalVjp, SurfaceLsqDiffPlan as CoreSurfaceLsqDiffPlan,
+    SurfaceProjectVjp as CoreSurfaceProjectVjp,
 };
 
 #[pyclass(name = "CurveEvalVjp", module = "rtgeomdl._core", frozen)]
@@ -1236,9 +1242,446 @@ fn project_surface_vjp(
     )
 }
 
+enum BatchCurveGradWeights {
+    Shared(Py<PyArray1<f64>>),
+    PerItem(Py<PyArray2<f64>>),
+}
+
+#[pyclass(name = "CurveEvalBatchVjp", module = "rtgeomdl._core", frozen)]
+pub struct PyCurveEvalBatchVjp {
+    grad_u: Py<PyArray1<f64>>,
+    grad_ctrlpts: Py<PyArray3<f64>>,
+    grad_weights: Option<BatchCurveGradWeights>,
+}
+
+impl PyCurveEvalBatchVjp {
+    fn from_core(
+        py: Python<'_>,
+        res: CoreCurveEvalVjp,
+        batch_size: usize,
+        num_ctrlpts: usize,
+        dim: usize,
+        shared_weights: bool,
+    ) -> PyResult<Self> {
+        let grad_u = freeze_array(PyArray1::from_vec(py, res.grad_u))?;
+        let grad_ctrlpts = freeze_array(vec_to_pyarray3(
+            py,
+            (batch_size, num_ctrlpts, dim),
+            res.grad_ctrlpts,
+        )?)?;
+        let grad_weights = match res.grad_weights {
+            None => None,
+            Some(gw) => {
+                if shared_weights {
+                    Some(BatchCurveGradWeights::Shared(freeze_array(
+                        PyArray1::from_vec(py, gw),
+                    )?))
+                } else {
+                    Some(BatchCurveGradWeights::PerItem(freeze_array(
+                        vec_to_pyarray2(py, batch_size, num_ctrlpts, gw)?,
+                    )?))
+                }
+            }
+        };
+        Ok(Self {
+            grad_u,
+            grad_ctrlpts,
+            grad_weights,
+        })
+    }
+}
+
+#[pymethods]
+impl PyCurveEvalBatchVjp {
+    #[getter]
+    fn grad_u<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.grad_u.bind(py).clone()
+    }
+
+    #[getter]
+    fn grad_ctrlpts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray3<f64>> {
+        self.grad_ctrlpts.bind(py).clone()
+    }
+
+    #[getter]
+    fn grad_weights<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        match &self.grad_weights {
+            None => None,
+            Some(BatchCurveGradWeights::Shared(w)) => Some(w.bind(py).clone().into_any()),
+            Some(BatchCurveGradWeights::PerItem(w)) => Some(w.bind(py).clone().into_any()),
+        }
+    }
+}
+
+enum BatchSurfaceGradWeights {
+    Shared(Py<PyArray2<f64>>),
+    PerItem(Py<PyArray3<f64>>),
+}
+
+#[pyclass(name = "SurfaceEvalBatchVjp", module = "rtgeomdl._core", frozen)]
+pub struct PySurfaceEvalBatchVjp {
+    grad_u: Py<PyArray1<f64>>,
+    grad_v: Py<PyArray1<f64>>,
+    grad_ctrlpts: Py<PyArray4<f64>>,
+    grad_weights: Option<BatchSurfaceGradWeights>,
+}
+
+impl PySurfaceEvalBatchVjp {
+    fn from_core(
+        py: Python<'_>,
+        res: CoreSurfaceEvalVjp,
+        batch_size: usize,
+        nu: usize,
+        nv: usize,
+        dim: usize,
+        shared_weights: bool,
+    ) -> PyResult<Self> {
+        let grad_u = freeze_array(PyArray1::from_vec(py, res.grad_u))?;
+        let grad_v = freeze_array(PyArray1::from_vec(py, res.grad_v))?;
+        let grad_ctrlpts = freeze_array(vec_to_pyarray4(
+            py,
+            (batch_size, nu, nv, dim),
+            res.grad_ctrlpts,
+        )?)?;
+        let grad_weights = match res.grad_weights {
+            None => None,
+            Some(gw) => {
+                if shared_weights {
+                    Some(BatchSurfaceGradWeights::Shared(freeze_array(
+                        vec_to_pyarray2(py, nu, nv, gw)?,
+                    )?))
+                } else {
+                    Some(BatchSurfaceGradWeights::PerItem(freeze_array(
+                        vec_to_pyarray3(py, (batch_size, nu, nv), gw)?,
+                    )?))
+                }
+            }
+        };
+        Ok(Self {
+            grad_u,
+            grad_v,
+            grad_ctrlpts,
+            grad_weights,
+        })
+    }
+}
+
+#[pymethods]
+impl PySurfaceEvalBatchVjp {
+    #[getter]
+    fn grad_u<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.grad_u.bind(py).clone()
+    }
+
+    #[getter]
+    fn grad_v<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.grad_v.bind(py).clone()
+    }
+
+    #[getter]
+    fn grad_ctrlpts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray4<f64>> {
+        self.grad_ctrlpts.bind(py).clone()
+    }
+
+    #[getter]
+    fn grad_weights<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        match &self.grad_weights {
+            None => None,
+            Some(BatchSurfaceGradWeights::Shared(w)) => Some(w.bind(py).clone().into_any()),
+            Some(BatchSurfaceGradWeights::PerItem(w)) => Some(w.bind(py).clone().into_any()),
+        }
+    }
+}
+
+fn check_shape_4d(
+    shape: &[usize],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    name: &str,
+) -> PyResult<()> {
+    if shape[0] != a || shape[1] != b || shape[2] != c || shape[3] != d {
+        return Err(PyValueError::new_err(format!(
+            "{name} must have shape ({a}, {b}, {c}, {d}), got ({}, {}, {}, {})",
+            shape[0], shape[1], shape[2], shape[3]
+        )));
+    }
+    Ok(())
+}
+
+enum CurveVjpWeightGuard<'py> {
+    OneD(PyReadonlyArray1<'py, f64>),
+    TwoD(PyReadonlyArray2<'py, f64>),
+}
+
+fn extract_curve_vjp_weights<'py>(
+    weights: Option<Bound<'py, PyAny>>,
+    batch_size: usize,
+    num_ctrlpts: usize,
+) -> PyResult<(Option<CurveVjpWeightGuard<'py>>, bool)> {
+    match weights {
+        None => Ok((None, false)),
+        Some(obj) => {
+            if let Ok(arr1) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+                if arr1.shape()[0] != num_ctrlpts {
+                    return Err(to_py_err(CoreNurbsError::InvalidWeightsLength {
+                        expected: num_ctrlpts,
+                        actual: arr1.shape()[0],
+                    }));
+                }
+                Ok((Some(CurveVjpWeightGuard::OneD(arr1)), true))
+            } else if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+                let ws = arr2.shape();
+                if ws[0] != batch_size || ws[1] != num_ctrlpts {
+                    return Err(PyValueError::new_err(format!(
+                        "weights must have shape ({num_ctrlpts},) or ({batch_size}, {num_ctrlpts}), got ({}, {})",
+                        ws[0], ws[1]
+                    )));
+                }
+                Ok((Some(CurveVjpWeightGuard::TwoD(arr2)), false))
+            } else {
+                Err(PyValueError::new_err(
+                    "weights must be a 1D (num_ctrlpts,) or 2D (batch_size, num_ctrlpts) C-contiguous float64 numpy.ndarray",
+                ))
+            }
+        }
+    }
+}
+
+enum SurfVjpWeightGuard<'py> {
+    TwoD(PyReadonlyArray2<'py, f64>),
+    ThreeD(PyReadonlyArray3<'py, f64>),
+}
+
+fn extract_surf_vjp_weights<'py>(
+    weights: Option<Bound<'py, PyAny>>,
+    batch_size: usize,
+    nu: usize,
+    nv: usize,
+) -> PyResult<(Option<SurfVjpWeightGuard<'py>>, bool)> {
+    match weights {
+        None => Ok((None, false)),
+        Some(obj) => {
+            if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+                let ws = arr2.shape();
+                if ws[0] != nu || ws[1] != nv {
+                    return Err(PyValueError::new_err(format!(
+                        "weights must have shape ({nu}, {nv}) or ({batch_size}, {nu}, {nv}), got ({}, {})",
+                        ws[0], ws[1]
+                    )));
+                }
+                Ok((Some(SurfVjpWeightGuard::TwoD(arr2)), true))
+            } else if let Ok(arr3) = obj.extract::<PyReadonlyArray3<'py, f64>>() {
+                let ws = arr3.shape();
+                if ws[0] != batch_size || ws[1] != nu || ws[2] != nv {
+                    return Err(PyValueError::new_err(format!(
+                        "weights must have shape ({nu}, {nv}) or ({batch_size}, {nu}, {nv}), got ({}, {}, {})",
+                        ws[0], ws[1], ws[2]
+                    )));
+                }
+                Ok((Some(SurfVjpWeightGuard::ThreeD(arr3)), false))
+            } else {
+                Err(PyValueError::new_err(
+                    "weights must be a 2D (nu, nv) or 3D (batch_size, nu, nv) C-contiguous float64 numpy.ndarray",
+                ))
+            }
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (knots, degree, ctrlpts_batch, params, grad_out, weights = None))]
+#[allow(clippy::too_many_arguments)]
+fn curve_eval_vjp_batch<'py>(
+    py: Python<'py>,
+    knots: PyReadonlyArray1<'py, f64>,
+    degree: usize,
+    ctrlpts_batch: PyReadonlyArray3<'py, f64>,
+    params: PyReadonlyArray1<'py, f64>,
+    grad_out: PyReadonlyArray3<'py, f64>,
+    weights: Option<Bound<'py, PyAny>>,
+) -> PyResult<PyCurveEvalBatchVjp> {
+    let k_slice = as_c_slice_1d(&knots, "knots")?;
+    let cp_shape = ctrlpts_batch.shape();
+    let (batch_size, num_ctrlpts, dim) = (cp_shape[0], cp_shape[1], cp_shape[2]);
+    let cp_slice = as_c_slice_3d(&ctrlpts_batch, "ctrlpts_batch")?;
+    let p_slice = as_c_slice_1d(&params, "params")?;
+    let g_slice = as_c_slice_3d(&grad_out, "grad_out")?;
+    check_shape_3d(grad_out.shape(), batch_size, p_slice.len(), dim, "grad_out")?;
+    let (w_guard, shared_w) = extract_curve_vjp_weights(weights, batch_size, num_ctrlpts)?;
+    let w_slice: Option<&[f64]> = match &w_guard {
+        None => None,
+        Some(CurveVjpWeightGuard::OneD(a)) => Some(as_c_slice_1d(a, "weights")?),
+        Some(CurveVjpWeightGuard::TwoD(a)) => Some(as_c_slice_2d(a, "weights")?),
+    };
+    let res = py
+        .detach(|| {
+            core_curve_eval_vjp_batch(
+                k_slice,
+                degree,
+                cp_slice,
+                batch_size,
+                num_ctrlpts,
+                dim,
+                w_slice,
+                p_slice,
+                g_slice,
+            )
+        })
+        .map_err(to_py_err)?;
+    PyCurveEvalBatchVjp::from_core(py, res, batch_size, num_ctrlpts, dim, shared_w)
+}
+
+#[pyfunction]
+#[pyo3(signature = (knots, degree, ctrlpts_batch, params, order, grad_out, weights = None))]
+#[allow(clippy::too_many_arguments)]
+fn curve_eval_ders_vjp_batch<'py>(
+    py: Python<'py>,
+    knots: PyReadonlyArray1<'py, f64>,
+    degree: usize,
+    ctrlpts_batch: PyReadonlyArray3<'py, f64>,
+    params: PyReadonlyArray1<'py, f64>,
+    order: usize,
+    grad_out: PyReadonlyArray4<'py, f64>,
+    weights: Option<Bound<'py, PyAny>>,
+) -> PyResult<PyCurveEvalBatchVjp> {
+    let k_slice = as_c_slice_1d(&knots, "knots")?;
+    let cp_shape = ctrlpts_batch.shape();
+    let (batch_size, num_ctrlpts, dim) = (cp_shape[0], cp_shape[1], cp_shape[2]);
+    let cp_slice = as_c_slice_3d(&ctrlpts_batch, "ctrlpts_batch")?;
+    let p_slice = as_c_slice_1d(&params, "params")?;
+    let order_p1 = order
+        .checked_add(1)
+        .ok_or_else(|| PyValueError::new_err("derivative order overflows usize"))?;
+    let g_slice = as_c_slice_4d(&grad_out, "grad_out")?;
+    check_shape_4d(
+        grad_out.shape(),
+        batch_size,
+        p_slice.len(),
+        order_p1,
+        dim,
+        "grad_out",
+    )?;
+    let (w_guard, shared_w) = extract_curve_vjp_weights(weights, batch_size, num_ctrlpts)?;
+    let w_slice: Option<&[f64]> = match &w_guard {
+        None => None,
+        Some(CurveVjpWeightGuard::OneD(a)) => Some(as_c_slice_1d(a, "weights")?),
+        Some(CurveVjpWeightGuard::TwoD(a)) => Some(as_c_slice_2d(a, "weights")?),
+    };
+    let res = py
+        .detach(|| {
+            core_curve_eval_ders_vjp_batch(
+                k_slice,
+                degree,
+                cp_slice,
+                batch_size,
+                num_ctrlpts,
+                dim,
+                w_slice,
+                p_slice,
+                order,
+                g_slice,
+            )
+        })
+        .map_err(to_py_err)?;
+    PyCurveEvalBatchVjp::from_core(py, res, batch_size, num_ctrlpts, dim, shared_w)
+}
+
+#[pyfunction]
+#[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, grad_out, weights = None))]
+#[allow(clippy::too_many_arguments)]
+fn surface_eval_vjp_batch<'py>(
+    py: Python<'py>,
+    knots_u: PyReadonlyArray1<'py, f64>,
+    knots_v: PyReadonlyArray1<'py, f64>,
+    degree_u: usize,
+    degree_v: usize,
+    ctrlpts_batch: PyReadonlyArray4<'py, f64>,
+    us: PyReadonlyArray1<'py, f64>,
+    vs: PyReadonlyArray1<'py, f64>,
+    grad_out: PyReadonlyArray3<'py, f64>,
+    weights: Option<Bound<'py, PyAny>>,
+) -> PyResult<PySurfaceEvalBatchVjp> {
+    let ku_slice = as_c_slice_1d(&knots_u, "knots_u")?;
+    let kv_slice = as_c_slice_1d(&knots_v, "knots_v")?;
+    let cp_shape = ctrlpts_batch.shape();
+    let (batch_size, nu, nv, dim) = (cp_shape[0], cp_shape[1], cp_shape[2], cp_shape[3]);
+    let cp_slice = as_c_slice_4d(&ctrlpts_batch, "ctrlpts_batch")?;
+    let u_slice = as_c_slice_1d(&us, "us")?;
+    let v_slice = as_c_slice_1d(&vs, "vs")?;
+    let g_slice = as_c_slice_3d(&grad_out, "grad_out")?;
+    check_shape_3d(grad_out.shape(), batch_size, u_slice.len(), dim, "grad_out")?;
+    let (w_guard, shared_w) = extract_surf_vjp_weights(weights, batch_size, nu, nv)?;
+    let w_slice: Option<&[f64]> = match &w_guard {
+        None => None,
+        Some(SurfVjpWeightGuard::TwoD(a)) => Some(as_c_slice_2d(a, "weights")?),
+        Some(SurfVjpWeightGuard::ThreeD(a)) => Some(as_c_slice_3d(a, "weights")?),
+    };
+    let res = py
+        .detach(|| {
+            core_surface_eval_vjp_batch(
+                ku_slice, kv_slice, degree_u, degree_v, cp_slice, batch_size, nu, nv, dim, w_slice,
+                u_slice, v_slice, g_slice,
+            )
+        })
+        .map_err(to_py_err)?;
+    PySurfaceEvalBatchVjp::from_core(py, res, batch_size, nu, nv, dim, shared_w)
+}
+
+#[pyfunction]
+#[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, grad_out, weights = None))]
+#[allow(clippy::too_many_arguments)]
+fn surface_eval_grid_vjp_batch<'py>(
+    py: Python<'py>,
+    knots_u: PyReadonlyArray1<'py, f64>,
+    knots_v: PyReadonlyArray1<'py, f64>,
+    degree_u: usize,
+    degree_v: usize,
+    ctrlpts_batch: PyReadonlyArray4<'py, f64>,
+    us: PyReadonlyArray1<'py, f64>,
+    vs: PyReadonlyArray1<'py, f64>,
+    grad_out: PyReadonlyArray4<'py, f64>,
+    weights: Option<Bound<'py, PyAny>>,
+) -> PyResult<PySurfaceEvalBatchVjp> {
+    let ku_slice = as_c_slice_1d(&knots_u, "knots_u")?;
+    let kv_slice = as_c_slice_1d(&knots_v, "knots_v")?;
+    let cp_shape = ctrlpts_batch.shape();
+    let (batch_size, nu, nv, dim) = (cp_shape[0], cp_shape[1], cp_shape[2], cp_shape[3]);
+    let cp_slice = as_c_slice_4d(&ctrlpts_batch, "ctrlpts_batch")?;
+    let u_slice = as_c_slice_1d(&us, "us")?;
+    let v_slice = as_c_slice_1d(&vs, "vs")?;
+    let g_slice = as_c_slice_4d(&grad_out, "grad_out")?;
+    check_shape_4d(
+        grad_out.shape(),
+        batch_size,
+        u_slice.len(),
+        v_slice.len(),
+        dim,
+        "grad_out",
+    )?;
+    let (w_guard, shared_w) = extract_surf_vjp_weights(weights, batch_size, nu, nv)?;
+    let w_slice: Option<&[f64]> = match &w_guard {
+        None => None,
+        Some(SurfVjpWeightGuard::TwoD(a)) => Some(as_c_slice_2d(a, "weights")?),
+        Some(SurfVjpWeightGuard::ThreeD(a)) => Some(as_c_slice_3d(a, "weights")?),
+    };
+    let res = py
+        .detach(|| {
+            core_surface_eval_grid_vjp_batch(
+                ku_slice, kv_slice, degree_u, degree_v, cp_slice, batch_size, nu, nv, dim, w_slice,
+                u_slice, v_slice, g_slice,
+            )
+        })
+        .map_err(to_py_err)?;
+    PySurfaceEvalBatchVjp::from_core(py, res, batch_size, nu, nv, dim, shared_w)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCurveEvalVjp>()?;
+    m.add_class::<PyCurveEvalBatchVjp>()?;
     m.add_class::<PySurfaceEvalVjp>()?;
+    m.add_class::<PySurfaceEvalBatchVjp>()?;
     m.add_class::<PyCurveProjectDistanceVjp>()?;
     m.add_class::<PySurfaceProjectDistanceVjp>()?;
     m.add_class::<PyCurveProjectVjp>()?;
@@ -1246,12 +1689,16 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCurveLsqDiffPlan>()?;
     m.add_class::<PySurfaceLsqDiffPlan>()?;
     m.add_function(wrap_pyfunction!(curve_eval_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(curve_eval_vjp_batch, m)?)?;
     m.add_function(wrap_pyfunction!(curve_eval_jvp, m)?)?;
     m.add_function(wrap_pyfunction!(curve_eval_ders_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(curve_eval_ders_vjp_batch, m)?)?;
     m.add_function(wrap_pyfunction!(curve_eval_ders_jvp, m)?)?;
     m.add_function(wrap_pyfunction!(surface_eval_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_eval_vjp_batch, m)?)?;
     m.add_function(wrap_pyfunction!(surface_eval_jvp, m)?)?;
     m.add_function(wrap_pyfunction!(surface_eval_grid_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_eval_grid_vjp_batch, m)?)?;
     m.add_function(wrap_pyfunction!(surface_eval_ders1_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(project_curve_distance_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(project_surface_distance_vjp, m)?)?;
