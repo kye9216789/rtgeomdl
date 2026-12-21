@@ -9,7 +9,11 @@ except ImportError as exc:
 
 del _torch
 
-from rtgeomdl.torch._common import basis_matrix_torch_csr
+from rtgeomdl.torch._common import (
+    basis_matrix_torch_csr,
+    hodograph_matrix,
+    hodograph_matrix_torch_csr,
+)
 from rtgeomdl.torch.layers import NurbsCurveLayer, NurbsSurfaceLayer
 from rtgeomdl.torch.ops_eval import (
     eval_curve,
@@ -40,6 +44,8 @@ __all__ = [
     "fit_curve_lsq_with_plan",
     "fit_surface_lsq",
     "fit_surface_lsq_with_plan",
+    "hodograph_matrix",
+    "hodograph_matrix_torch_csr",
     "project_curve",
     "project_curve_distance",
     "project_surface",

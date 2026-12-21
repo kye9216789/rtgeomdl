@@ -11,7 +11,11 @@ except ImportError as exc:
 
 del _jax, _jnp, _jsparse
 
-from rtgeomdl.jax._common import basis_matrix_jax_bcoo
+from rtgeomdl.jax._common import (
+    basis_matrix_jax_bcoo,
+    hodograph_matrix,
+    hodograph_matrix_jax_bcoo,
+)
 from rtgeomdl.jax.layers import make_curve_eval_fn, make_surface_eval_fn
 from rtgeomdl.jax.ops_eval import (
     eval_curve,
@@ -42,6 +46,8 @@ __all__ = [
     "fit_curve_lsq_with_plan",
     "fit_surface_lsq",
     "fit_surface_lsq_with_plan",
+    "hodograph_matrix",
+    "hodograph_matrix_jax_bcoo",
     "make_curve_eval_fn",
     "make_surface_eval_fn",
     "project_curve",

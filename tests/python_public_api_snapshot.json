@@ -381,6 +381,8 @@
     "generate_periodic_knots",
     "generate_uniform_knots",
     "greville_abscissae",
+    "hodograph_matrix",
+    "hodograph_matrix_csr",
     "horner1",
     "horner2",
     "hull_aabb",

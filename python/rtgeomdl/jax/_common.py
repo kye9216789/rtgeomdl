@@ -20,6 +20,7 @@ from rtgeomdl._diff_common import (
     validate_finite_f64 as _validate_finite_f64,
     validate_positive_weights_f64 as _validate_positive_weights_f64,
 )
+from rtgeomdl.interop import hodograph_matrix as _interop_hodograph_matrix
 
 
 _HAS_VMAP_METHOD = "vmap_method" in inspect.signature(jax.pure_callback).parameters
@@ -199,6 +200,45 @@ def basis_matrix_jax_bcoo(
     cols = np.asarray(indices, dtype=np.int32)
     coords = jnp.asarray(np.stack([rows, cols], axis=-1), dtype=jnp.int32)
     vals = jnp.asarray(data, dtype=dtype if dtype is not None else jnp.result_type(1.0))
+    return jsparse.BCOO((vals, coords), shape=shape)
+
+
+def hodograph_matrix(
+    knots: npt.ArrayLike,
+    degree: int,
+    order: int = 1,
+    *,
+    dtype: Any = None,
+) -> jax.Array:
+    eff_dtype = (
+        _validate_out_dtype_jax(dtype)
+        if dtype is not None
+        else jnp.dtype(jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
+    )
+    dense = _interop_hodograph_matrix(knots, degree, order)
+    return jnp.asarray(dense, dtype=eff_dtype)
+
+
+def hodograph_matrix_jax_bcoo(
+    knots: npt.ArrayLike,
+    degree: int,
+    order: int = 1,
+    *,
+    dtype: Any = None,
+) -> jsparse.BCOO:
+    eff_dtype = (
+        _validate_out_dtype_jax(dtype)
+        if dtype is not None
+        else jnp.dtype(jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
+    )
+    data, indices, indptr, shape = _interop_hodograph_matrix(
+        knots, degree, order, as_csr_tuple=True
+    )
+    counts = np.diff(indptr)
+    rows = np.repeat(np.arange(shape[0], dtype=np.int32), counts)
+    cols = np.asarray(indices, dtype=np.int32)
+    coords = jnp.asarray(np.stack([rows, cols], axis=-1), dtype=jnp.int32)
+    vals = jnp.asarray(data, dtype=eff_dtype)
     return jsparse.BCOO((vals, coords), shape=shape)
 
 

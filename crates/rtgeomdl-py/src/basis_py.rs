@@ -18,7 +18,8 @@ use rtgeomdl_core::{
     find_span as core_find_span, find_span_mult as core_find_span_mult,
     find_span_side as core_find_span_side, generate_periodic as core_generate_periodic,
     generate_uniform as core_generate_uniform, greville_abscissae as core_greville_abscissae,
-    horner1 as core_horner1, horner2 as core_horner2, is_clamped as core_is_clamped,
+    hodograph_matrix_csr as core_hodograph_matrix_csr, horner1 as core_horner1,
+    horner2 as core_horner2, is_clamped as core_is_clamped,
     is_periodic_knots as core_is_periodic_knots, merge_close_knots as core_merge_close_knots,
     multiplicity as core_multiplicity, one_basis_fun as core_one_basis_fun,
     parameterize_closed_points as core_parameterize_closed_points,
@@ -391,12 +392,28 @@ pub(crate) fn basis_matrix_csr<'py>(
     Ok(csr_to_py_tuple(py, csr))
 }
 
+#[pyfunction]
+#[pyo3(signature = (knots, degree, order = 1))]
+pub(crate) fn hodograph_matrix_csr<'py>(
+    py: Python<'py>,
+    knots: PyReadonlyArray1<'py, f64>,
+    degree: usize,
+    order: usize,
+) -> PyResult<PyCsrTuple<'py>> {
+    let knots_slice = as_c_slice_1d(&knots, "knots")?;
+    let csr = py
+        .detach(|| core_hodograph_matrix_csr(knots_slice, degree, order))
+        .map_err(to_py_err)?;
+    Ok(csr_to_py_tuple(py, csr))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_span, m)?)?;
     m.add_function(wrap_pyfunction!(find_span_side, m)?)?;
     m.add_function(wrap_pyfunction!(find_span_mult, m)?)?;
     m.add_function(wrap_pyfunction!(basis_funs, m)?)?;
     m.add_function(wrap_pyfunction!(basis_matrix_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(hodograph_matrix_csr, m)?)?;
     m.add_function(wrap_pyfunction!(all_basis_funs, m)?)?;
     m.add_function(wrap_pyfunction!(ders_basis_funs, m)?)?;
     m.add_function(wrap_pyfunction!(one_basis_fun, m)?)?;

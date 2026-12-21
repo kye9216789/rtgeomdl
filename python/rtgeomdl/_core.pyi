@@ -90,6 +90,17 @@ def basis_matrix_csr(
     tuple[int, int],
 ]: ...
 
+def hodograph_matrix_csr(
+    knots: npt.NDArray[np.float64],
+    degree: int,
+    order: int = 1,
+) -> tuple[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.int64],
+    npt.NDArray[np.int64],
+    tuple[int, int],
+]: ...
+
 def generate_uniform_knots(
     degree: int,
     num_ctrlpts: int,
@@ -547,9 +558,9 @@ class NurbsCurve:
     def __init__(
         self,
         degree: int,
-        ctrlpts: npt.NDArray[np.float64],
-        knots: npt.NDArray[np.float64],
-        weights: Optional[npt.NDArray[np.float64]] = None,
+        ctrlpts: npt.ArrayLike,
+        knots: npt.ArrayLike,
+        weights: Optional[npt.ArrayLike] = None,
     ) -> None: ...
 
     def __repr__(self) -> str: ...
@@ -947,10 +958,10 @@ class NurbsSurface:
         self,
         degree_u: int,
         degree_v: int,
-        ctrlpts: npt.NDArray[np.float64],
-        knots_u: npt.NDArray[np.float64],
-        knots_v: npt.NDArray[np.float64],
-        weights: Optional[npt.NDArray[np.float64]] = None,
+        ctrlpts: npt.ArrayLike,
+        knots_u: npt.ArrayLike,
+        knots_v: npt.ArrayLike,
+        weights: Optional[npt.ArrayLike] = None,
     ) -> None: ...
 
     def __repr__(self) -> str: ...

@@ -1,7 +1,8 @@
 use crate::convert::{
     as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_4d, as_c_slice_mut_2d,
-    as_c_slice_mut_3d, csr_to_py_tuple, opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2,
-    vec_to_pyarray3, vec_to_pyarray4, PyCsrTuple,
+    as_c_slice_mut_3d, csr_to_py_tuple, extract_f64_1d_vec, extract_f64_2d_vec, extract_f64_3d_vec,
+    opt_c_slice_1d, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3, vec_to_pyarray4,
+    PyCsrTuple,
 };
 use crate::curve_py::PyNurbsCurve;
 use crate::query_py::{aabb_geom_scale, default_relative_tol, PyAabb};
@@ -44,26 +45,23 @@ impl PyNurbsSurface {
     fn new(
         degree_u: usize,
         degree_v: usize,
-        ctrlpts: PyReadonlyArray3<'_, f64>,
-        knots_u: PyReadonlyArray1<'_, f64>,
-        knots_v: PyReadonlyArray1<'_, f64>,
-        weights: Option<PyReadonlyArray2<'_, f64>>,
+        ctrlpts: &Bound<'_, PyAny>,
+        knots_u: &Bound<'_, PyAny>,
+        knots_v: &Bound<'_, PyAny>,
+        weights: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let shape = ctrlpts.shape();
-        let (nu, nv, dim) = (shape[0], shape[1], shape[2]);
-        let ctrlpts_slice = as_c_slice_3d(&ctrlpts, "ctrlpts")?;
-        let knots_u_slice = as_c_slice_1d(&knots_u, "knots_u")?;
-        let knots_v_slice = as_c_slice_1d(&knots_v, "knots_v")?;
-        let weights_vec = match weights.as_ref() {
+        let (nu, nv, dim, ctrlpts_vec) = extract_f64_3d_vec(ctrlpts, "ctrlpts")?;
+        let knots_u_vec = extract_f64_1d_vec(knots_u, "knots_u")?;
+        let knots_v_vec = extract_f64_1d_vec(knots_v, "knots_v")?;
+        let weights_vec = match weights {
             Some(w) => {
-                let w_shape = w.shape();
-                if w_shape[0] != nu || w_shape[1] != nv {
+                let (w_nu, w_nv, w_vec) = extract_f64_2d_vec(w, "weights")?;
+                if w_nu != nu || w_nv != nv {
                     return Err(PyValueError::new_err(format!(
-                        "weights must have shape ({nu}, {nv}), got ({}, {})",
-                        w_shape[0], w_shape[1]
+                        "weights must have shape ({nu}, {nv}), got ({w_nu}, {w_nv})"
                     )));
                 }
-                Some(as_c_slice_2d(w, "weights")?.to_vec())
+                Some(w_vec)
             }
             None => None,
         };
@@ -74,9 +72,9 @@ impl PyNurbsSurface {
             nu,
             nv,
             dim,
-            ctrlpts_slice.to_vec(),
-            knots_u_slice.to_vec(),
-            knots_v_slice.to_vec(),
+            ctrlpts_vec,
+            knots_u_vec,
+            knots_v_vec,
             weights_vec,
         )
         .map_err(to_py_err)?;

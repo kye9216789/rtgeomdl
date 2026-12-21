@@ -92,6 +92,7 @@ flatten_surface_to_plane
 generate_periodic
 generate_uniform
 greville_abscissae
+hodograph_matrix_csr
 horner1
 horner2
 hull_aabb

@@ -2183,3 +2183,44 @@ def test_torch_batched_project_curve_and_surface_parity_gradcheck_and_empty() ->
             rtt.project_curve_distance(t1, p1_1d, knots, deg, init_u=bad_u0)
         with pytest.raises(ValueError, match="ndim >= 1"):
             rtt.project_curve(t1, p1_1d, knots, deg, init_u=bad_u0)
+
+
+def test_torch_hodograph_matrix_parity_and_devices() -> None:
+    deg = 5
+    n_ctrl = 14
+    knots = np.pad(np.linspace(0.0, 2.0, n_ctrl - deg + 1), deg, "edge")
+    params = np.linspace(0.0, 2.0, 41)
+    rng = np.random.default_rng(1481)
+    cp_np = rng.standard_normal((3, n_ctrl, 7))
+    cp_t = torch.tensor(cp_np, dtype=torch.float64, requires_grad=True)
+
+    layer = rtt.NurbsCurveLayer(knots, deg, params, deriv_order=3, dtype=torch.float64)
+    ders_layer = layer(cp_t)
+
+    for order in (1, 2, 3):
+        dk = rtt.hodograph_matrix(knots, deg, order)
+        dk_from_tensor = rtt.hodograph_matrix(torch.tensor(knots, dtype=torch.float64), deg, order)
+        dk_csr = rtt.hodograph_matrix_torch_csr(knots, deg, order)
+        assert dk.dtype == torch.float64 and dk.shape == (n_ctrl - order, n_ctrl)
+        torch.testing.assert_close(dk, dk_from_tensor, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(dk_csr.to_dense(), dk, atol=0.0, rtol=0.0)
+
+        pk = torch.matmul(dk, cp_t)
+        layer_k = rtt.NurbsCurveLayer(
+            knots[order : len(knots) - order], deg - order, params, deriv_order=0, dtype=torch.float64
+        )
+        eval_k = layer_k(pk)
+        torch.testing.assert_close(eval_k, ders_layer[..., order, :], atol=1e-10, rtol=1e-11)
+
+    with pytest.raises(TypeError):
+        rtt.hodograph_matrix(knots, deg, 1, dtype=torch.int64)
+    with pytest.raises(TypeError):
+        rtt.hodograph_matrix(torch.tensor([True, False, True, True]), 1, 1)
+
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        dm = rtt.hodograph_matrix(knots, deg, 2, device="mps")
+        assert dm.device.type == "mps" and dm.dtype == torch.float32
+        with pytest.raises(TypeError, match="MPS"):
+            rtt.hodograph_matrix(knots, deg, 2, dtype=torch.float64, device="mps")
+        with pytest.raises(NotImplementedError, match="MPS"):
+            rtt.hodograph_matrix_torch_csr(knots, deg, 2, dtype=torch.float32, device="mps")

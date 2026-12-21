@@ -2,11 +2,15 @@ use numpy::ndarray::{Array2, Array3, Array4, Dimension};
 use numpy::{
     Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods,
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyReadwriteArray2,
-    PyReadwriteArray3, PyReadwriteArray4, PyUntypedArrayMethods,
+    PyReadwriteArray3, PyReadwriteArray4, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::create_exception;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyComplex, PyDict, PyFloat, PyFrozenSet, PyInt, PyIterator,
+    PySequence, PySet, PyString,
+};
 use rtgeomdl_core::{
     CsrMatrix, NurbsError as CoreNurbsError, ParamMethod, RationalFitStrategy, ReparamMode, Side,
     TangentMethod,
@@ -275,6 +279,207 @@ pub(crate) fn opt_c_slice_3d<'a>(
     name: &str,
 ) -> PyResult<Option<&'a [f64]>> {
     arr.map(|a| as_c_slice_3d(a, name)).transpose()
+}
+
+fn require_sized_iterable<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_ndim: usize,
+) -> PyResult<(usize, Bound<'py, PyIterator>)> {
+    if obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || obj.is_instance_of::<PyDict>()
+        || obj.is_instance_of::<PySet>()
+        || obj.is_instance_of::<PyFrozenSet>()
+        || obj.hasattr("keys")?
+    {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a numpy.ndarray or numeric sequence"
+        )));
+    }
+    if obj.is_instance_of::<PyUntypedArray>() {
+        let ndim = obj.getattr("ndim")?.extract::<usize>()?;
+        if ndim != expected_ndim {
+            return Err(PyValueError::new_err(format!(
+                "{name} nested array must have ndim={expected_ndim}, got {ndim}"
+            )));
+        }
+        let kind = obj.getattr("dtype")?.getattr("kind")?.extract::<String>()?;
+        if kind != "f" && kind != "i" && kind != "u" {
+            return Err(PyTypeError::new_err(format!(
+                "{name} elements must be real numbers"
+            )));
+        }
+    } else if obj.cast::<PySequence>().is_err() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a numpy.ndarray or numeric sequence"
+        )));
+    }
+    let n = obj.len()?;
+    let iter = obj.try_iter()?;
+    Ok((n, iter))
+}
+
+fn extract_real_f64(elem: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
+    if elem.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} elements must be real numbers, got bool"
+        )));
+    }
+    if elem.is_instance_of::<PyFloat>() || elem.is_instance_of::<PyInt>() {
+        return elem.extract::<f64>();
+    }
+    if elem.is_instance_of::<PyString>()
+        || elem.is_instance_of::<PyBytes>()
+        || elem.is_instance_of::<PyByteArray>()
+        || elem.is_instance_of::<PyComplex>()
+        || elem.is_instance_of::<PyUntypedArray>()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "{name} elements must be real numbers"
+        )));
+    }
+    let qualname = elem.get_type().qualname()?;
+    let q = qualname.to_str()?;
+    if q == "bool_" || q == "bool" {
+        return Err(PyTypeError::new_err(format!(
+            "{name} elements must be real numbers, got bool"
+        )));
+    }
+    if elem.hasattr("__index__")? || elem.hasattr("__float__")? {
+        return elem.extract::<f64>();
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} elements must be real numbers"
+    )))
+}
+
+pub(crate) fn extract_f64_1d_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    if obj.is_instance_of::<PyUntypedArray>() {
+        let arr = obj.extract::<PyReadonlyArray1<'_, f64>>()?;
+        return Ok(as_c_slice_1d(&arr, name)?.to_vec());
+    }
+    let (n, iter) = require_sized_iterable(obj, name, 1)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| PyValueError::new_err(format!("{name} allocation failed")))?;
+    for item in iter {
+        let item = item?;
+        out.push(extract_real_f64(&item, name)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn extract_f64_2d_vec(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<(usize, usize, Vec<f64>)> {
+    if obj.is_instance_of::<PyUntypedArray>() {
+        let arr = obj.extract::<PyReadonlyArray2<'_, f64>>()?;
+        let shape = arr.shape();
+        let slice = as_c_slice_2d(&arr, name)?;
+        return Ok((shape[0], shape[1], slice.to_vec()));
+    }
+    let (rows_hint, outer_iter) = require_sized_iterable(obj, name, 2)?;
+    if rows_hint == 0 {
+        return Ok((0, 0, Vec::new()));
+    }
+    let mut cols: Option<usize> = None;
+    let mut rows = 0usize;
+    let mut out = Vec::new();
+    for row_obj in outer_iter {
+        let row_obj = row_obj?;
+        let (rlen_hint, row_iter) = require_sized_iterable(&row_obj, name, 1)?;
+        if cols.is_none() {
+            let total = rows_hint
+                .checked_mul(rlen_hint)
+                .ok_or_else(|| PyValueError::new_err(format!("{name} size overflow")))?;
+            out.try_reserve_exact(total)
+                .map_err(|_| PyValueError::new_err(format!("{name} allocation failed")))?;
+        }
+        let mut rlen = 0usize;
+        for item in row_iter {
+            let item = item?;
+            out.push(extract_real_f64(&item, name)?);
+            rlen += 1;
+        }
+        match cols {
+            None => cols = Some(rlen),
+            Some(expected) if rlen != expected => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must be a rectangular 2D sequence"
+                )));
+            }
+            Some(_) => {}
+        }
+        rows += 1;
+    }
+    Ok((rows, cols.unwrap_or(0), out))
+}
+
+pub(crate) fn extract_f64_3d_vec(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<(usize, usize, usize, Vec<f64>)> {
+    if obj.is_instance_of::<PyUntypedArray>() {
+        let arr = obj.extract::<PyReadonlyArray3<'_, f64>>()?;
+        let shape = arr.shape();
+        let slice = as_c_slice_3d(&arr, name)?;
+        return Ok((shape[0], shape[1], shape[2], slice.to_vec()));
+    }
+    let (nu_hint, outer_iter) = require_sized_iterable(obj, name, 3)?;
+    if nu_hint == 0 {
+        return Ok((0, 0, 0, Vec::new()));
+    }
+    let mut nv: Option<usize> = None;
+    let mut dim: Option<usize> = None;
+    let mut nu = 0usize;
+    let mut out = Vec::new();
+    for mid_obj in outer_iter {
+        let mid_obj = mid_obj?;
+        let (nv_hint, mid_iter) = require_sized_iterable(&mid_obj, name, 2)?;
+        let mut cur_nv = 0usize;
+        for inner_obj in mid_iter {
+            let inner_obj = inner_obj?;
+            let (dim_hint, inner_iter) = require_sized_iterable(&inner_obj, name, 1)?;
+            if dim.is_none() {
+                let total = nu_hint
+                    .checked_mul(nv_hint)
+                    .and_then(|v| v.checked_mul(dim_hint))
+                    .ok_or_else(|| PyValueError::new_err(format!("{name} size overflow")))?;
+                out.try_reserve_exact(total)
+                    .map_err(|_| PyValueError::new_err(format!("{name} allocation failed")))?;
+            }
+            let mut cur_dim = 0usize;
+            for item in inner_iter {
+                let item = item?;
+                out.push(extract_real_f64(&item, name)?);
+                cur_dim += 1;
+            }
+            match dim {
+                None => dim = Some(cur_dim),
+                Some(expected) if cur_dim != expected => {
+                    return Err(PyValueError::new_err(format!(
+                        "{name} must be a rectangular 3D sequence"
+                    )));
+                }
+                Some(_) => {}
+            }
+            cur_nv += 1;
+        }
+        match nv {
+            None => nv = Some(cur_nv),
+            Some(expected) if cur_nv != expected => {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must be a rectangular 3D sequence"
+                )));
+            }
+            Some(_) => {}
+        }
+        nu += 1;
+    }
+    Ok((nu, nv.unwrap_or(0), dim.unwrap_or(0), out))
 }
 
 pub(crate) fn vec_to_pyarray2<'py, T: Element>(

@@ -10,7 +10,48 @@ from rtgeomdl._core import (
     NurbsSurface,
     UnsupportedRationalError,
     basis_matrix_csr as _core_basis_matrix_csr,
+    hodograph_matrix_csr as _core_hodograph_matrix_csr,
 )
+
+
+def _as_real_f64_1d(values: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
+    raw = np.asarray(values)
+    if (
+        raw.dtype == np.bool_
+        or np.issubdtype(raw.dtype, np.complexfloating)
+        or not (
+            np.issubdtype(raw.dtype, np.floating)
+            or np.issubdtype(raw.dtype, np.integer)
+        )
+    ):
+        raise TypeError(f"expected real numeric dtype for `{name}`, got {raw.dtype}")
+    if raw.ndim != 1:
+        raise ValueError(f"expected 1D `{name}`, got shape {raw.shape}")
+    return np.ascontiguousarray(raw, dtype=np.float64)
+
+
+def _require_nonneg_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"expected integer for `{name}`, got {type(value).__name__}")
+    iv = int(value)
+    if iv < 0:
+        raise ValueError(f"`{name}` must be non-negative, got {iv}")
+    return iv
+
+
+def _csr_to_dense(
+    data: npt.NDArray[np.float64],
+    indices: npt.NDArray[np.int64],
+    indptr: npt.NDArray[np.int64],
+    shape: tuple[int, int],
+) -> npt.NDArray[np.float64]:
+    nrows, ncols = shape
+    out = np.zeros((nrows, ncols), dtype=np.float64)
+    if data.size > 0:
+        counts = np.diff(indptr)
+        rows = np.repeat(np.arange(nrows, dtype=np.int64), counts)
+        out[rows, indices] = data
+    return out
 
 
 def _wrap_csr(
@@ -91,6 +132,27 @@ def knot_basis_matrix(
     kv = np.ascontiguousarray(knots, dtype=np.float64)
     u = np.ascontiguousarray(params, dtype=np.float64)
     return _wrap_csr(_core_basis_matrix_csr(kv, degree, u, order), as_csr_tuple)
+
+
+def hodograph_matrix(
+    knots: npt.ArrayLike,
+    degree: int,
+    order: int = 1,
+    *,
+    sparse: bool = False,
+    as_csr_tuple: bool = False,
+) -> Any:
+    if sparse and as_csr_tuple:
+        raise ValueError("cannot pass both sparse=True and as_csr_tuple=True")
+    kv = _as_real_f64_1d(knots, "knots")
+    deg = _require_nonneg_int(degree, "degree")
+    ord_i = _require_nonneg_int(order, "order")
+    csr = _core_hodograph_matrix_csr(kv, deg, ord_i)
+    if as_csr_tuple:
+        return csr
+    if sparse:
+        return _wrap_csr(csr, False)
+    return _csr_to_dense(*csr)
 
 
 def from_scipy_bspline(bspline: Any) -> NurbsCurve:

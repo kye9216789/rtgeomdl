@@ -1440,3 +1440,28 @@ def test_jax_batched_project_curve_and_surface_jit_vmap_check_grads_and_empty() 
         _jc._validate_finite_f64 = orig_fin
         _jc._validate_positive_weights_f64 = orig_wt
         _jc._validate_empty_project_curve = orig_emp
+
+
+def test_jax_hodograph_matrix_parity_and_bcoo() -> None:
+    deg = 5
+    n_ctrl = 14
+    knots = np.pad(np.linspace(0.0, 2.0, n_ctrl - deg + 1), deg, "edge")
+    params = np.linspace(0.0, 2.0, 41)
+    rng = np.random.default_rng(1482)
+    cp = jnp.asarray(rng.standard_normal((3, n_ctrl, 7)), dtype=jnp.float64)
+
+    fn_ders = jax.jit(rtj.make_curve_eval_fn(knots, deg, params, deriv_order=3))
+    ders_ref = fn_ders(cp)
+    for order in (1, 2, 3):
+        dk = rtj.hodograph_matrix(knots, deg, order)
+        dk_bcoo = rtj.hodograph_matrix_jax_bcoo(knots, deg, order)
+        assert dk.dtype == jnp.float64 and dk.shape == (n_ctrl - order, n_ctrl)
+        np.testing.assert_allclose(np.asarray(dk_bcoo.todense()), np.asarray(dk), atol=0.0, rtol=0.0)
+        pk = jnp.matmul(dk, cp)
+        fn_k = jax.jit(
+            rtj.make_curve_eval_fn(knots[order : len(knots) - order], deg - order, params, deriv_order=0)
+        )
+        np.testing.assert_allclose(np.asarray(fn_k(pk)), np.asarray(ders_ref[..., order, :]), atol=1e-10, rtol=1e-11)
+
+    with pytest.raises(TypeError):
+        rtj.hodograph_matrix(knots, deg, 1, dtype=jnp.int32)

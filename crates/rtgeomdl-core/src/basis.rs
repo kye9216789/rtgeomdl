@@ -1657,6 +1657,193 @@ pub fn basis_matrix_csr(
     })
 }
 
+pub fn hodograph_matrix_csr(
+    knots: &[f64],
+    degree: usize,
+    order: usize,
+) -> Result<CsrMatrix, NurbsError> {
+    let min_knots = degree
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "degree overflows knot vector length calculation",
+        })?;
+    if knots.len() < min_knots {
+        return Err(NurbsError::InvalidKnotVectorLength {
+            expected: min_knots,
+            actual: knots.len(),
+        });
+    }
+    if let Some((index, &value)) = knots.iter().enumerate().find(|(_, k)| !k.is_finite()) {
+        return Err(NurbsError::NonFiniteValue {
+            context: "knots",
+            index,
+            value,
+        });
+    }
+    for i in 1..knots.len() {
+        if knots[i] < knots[i - 1] {
+            return Err(NurbsError::NonMonotonicKnotVector {
+                index: i - 1,
+                prev: knots[i - 1],
+                next: knots[i],
+            });
+        }
+    }
+
+    let ncols = knots.len() - degree - 1;
+    let u_min = knots[degree];
+    let u_max = knots[ncols];
+    if u_min >= u_max {
+        return Err(NurbsError::DegenerateDomain {
+            start: u_min,
+            end: u_max,
+        });
+    }
+
+    if order > degree {
+        return Err(NurbsError::InvalidDerivativeOrder {
+            order,
+            min_order: 0,
+            max_order: degree,
+        });
+    }
+
+    if order == 0 {
+        let mut data = Vec::new();
+        let mut indices = Vec::new();
+        let mut indptr = Vec::new();
+        data.try_reserve_exact(ncols)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "hodograph matrix allocation failed",
+            })?;
+        indices
+            .try_reserve_exact(ncols)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "hodograph matrix allocation failed",
+            })?;
+        indptr
+            .try_reserve_exact(ncols + 1)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "hodograph matrix allocation failed",
+            })?;
+        data.resize(ncols, 1.0);
+        indices.extend(0..ncols);
+        indptr.extend(0..=ncols);
+        return Ok(CsrMatrix {
+            data,
+            indices,
+            indptr,
+            nrows: ncols,
+            ncols,
+        });
+    }
+
+    let mut prev: Vec<f64> = Vec::new();
+    prev.try_reserve_exact(ncols)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "hodograph matrix allocation failed",
+        })?;
+    prev.resize(ncols, 1.0_f64);
+
+    for k in 1..=order {
+        let prev_width = k;
+        let cur_rows = ncols - k;
+        let cur_width = k + 1;
+        let cur_len = cur_rows
+            .checked_mul(cur_width)
+            .ok_or(NurbsError::InvalidRange {
+                reason: "hodograph matrix size overflows usize",
+            })?;
+        let mut next: Vec<f64> = Vec::new();
+        next.try_reserve_exact(cur_len)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "hodograph matrix allocation failed",
+            })?;
+        next.resize(cur_len, 0.0_f64);
+
+        let tmp = (degree - k + 1) as f64;
+        for i in 0..cur_rows {
+            let u_lo = knots[i + k];
+            let u_hi = knots[i + degree + 1];
+            if u_hi <= u_lo {
+                continue;
+            }
+            let alpha = safe_div_knot_span(tmp, u_lo, u_hi);
+            let dst_off = i * cur_width;
+            let p_lo_off = i * prev_width;
+            let p_hi_off = (i + 1) * prev_width;
+            for c in 0..cur_width {
+                let next_coeff = if c == 0 { 0.0 } else { prev[p_hi_off + c - 1] };
+                let prev_coeff = if c == k { 0.0 } else { prev[p_lo_off + c] };
+                let diff = next_coeff - prev_coeff;
+                let val = if diff.is_finite() {
+                    if diff == 0.0 {
+                        0.0
+                    } else if alpha.is_finite() {
+                        let prod = alpha * diff;
+                        if prod.is_finite() {
+                            prod
+                        } else {
+                            safe_div_knot_span(diff * tmp, u_lo, u_hi)
+                        }
+                    } else {
+                        safe_div_knot_span(diff * tmp, u_lo, u_hi)
+                    }
+                } else {
+                    let half_diff = 0.5 * next_coeff - 0.5 * prev_coeff;
+                    if alpha.is_finite() {
+                        let hprod = alpha * half_diff;
+                        hprod + hprod
+                    } else {
+                        safe_div_knot_span(half_diff * (2.0 * tmp), u_lo, u_hi)
+                    }
+                };
+                if !val.is_finite() {
+                    return Err(NurbsError::NonFiniteValue {
+                        context: "hodograph_matrix_csr",
+                        index: dst_off + c,
+                        value: val,
+                    });
+                }
+                next[dst_off + c] = val;
+            }
+        }
+        prev = next;
+    }
+
+    let nrows = ncols - order;
+    let width = order + 1;
+    let nnz = prev.len();
+    let mut indices = Vec::new();
+    let mut indptr = Vec::new();
+    indices
+        .try_reserve_exact(nnz)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "hodograph matrix allocation failed",
+        })?;
+    indptr
+        .try_reserve_exact(nrows + 1)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "hodograph matrix allocation failed",
+        })?;
+    indptr.push(0);
+    for i in 0..nrows {
+        for c in 0..width {
+            indices.push(i + c);
+        }
+        indptr.push((i + 1) * width);
+    }
+
+    Ok(CsrMatrix {
+        data: prev,
+        indices,
+        indptr,
+        nrows,
+        ncols,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2392,5 +2579,130 @@ mod tests {
         assert!((d_inf[1] - 0.5).abs() < 1e-14);
         assert!((div_pow_k(d_inf[2], s_inf, 1) - (-0.5 / 1.5e308)).abs() < 1e-320);
         assert!((div_pow_k(d_inf[3], s_inf, 1) - (0.5 / 1.5e308)).abs() < 1e-320);
+    }
+
+    #[test]
+    fn test_hodograph_matrix_csr_exact_properties_and_extremes() {
+        let knots = [
+            0.0, 0.0, 0.0, 0.0, 0.2, 0.45, 0.45, 0.8, 1.0, 1.0, 1.0, 1.0,
+        ];
+        let p = 3;
+        let ncols = knots.len() - p - 1;
+
+        let d0 = hodograph_matrix_csr(&knots, p, 0).unwrap();
+        assert_eq!(d0.nrows, ncols);
+        assert_eq!(d0.ncols, ncols);
+        assert_eq!(d0.data, vec![1.0; ncols]);
+        assert_eq!(d0.indices, (0..ncols).collect::<Vec<_>>());
+        assert_eq!(d0.indptr, (0..=ncols).collect::<Vec<_>>());
+
+        let ctrl: Vec<f64> = (0..ncols)
+            .map(|i| (i as f64 * 0.7).sin() + 0.3 * (i as f64))
+            .collect();
+
+        for order in 1..=p {
+            let dk = hodograph_matrix_csr(&knots, p, order).unwrap();
+            assert_eq!(dk.nrows, ncols - order);
+            assert_eq!(dk.ncols, ncols);
+            assert_eq!(dk.indptr.len(), dk.nrows + 1);
+            assert_eq!(dk.data.len(), dk.nrows * (order + 1));
+
+            let mut pk = vec![0.0; dk.nrows];
+            for (row, pk_row) in pk.iter_mut().enumerate() {
+                let s = dk.indptr[row];
+                let e = dk.indptr[row + 1];
+                assert_eq!(e - s, order + 1);
+                let mut rsum = 0.0;
+                for idx in s..e {
+                    let col = dk.indices[idx];
+                    let val = dk.data[idx];
+                    assert!(val.is_finite());
+                    rsum += val;
+                    *pk_row += val * ctrl[col];
+                }
+                assert!(rsum.abs() < 1e-11, "order={order} row={row} rsum={rsum}");
+            }
+
+            let dk_knots = &knots[order..knots.len() - order];
+            let deg_k = p - order;
+            let n_k = dk.nrows - 1;
+            let mut left = vec![0.0; deg_k + 1];
+            let mut right = vec![0.0; deg_k + 1];
+            let mut basis_k = vec![0.0; deg_k + 1];
+
+            for &u in &[0.05, 0.25, 0.6, 0.92] {
+                let span = find_span(ncols - 1, p, u, &knots).unwrap();
+                let ders = ders_basis_funs(span, u, p, order, &knots).unwrap();
+                let mut ref_val = 0.0;
+                for j in 0..=p {
+                    ref_val += ders[order * (p + 1) + j] * ctrl[span - p + j];
+                }
+
+                let span_k = find_span(n_k, deg_k, u, dk_knots).unwrap();
+                basis_funs_into(
+                    span_k,
+                    u,
+                    deg_k,
+                    dk_knots,
+                    &mut basis_k,
+                    &mut left,
+                    &mut right,
+                )
+                .unwrap();
+                let mut got_val = 0.0;
+                for j in 0..=deg_k {
+                    got_val += basis_k[j] * pk[span_k - deg_k + j];
+                }
+                let scale = ref_val.abs().max(1.0);
+                assert!(
+                    (got_val - ref_val).abs() <= 1e-12 * scale,
+                    "order={order} u={u}: got={got_val} ref={ref_val}"
+                );
+            }
+        }
+
+        let c_minus_1 = [0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let d_jump = hodograph_matrix_csr(&c_minus_1, 2, 2).unwrap();
+        assert!(d_jump.data.iter().all(|v| v.is_finite()));
+
+        let base = 1e9_f64;
+        let offset_knots = [base, base, base, base + 0.5, base + 1.0, base + 1.0, base + 1.0];
+        let d_off = hodograph_matrix_csr(&offset_knots, 2, 2).unwrap();
+        let d_unit = hodograph_matrix_csr(&[0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0], 2, 2).unwrap();
+        for (a, b) in d_off.data.iter().zip(d_unit.data.iter()) {
+            assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0));
+        }
+
+        let huge = [-1e308, -1e308, -1e308, 1e308, 1e308, 1e308];
+        let d_huge = hodograph_matrix_csr(&huge, 2, 1).unwrap();
+        assert!(d_huge.data.iter().all(|v| v.is_finite()));
+        assert!((d_huge.data[0] - (-1e-308)).abs() <= 1e-320);
+
+        let tiny = [0.0, 0.0, 0.0, 1e-200, 1e-200, 1e-200];
+        assert!(matches!(
+            hodograph_matrix_csr(&tiny, 2, 2),
+            Err(NurbsError::NonFiniteValue { .. })
+        ));
+
+        assert!(matches!(
+            hodograph_matrix_csr(&knots, p, p + 1),
+            Err(NurbsError::InvalidDerivativeOrder { .. })
+        ));
+        assert!(matches!(
+            hodograph_matrix_csr(&[0.0, 0.0, 1.0], 2, 1),
+            Err(NurbsError::InvalidKnotVectorLength { .. })
+        ));
+        assert!(matches!(
+            hodograph_matrix_csr(&[0.0, 0.0, 0.5, 0.2, 1.0, 1.0], 1, 1),
+            Err(NurbsError::NonMonotonicKnotVector { .. })
+        ));
+        assert!(matches!(
+            hodograph_matrix_csr(&[0.0, 0.0, 0.0, 0.0], 1, 1),
+            Err(NurbsError::DegenerateDomain { .. })
+        ));
+        assert!(matches!(
+            hodograph_matrix_csr(&[0.0, 0.0, 1.0, 1.0], usize::MAX, 0),
+            Err(NurbsError::InvalidRange { .. })
+        ));
     }
 }

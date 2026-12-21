@@ -2,8 +2,9 @@ use std::sync::OnceLock;
 
 use crate::convert::{
     as_c_slice_1d, as_c_slice_2d, as_c_slice_3d, as_c_slice_mut_2d, as_c_slice_mut_3d,
-    as_c_slice_mut_4d, csr_to_py_tuple, ensure_non_overlapping_out, opt_c_slice_1d, parse_side,
-    to_py_err, vec_to_pyarray2, vec_to_pyarray3, vec_to_pyarray4, PyCsrTuple,
+    as_c_slice_mut_4d, csr_to_py_tuple, ensure_non_overlapping_out, extract_f64_1d_vec,
+    extract_f64_2d_vec, parse_side, to_py_err, vec_to_pyarray2, vec_to_pyarray3, vec_to_pyarray4,
+    PyCsrTuple,
 };
 use crate::query_py::{
     aabb_geom_scale, default_relative_tol, project_point as query_project_point,
@@ -66,24 +67,19 @@ impl PyNurbsCurve {
     #[pyo3(signature = (degree, ctrlpts, knots, weights = None))]
     fn new(
         degree: usize,
-        ctrlpts: PyReadonlyArray2<'_, f64>,
-        knots: PyReadonlyArray1<'_, f64>,
-        weights: Option<PyReadonlyArray1<'_, f64>>,
+        ctrlpts: &Bound<'_, PyAny>,
+        knots: &Bound<'_, PyAny>,
+        weights: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let shape = ctrlpts.shape();
-        let dim = shape[1];
-        let ctrlpts_slice = as_c_slice_2d(&ctrlpts, "ctrlpts")?;
-        let knots_slice = as_c_slice_1d(&knots, "knots")?;
-        let weights_vec = opt_c_slice_1d(weights.as_ref(), "weights")?.map(<[f64]>::to_vec);
+        let (_n_ctrl, dim, ctrlpts_vec) = extract_f64_2d_vec(ctrlpts, "ctrlpts")?;
+        let knots_vec = extract_f64_1d_vec(knots, "knots")?;
+        let weights_vec = match weights {
+            Some(w) => Some(extract_f64_1d_vec(w, "weights")?),
+            None => None,
+        };
 
-        let inner = CoreNurbsCurve::new(
-            degree,
-            dim,
-            ctrlpts_slice.to_vec(),
-            knots_slice.to_vec(),
-            weights_vec,
-        )
-        .map_err(to_py_err)?;
+        let inner = CoreNurbsCurve::new(degree, dim, ctrlpts_vec, knots_vec, weights_vec)
+            .map_err(to_py_err)?;
 
         Ok(Self::from_core(inner))
     }

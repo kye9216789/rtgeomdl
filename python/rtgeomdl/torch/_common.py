@@ -12,6 +12,7 @@ from rtgeomdl._diff_common import (
     extract_banded_basis as _extract_banded_basis_np,
     snap_params_to_domain as _snap_params_to_domain_np,
 )
+from rtgeomdl.interop import hodograph_matrix as _interop_hodograph_matrix
 
 _DENSE_BASIS_MAX_CTRL_F32 = 256
 _DENSE_BASIS_MAX_ELEMS_F32 = 1_048_576
@@ -186,6 +187,73 @@ def basis_matrix_torch_csr(
     kv = _as_f64_1d(knots)
     u = _as_f64_1d(params)
     data, indices, indptr, shape = basis_matrix_csr(kv, degree, u, order)
+    crow = torch.from_numpy(np.ascontiguousarray(indptr, dtype=np.int64))
+    col = torch.from_numpy(np.ascontiguousarray(indices, dtype=np.int64))
+    val = torch.from_numpy(np.ascontiguousarray(data, dtype=np.float64)).to(dtype=dtype)
+    return torch.sparse_csr_tensor(
+        crow, col, val, size=shape, dtype=dtype, device=eff_dev, check_invariants=False
+    )
+
+
+def _normalize_knots_input_torch(knots: npt.ArrayLike | Tensor) -> npt.ArrayLike:
+    if isinstance(knots, Tensor):
+        if knots.dtype == torch.bool or knots.is_complex():
+            raise TypeError(f"expected real numeric dtype for `knots`, got {knots.dtype}")
+        if knots.ndim != 1:
+            raise ValueError(f"expected 1D `knots`, got shape {tuple(knots.shape)}")
+        return knots.detach().cpu().numpy()
+    return knots
+
+
+def hodograph_matrix(
+    knots: npt.ArrayLike | Tensor,
+    degree: int,
+    order: int = 1,
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    eff_dev = _resolve_device(device)
+    if dtype is None:
+        eff_dtype = torch.float32 if eff_dev.type == "mps" else torch.float64
+    else:
+        if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+            raise TypeError(f"expected floating-point torch.dtype, got {dtype!r}")
+        eff_dtype = dtype
+    if eff_dev.type == "mps" and eff_dtype == torch.float64:
+        raise TypeError("MPS does not support float64 tensors; pass dtype=torch.float32")
+    dense = _interop_hodograph_matrix(_normalize_knots_input_torch(knots), degree, order)
+    return _from_numpy_device_dtype(dense, eff_dev, eff_dtype)
+
+
+def hodograph_matrix_torch_csr(
+    knots: npt.ArrayLike | Tensor,
+    degree: int,
+    order: int = 1,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    eff_dev = _resolve_device(device)
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        raise TypeError(f"expected floating-point torch.dtype, got {dtype!r}")
+    if eff_dev.type == "mps":
+        raise NotImplementedError(
+            "PyTorch does not support sparse CSR tensors on MPS; use device='cpu' "
+            "or dense rtgeomdl.torch.hodograph_matrix on MPS"
+        )
+    if (
+        eff_dev.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        raise RuntimeError(
+            "PyTorch CUDA sparse CSR tensors do not support CUDA Graph stream capture; "
+            "use dense rtgeomdl.torch.hodograph_matrix instead"
+        )
+    data, indices, indptr, shape = _interop_hodograph_matrix(
+        _normalize_knots_input_torch(knots), degree, order, as_csr_tuple=True
+    )
     crow = torch.from_numpy(np.ascontiguousarray(indptr, dtype=np.int64))
     col = torch.from_numpy(np.ascontiguousarray(indices, dtype=np.int64))
     val = torch.from_numpy(np.ascontiguousarray(data, dtype=np.float64)).to(dtype=dtype)
