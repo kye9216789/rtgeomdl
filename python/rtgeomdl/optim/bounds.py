@@ -113,23 +113,36 @@ def _restore_exact_from_f64(buf: Tensor, snap: np.ndarray, name: str) -> Tensor:
 
 def _bezier_extraction_local(
     kv_f64: np.ndarray, deg: int, param_span: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, int]:
     n = int(kv_f64.shape[0]) - deg - 1
     spans = [l for l in range(deg, n) if kv_f64[l + 1] > kv_f64[l]]
+    n_spans = len(spans)
     eye_p = np.eye(deg + 1, dtype=np.float64)
-    mats: list[np.ndarray] = []
-    inv_hs: list[float] = []
-    for l in spans:
+    bez_mat = np.zeros((n_spans * (deg + 1), n), dtype=np.float64)
+    inv_hs = np.empty(n_spans, dtype=np.float64)
+    for si, l in enumerate(spans):
         h_raw = float(kv_f64[l + 1] - kv_f64[l])
         raw_loc = kv_f64[l - deg : l + deg + 2]
+        with np.errstate(over="ignore", invalid="ignore"):
+            diff = raw_loc[1 : 2 * deg + 1] - kv_f64[l]
+        if not np.all(np.isfinite(diff)):
+            diff = 0.5 * raw_loc[1 : 2 * deg + 1] - 0.5 * kv_f64[l]
+        h_d = float(diff[deg])
+        max_d = float(np.max(np.abs(diff)))
+        exp_h = -math.frexp(h_d)[1]
+        exp_max = 950 - math.frexp(max_d)[1] if max_d > 0.0 else exp_h
+        exp = min(exp_h, exp_max)
+        scaled = np.empty(2 * deg, dtype=np.float64)
+        for j in range(2 * deg):
+            scaled[j] = math.ldexp(float(diff[j]), exp)
+        if not (scaled[deg] > scaled[deg - 1]):
+            with np.errstate(over="ignore", invalid="ignore"):
+                q = diff / h_d
+            scaled = np.clip(q, -1e150, 1e150)
         local_kv = np.empty(2 * deg + 2, dtype=np.float64)
-        local_kv[1 : 2 * deg + 1] = (raw_loc[1 : 2 * deg + 1] - kv_f64[l]) / h_raw
+        local_kv[1 : 2 * deg + 1] = scaled
         local_kv[0] = local_kv[1]
         local_kv[2 * deg + 1] = local_kv[2 * deg]
-        if not np.all(np.isfinite(local_kv)):
-            local_kv = np.ascontiguousarray((raw_loc - kv_f64[deg]) / param_span, dtype=np.float64)
-            local_kv[0] = local_kv[1]
-            local_kv[2 * deg + 1] = local_kv[2 * deg]
         a = float(local_kv[deg])
         b = float(local_kv[deg + 1])
         mult_a = int(np.sum(local_kv[1 : deg + 1] == a))
@@ -138,13 +151,16 @@ def _bezier_extraction_local(
         c = NurbsCurve(deg, eye_p, local_kv)
         if to_ins:
             c = c.refine_knots(np.array(to_ins, dtype=np.float64))
-        mid_span = int(np.searchsorted(c.knots, 0.5 * (a + b), side="right")) - 1
-        mats.append(np.ascontiguousarray(c.ctrlpts[mid_span - deg : mid_span + 1], dtype=np.float64))
-        inv_hs.append(param_span / h_raw)
+        mid_span = int(np.searchsorted(c.knots, 0.5 * a + 0.5 * b, side="right")) - 1
+        c0 = l - deg
+        bez_mat[si * (deg + 1) : (si + 1) * (deg + 1), c0 : c0 + deg + 1] = c.ctrlpts[
+            mid_span - deg : mid_span + 1
+        ]
+        inv_hs[si] = param_span / h_raw
     return (
-        np.ascontiguousarray(np.stack(mats, axis=0), dtype=np.float64),
-        np.ascontiguousarray(np.array(inv_hs, dtype=np.float64), dtype=np.float64),
-        np.ascontiguousarray(np.array([l - deg for l in spans], dtype=np.int64), dtype=np.int64),
+        np.ascontiguousarray(bez_mat, dtype=np.float64),
+        np.ascontiguousarray(inv_hs, dtype=np.float64),
+        n_spans,
     )
 
 
@@ -180,18 +196,23 @@ def _align_duration_tensor(
     total_ndim = len(batch_shape) + trailing_ones
     if t.ndim == 0:
         return t.reshape((1,) * total_ndim)
-    if t.ndim <= len(batch_shape):
-        torch.broadcast_shapes(t.shape, batch_shape)
-        return t.reshape(*t.shape, *([1] * trailing_ones))
-    if len(batch_shape) == 0 and t.ndim == 1:
-        return t.reshape(t.shape[0], *([1] * trailing_ones))
-    if t.ndim == total_ndim and t.shape[-trailing_ones:] == (1,) * trailing_ones:
-        torch.broadcast_shapes(t.shape[:-trailing_ones], batch_shape)
+    if t.ndim >= total_ndim and t.shape[-trailing_ones:] == (1,) * trailing_ones:
+        try:
+            torch.broadcast_shapes(t.shape[:-trailing_ones], batch_shape)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"expected `duration` broadcastable to batch {batch_shape} or (*batch, "
+                f"{', '.join(['1'] * trailing_ones)}), got {tuple(duration.shape)}"
+            ) from exc
         return t
-    raise ValueError(
-        f"expected `duration` broadcastable to batch {batch_shape} or (*batch, "
-        f"{', '.join(['1'] * trailing_ones)}), got {tuple(duration.shape)}"
-    )
+    try:
+        torch.broadcast_shapes(t.shape, batch_shape)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"expected `duration` broadcastable to batch {batch_shape} or (*batch, "
+            f"{', '.join(['1'] * trailing_ones)}), got {tuple(duration.shape)}"
+        ) from exc
+    return t.reshape(*t.shape, *([1] * trailing_ones))
 
 
 def _safe_mul(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
@@ -217,9 +238,9 @@ class ConvexHullBounds(nn.Module):
     v_max: Tensor
     a_max: Tensor
     j_max: Tensor | None
-    _bez_M: Tensor
+    _bez_mat: Tensor
     _bez_inv_h: Tensor
-    _span_idx: Tensor
+    _param_span: Tensor
 
     def __init__(
         self,
@@ -302,15 +323,18 @@ class ConvexHullBounds(nn.Module):
         if not math.isfinite(param_span) or param_span <= 0.0:
             raise ValueError(f"knot parameter domain span must be positive and finite, got {param_span!r}")
 
-        bez_m_np, bez_inv_h_np, span_idx_np = _bezier_extraction_local(kv_f64, deg, param_span)
+        bez_mat_np, bez_inv_h_np, n_spans = _bezier_extraction_local(kv_f64, deg, param_span)
         bez_dtype = _accum_dtype(eff_dtype)
-        _check_finite_in_dtype(bez_m_np, bez_dtype, "_bez_M")
+        param_span_np = np.array([param_span], dtype=np.float64)
+        _check_finite_in_dtype(bez_mat_np, bez_dtype, "_bez_mat")
         _check_finite_in_dtype(bez_inv_h_np, bez_dtype, "_bez_inv_h")
+        _check_finite_in_dtype(param_span_np, bez_dtype, "_param_span")
 
         self.degree = deg
         self.num_ctrlpts = n_ctrl
         self.dof = dof
         self.param_span = param_span
+        self._num_spans = n_spans
 
         self._d1_f64 = d1_np.copy()
         self._d2_f64 = d2_np.copy()
@@ -320,8 +344,9 @@ class ConvexHullBounds(nn.Module):
         self._v_max_f64 = v_max_np.copy()
         self._a_max_f64 = a_max_np.copy()
         self._j_max_f64 = j_max_np.copy() if j_max_np is not None else None
-        self._bez_m_f64 = bez_m_np.copy()
+        self._bez_mat_f64 = bez_mat_np.copy()
         self._bez_inv_h_f64 = bez_inv_h_np.reshape(-1, 1, 1).copy()
+        self._param_span_f64 = param_span_np.copy()
         self._exact_cache: dict[tuple[str, torch.device, torch.dtype], Tensor] = {}
 
         self.register_buffer("D1", _from_numpy_device_dtype(d1_np, eff_dev, eff_dtype).clone())
@@ -337,19 +362,16 @@ class ConvexHullBounds(nn.Module):
         self.register_buffer("v_max", _from_numpy_device_dtype(v_max_np, eff_dev, eff_dtype).clone())
         self.register_buffer("a_max", _from_numpy_device_dtype(a_max_np, eff_dev, eff_dtype).clone())
         self.register_buffer(
-            "_bez_M",
-            _from_numpy_device_dtype(bez_m_np, eff_dev, bez_dtype).clone(),
-            persistent=False,
+            "_bez_mat",
+            _from_numpy_device_dtype(bez_mat_np, eff_dev, bez_dtype).clone(),
         )
         self.register_buffer(
             "_bez_inv_h",
             _from_numpy_device_dtype(self._bez_inv_h_f64, eff_dev, bez_dtype).clone(),
-            persistent=False,
         )
         self.register_buffer(
-            "_span_idx",
-            torch.from_numpy(span_idx_np.copy()).to(device=eff_dev),
-            persistent=False,
+            "_param_span",
+            _from_numpy_device_dtype(param_span_np, eff_dev, bez_dtype).clone(),
         )
 
     def _sync_snapshots_from_buffers(self) -> None:
@@ -363,6 +385,11 @@ class ConvexHullBounds(nn.Module):
         self._v_max_f64 = _to_f64_numpy(self.v_max).copy()
         self._a_max_f64 = _to_f64_numpy(self.a_max).copy()
         self._j_max_f64 = _to_f64_numpy(self.j_max).copy() if self.j_max is not None else None
+        self._bez_mat_f64 = _to_f64_numpy(self._bez_mat).copy()
+        self._bez_inv_h_f64 = _to_f64_numpy(self._bez_inv_h).copy()
+        self._param_span_f64 = _to_f64_numpy(self._param_span).copy()
+        self.param_span = float(self._param_span_f64[0])
+        self._num_spans = int(self._bez_inv_h_f64.shape[0])
         self._exact_cache.clear()
 
     def _load_from_state_dict(
@@ -388,6 +415,27 @@ class ConvexHullBounds(nn.Module):
 
     def _apply(self, fn: Any, recurse: bool = True) -> ConvexHullBounds:
         with torch.inference_mode(False):
+            probe = fn(self.D1.new_empty(()))
+            if (
+                isinstance(probe, Tensor)
+                and probe.device.type != "meta"
+                and probe.dtype in _STANDARD_TORCH_FLOAT_DTYPES
+            ):
+                target_dt = probe.dtype
+                bez_dt = _accum_dtype(target_dt)
+                _check_finite_in_dtype(self._d1_f64, target_dt, "D1")
+                _check_finite_in_dtype(self._d2_f64, target_dt, "D2")
+                if self.D3 is not None and self._d3_f64 is not None:
+                    _check_finite_in_dtype(self._d3_f64, target_dt, "D3")
+                _check_finite_in_dtype(self._q_lower_f64, target_dt, "q_lower")
+                _check_finite_in_dtype(self._q_upper_f64, target_dt, "q_upper")
+                _check_finite_in_dtype(self._v_max_f64, target_dt, "v_max")
+                _check_finite_in_dtype(self._a_max_f64, target_dt, "a_max")
+                if self.j_max is not None and self._j_max_f64 is not None:
+                    _check_finite_in_dtype(self._j_max_f64, target_dt, "j_max")
+                _check_finite_in_dtype(self._bez_mat_f64, bez_dt, "_bez_mat")
+                _check_finite_in_dtype(self._bez_inv_h_f64, bez_dt, "_bez_inv_h")
+                _check_finite_in_dtype(self._param_span_f64, bez_dt, "_param_span")
             super()._apply(fn, recurse=recurse)
             self._exact_cache.clear()
             self.D1 = _restore_exact_from_f64(self.D1, self._d1_f64, "D1")
@@ -400,12 +448,13 @@ class ConvexHullBounds(nn.Module):
             self.a_max = _restore_exact_from_f64(self.a_max, self._a_max_f64, "a_max")
             if self.j_max is not None and self._j_max_f64 is not None:
                 self.j_max = _restore_exact_from_f64(self.j_max, self._j_max_f64, "j_max")
-            if self._bez_M.device.type != "meta" and self.D1.dtype in _STANDARD_TORCH_FLOAT_DTYPES:
+            if self._bez_mat.device.type != "meta" and self.D1.dtype in _STANDARD_TORCH_FLOAT_DTYPES:
                 bez_dt = _accum_dtype(self.D1.dtype)
-                _check_finite_in_dtype(self._bez_m_f64, bez_dt, "_bez_M")
-                _check_finite_in_dtype(self._bez_inv_h_f64, bez_dt, "_bez_inv_h")
-                self._bez_M = (
-                    torch.from_numpy(self._bez_m_f64).to(dtype=bez_dt).to(device=self.D1.device).clone()
+                self._bez_mat = (
+                    torch.from_numpy(self._bez_mat_f64)
+                    .to(dtype=bez_dt)
+                    .to(device=self.D1.device)
+                    .clone()
                 )
                 self._bez_inv_h = (
                     torch.from_numpy(self._bez_inv_h_f64)
@@ -413,7 +462,12 @@ class ConvexHullBounds(nn.Module):
                     .to(device=self.D1.device)
                     .clone()
                 )
-                self._span_idx = self._span_idx.detach().to(device=self.D1.device).clone()
+                self._param_span = (
+                    torch.from_numpy(self._param_span_f64)
+                    .to(dtype=bez_dt)
+                    .to(device=self.D1.device)
+                    .clone()
+                )
         return self
 
     def _select_buf(
@@ -478,40 +532,46 @@ class ConvexHullBounds(nn.Module):
             raise ValueError(f"expected `ders` with order+1 >= 1 along dim -2, got shape {tuple(ders.shape)}")
         span = _require_pos_finite_real(param_span, "param_span")
         work_dtype = _promote_dtypes(ders, duration if isinstance(duration, Tensor) else None)
+        calc_dtype = _accum_dtype(work_dtype)
         dev = ders.device
 
         def _impl() -> Tensor:
-            ders_w = ders if ders.dtype == work_dtype else ders.to(dtype=work_dtype)
+            ders_c = ders if ders.dtype == calc_dtype else ders.to(dtype=calc_dtype)
             batch = ders.shape[:-3]
             if isinstance(duration, Tensor):
-                t = _align_duration_tensor(duration, batch, 3, dev, work_dtype)
+                t = _align_duration_tensor(duration, batch, 3, dev, calc_dtype)
                 out_batch = torch.broadcast_shapes(batch, t.shape[:-3])
                 if k1 == 1:
                     if batch != out_batch:
-                        return ders_w.expand(*out_batch, *ders_w.shape[-3:]).clone()
-                    return ders_w.clone()
+                        out = ders_c.expand(*out_batch, *ders_c.shape[-3:]).clone()
+                    else:
+                        out = ders_c.clone()
+                    return out if calc_dtype == work_dtype else out.to(dtype=work_dtype)
                 inv_t = span * torch.reciprocal(t) if span != 1.0 else torch.reciprocal(t)
                 scales = [torch.ones_like(inv_t)]
                 cur = inv_t
                 for _ in range(1, k1):
                     scales.append(cur)
                     cur = cur * inv_t
-                return ders_w * torch.cat(scales, dim=-2)
+                out = ders_c * torch.cat(scales, dim=-2)
+                return out if calc_dtype == work_dtype else out.to(dtype=work_dtype)
             t_val = _require_pos_finite_real(duration, "duration")
             if k1 == 1:
-                return ders_w.clone()
+                out = ders_c.clone()
+                return out if calc_dtype == work_dtype else out.to(dtype=work_dtype)
             inv_t_val = span / t_val
             max_dt = float(torch.finfo(work_dtype).max)
-            chunks = [ders_w[..., 0:1, :]]
+            chunks = [ders_c[..., 0:1, :]]
             cur_f = inv_t_val
             for k in range(1, k1):
                 if not math.isfinite(cur_f) or abs(cur_f) > max_dt:
                     raise ValueError(
                         f"(param_span/duration)^{k} overflows {work_dtype} for duration={t_val}"
                     )
-                chunks.append(ders_w[..., k : k + 1, :] * cur_f)
+                chunks.append(ders_c[..., k : k + 1, :] * cur_f)
                 cur_f *= inv_t_val
-            return torch.cat(chunks, dim=-2)
+            out = torch.cat(chunks, dim=-2)
+            return out if calc_dtype == work_dtype else out.to(dtype=work_dtype)
 
         if _autocast_disabled_active(dev):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -765,11 +825,13 @@ class ConvexHullBounds(nn.Module):
 
             if weights is not None and rational_safety_margin:
                 p = self.degree
-                bez_m = self._select_buf("_bez_M", self._bez_M, self._bez_m_f64, dev, calc_dtype)
+                n_spans = self._num_spans
+                bez_mat = self._select_buf(
+                    "_bez_mat", self._bez_mat, self._bez_mat_f64, dev, calc_dtype
+                )
                 bez_inv_h_raw = self._select_buf(
                     "_bez_inv_h", self._bez_inv_h, self._bez_inv_h_f64, dev, calc_dtype
                 )
-                idx = self._span_idx
                 if isinstance(inv_dur, Tensor):
                     inv_h_raw = bez_inv_h_raw * inv_dur.unsqueeze(-3)
                     ok_invh = torch.isfinite(inv_h_raw)
@@ -785,11 +847,11 @@ class ConvexHullBounds(nn.Module):
                 cp0 = cp - p_gmid
                 w_col = w_scaled_safe.unsqueeze(-1)
                 wp0_safe, ok_wp = _safe_mul(w_col, cp0)
-                wp_win = wp0_safe.unfold(-2, p + 1, 1).index_select(-3, idx).transpose(-1, -2)
-                w_win = w_col.unfold(-2, p + 1, 1).index_select(-3, idx).transpose(-1, -2)
-
-                a_bez = torch.matmul(bez_m, wp_win)
-                w_bez = torch.matmul(bez_m, w_win)
+                hw_bez = torch.matmul(bez_mat, torch.cat([wp0_safe, w_col], dim=-1)).unflatten(
+                    -2, (n_spans, p + 1)
+                )
+                a_bez = hw_bez[..., :-1]
+                w_bez = hw_bez[..., -1:]
                 q_bez, ok_q = _safe_pos_div(a_bez, w_bez)
                 q_hi_b = q_bez.amax(dim=-2, keepdim=True)
                 q_lo_b = q_bez.amin(dim=-2, keepdim=True)

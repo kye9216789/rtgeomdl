@@ -96,6 +96,16 @@ class LBFGSConfig:
         object.__setattr__(self, "gamma_max", g_max)
 
 
+def _validate_lbfgs_cfg_dtype(cfg: LBFGSConfig, eff_dtype: torch.dtype) -> None:
+    for a in cfg.alphas:
+        _check_scalar_in_dtype(a, eff_dtype, "alphas", require_pos=True)
+    _check_scalar_in_dtype(cfg.max_step_inf, eff_dtype, "max_step_inf", require_pos=True, allow_inf=True)
+    _check_scalar_in_dtype(cfg.sy_eps, eff_dtype, "sy_eps")
+    _check_scalar_in_dtype(cfg.yy_eps, eff_dtype, "yy_eps")
+    _check_scalar_in_dtype(cfg.gamma_min, eff_dtype, "gamma_min", require_pos=True)
+    _check_scalar_in_dtype(cfg.gamma_max, eff_dtype, "gamma_max", require_pos=True)
+
+
 class BatchedLBFGS:
     def __init__(
         self,
@@ -112,13 +122,7 @@ class BatchedLBFGS:
         if cfg is not None and not isinstance(cfg, LBFGSConfig):
             raise TypeError(f"expected LBFGSConfig or None for `cfg`, got {type(cfg).__name__}")
         self.cfg = cfg if cfg is not None else LBFGSConfig()
-        for a in self.cfg.alphas:
-            _check_scalar_in_dtype(a, eff_dtype, "alphas", require_pos=True)
-        _check_scalar_in_dtype(self.cfg.max_step_inf, eff_dtype, "max_step_inf", allow_inf=True)
-        _check_scalar_in_dtype(self.cfg.sy_eps, eff_dtype, "sy_eps")
-        _check_scalar_in_dtype(self.cfg.yy_eps, eff_dtype, "yy_eps")
-        _check_scalar_in_dtype(self.cfg.gamma_min, eff_dtype, "gamma_min", require_pos=True)
-        _check_scalar_in_dtype(self.cfg.gamma_max, eff_dtype, "gamma_max", require_pos=True)
+        _validate_lbfgs_cfg_dtype(self.cfg, eff_dtype)
 
         self.m = self.cfg.history_size
         self.K = len(self.cfg.alphas)

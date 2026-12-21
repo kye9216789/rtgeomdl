@@ -20,8 +20,16 @@ from rtgeomdl.optim.lbfgs import (
     LBFGSConfig,
     _check_scalar_in_dtype,
     _require_int_at_least,
+    _validate_lbfgs_cfg_dtype,
 )
-from rtgeomdl.torch._common import _autocast_disabled_active
+from rtgeomdl.torch._common import _accum_dtype, _autocast_disabled_active
+
+
+def _validate_alm_cfg_dtype(cfg: ALMConfig, eff_dtype: torch.dtype) -> None:
+    _check_scalar_in_dtype(cfg.rho_init, eff_dtype, "rho_init", require_pos=True)
+    _check_scalar_in_dtype(cfg.rho_max, eff_dtype, "rho_max", require_pos=True)
+    _check_scalar_in_dtype(cfg.mu_max, eff_dtype, "mu_max")
+    _check_scalar_in_dtype(cfg.rho_growth, eff_dtype, "rho_growth", require_pos=True)
 
 
 def _require_real_float_tensor(t: Tensor, name: str) -> None:
@@ -93,11 +101,7 @@ class AugmentedLagrangianState:
         if cfg is not None and not isinstance(cfg, ALMConfig):
             raise TypeError(f"expected ALMConfig or None for `cfg`, got {type(cfg).__name__}")
         self.cfg = cfg if cfg is not None else ALMConfig()
-
-        _check_scalar_in_dtype(self.cfg.rho_init, eff_dtype, "rho_init", require_pos=True)
-        _check_scalar_in_dtype(self.cfg.rho_max, eff_dtype, "rho_max", require_pos=True)
-        _check_scalar_in_dtype(self.cfg.mu_max, eff_dtype, "mu_max")
-        _check_scalar_in_dtype(self.cfg.rho_growth, eff_dtype, "rho_growth", require_pos=True)
+        _validate_alm_cfg_dtype(self.cfg, eff_dtype)
 
         self._resid_scale = (
             1.0 / math.sqrt(self.C) if (self.cfg.normalize_residuals and self.C > 0) else 1.0
@@ -146,6 +150,7 @@ class AugmentedLagrangianState:
             return torch.zeros((n_total,), device=self.device, dtype=work_dtype)
 
         def _impl() -> Tensor:
+            calc_dtype = _accum_dtype(work_dtype)
             if n_total == self.B:
                 mu_e = self.mu
                 rho_e = self.rho
@@ -154,14 +159,15 @@ class AugmentedLagrangianState:
                 mu_e = self.mu.unsqueeze(1).expand(self.B, k, self.C).reshape(n_total, self.C)
                 rho_e = self.rho.unsqueeze(1).expand(self.B, k, 1).reshape(n_total, 1)
 
-            g_w = g if g.dtype == work_dtype else g.to(dtype=work_dtype)
-            if self.dtype != work_dtype:
-                mu_e = mu_e.to(dtype=work_dtype)
-                rho_e = rho_e.to(dtype=work_dtype)
+            g_c = g if g.dtype == calc_dtype else g.to(dtype=calc_dtype)
+            if self.dtype != calc_dtype:
+                mu_e = mu_e.to(dtype=calc_dtype)
+                rho_e = rho_e.to(dtype=calc_dtype)
 
-            g_hat = g_w * self._resid_scale if self._resid_scale != 1.0 else g_w
+            g_hat = g_c * self._resid_scale if self._resid_scale != 1.0 else g_c
             shifted = F.relu(g_hat + mu_e / rho_e)
-            return 0.5 * rho_e.squeeze(-1) * shifted.pow(2).sum(dim=-1)
+            pen = 0.5 * rho_e.squeeze(-1) * shifted.pow(2).sum(dim=-1)
+            return pen if calc_dtype == work_dtype else pen.to(dtype=work_dtype)
 
         if _autocast_disabled_active(self.device):
             with torch.amp.autocast(device_type=self.device.type, enabled=False):
@@ -179,18 +185,30 @@ class AugmentedLagrangianState:
             return torch.zeros((self.B,), device=self.device, dtype=self.dtype)
 
         def _impl() -> Tensor:
+            calc_dtype = _accum_dtype(self.dtype)
             g_w = g if g.dtype == self.dtype else g.to(dtype=self.dtype)
             g_fin = torch.isfinite(g_w).all(dim=-1)
             g_safe = torch.where(g_fin.unsqueeze(-1), g_w, self._zeros_bc)
-            g_hat = g_safe * self._resid_scale if self._resid_scale != 1.0 else g_safe
-
-            mu_cand = (self.mu + self.rho * g_hat).clamp(0.0, self.cfg.mu_max)
+            if calc_dtype != self.dtype:
+                g_c = g_safe.to(dtype=calc_dtype)
+                mu_c = self.mu.to(dtype=calc_dtype)
+                rho_c = self.rho.to(dtype=calc_dtype)
+                g_hat = g_c * self._resid_scale if self._resid_scale != 1.0 else g_c
+                mu_cand = (mu_c + rho_c * g_hat).clamp(0.0, self.cfg.mu_max).to(dtype=self.dtype)
+                rho_grown = (
+                    (rho_c.squeeze(-1) * self.cfg.rho_growth)
+                    .clamp_max(self.cfg.rho_max)
+                    .to(dtype=self.dtype)
+                )
+            else:
+                g_hat = g_safe * self._resid_scale if self._resid_scale != 1.0 else g_safe
+                mu_cand = (self.mu + self.rho * g_hat).clamp(0.0, self.cfg.mu_max)
+                rho_grown = (self.rho.squeeze(-1) * self.cfg.rho_growth).clamp_max(self.cfg.rho_max)
             self.mu.copy_(torch.where(g_fin.unsqueeze(-1), mu_cand, self.mu))
 
             max_viol_fin = F.relu(g_safe).amax(dim=-1)
             max_viol = torch.where(g_fin, max_viol_fin, self._inf_b)
             need_grow = g_fin & (max_viol_fin > (self.cfg.viol_decrease_ratio * self.prev_viol))
-            rho_grown = (self.rho.squeeze(-1) * self.cfg.rho_growth).clamp_max(self.cfg.rho_max)
             rho_next = torch.where(need_grow, rho_grown, self.rho.squeeze(-1))
             self.rho.copy_(rho_next.unsqueeze(-1))
             self.prev_viol.copy_(
@@ -249,6 +267,9 @@ def solve_batched_alm(
         acfg = alm_cfg
     else:
         acfg = ALMConfig() if constraints_fn is not None else ALMConfig(outer_iters=1, inner_iters=40)
+
+    _validate_lbfgs_cfg_dtype(lcfg, dtype)
+    _validate_alm_cfg_dtype(acfg, dtype)
 
     if bsz == 0:
         return x_init.detach().clone(), {

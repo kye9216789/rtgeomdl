@@ -763,3 +763,100 @@ def test_lbfgs_and_alm_safety_guards_and_config_immutability() -> None:
             None,
             project_fn=bad_proj,
         )
+
+
+def test_optim_r2_atomic_apply_load_state_sync_fp16_alm_and_unclamped_knots() -> None:
+    import warnings
+
+    with warnings.catch_warnings(record=True) as ws:
+        warnings.simplefilter("always")
+        kv_unc = np.array(
+            [-1e220, -1e220, -1e220, -1.0, 0.0, 1e-95, 1.0, 10.0, 10.0, 10.0], dtype=np.float64
+        )
+        b_unc = ropt.ConvexHullBounds(kv_unc, 3, [-1.0], [1.0], [1.0], [1.0], dtype=torch.float64)
+    assert len(ws) == 0
+    assert np.all(np.isfinite(b_unc._bez_mat_f64))
+    np.testing.assert_allclose(b_unc._bez_mat_f64.sum(axis=-1), 1.0, atol=1e-13)
+
+    kv_a = np.array([0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    kv_b = np.array([0.0, 0.0, 0.0, 0.0, 0.1, 2.9, 3.0, 3.0, 3.0, 3.0], dtype=np.float64)
+    ba = ropt.ConvexHullBounds(kv_a, 3, [-5.0], [5.0], [10.0], [5.0], dtype=torch.float64)
+    bb = ropt.ConvexHullBounds(kv_b, 3, [-5.0], [5.0], [10.0], [5.0], dtype=torch.float64)
+    ba.load_state_dict(bb.state_dict())
+    assert ba.param_span == bb.param_span == 3.0
+    cp_s = torch.tensor([[[0.0], [0.5], [1.5], [2.0], [2.5], [3.0]]], dtype=torch.float64)
+    w_s = torch.tensor([[1.0, 1.2, 0.9, 1.2, 0.9, 1.0]], dtype=torch.float64)
+    va = ba.violations(cp_s, 3.0, w_s)
+    vb = bb.violations(cp_s, 3.0, w_s)
+    for key in vb:
+        assert torch.equal(va[key], vb[key])
+
+    b_at = ropt.ConvexHullBounds(
+        np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), 2, [-1e5], [1e5], [1e5], [1e5], dtype=torch.float64
+    )
+    with pytest.raises(ValueError, match="overflows"):
+        b_at.to(torch.float16)
+    assert b_at.D1.dtype == torch.float64
+    assert b_at.q_upper.dtype == torch.float64
+    assert b_at.q_upper.tolist() == [1e5]
+    assert b_at._bez_mat.dtype == torch.float64
+
+    alm1 = ropt.AugmentedLagrangianState(
+        1, 1, ropt.ALMConfig(rho_init=0.01, rho_max=1.0, mu_max=10.0), dtype=torch.float16
+    )
+    p1 = alm1.penalty(torch.tensor([[1000.0]], dtype=torch.float16))
+    alm2 = ropt.AugmentedLagrangianState(
+        1, 1, ropt.ALMConfig(rho_init=1.0, rho_max=1.0, mu_max=10.0), dtype=torch.float16
+    )
+    p2 = alm2.penalty(torch.tensor([[300.0]], dtype=torch.float16))
+    assert p1.dtype == torch.float16 and abs(float(p1[0]) - 5000.0) < 20.0
+    assert p2.dtype == torch.float16 and abs(float(p2[0]) - 45000.0) < 50.0
+
+    with pytest.raises(ValueError):
+        ropt.solve_batched_alm(
+            torch.empty((0, 2), dtype=torch.float16),
+            lambda x: x.sum(-1),
+            None,
+            alm_cfg=ropt.ALMConfig(rho_init=1e-8),
+        )
+    with pytest.raises(ValueError):
+        ropt.BatchedLBFGS(1, 2, ropt.LBFGSConfig(max_step_inf=1e-10), dtype=torch.float16)
+
+    out16 = ropt.ConvexHullBounds.scale_derivatives(
+        torch.ones((1, 1, 3, 1), dtype=torch.float16),
+        torch.tensor([1e-5], dtype=torch.float16),
+        param_span=1e-5,
+    )
+    assert out16.dtype == torch.float16 and torch.all(torch.isfinite(out16))
+    torch.testing.assert_close(out16, torch.ones_like(out16), atol=5e-3, rtol=5e-3)
+
+    b_bc = ropt.ConvexHullBounds(
+        np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]), 3, [-1.0], [1.0], [2.0], [4.0], dtype=torch.float64
+    )
+    v_bc = b_bc.violations(
+        torch.ones((1, 4, 1), dtype=torch.float64),
+        torch.ones((2, 3), dtype=torch.float64),
+        torch.ones((2, 3, 4), dtype=torch.float64),
+    )
+    assert v_bc["vel"].shape == (2, 3, 3)
+    v_bc2 = b_bc.violations(
+        torch.ones((4, 1), dtype=torch.float64),
+        torch.ones((4, 1, 1), dtype=torch.float64),
+    )
+    assert v_bc2["vel"].shape == (4, 3)
+
+    if torch.backends.mps.is_available():
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(True)
+        try:
+            kv_m = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+            bm = ropt.ConvexHullBounds(
+                kv_m, 3, [-1.5], [1.5], [3.0], [8.0], j_max=[25.0], dtype=torch.float32, device="mps"
+            )
+            cpm = torch.linspace(-0.5, 0.5, 5, dtype=torch.float32, device="mps").view(1, 5, 1).requires_grad_(True)
+            wm = torch.ones((1, 5), dtype=torch.float32, device="mps", requires_grad=True)
+            sum(v.sum() for v in bm.violations(cpm, 1.5, wm).values()).backward()
+            assert cpm.grad is not None and torch.all(torch.isfinite(cpm.grad))
+            assert wm.grad is not None and torch.all(torch.isfinite(wm.grad))
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
