@@ -188,3 +188,100 @@ def test_eval_ders_curves_batch_extreme_scales_and_weights() -> None:
         knots_u, 3, ctrlpts, np.array([0.25, 0.75]), 2
     )
     np.testing.assert_allclose(out_sub, ref_nonrat, rtol=1e-13, atol=1e-13)
+
+
+def test_eval_ders_curves_batch_round1_adversarial_regressions() -> None:
+    knots2 = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_const = np.array([[[1.3, 2.7], [1.3, 2.7], [1.3, 2.7]]], dtype=np.float64)
+    w_const = np.array([[1.0, 1.1e200, 3.7e200]], dtype=np.float64)
+    out_const = rtgeomdl.eval_ders_curves_batch(
+        knots2, 2, cp_const, np.array([0.0]), 4, weights=w_const
+    )
+    np.testing.assert_array_equal(
+        out_const[0, 0],
+        [[1.3, 2.7], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+    )
+    single_const = rtgeomdl.NurbsCurve(2, cp_const[0], knots2, w_const[0]).eval_ders(0.0, 4)
+    np.testing.assert_array_equal(single_const, out_const[0, 0])
+
+    cp_nonconst = np.array([[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]], dtype=np.float64)
+    w_ovf = np.array([[1.0, 1e200, 3e200]], dtype=np.float64)
+    with pytest.raises(rtgeomdl.NurbsError):
+        rtgeomdl.eval_ders_curves_batch(
+            knots2, 2, cp_nonconst, np.array([0.0]), 3, weights=w_ovf
+        )
+    with pytest.raises(rtgeomdl.NurbsError):
+        rtgeomdl.NurbsCurve(2, cp_nonconst[0], knots2, w_ovf[0]).eval_ders(0.0, 3)
+
+    knots_p1 = np.array([0.0, 0.0, 0.5, 1.0, 1.0], dtype=np.float64)
+    cp_p1 = np.array([[[0.0, 0.0], [1.0, 2.0], [3.0, 0.0]]], dtype=np.float64)
+    w_p1 = np.array([[1.0, 1e300, 1.0]], dtype=np.float64)
+    with pytest.raises(rtgeomdl.NurbsError):
+        rtgeomdl.eval_ders_curves_batch(
+            knots_p1, 1, cp_p1, np.array([0.0, 1.0]), 2, weights=w_p1
+        )
+
+    knots3 = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    cp_1e300 = np.full((1, 4, 2), 1e300, dtype=np.float64)
+    out_w1e10 = rtgeomdl.eval_ders_curves_batch(
+        knots3, 3, cp_1e300, np.array([0.5]), 2, weights=np.full((1, 4), 1e10)
+    )
+    np.testing.assert_array_equal(out_w1e10[0, 0, 0], [1e300, 1e300])
+    np.testing.assert_array_equal(out_w1e10[0, 0, 1:], [[0.0, 0.0], [0.0, 0.0]])
+
+    out_var = rtgeomdl.eval_ders_curves_batch(
+        knots3,
+        3,
+        cp_1e300,
+        np.array([0.5]),
+        2,
+        weights=np.array([[1.0, 2.5, 0.7, 1.3]]),
+    )
+    np.testing.assert_array_equal(out_var[0, 0, 0], [1e300, 1e300])
+    np.testing.assert_array_equal(out_var[0, 0, 1:], [[0.0, 0.0], [0.0, 0.0]])
+
+    for h in (1e-20, 1e-25, 1e-29, 1e-30, 1e-31):
+        kh = np.array([0.0, 0.0, 0.0, 0.0, h, h, h, h], dtype=np.float64)
+        cp_c = np.full((1, 4, 2), 3.0, dtype=np.float64)
+        cp_l = np.array([[[0.0, 0.0], [1.0, 2.0], [2.0, 4.0], [3.0, 6.0]]], dtype=np.float64)
+        uh = np.array([0.37 * h], dtype=np.float64)
+        out_c = rtgeomdl.eval_ders_curves_batch(kh, 3, cp_c, uh, 3)
+        np.testing.assert_array_equal(out_c[0, 0, 1:], np.zeros((3, 2)))
+        out_l = rtgeomdl.eval_ders_curves_batch(kh, 3, cp_l, uh, 3)
+        ref_l = rtgeomdl.NurbsCurve(3, cp_l[0], kh).eval_ders(float(uh[0]), 3)
+        np.testing.assert_allclose(out_l[0, 0], ref_l, rtol=1e-14, atol=1e-14 / (h**3))
+        assert abs(float(out_l[0, 0, 3, 0])) <= 1e-14 * (6.0 / (h**3))
+        assert abs(float(out_l[0, 0, 3, 1])) <= 1e-14 * (12.0 / (h**3))
+
+    rng = np.random.default_rng(999)
+    ku = rtgeomdl.generate_uniform_knots(3, 8)
+    cp0 = rng.standard_normal((1, 8, 3))
+    cp_huge = np.full((1, 8, 3), 2e150, dtype=np.float64)
+    u64 = np.linspace(0.0, 1.0, 64)
+    alone = rtgeomdl.eval_ders_curves_batch(ku, 3, cp0, u64, 3)
+    paired = rtgeomdl.eval_ders_curves_batch(
+        ku, 3, np.concatenate([cp0, cp_huge], axis=0), u64, 3
+    )
+    np.testing.assert_array_equal(alone[0], paired[0])
+
+    cp_big = np.zeros((100_000, 4, 1), dtype=np.float64)
+    w2_bad = np.ones((100_000, 4), dtype=np.float64)
+    w2_bad[0, 0] = -1.0
+    u_big = np.linspace(0.0, 1.0, 100_000)
+    with pytest.raises(rtgeomdl.NurbsError, match="strictly positive"):
+        rtgeomdl.eval_ders_curves_batch(knots3, 3, cp_big, u_big, 1024, weights=w2_bad)
+
+    cp_nan = np.zeros((100_000, 4, 1), dtype=np.float64)
+    cp_nan[0, 0, 0] = np.nan
+    with pytest.raises(rtgeomdl.NurbsError, match="non-finite"):
+        rtgeomdl.eval_ders_curves_batch(knots3, 3, cp_nan, u_big, 1024)
+
+    deg32, h32 = 32, 1e-10
+    k32 = np.concatenate([np.zeros(deg32 + 1), np.full(deg32 + 1, h32)])
+    cp32 = np.zeros((1, deg32 + 1, 2), dtype=np.float64)
+    cp32[0, :, 0] = np.linspace(0.0, 1e-300, deg32 + 1)
+    single32 = rtgeomdl.NurbsCurve(deg32, cp32[0], k32).eval_ders(0.5 * h32, 32)
+    batch32 = rtgeomdl.eval_ders_curves_batch(k32, deg32, cp32, np.array([0.5 * h32]), 32)
+    assert np.all(np.isfinite(single32))
+    assert np.all(np.isfinite(batch32))
+    np.testing.assert_allclose(batch32[0, 0], single32, rtol=1e-12, atol=1e-300)

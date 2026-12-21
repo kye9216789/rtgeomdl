@@ -18,6 +18,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rtgeomdl_core::{
     eval_ders_curves_batch_into as core_eval_ders_curves_batch_into,
+    eval_ders_curves_batch_side as core_eval_ders_curves_batch_side,
     make_compatible as core_make_compatible, NurbsCurve as CoreNurbsCurve,
     NurbsError as CoreNurbsError, PreparedCurve as CorePreparedCurve, Side,
 };
@@ -771,7 +772,6 @@ pub(crate) fn eval_ders_curves_batch<'py>(
             }
         }
     };
-    let is_w_shared = matches!(w_guard, Some(WeightGuard::OneD(_)));
     let w_slice: Option<&[f64]> = match &w_guard {
         None => None,
         Some(WeightGuard::OneD(a)) => Some(as_c_slice_1d(a, "weights")?),
@@ -849,27 +849,7 @@ pub(crate) fn eval_ders_curves_batch<'py>(
 
     let flat = py
         .detach(|| {
-            let mut empty_check = Vec::<f64>::new();
-            core_eval_ders_curves_batch_into(
-                knots_slice,
-                degree,
-                &[],
-                0,
-                num_ctrlpts,
-                dim,
-                if is_w_shared { w_slice } else { None },
-                params_slice,
-                order,
-                s,
-                &mut empty_check,
-            )?;
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(total)
-                .map_err(|_| CoreNurbsError::InvalidRange {
-                    reason: "derivative batch output allocation exceeds available capacity",
-                })?;
-            buf.resize(total, 0.0_f64);
-            core_eval_ders_curves_batch_into(
+            core_eval_ders_curves_batch_side(
                 knots_slice,
                 degree,
                 cp_slice,
@@ -880,9 +860,7 @@ pub(crate) fn eval_ders_curves_batch<'py>(
                 params_slice,
                 order,
                 s,
-                &mut buf,
-            )?;
-            Ok::<Vec<f64>, CoreNurbsError>(buf)
+            )
         })
         .map_err(to_py_err)?;
     vec_to_pyarray4(py, (batch_size, n_samples, order_plus_one, dim), flat)

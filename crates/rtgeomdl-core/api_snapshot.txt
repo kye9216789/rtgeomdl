@@ -75,6 +75,7 @@ ders_one_basis_fun
 estimate_tangents
 eval_ders_curves_batch
 eval_ders_curves_batch_into
+eval_ders_curves_batch_side
 eval_implicit_conic
 find_span
 find_span_mult

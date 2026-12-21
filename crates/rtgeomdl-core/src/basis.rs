@@ -945,8 +945,20 @@ pub(crate) fn needs_ders_rescale(span: usize, degree: usize, order: usize, knots
     if du <= 4 {
         !(1e-30..=1e30).contains(&h)
     } else {
-        let exp = du.min(30) as i32;
-        !(h.powi(exp).is_normal() && (1.0 / h).powi(exp).is_finite())
+        let exp = du.min(i32::MAX as usize) as i32;
+        let h_pow = h.powi(exp);
+        let inv_h_pow = (1.0 / h).powi(exp);
+        if !h_pow.is_normal() || !inv_h_pow.is_finite() {
+            return true;
+        }
+        let mut fact = 1.0_f64;
+        for k in 0..du {
+            fact *= (degree - k) as f64;
+            if !fact.is_finite() {
+                return true;
+            }
+        }
+        !(fact * inv_h_pow).is_finite()
     }
 }
 

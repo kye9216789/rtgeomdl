@@ -608,10 +608,11 @@ impl WithSimd for ContractBasisDersTile<'_> {
             let first_cp = span - p;
             let ders_sample = &self.ders[i * ders_sample_stride..(i + 1) * ders_sample_stride];
             let sample_out = &mut self.out[i * sample_out_stride..(i + 1) * sample_out_stride];
+            let cp0 = &self.ctrlpts[first_cp * dim..(first_cp + 1) * dim];
 
-            for k in 0..du1 {
-                let row_out = &mut sample_out[k * dim..(k + 1) * dim];
-                let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+            {
+                let row_out = &mut sample_out[..dim];
+                let ders_row = &ders_sample[..basis_stride];
                 let (ov, ot) = S::as_mut_simd_f64s(row_out);
                 let mut initialized = false;
                 for (j, &nd) in ders_row.iter().enumerate() {
@@ -632,10 +633,49 @@ impl WithSimd for ContractBasisDersTile<'_> {
                         initialized = true;
                     } else {
                         for idx in 0..ov.len() {
-                            ov[idx] = simd.mul_add_f64s(vnd, cv[idx], ov[idx]);
+                            ov[idx] = simd.add_f64s(ov[idx], simd.mul_f64s(vnd, cv[idx]));
                         }
                         for idx in 0..ot.len() {
-                            ot[idx] = nd.mul_add(ct[idx], ot[idx]);
+                            ot[idx] += nd * ct[idx];
+                        }
+                    }
+                }
+                if !initialized {
+                    row_out.fill(0.0);
+                }
+            }
+
+            let (c0v, c0t) = S::as_simd_f64s(cp0);
+            for k in 1..du1 {
+                let row_out = &mut sample_out[k * dim..(k + 1) * dim];
+                let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+                let (ov, ot) = S::as_mut_simd_f64s(row_out);
+                let mut initialized = false;
+                for (j, &nd) in ders_row.iter().enumerate().skip(1) {
+                    if nd == 0.0 {
+                        continue;
+                    }
+                    let cp_off = (first_cp + j) * dim;
+                    let cp = &self.ctrlpts[cp_off..cp_off + dim];
+                    let (cv, ct) = S::as_simd_f64s(cp);
+                    let vnd = simd.splat_f64s(nd);
+                    if !initialized {
+                        for idx in 0..ov.len() {
+                            ov[idx] = simd.mul_f64s(vnd, simd.sub_f64s(cv[idx], c0v[idx]));
+                        }
+                        for idx in 0..ot.len() {
+                            ot[idx] = nd * (ct[idx] - c0t[idx]);
+                        }
+                        initialized = true;
+                    } else {
+                        for idx in 0..ov.len() {
+                            ov[idx] = simd.add_f64s(
+                                ov[idx],
+                                simd.mul_f64s(vnd, simd.sub_f64s(cv[idx], c0v[idx])),
+                            );
+                        }
+                        for idx in 0..ot.len() {
+                            ot[idx] += nd * (ct[idx] - c0t[idx]);
                         }
                     }
                 }
