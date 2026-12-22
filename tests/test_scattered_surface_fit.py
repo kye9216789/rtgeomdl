@@ -459,3 +459,94 @@ def test_fit_scattered_surface_r2_double_tiny_large_lambda_grazing_and_auto_sing
     for im in ("plane", "auto"):
         with pytest.raises(rt.SingularSystemError):
             rt.fit_scattered_surface(pp, 30, 30, 31, 31, init_mode=im, reparam="none", smoothing_lambda=0.0)
+
+
+def test_fit_scattered_surface_r3_woodbury_nonuniform_spans_and_large_creased_nullspace() -> None:
+    rng = np.random.default_rng(1)
+    u = np.ascontiguousarray(rng.uniform(0.0, 1.0, 200))
+    v = np.ascontiguousarray(rng.uniform(0.0, 1.0, 200))
+    pts = np.ascontiguousarray(np.column_stack([u, v, 0.3 * u**2 - 0.2 * v**2 + 0.1 * u * v]))
+    kv = rt.generate_uniform_knots(2, 4)
+
+    ku_f = np.array([0.0, 0.0, 0.0, 1e-4, 1.0, 1.0, 1.0], dtype=np.float64)
+    prev_rms = 0.0
+    for lam in (1e-3, 1e-2, 1e-1, 1.0, 1e4, 1e15):
+        r = rt.fit_scattered_surface(
+            pts, 2, 2, 4, 4, init_mode="plane", smoothing_lambda=lam, reparam="none", knots_u=ku_f, knots_v=kv
+        )
+        assert r.max_error < 0.1 and float(np.max(np.abs(r.surface.ctrlpts))) < 5.0
+        assert r.rms_error >= prev_rms - 1e-12
+        prev_rms = r.rms_error
+
+    ku_6 = np.array([0.0, 0.0, 0.0, 1e-6, 1.0, 1.0, 1.0], dtype=np.float64)
+    for lam in (1e-3, 1e-2, 1e-1, 1.0, 1e15):
+        for im, rep in (("plane", "none"), ("auto", "sdm")):
+            r = rt.fit_scattered_surface(
+                pts, 2, 2, 4, 4, init_mode=im, smoothing_lambda=lam, reparam=rep, knots_u=ku_6, knots_v=ku_6
+            )
+            assert r.max_error < 0.1 and float(np.max(np.abs(r.surface.ctrlpts))) < 5.0
+
+    ku_c0_6 = np.array([0.0, 0.0, 0.0, 1e-6, 0.5, 0.5, 1.0, 1.0, 1.0], dtype=np.float64)
+    for lam in (1e-3, 1e-2, 1e-1, 1.0, 1e15):
+        r = rt.fit_scattered_surface(
+            pts, 2, 2, 6, 4, init_mode="plane", smoothing_lambda=lam, reparam="none", knots_u=ku_c0_6, knots_v=kv
+        )
+        assert r.max_error < 0.1 and float(np.max(np.abs(r.surface.ctrlpts))) < 5.0
+
+    plane_pts = np.ascontiguousarray(np.column_stack([u, v, 0.5 * u - 0.3 * v + 1.0]))
+    for exp in (-10, -160, -200):
+        k1 = np.array([0.0, 0.0, 10.0**exp, 1.0, 1.0], dtype=np.float64)
+        for lam in (0.0, 1e-6, 1e15):
+            rb = rt.fit_scattered_surface(
+                plane_pts, 1, 1, 3, 3, init_mode="plane", smoothing_lambda=lam, reparam="none", knots_u=k1, knots_v=k1
+            )
+            assert np.all(np.isfinite(rb.surface.ctrlpts)) and float(np.max(np.abs(rb.surface.ctrlpts))) < 5.0
+
+    rng2 = np.random.default_rng(2026)
+    u2 = np.ascontiguousarray(rng2.uniform(0.0, 1.0, 2000))
+    v2 = np.ascontiguousarray(rng2.uniform(0.0, 1.0, 2000))
+    p2 = np.ascontiguousarray(np.column_stack([u2, v2, 0.3 * u2**2 - 0.4 * v2**2]))
+
+    prev_rms = 0.0
+    for lam in (0.05, 0.2, 0.5, 1.0, 5.0, 1e6, 1e15):
+        r_unif = rt.fit_scattered_surface(p2, 3, 3, 60, 4, init_mode="plane", smoothing_lambda=lam, reparam="none")
+        assert r_unif.max_error < 0.2 and float(np.max(np.abs(r_unif.surface.ctrlpts))) < 5.0
+        assert r_unif.rms_error >= prev_rms - 1e-12
+        prev_rms = r_unif.rms_error
+
+    ku_c0_17 = np.array(
+        [0.0] * 4 + [0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9] + [1.0] * 4,
+        dtype=np.float64,
+    )
+    ku_cm1_17 = np.array(
+        [0.0] * 4 + [0.1, 0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9] + [1.0] * 4,
+        dtype=np.float64,
+    )
+    kv_17 = rt.generate_uniform_knots(3, 17)
+    for du, dv, ku_c, kv_c in (
+        (3, 3, ku_c0_17, kv_17),
+        (3, 3, ku_cm1_17, kv_17),
+        (1, 3, None, None),
+        (3, 1, None, None),
+        (1, 1, None, None),
+    ):
+        r_big = rt.fit_scattered_surface(
+            p2[:800], du, dv, 17, 17, init_mode="plane", smoothing_lambda=1e15, reparam="none", knots_u=ku_c, knots_v=kv_c
+        )
+        assert np.all(np.isfinite(r_big.surface.ctrlpts)) and float(np.max(np.abs(r_big.surface.ctrlpts))) < 5.0
+
+    r_lo = rt.fit_scattered_surface(pts, 3, 3, 6, 6, init_mode="plane", smoothing_lambda=9e8, reparam="none")
+    r_hi = rt.fit_scattered_surface(pts, 3, 3, 6, 6, init_mode="plane", smoothing_lambda=1.1e9, reparam="none")
+    assert float(np.max(np.abs(r_lo.surface.ctrlpts - r_hi.surface.ctrlpts))) < 1e-7
+
+    th = rng2.uniform(0.2, 1.3, 250)
+    ph = rng2.uniform(0.2, 1.3, 250)
+    pts_cap = np.ascontiguousarray(np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)]))
+    mean_c = pts_cap.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts_cap - mean_c, full_matrices=False)
+    svd_rms = float(np.sqrt(np.mean(((pts_cap - mean_c) @ vt[2]) ** 2)))
+    for im, rep in (("auto", "sdm"), ("sphere", "pdm"), ("sphere", "sdm")):
+        r_cap = rt.fit_scattered_surface(
+            pts_cap, 3, 3, 6, 6, init_mode=im, smoothing_lambda=1e15, reparam=rep, max_iter=20
+        )
+        assert abs(r_cap.rms_error - svd_rms) < 1e-4

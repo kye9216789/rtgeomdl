@@ -720,4 +720,72 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
     .unwrap();
     assert!(r_big_lam.surface.ctrlpts().iter().all(|v| v.is_finite()));
     assert!(r_big_lam.max_error < 0.1);
+
+    let mut parab_pts = Vec::with_capacity(200 * 3);
+    for i in 0..20 {
+        for j in 0..10 {
+            let u = (i as f64 + 0.5) / 20.0;
+            let v = (j as f64 + 0.5) / 10.0;
+            parab_pts.extend_from_slice(&[u, v, 0.3 * u * u - 0.2 * v * v + 0.1 * u * v]);
+        }
+    }
+    let ku_fillet = vec![0.0, 0.0, 0.0, 1e-4, 1.0, 1.0, 1.0];
+    let kv_unif = vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+    for lam in [1e-3, 1e-2, 1e-1, 1.0, 1e15] {
+        let r_fil = fit_scattered_surface(
+            &parab_pts,
+            3,
+            2,
+            2,
+            4,
+            4,
+            Some(&ScatteredSurfaceFitOptions {
+                init_mode: SurfaceInitMode::Plane,
+                smoothing_lambda: lam,
+                reparam: ScatteredReparamMode::None,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+            Some(&ku_fillet),
+            Some(&kv_unif),
+        )
+        .unwrap();
+        assert!(r_fil.max_error < 0.1, "fillet lam={lam}: {}", r_fil.max_error);
+        let max_cp = r_fil
+            .surface
+            .ctrlpts()
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        assert!(max_cp < 5.0, "fillet lam={lam}: max_cp={max_cp}");
+    }
+
+    let k1_tiny = vec![0.0, 0.0, 1e-200, 1.0, 1.0];
+    let r_bilin_tiny = fit_scattered_surface(
+        &plane_pts,
+        3,
+        1,
+        1,
+        3,
+        3,
+        Some(&ScatteredSurfaceFitOptions {
+            init_mode: SurfaceInitMode::Plane,
+            smoothing_lambda: 1e15,
+            reparam: ScatteredReparamMode::None,
+            ..Default::default()
+        }),
+        None,
+        None,
+        None,
+        Some(&k1_tiny),
+        Some(&k1_tiny),
+    )
+    .unwrap();
+    let max_cp_b = r_bilin_tiny
+        .surface
+        .ctrlpts()
+        .iter()
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    assert!(r_bilin_tiny.max_error < 1.0 && max_cp_b < 2.0);
 }
