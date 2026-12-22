@@ -461,7 +461,9 @@ pub(crate) fn bspline_gram_matrices_banded(
     let mut factor_buf = vec![0.0_f64; p1];
     let mut basis_scratch = DersBasisScratch::new(degree);
 
-    const GRAM_FACTOR_CAP: f64 = 1e6;
+    const M0_FACTOR_CAP: f64 = 1e6;
+    const E1_FACTOR_CAP: f64 = 1.5e2;
+    const E2_FACTOR_CAP: f64 = 1e5;
     let accumulate_outer = |col_start: usize,
                             raw: &[f64],
                             sqrt_w: f64,
@@ -474,20 +476,20 @@ pub(crate) fn bspline_gram_matrices_banded(
         if max_raw == 0.0 || !max_raw.is_finite() {
             return Ok(());
         }
-        let eff_scale = match power {
-            0 => sqrt_w,
-            1 => sqrt_w / scale_h,
-            _ => (sqrt_w / scale_h) / scale_h,
+        let (eff_scale, factor_cap) = match power {
+            0 => (sqrt_w, M0_FACTOR_CAP),
+            1 => (sqrt_w / scale_h, E1_FACTOR_CAP),
+            _ => ((sqrt_w / scale_h) / scale_h, E2_FACTOR_CAP),
         };
         let factor = if eff_scale.is_finite() && (eff_scale * max_raw).is_finite() {
             let peak = eff_scale * max_raw;
-            if peak > GRAM_FACTOR_CAP {
-                GRAM_FACTOR_CAP / max_raw
+            if peak > factor_cap {
+                factor_cap / max_raw
             } else {
                 eff_scale
             }
         } else {
-            GRAM_FACTOR_CAP / max_raw
+            factor_cap / max_raw
         };
         for (dst, &src) in buf[..p1].iter_mut().zip(raw.iter()) {
             *dst = src * factor;

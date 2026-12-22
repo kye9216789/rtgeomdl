@@ -662,4 +662,62 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
     )
     .unwrap();
     assert!(sub_res.surface.ctrlpts().iter().all(|v| v.is_finite()));
+
+    let mut plane_pts = Vec::with_capacity(200 * 3);
+    for i in 0..20 {
+        for j in 0..10 {
+            let u = (i as f64 + 0.5) / 20.0;
+            let v = (j as f64 + 0.5) / 10.0;
+            plane_pts.extend_from_slice(&[u, v, 0.5 * u - 0.3 * v + 1.0]);
+        }
+    }
+    let k_tiny = vec![0.0, 0.0, 0.0, 1e-160, 1.0, 1.0, 1.0];
+    for lam in [0.0, 1e-6] {
+        let r_dt = fit_scattered_surface(
+            &plane_pts,
+            3,
+            2,
+            2,
+            4,
+            4,
+            Some(&ScatteredSurfaceFitOptions {
+                init_mode: SurfaceInitMode::Plane,
+                smoothing_lambda: lam,
+                reparam: ScatteredReparamMode::None,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+            Some(&k_tiny),
+            Some(&k_tiny),
+        )
+        .unwrap();
+        assert!(r_dt.surface.ctrlpts().iter().all(|v| v.is_finite()));
+        assert!(r_dt.max_error < 1e-6);
+    }
+
+    let r_big_lam = fit_scattered_surface(
+        &sub_pts,
+        3,
+        3,
+        3,
+        5,
+        5,
+        Some(&ScatteredSurfaceFitOptions {
+            init_mode: SurfaceInitMode::Auto,
+            smoothing_lambda: 1e15,
+            reparam: ScatteredReparamMode::Sdm,
+            max_iter: 10,
+            ..Default::default()
+        }),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(r_big_lam.surface.ctrlpts().iter().all(|v| v.is_finite()));
+    assert!(r_big_lam.max_error < 0.1);
 }

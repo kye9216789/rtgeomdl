@@ -1,7 +1,7 @@
 use crate::basis::{basis_funs_into, find_span, Side};
 use crate::error::NurbsError;
 use crate::fitting::normalize_data;
-use crate::knot::{generate_uniform, validate_knot_vector};
+use crate::knot::{generate_uniform, greville_abscissae, validate_knot_vector};
 use crate::linalg::{
     solve_dense_lu, solve_dense_qr_lstsq, solve_sparse_spd_multi_rhs,
     surface_fairness_energy_and_grad, surface_fairness_lower_triplets, symmetric_eigen_dense,
@@ -1113,11 +1113,133 @@ fn eval_basis_rows_2d(
     })
 }
 
+const MIN_BASIS_SUPPORT: f64 = 1e-4;
+
+pub(crate) struct FairnessNullspace {
+    basis: [Vec<f64>; 3],
+    anchors: [usize; 3],
+}
+
+pub(crate) fn build_affine_nullspace(
+    knots_u: &[f64],
+    knots_v: &[f64],
+    degree_u: usize,
+    degree_v: usize,
+    nu: usize,
+    nv: usize,
+    fairness: &[(usize, usize, f64)],
+) -> Option<FairnessNullspace> {
+    if degree_u < 2 || degree_v < 2 || nu < 2 || nv < 2 {
+        return None;
+    }
+    if !collect_crease_knots(knots_u, degree_u, nu).is_empty()
+        || !collect_crease_knots(knots_v, degree_v, nv).is_empty()
+    {
+        return None;
+    }
+    let gu = greville_abscissae(degree_u, knots_u).ok()?;
+    let gv = greville_abscissae(degree_v, knots_v).ok()?;
+    let u_lo = *gu.first()?;
+    let u_hi = *gu.last()?;
+    let v_lo = *gv.first()?;
+    let v_hi = *gv.last()?;
+    let mut tu = Vec::with_capacity(nu);
+    for &u in &gu {
+        tu.push(2.0 * safe_norm_ratio(u, u_lo, u_hi)? - 1.0);
+    }
+    let mut tv = Vec::with_capacity(nv);
+    for &v in &gv {
+        tv.push(2.0 * safe_norm_ratio(v, v_lo, v_hi)? - 1.0);
+    }
+    let n_total = nu.checked_mul(nv)?;
+    let mut c0 = vec![1.0_f64; n_total];
+    let mut c1 = Vec::with_capacity(n_total);
+    let mut c2 = Vec::with_capacity(n_total);
+    for &u_val in &tu {
+        for &v_val in &tv {
+            c1.push(u_val);
+            c2.push(v_val);
+        }
+    }
+    let mut cols = [c0.split_off(0), c1, c2];
+    cols[0].resize(n_total, 1.0_f64);
+    for j in 0..3 {
+        for _ in 0..2 {
+            for prev in 0..j {
+                let p = dot(&cols[j], &cols[prev]);
+                let (left, right) = cols.split_at_mut(j);
+                let prev_col = &left[prev];
+                for (dst, &pv) in right[0].iter_mut().zip(prev_col.iter()) {
+                    *dst -= p * pv;
+                }
+            }
+        }
+        let nrm = norm(&cols[j]);
+        if !nrm.is_finite() || nrm <= 1e-12 {
+            return None;
+        }
+        for v in &mut cols[j] {
+            *v /= nrm;
+        }
+    }
+    let fair_diag = fairness_max_diag(fairness);
+    if fair_diag > 0.0 {
+        for col in &cols {
+            let (_, e_col) = surface_fairness_energy_and_grad(col, 1, fairness);
+            let max_res = e_col.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            if !max_res.is_finite() || max_res > 1e-7 * fair_diag {
+                return None;
+            }
+        }
+    }
+    let anchors = [0usize, (nu - 1) * nv, nv - 1];
+    Some(FairnessNullspace {
+        basis: cols,
+        anchors,
+    })
+}
+
+fn project_out_affine_basis(
+    vec_nd: &[f64],
+    dim: usize,
+    basis: &[Vec<f64>],
+) -> Vec<f64> {
+    let n_total = vec_nd.len() / dim;
+    let mut out = vec_nd.to_vec();
+    for col in basis {
+        for d in 0..dim {
+            let mut coeff = 0.0_f64;
+            for r in 0..n_total {
+                coeff += col[r] * out[r * dim + d];
+            }
+            for r in 0..n_total {
+                out[r * dim + d] -= coeff * col[r];
+            }
+        }
+    }
+    out
+}
+
+fn deflated_fairness_energy_and_grad(
+    ctrlpts: &[f64],
+    dim: usize,
+    fairness: &[(usize, usize, f64)],
+    nullspace: Option<&FairnessNullspace>,
+) -> (f64, Vec<f64>) {
+    match nullspace {
+        Some(ns) => {
+            let bend = project_out_affine_basis(ctrlpts, dim, &ns.basis);
+            surface_fairness_energy_and_grad(&bend, dim, fairness)
+        }
+        None => surface_fairness_energy_and_grad(ctrlpts, dim, fairness),
+    }
+}
+
 struct PdmNormalSystem {
     triplets: Vec<(usize, usize, f64)>,
     rhs: Vec<f64>,
     max_diag: f64,
-    has_zero_diag: bool,
+    has_unsupported_cp: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1155,6 +1277,8 @@ fn assemble_pdm_normal_triplets(
     let slot_per_row = wu.checked_mul(wv);
     let mut rhs = try_vec_zero(rhs_len, "surface rhs buffer exceeds available memory")?;
     let mut diag = try_vec_zero(n_total, "surface diagonal buffer exceeds available memory")?;
+    let mut mass = try_vec_zero(n_total, "surface support buffer exceeds available memory")?;
+    let mut phi_max = try_vec_zero(n_total, "surface support buffer exceeds available memory")?;
 
     let direct_elems = slot_per_row.and_then(|s| n_total.checked_mul(s));
     let use_direct = direct_elems.is_some_and(|sz| sz <= DIRECT_ACCUM_MAX_ELEMS);
@@ -1188,6 +1312,10 @@ fn assemble_pdm_normal_triplets(
                     }
                     let r = i1 * nv + j1;
                     let w_phi1 = wk * phi_1;
+                    mass[r] += w_phi1;
+                    if phi_1 > phi_max[r] {
+                        phi_max[r] = phi_1;
+                    }
                     let rhs_r = &mut rhs[r * dim..(r + 1) * dim];
                     for d in 0..dim {
                         rhs_r[d] += w_phi1 * pk[d];
@@ -1247,13 +1375,17 @@ fn assemble_pdm_normal_triplets(
                 }
             }
         }
-        let has_zero_diag = diag.contains(&0.0);
-        let max_diag = diag.into_iter().fold(0.0_f64, f64::max);
+        let max_diag = diag.iter().copied().fold(0.0_f64, f64::max);
+        let has_unsupported_cp = (0..n_total).any(|r| {
+            mass[r] == 0.0
+                || phi_max[r] < MIN_BASIS_SUPPORT
+                || (diag[r] <= 1e-12 * max_diag && diag[r] / mass[r] < MIN_BASIS_SUPPORT)
+        });
         return Ok(PdmNormalSystem {
             triplets,
             rhs,
             max_diag,
-            has_zero_diag,
+            has_unsupported_cp,
         });
     }
 
@@ -1292,6 +1424,10 @@ fn assemble_pdm_normal_triplets(
                 }
                 let r = i1 * nv + j1;
                 let w_phi1 = wk * phi_1;
+                mass[r] += w_phi1;
+                if phi_1 > phi_max[r] {
+                    phi_max[r] = phi_1;
+                }
                 for d in 0..dim {
                     rhs[r * dim + d] += w_phi1 * pk[d];
                 }
@@ -1315,13 +1451,17 @@ fn assemble_pdm_normal_triplets(
             }
         }
     }
-    let has_zero_diag = diag.contains(&0.0);
-    let max_diag = diag.into_iter().fold(0.0_f64, f64::max);
+    let max_diag = diag.iter().copied().fold(0.0_f64, f64::max);
+    let has_unsupported_cp = (0..n_total).any(|r| {
+        mass[r] == 0.0
+            || phi_max[r] < MIN_BASIS_SUPPORT
+            || (diag[r] <= 1e-12 * max_diag && diag[r] / mass[r] < MIN_BASIS_SUPPORT)
+    });
     Ok(PdmNormalSystem {
         triplets,
         rhs,
         max_diag,
-        has_zero_diag,
+        has_unsupported_cp,
     })
 }
 
@@ -1336,7 +1476,7 @@ fn solve_pdm_dense_qr(
     nu: usize,
     nv: usize,
 ) -> Result<Vec<f64>, NurbsError> {
-    const MAX_QR_CTRLPTS: usize = 512;
+    const MAX_QR_CTRLPTS: usize = 2048;
     const MAX_QR_ELEMS: usize = 16_000_000;
     let m = rows.spans_u.len();
     let n_total = nu * nv;
@@ -1417,6 +1557,408 @@ fn fairness_max_diag(fairness: &[(usize, usize, f64)]) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eval_data_grad_from_rows(
+    rows: &BasisRows2d,
+    norm_pts: &[f64],
+    weights: Option<&[f64]>,
+    ctrlpts: &[f64],
+    dim: usize,
+    degree_u: usize,
+    degree_v: usize,
+    nv: usize,
+    n_total: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let m = rows.spans_u.len();
+    let p1 = degree_u + 1;
+    let q1 = degree_v + 1;
+    let mut grad = try_vec_zero(n_total * dim, "deflated residual buffer exceeds available memory")?;
+    let mut s_k = vec![0.0_f64; dim];
+    for k in 0..m {
+        let wk = point_weight_at(weights, k);
+        if wk <= 0.0 {
+            continue;
+        }
+        let iu0 = rows.spans_u[k] - degree_u;
+        let iv0 = rows.spans_v[k] - degree_v;
+        let bu = &rows.vals_u[k * p1..(k + 1) * p1];
+        let bv = &rows.vals_v[k * q1..(k + 1) * q1];
+        s_k.fill(0.0);
+        for (a, &bu_a) in bu.iter().enumerate() {
+            if bu_a == 0.0 {
+                continue;
+            }
+            let r_base = (iu0 + a) * nv + iv0;
+            for (b, &bv_b) in bv.iter().enumerate() {
+                let phi = bu_a * bv_b;
+                if phi == 0.0 {
+                    continue;
+                }
+                let cp_r = &ctrlpts[(r_base + b) * dim..(r_base + b + 1) * dim];
+                for d in 0..dim {
+                    s_k[d] += phi * cp_r[d];
+                }
+            }
+        }
+        let pk = &norm_pts[k * dim..(k + 1) * dim];
+        for (a, &bu_a) in bu.iter().enumerate() {
+            if bu_a == 0.0 {
+                continue;
+            }
+            let r_base = (iu0 + a) * nv + iv0;
+            for (b, &bv_b) in bv.iter().enumerate() {
+                let phi = bu_a * bv_b;
+                if phi == 0.0 {
+                    continue;
+                }
+                let w_phi = wk * phi;
+                let g_r = &mut grad[(r_base + b) * dim..(r_base + b + 1) * dim];
+                for d in 0..dim {
+                    g_r[d] += w_phi * (pk[d] - s_k[d]);
+                }
+            }
+        }
+    }
+    Ok(grad)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_nullspace_qr_design(
+    rows: &BasisRows2d,
+    norm_pts: &[f64],
+    weights: Option<&[f64]>,
+    basis: &[Vec<f64>],
+    delta_p: &[f64],
+    dim: usize,
+    degree_u: usize,
+    degree_v: usize,
+    nv: usize,
+) -> Result<(Vec<f64>, Vec<f64>, usize), NurbsError> {
+    let m = rows.spans_u.len();
+    let k_null = basis.len();
+    let active_m = match weights {
+        Some(ws) => ws.iter().filter(|&&w| w > 0.0).count(),
+        None => m,
+    };
+    if active_m < k_null {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
+    }
+    let a_len = active_m
+        .checked_mul(k_null)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "deflated design matrix overflows usize",
+        })?;
+    let b_len = active_m
+        .checked_mul(dim)
+        .ok_or(NurbsError::InvalidRange {
+            reason: "deflated rhs buffer overflows usize",
+        })?;
+    let mut a_mat = try_vec_zero(a_len, "deflated design matrix exceeds available memory")?;
+    let mut b_mat = try_vec_zero(b_len, "deflated rhs buffer exceeds available memory")?;
+    let p1 = degree_u + 1;
+    let q1 = degree_v + 1;
+    let has_delta = !delta_p.is_empty();
+    let mut s_delta = vec![0.0_f64; dim];
+    let mut row_i = 0usize;
+    for k in 0..m {
+        let wk = point_weight_at(weights, k);
+        if wk <= 0.0 {
+            continue;
+        }
+        let sw = wk.sqrt();
+        let iu0 = rows.spans_u[k] - degree_u;
+        let iv0 = rows.spans_v[k] - degree_v;
+        let bu = &rows.vals_u[k * p1..(k + 1) * p1];
+        let bv = &rows.vals_v[k * q1..(k + 1) * q1];
+        if has_delta {
+            s_delta.fill(0.0);
+        }
+        let a_row = &mut a_mat[row_i * k_null..(row_i + 1) * k_null];
+        for (a, &bu_a) in bu.iter().enumerate() {
+            if bu_a == 0.0 {
+                continue;
+            }
+            let r_base = (iu0 + a) * nv + iv0;
+            for (b, &bv_b) in bv.iter().enumerate() {
+                let phi = bu_a * bv_b;
+                if phi == 0.0 {
+                    continue;
+                }
+                let r = r_base + b;
+                let s_phi = sw * phi;
+                for (col_idx, col) in basis.iter().enumerate() {
+                    a_row[col_idx] += s_phi * col[r];
+                }
+                if has_delta {
+                    let dp_r = &delta_p[r * dim..(r + 1) * dim];
+                    for d in 0..dim {
+                        s_delta[d] += phi * dp_r[d];
+                    }
+                }
+            }
+        }
+        let pk = &norm_pts[k * dim..(k + 1) * dim];
+        let b_row = &mut b_mat[row_i * dim..(row_i + 1) * dim];
+        for d in 0..dim {
+            b_row[d] = sw * (pk[d] - if has_delta { s_delta[d] } else { 0.0 });
+        }
+        row_i += 1;
+    }
+    Ok((a_mat, b_mat, active_m))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn combine_nullspace_and_delta(
+    basis: &[Vec<f64>],
+    coeffs: &[f64],
+    delta_p: &[f64],
+    n_total: usize,
+    dim: usize,
+) -> Vec<f64> {
+    let mut out = if delta_p.is_empty() {
+        vec![0.0_f64; n_total * dim]
+    } else {
+        delta_p.to_vec()
+    };
+    for (col_idx, col) in basis.iter().enumerate() {
+        let c_row = &coeffs[col_idx * dim..(col_idx + 1) * dim];
+        for r in 0..n_total {
+            let br = col[r];
+            let dst = &mut out[r * dim..(r + 1) * dim];
+            for d in 0..dim {
+                dst[d] += br * c_row[d];
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_pdm_large_lambda_spectral(
+    rows: &BasisRows2d,
+    norm_pts: &[f64],
+    weights: Option<&[f64]>,
+    dim: usize,
+    degree_u: usize,
+    degree_v: usize,
+    nu: usize,
+    nv: usize,
+    fairness: &[(usize, usize, f64)],
+    smoothing_lambda: f64,
+) -> Result<Vec<f64>, NurbsError> {
+    const MAX_SPECTRAL_CTRLPTS: usize = 256;
+    let n_total = nu * nv;
+    if n_total > MAX_SPECTRAL_CTRLPTS {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
+    }
+    let mut e_dense = try_vec_zero(
+        n_total * n_total,
+        "spectral fairness matrix exceeds available memory",
+    )?;
+    for &(r, c, v) in fairness {
+        e_dense[r * n_total + c] += v;
+        if r != c {
+            e_dense[c * n_total + r] += v;
+        }
+    }
+    let (evals, evecs) = symmetric_eigen_dense(&e_dense, n_total, LinalgPar::Seq)?;
+    let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
+    if max_ev <= 0.0 {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
+    }
+    let tol_ev = 1e-10 * max_ev;
+    let mut null_basis: Vec<Vec<f64>> = Vec::new();
+    let mut pos_modes: Vec<(f64, Vec<f64>)> = Vec::new();
+    for (k, &ev) in evals.iter().enumerate() {
+        let mut col = Vec::with_capacity(n_total);
+        for r in 0..n_total {
+            col.push(evecs[r * n_total + k]);
+        }
+        if ev <= tol_ev {
+            null_basis.push(col);
+        } else {
+            pos_modes.push((ev, col));
+        }
+    }
+    if null_basis.is_empty() {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
+    }
+    let k_null = null_basis.len();
+    let (a_phi, b0, active_m) = build_nullspace_qr_design(
+        rows,
+        norm_pts,
+        weights,
+        &null_basis,
+        &[],
+        dim,
+        degree_u,
+        degree_v,
+        nv,
+    )?;
+    let mut coeffs = solve_dense_qr_lstsq(&a_phi, active_m, k_null, &b0, dim, LinalgPar::Seq)?;
+    let mut delta_p = vec![0.0_f64; n_total * dim];
+    for _ in 0..4 {
+        let p_cur = combine_nullspace_and_delta(&null_basis, &coeffs, &delta_p, n_total, dim);
+        let g_data = eval_data_grad_from_rows(
+            rows, norm_pts, weights, &p_cur, dim, degree_u, degree_v, nv, n_total,
+        )?;
+        let mut delta_new = vec![0.0_f64; n_total * dim];
+        for (ev, col) in &pos_modes {
+            let denom = smoothing_lambda * (*ev);
+            if !denom.is_finite() || denom <= 0.0 {
+                continue;
+            }
+            for d in 0..dim {
+                let mut proj = 0.0_f64;
+                for r in 0..n_total {
+                    proj += col[r] * g_data[r * dim + d];
+                }
+                let coeff = proj / denom;
+                if coeff != 0.0 && coeff.is_finite() {
+                    for r in 0..n_total {
+                        delta_new[r * dim + d] += coeff * col[r];
+                    }
+                }
+            }
+        }
+        let mut step_diff = 0.0_f64;
+        let mut delta_norm = 0.0_f64;
+        for (&a, &b) in delta_p.iter().zip(delta_new.iter()) {
+            step_diff = step_diff.max((b - a).abs());
+            delta_norm = delta_norm.max(b.abs());
+        }
+        delta_p = delta_new;
+        let (_, b_adj, _) = build_nullspace_qr_design(
+            rows,
+            norm_pts,
+            weights,
+            &null_basis,
+            &delta_p,
+            dim,
+            degree_u,
+            degree_v,
+            nv,
+        )?;
+        coeffs = solve_dense_qr_lstsq(&a_phi, active_m, k_null, &b_adj, dim, LinalgPar::Seq)?;
+        if step_diff <= 1e-13 * delta_norm + 1e-16 {
+            break;
+        }
+    }
+    Ok(combine_nullspace_and_delta(
+        &null_basis,
+        &coeffs,
+        &delta_p,
+        n_total,
+        dim,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_pdm_large_lambda(
+    rows: &BasisRows2d,
+    norm_pts: &[f64],
+    weights: Option<&[f64]>,
+    dim: usize,
+    degree_u: usize,
+    degree_v: usize,
+    nu: usize,
+    nv: usize,
+    fairness: &[(usize, usize, f64)],
+    smoothing_lambda: f64,
+    fair_diag: f64,
+    nullspace: Option<&FairnessNullspace>,
+) -> Result<Vec<f64>, NurbsError> {
+    let n_total = nu * nv;
+    if let Some(ns) = nullspace {
+        let mut e_reg = Vec::new();
+        e_reg
+            .try_reserve_exact(fairness.len() + 3)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "deflated fairness buffer exceeds available memory",
+            })?;
+        e_reg.extend_from_slice(fairness);
+        for &a_idx in &ns.anchors {
+            e_reg.push((a_idx, a_idx, fair_diag));
+        }
+        if let Ok(plan_e) = SparseSymbolicPlan::analyze_lower(n_total, &e_reg) {
+            if let Ok(fac_e) = plan_e.factor_numeric(&e_reg, LinalgPar::Seq) {
+                let (a_phi, b0, active_m) = build_nullspace_qr_design(
+                    rows,
+                    norm_pts,
+                    weights,
+                    &ns.basis,
+                    &[],
+                    dim,
+                    degree_u,
+                    degree_v,
+                    nv,
+                )?;
+                let mut coeffs =
+                    solve_dense_qr_lstsq(&a_phi, active_m, 3, &b0, dim, LinalgPar::Seq)?;
+                let mut delta_p = vec![0.0_f64; n_total * dim];
+                for _ in 0..4 {
+                    let p_cur =
+                        combine_nullspace_and_delta(&ns.basis, &coeffs, &delta_p, n_total, dim);
+                    let g_data = eval_data_grad_from_rows(
+                        rows, norm_pts, weights, &p_cur, dim, degree_u, degree_v, nv, n_total,
+                    )?;
+                    let g_perp = project_out_affine_basis(&g_data, dim, &ns.basis);
+                    let mut rhs_bend = vec![0.0_f64; n_total * dim];
+                    let mut max_rhs = 0.0_f64;
+                    for (dst, &gv) in rhs_bend.iter_mut().zip(g_perp.iter()) {
+                        let v = gv / smoothing_lambda;
+                        *dst = v;
+                        max_rhs = max_rhs.max(v.abs());
+                    }
+                    if max_rhs == 0.0 {
+                        break;
+                    }
+                    let y = fac_e.solve_multi(&rhs_bend, dim, LinalgPar::Seq)?;
+                    let delta_new = project_out_affine_basis(&y, dim, &ns.basis);
+                    let mut step_diff = 0.0_f64;
+                    let mut delta_norm = 0.0_f64;
+                    for (&a, &b) in delta_p.iter().zip(delta_new.iter()) {
+                        step_diff = step_diff.max((b - a).abs());
+                        delta_norm = delta_norm.max(b.abs());
+                    }
+                    delta_p = delta_new;
+                    let (_, b_adj, _) = build_nullspace_qr_design(
+                        rows,
+                        norm_pts,
+                        weights,
+                        &ns.basis,
+                        &delta_p,
+                        dim,
+                        degree_u,
+                        degree_v,
+                        nv,
+                    )?;
+                    coeffs =
+                        solve_dense_qr_lstsq(&a_phi, active_m, 3, &b_adj, dim, LinalgPar::Seq)?;
+                    if step_diff <= 1e-13 * delta_norm + 1e-16 {
+                        break;
+                    }
+                }
+                return Ok(combine_nullspace_and_delta(
+                    &ns.basis, &coeffs, &delta_p, n_total, dim,
+                ));
+            }
+        }
+    }
+    solve_pdm_large_lambda_spectral(
+        rows,
+        norm_pts,
+        weights,
+        dim,
+        degree_u,
+        degree_v,
+        nu,
+        nv,
+        fairness,
+        smoothing_lambda,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_pdm_surface(
     us: &[f64],
     vs: &[f64],
@@ -1431,18 +1973,38 @@ fn solve_pdm_surface(
     knots_v: &[f64],
     fairness: &[(usize, usize, f64)],
     smoothing_lambda: f64,
+    nullspace: Option<&FairnessNullspace>,
 ) -> Result<Vec<f64>, NurbsError> {
     let rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
     let PdmNormalSystem {
         triplets: base_triplets,
         rhs,
         max_diag,
-        has_zero_diag,
+        has_unsupported_cp,
     } = assemble_pdm_normal_triplets(
         &rows, norm_pts, weights, dim, degree_u, degree_v, nu, nv,
     )?;
     let n_total = nu * nv;
+    let fair_diag = fairness_max_diag(fairness);
     if smoothing_lambda > 0.0 {
+        let large_lambda_regime =
+            fair_diag > 0.0 && max_diag > 0.0 && smoothing_lambda * fair_diag >= 1e6 * max_diag;
+        if large_lambda_regime {
+            return solve_pdm_large_lambda(
+                &rows,
+                norm_pts,
+                weights,
+                dim,
+                degree_u,
+                degree_v,
+                nu,
+                nv,
+                fairness,
+                smoothing_lambda,
+                fair_diag,
+                nullspace,
+            );
+        }
         let mut triplets = Vec::new();
         triplets
             .try_reserve_exact(base_triplets.len() + fairness.len())
@@ -1461,10 +2023,34 @@ fn solve_pdm_surface(
                 triplets.push((r, c, lv));
             }
         }
-        return solve_sparse_spd_multi_rhs(n_total, &triplets, &rhs, dim, LinalgPar::Seq);
+        return match solve_sparse_spd_multi_rhs(n_total, &triplets, &rhs, dim, LinalgPar::Seq) {
+            Ok(sol) => Ok(sol),
+            Err(NurbsError::SingularSystem { rcond }) => {
+                if fair_diag > 0.0 && max_diag > 0.0 && smoothing_lambda * fair_diag >= 1e3 * max_diag
+                {
+                    solve_pdm_large_lambda(
+                        &rows,
+                        norm_pts,
+                        weights,
+                        dim,
+                        degree_u,
+                        degree_v,
+                        nu,
+                        nv,
+                        fairness,
+                        smoothing_lambda,
+                        fair_diag,
+                        nullspace,
+                    )
+                } else {
+                    Err(NurbsError::SingularSystem { rcond })
+                }
+            }
+            Err(e) => Err(e),
+        };
     }
 
-    if !has_zero_diag {
+    if !has_unsupported_cp {
         match solve_sparse_spd_multi_rhs(n_total, &base_triplets, &rhs, dim, LinalgPar::Seq) {
             Ok(sol) => return Ok(sol),
             Err(NurbsError::SingularSystem { .. }) => {
@@ -1478,10 +2064,9 @@ fn solve_pdm_surface(
         }
     }
 
-    let fair_diag = fairness_max_diag(fairness);
     if max_diag > 0.0 && fair_diag > 0.0 {
         let scale_ratio = max_diag / fair_diag;
-        for &rel_eps in &[1e-10_f64, 1e-8, 1e-6] {
+        for &rel_eps in &[1e-10_f64, 1e-8, 1e-6, 1e-4] {
             let lam = rel_eps * scale_ratio;
             if !lam.is_finite() || lam <= 0.0 {
                 continue;
@@ -1748,7 +2333,7 @@ fn assemble_metric_system_nd(
     fairness: &[(usize, usize, f64)],
     smoothing_lambda: f64,
     reparam: ScatteredReparamMode,
-    lm_mu: f64,
+    nullspace: Option<&FairnessNullspace>,
 ) -> Result<MetricSystemNd, NurbsError> {
     let rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
     let m = rows.spans_u.len();
@@ -1789,6 +2374,9 @@ fn assemble_metric_system_nd(
     let slot_per_cp = wu.checked_mul(wv);
     let mut grad = try_vec_zero(n_sys, "metric gradient buffer exceeds available memory")?;
     let mut diag = try_vec_zero(n_sys, "metric diagonal buffer exceeds available memory")?;
+    let mut mass = try_vec_zero(n_total, "metric support buffer exceeds available memory")?;
+    let mut phi_max = try_vec_zero(n_total, "metric support buffer exceeds available memory")?;
+    let mut cp_diag = try_vec_zero(n_total, "metric support buffer exceeds available memory")?;
     let direct_elems = slot_per_cp
         .and_then(|s| n_total.checked_mul(s))
         .and_then(|s| s.checked_mul(dim_sq));
@@ -1852,6 +2440,11 @@ fn assemble_metric_system_nd(
                     }
                     let r = i1 * nv + j1;
                     let w_phi1 = wk * phi_1;
+                    mass[r] += w_phi1;
+                    cp_diag[r] += w_phi1 * phi_1;
+                    if phi_1 > phi_max[r] {
+                        phi_max[r] = phi_1;
+                    }
                     for d in 0..dim {
                         grad[r * dim + d] += w_phi1 * mr_k[d];
                     }
@@ -1975,6 +2568,11 @@ fn assemble_metric_system_nd(
                     }
                     let r = i1 * nv + j1;
                     let w_phi1 = wk * phi_1;
+                    mass[r] += w_phi1;
+                    cp_diag[r] += w_phi1 * phi_1;
+                    if phi_1 > phi_max[r] {
+                        phi_max[r] = phi_1;
+                    }
                     for d in 0..dim {
                         grad[r * dim + d] += w_phi1 * mr_k[d];
                     }
@@ -2011,20 +2609,26 @@ fn assemble_metric_system_nd(
     }
 
     let max_data_diag = diag.iter().copied().fold(0.0_f64, f64::max);
+    let max_cp_diag = cp_diag.iter().copied().fold(0.0_f64, f64::max);
     let mut has_unsupported = false;
     for r in 0..n_total {
         let mut s_cp = 0.0_f64;
         for d in 0..dim {
             s_cp += diag[r * dim + d];
         }
-        if s_cp <= 1e-15 * max_data_diag {
+        if s_cp <= 1e-15 * max_data_diag
+            || mass[r] == 0.0
+            || phi_max[r] < MIN_BASIS_SUPPORT
+            || (cp_diag[r] <= 1e-12 * max_cp_diag && cp_diag[r] / mass[r] < MIN_BASIS_SUPPORT)
+        {
             has_unsupported = true;
             break;
         }
     }
 
     if smoothing_lambda > 0.0 {
-        let (_, ep) = surface_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness);
+        let (_, ep) =
+            deflated_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness, nullspace);
         for (g_slot, &ep_val) in grad.iter_mut().zip(ep.iter()) {
             *g_slot += smoothing_lambda * ep_val;
         }
@@ -2052,8 +2656,13 @@ fn assemble_metric_system_nd(
     } else if has_unsupported && max_data_diag > 0.0 {
         let fair_diag = fairness_max_diag(fairness);
         if fair_diag > 0.0 {
-            let hole_lam = (1e-6 * lm_mu).min(1e-10) * (max_data_diag / fair_diag);
+            let hole_lam = 1e-10 * (max_data_diag / fair_diag);
             if hole_lam.is_finite() && hole_lam > 0.0 {
+                let (_, ep) =
+                    deflated_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness, nullspace);
+                for (g_slot, &ep_val) in grad.iter_mut().zip(ep.iter()) {
+                    *g_slot += hole_lam * ep_val;
+                }
                 for &(r, c, v) in fairness {
                     if v == 0.0 {
                         continue;
@@ -2083,6 +2692,7 @@ fn assemble_metric_system_nd(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_scattered_objective(
     surface: &NurbsSurface,
     us: &[f64],
@@ -2091,6 +2701,7 @@ fn eval_scattered_objective(
     weights: Option<&[f64]>,
     fairness: &[(usize, usize, f64)],
     smoothing_lambda: f64,
+    nullspace: Option<&FairnessNullspace>,
 ) -> Result<(f64, Vec<f64>), NurbsError> {
     let dim = surface.dim();
     let m = us.len();
@@ -2107,7 +2718,8 @@ fn eval_scattered_objective(
         dists[k] = d;
     }
     let reg_cost = if smoothing_lambda > 0.0 {
-        let (e_val, _) = surface_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness);
+        let (e_val, _) =
+            deflated_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness, nullspace);
         smoothing_lambda * e_val
     } else {
         0.0
@@ -2126,6 +2738,7 @@ fn eval_projected_objective(
     has_zero_weights: bool,
     fairness: &[(usize, usize, f64)],
     smoothing_lambda: f64,
+    nullspace: Option<&FairnessNullspace>,
 ) -> Result<ProjectedObjective, NurbsError> {
     let dim = surface.dim();
     let m = init_us.len();
@@ -2176,7 +2789,8 @@ fn eval_projected_objective(
         }
     }
     let reg_cost = if smoothing_lambda > 0.0 {
-        let (e_val, _) = surface_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness);
+        let (e_val, _) =
+            deflated_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness, nullspace);
         smoothing_lambda * e_val
     } else {
         0.0
@@ -2226,6 +2840,7 @@ pub(crate) fn parameterize_scattered_surface(
     weights: Option<&[f64]>,
     fairness: &[(usize, usize, f64)],
     smoothing_lambda: f64,
+    nullspace: Option<&FairnessNullspace>,
     init_params: Option<(&[f64], &[f64])>,
     initial_surface: Option<&NurbsSurface>,
     raw_points: &[f64],
@@ -2356,6 +2971,7 @@ pub(crate) fn parameterize_scattered_surface(
             let mut best_score = f64::INFINITY;
             let mut best: Option<(Vec<f64>, Vec<f64>)> = None;
             let mut fatal_err: Option<NurbsError> = None;
+            let mut last_singular: Option<NurbsError> = None;
             for (bias, cand) in candidates {
                 let Some((us, vs)) = cand else {
                     continue;
@@ -2374,6 +2990,7 @@ pub(crate) fn parameterize_scattered_surface(
                     knots_v,
                     fairness,
                     smoothing_lambda,
+                    nullspace,
                 ) {
                     Ok(cp) => {
                         if let Ok(surf) = NurbsSurface::new(
@@ -2395,6 +3012,7 @@ pub(crate) fn parameterize_scattered_surface(
                                 weights,
                                 fairness,
                                 0.0,
+                                nullspace,
                             ) {
                                 let (_, rms) = weighted_max_rms(&dists, weights);
                                 let score = bias * rms;
@@ -2405,7 +3023,11 @@ pub(crate) fn parameterize_scattered_surface(
                             }
                         }
                     }
-                    Err(NurbsError::SingularSystem { .. }) => {}
+                    Err(e @ NurbsError::SingularSystem { .. }) => {
+                        if last_singular.is_none() {
+                            last_singular = Some(e);
+                        }
+                    }
                     Err(e) => {
                         if fatal_err.is_none() {
                             fatal_err = Some(e);
@@ -2417,6 +3039,9 @@ pub(crate) fn parameterize_scattered_surface(
                 return Ok(pair);
             }
             if let Some(err) = fatal_err {
+                return Err(err);
+            }
+            if let Some(err) = last_singular {
                 return Err(err);
             }
             Err(NurbsError::InvalidParameters {
@@ -2564,6 +3189,15 @@ pub fn fit_scattered_surface(
             });
         }
     }
+    let nullspace = build_affine_nullspace(
+        &ku,
+        &kv,
+        degree_u,
+        degree_v,
+        num_ctrlpts_u,
+        num_ctrlpts_v,
+        &fairness,
+    );
 
     let (mut cur_u, mut cur_v) = parameterize_scattered_surface(
         &norm_data.points,
@@ -2578,6 +3212,7 @@ pub fn fit_scattered_surface(
         w_ref,
         &fairness,
         eff_lambda,
+        nullspace.as_ref(),
         init_params,
         initial_surface,
         points,
@@ -2598,6 +3233,7 @@ pub fn fit_scattered_surface(
         &kv,
         &fairness,
         eff_lambda,
+        nullspace.as_ref(),
     )?;
     let mut cur_surf = NurbsSurface::new(
         degree_u,
@@ -2620,6 +3256,7 @@ pub fn fit_scattered_surface(
             w_ref,
             &fairness,
             eff_lambda,
+            nullspace.as_ref(),
         )?;
         let (max_norm, rms_norm) = weighted_max_rms(&dists, w_ref);
         norm_data.unscale_ctrlpts(&mut cur_cp, dim);
@@ -2661,6 +3298,7 @@ pub fn fit_scattered_surface(
         norm_data.has_zero_weights,
         &fairness,
         eff_lambda,
+        nullspace.as_ref(),
     )?;
     cur_u = init_proj.params_u;
     cur_v = init_proj.params_v;
@@ -2695,6 +3333,7 @@ pub fn fit_scattered_surface(
                     &kv,
                     &fairness,
                     eff_lambda,
+                    nullspace.as_ref(),
                 )?;
                 let mut accepted = false;
                 let mut next_cp = cur_cp.clone();
@@ -2735,6 +3374,7 @@ pub fn fit_scattered_surface(
                         norm_data.has_zero_weights,
                         &fairness,
                         eff_lambda,
+                        nullspace.as_ref(),
                     )?;
                     if trial_proj.cost <= cur_cost * (1.0 + 1e-15) {
                         accepted = true;
@@ -2797,7 +3437,7 @@ pub fn fit_scattered_surface(
                 &fairness,
                 eff_lambda,
                 options.reparam,
-                lm_mu,
+                nullspace.as_ref(),
             )?;
             let grad_inf = sys
                 .grad
@@ -2824,9 +3464,18 @@ pub fn fit_scattered_surface(
                 let diag_floor = 0.1 * sys.max_diag;
 
                 for _ in 0..LM_MAX_TRIALS {
+                    let mut finite_diag = true;
                     for (i, &t_idx) in sys.diag_indices.iter().enumerate() {
                         let scale_i = base_diag[i].max(diag_floor);
-                        sys.triplets[t_idx].2 = base_diag[i] + lm_mu * scale_i;
+                        let d_val = base_diag[i] + lm_mu * scale_i;
+                        if !d_val.is_finite() {
+                            finite_diag = false;
+                            break;
+                        }
+                        sys.triplets[t_idx].2 = d_val;
+                    }
+                    if !finite_diag {
+                        break;
                     }
                     let dp = match plan
                         .factor_numeric(&sys.triplets, LinalgPar::Seq)
@@ -2871,6 +3520,7 @@ pub fn fit_scattered_surface(
                             norm_data.has_zero_weights,
                             &fairness,
                             eff_lambda,
+                            nullspace.as_ref(),
                         )?;
                         if trial_proj.cost < cur_cost {
                             let shrink = if alpha == 1.0 { 0.25 } else { 0.7 };
@@ -2908,6 +3558,7 @@ pub fn fit_scattered_surface(
                     &kv,
                     &fairness,
                     eff_lambda,
+                    nullspace.as_ref(),
                 ) {
                     let trial_surf = NurbsSurface::new(
                         degree_u,
@@ -2930,6 +3581,7 @@ pub fn fit_scattered_surface(
                         norm_data.has_zero_weights,
                         &fairness,
                         eff_lambda,
+                        nullspace.as_ref(),
                     )?;
                     if trial_proj.cost < cur_cost {
                         let mut local_step_inf = 0.0_f64;

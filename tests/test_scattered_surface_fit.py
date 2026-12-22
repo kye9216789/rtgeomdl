@@ -391,3 +391,71 @@ def test_fit_scattered_surface_r1_numerical_stability_and_ffi_regressions() -> N
     p_hd = np.ascontiguousarray(np.column_stack([u_hd, v_hd, np.sin(u_hd) * np.cos(v_hd)]))
     r_hd = rt.fit_scattered_surface(p_hd, 16, 16, 17, 17, init_mode="plane", smoothing_lambda=0.0, reparam="none")
     assert r_hd.max_error < 1e-12
+
+
+def test_fit_scattered_surface_r2_double_tiny_large_lambda_grazing_and_auto_singular() -> None:
+    rng = np.random.default_rng(1)
+    u = np.ascontiguousarray(rng.uniform(0.0, 1.0, 200))
+    v = np.ascontiguousarray(rng.uniform(0.0, 1.0, 200))
+    plane_pts = np.ascontiguousarray(np.column_stack([u, v, 0.5 * u - 0.3 * v + 1.0]))
+    for exp in (-9, -10, -12, -160):
+        k_t = np.array([0.0, 0.0, 0.0, 10.0**exp, 1.0, 1.0, 1.0], dtype=np.float64)
+        for lam in (0.0, 1e-6):
+            r_dt = rt.fit_scattered_surface(
+                plane_pts, 2, 2, 4, 4, init_mode="plane", smoothing_lambda=lam, reparam="none", knots_u=k_t, knots_v=k_t
+            )
+            assert np.all(np.isfinite(r_dt.surface.ctrlpts)) and r_dt.max_error < 1e-6
+
+    rng2 = np.random.default_rng(2026)
+    u2 = rng2.uniform(0.0, 1.0, 200)
+    v2 = rng2.uniform(0.0, 1.0, 200)
+    pts2 = np.ascontiguousarray(np.column_stack([u2, v2, 0.3 * u2**2 - 0.2 * v2**2 + 0.01 * rng2.normal(size=200)]))
+    ref_lam = rt.fit_scattered_surface(pts2, 3, 3, 6, 6, init_mode="plane", smoothing_lambda=1e11, reparam="none")
+    for lam in (1e12, 1e15, 1e100):
+        for im in ("auto", "plane"):
+            for rep in ("none", "pdm", "sdm"):
+                res_l = rt.fit_scattered_surface(pts2, 3, 3, 6, 6, init_mode=im, smoothing_lambda=lam, reparam=rep)
+                assert np.all(np.isfinite(res_l.surface.ctrlpts))
+                assert abs(res_l.max_error - ref_lam.max_error) < 1e-2
+
+    r_wbig = rt.fit_scattered_surface(
+        pts2, 3, 3, 6, 6, init_mode="auto", smoothing_lambda=1e308, point_weights=np.full(200, 1e100, dtype=np.float64)
+    )
+    assert np.all(np.isfinite(r_wbig.surface.ctrlpts)) and abs(r_wbig.max_error - ref_lam.max_error) < 1e-2
+
+    r_bilin = rt.fit_scattered_surface(pts2, 1, 1, 4, 4, init_mode="plane", smoothing_lambda=1e15, reparam="none")
+    assert np.all(np.isfinite(r_bilin.surface.ctrlpts))
+
+    u_col = np.ascontiguousarray(rng2.uniform(0.0, 1.0, 60))
+    p_col = np.ascontiguousarray(np.column_stack([u_col, u_col, rng2.normal(size=60)]))
+    with pytest.raises(rt.SingularSystemError):
+        rt.fit_scattered_surface(p_col, 3, 3, 6, 6, smoothing_lambda=1e15, reparam="none", params_u=u_col, params_v=u_col)
+
+    gx, gy = np.meshgrid(np.linspace(0.0, 2.0, 50), np.linspace(0.0, 1.0, 40), indexing="ij")
+    x_lo, x_hi = 2.0 * (1.0 / 6.0 - 0.04) / 0.92, 2.0 * (5.0 / 6.0 - 0.04) / 0.92
+    y_lo, y_hi = (1.0 / 6.0 - 0.04) / 0.92, (5.0 / 6.0 - 0.04) / 0.92
+    mask = ~((gx > x_lo - 1e-3) & (gx < x_hi + 1e-3) & (gy > y_lo - 1e-3) & (gy < y_hi + 1e-3))
+    bx, by = gx[mask], gy[mask]
+    bz = 0.05 * (bx - 1.0) ** 2 - 0.04 * (by - 0.5) ** 2 + 1e-4 * rng2.normal(size=bx.shape)
+    base = np.ascontiguousarray(np.column_stack([bx, by, bz]))
+    r0 = rt.fit_scattered_surface(base, 3, 3, 9, 9, init_mode="plane", max_iter=0)
+    u_pad, v_pad = 0.04 + 0.92 * r0.params_u, 0.04 + 0.92 * r0.params_v
+    a_lin = np.column_stack([bx, by, np.ones_like(bx)])
+    cu, _, _, _ = np.linalg.lstsq(a_lin, u_pad, rcond=None)
+    cv, _, _, _ = np.linalg.lstsq(a_lin, v_pad, rcond=None)
+    m_lin = np.array([[cu[0], cu[1]], [cv[0], cv[1]]])
+    for du in (1e-2, 1e-3, 1e-5, 1e-7):
+        xy = np.linalg.solve(m_lin, np.array([1.0 / 6.0 + du - cu[2], 1.0 / 6.0 + du - cv[2]]))
+        graze = np.array([[xy[0], xy[1], 0.05 * (xy[0] - 1.0) ** 2 - 0.04 * (xy[1] - 0.5) ** 2 + 1e-4]])
+        rg = rt.fit_scattered_surface(np.ascontiguousarray(np.vstack([base, graze])), 3, 3, 9, 9)
+        assert float(np.max(np.abs(rg.surface.ctrlpts))) < 5.0
+        assert abs(float(rg.surface.eval(0.5, 0.5)[2])) < 0.5
+
+    ug, vg = np.meshgrid(np.linspace(0.0, 1.0, 27), np.linspace(0.0, 1.0, 27), indexing="ij")
+    pp = np.ascontiguousarray(np.column_stack([ug.ravel(), vg.ravel(), np.sin(ug.ravel()) * np.cos(vg.ravel())]))
+    for im in ("plane", "auto"):
+        r22 = rt.fit_scattered_surface(pp, 22, 22, 23, 23, init_mode=im, reparam="none", smoothing_lambda=0.0)
+        assert r22.max_error < 1e-12
+    for im in ("plane", "auto"):
+        with pytest.raises(rt.SingularSystemError):
+            rt.fit_scattered_surface(pp, 30, 30, 31, 31, init_mode=im, reparam="none", smoothing_lambda=0.0)

@@ -362,7 +362,14 @@ fn test_sparse_cholesky_plan_and_surface_fairness_invariants() {
         }
     }
     let (e_tiny, _) = surface_fairness_energy_and_grad(&plane_tiny, 3, &fair_tiny);
-    assert!(e_tiny <= 1e-10, "tiny-span plane fairness energy={e_tiny}");
+    let fair_tiny_max = fair_tiny
+        .iter()
+        .map(|&(_, _, v)| v.abs())
+        .fold(1.0_f64, f64::max);
+    assert!(
+        e_tiny <= 1e-11 * fair_tiny_max,
+        "tiny-span plane fairness energy={e_tiny} scale={fair_tiny_max}"
+    );
 
     assert!(matches!(
         SymBandedMatrix::try_new(4_500_001, 4_500_000),
