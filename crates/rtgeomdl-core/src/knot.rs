@@ -98,6 +98,8 @@ fn validate_params(params: &[f64]) -> Result<(), NurbsError> {
     Ok(())
 }
 
+const MAX_KNOT_LEN: usize = 64_000_000;
+
 pub fn generate_uniform(degree: usize, num_ctrlpts: usize) -> Result<Vec<f64>, NurbsError> {
     if degree == 0 || degree >= num_ctrlpts {
         return Err(NurbsError::InvalidDegree {
@@ -105,9 +107,24 @@ pub fn generate_uniform(degree: usize, num_ctrlpts: usize) -> Result<Vec<f64>, N
             num_ctrlpts,
         });
     }
-    let m = num_ctrlpts + degree + 1;
+    let m = num_ctrlpts
+        .checked_add(degree)
+        .and_then(|s| s.checked_add(1))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "knot vector length overflows usize",
+        })?;
+    if m > MAX_KNOT_LEN {
+        return Err(NurbsError::InvalidRange {
+            reason: "knot vector size exceeds available memory",
+        });
+    }
     let num_spans = num_ctrlpts - degree;
-    let mut knots = Vec::with_capacity(m);
+    let mut knots = Vec::new();
+    knots
+        .try_reserve_exact(m)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "knot vector size exceeds available memory",
+        })?;
 
     knots.extend(std::iter::repeat_n(0.0, degree + 1));
     for j in 1..num_spans {
@@ -124,9 +141,24 @@ pub fn generate_periodic(degree: usize, num_ctrlpts: usize) -> Result<Vec<f64>, 
             num_ctrlpts,
         });
     }
-    let m = num_ctrlpts + degree + 1;
+    let m = num_ctrlpts
+        .checked_add(degree)
+        .and_then(|s| s.checked_add(1))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "knot vector length overflows usize",
+        })?;
+    if m > MAX_KNOT_LEN {
+        return Err(NurbsError::InvalidRange {
+            reason: "knot vector size exceeds available memory",
+        });
+    }
     let num_spans = (num_ctrlpts - degree) as f64;
-    let mut knots = Vec::with_capacity(m);
+    let mut knots = Vec::new();
+    knots
+        .try_reserve_exact(m)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "knot vector size exceeds available memory",
+        })?;
     for k in 0..m {
         knots.push((k as isize - degree as isize) as f64 / num_spans);
     }

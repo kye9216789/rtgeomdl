@@ -302,6 +302,19 @@ impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for StrictUsize {
     }
 }
 
+pub(crate) struct StrictF64(pub f64);
+
+impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for StrictF64 {
+    type Error = PyErr;
+
+    fn extract(obj: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err("float parameter cannot be bool"));
+        }
+        Ok(Self(obj.extract::<f64>()?))
+    }
+}
+
 pub(crate) fn extract_nonneg_usize_no_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
     if obj.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(

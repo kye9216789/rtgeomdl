@@ -1,7 +1,7 @@
 use super::banded::{BandedMatrix, SymBandedMatrix};
 use crate::basis::{
-    basis_funs_cached, ders_basis_funs_with_scratch, find_span_from_hint, span_recip_len,
-    DersBasisScratch,
+    basis_funs_cached, ders_basis_funs_rescaled_with_scratch, ders_basis_funs_with_scratch,
+    find_span_from_hint, span_recip_len, DersBasisScratch,
 };
 use crate::error::NurbsError;
 use crate::knot::validate_knot_vector;
@@ -178,7 +178,7 @@ pub fn normal_equations_banded(
     }
     let (u_min, u_max) = validate_knots_for_assembly(knots, degree, num_ctrlpts)?;
     let n = num_ctrlpts - 1;
-    let mut ntn = SymBandedMatrix::new(num_ctrlpts, degree);
+    let mut ntn = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
     let mut basis = vec![0.0_f64; degree + 1];
     let mut left = vec![0.0_f64; degree + 1];
     let mut right = vec![0.0_f64; degree + 1];
@@ -251,7 +251,7 @@ pub fn fairness_matrix_banded(
             actual: knots.len(),
         });
     }
-    let mut energy = SymBandedMatrix::new(num_ctrlpts, degree);
+    let mut energy = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
     if degree <= 1 {
         return Ok(energy);
     }
@@ -448,9 +448,9 @@ pub(crate) fn bspline_gram_matrices_banded(
         }
     };
 
-    let mut m0 = SymBandedMatrix::new(num_ctrlpts, degree);
-    let mut e1 = SymBandedMatrix::new(num_ctrlpts, degree);
-    let mut e2 = SymBandedMatrix::new(num_ctrlpts, degree);
+    let mut m0 = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
+    let mut e1 = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
+    let mut e2 = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
     let max_order = degree.min(2);
     let req_order = degree + 1;
     let sub_panels = req_order.div_ceil(16);
@@ -458,46 +458,99 @@ pub(crate) fn bspline_gram_matrices_banded(
     let half_rule = gauss_legendre_half_rule(gl_order)?;
     let p1 = degree + 1;
     let mut ders = vec![0.0_f64; (max_order + 1) * p1];
+    let mut factor_buf = vec![0.0_f64; p1];
     let mut basis_scratch = DersBasisScratch::new(degree);
 
+    const GRAM_FACTOR_CAP: f64 = 1e6;
+    let accumulate_outer = |col_start: usize,
+                            raw: &[f64],
+                            sqrt_w: f64,
+                            scale_h: f64,
+                            power: usize,
+                            buf: &mut [f64],
+                            out: &mut SymBandedMatrix|
+     -> Result<(), NurbsError> {
+        let max_raw = raw.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if max_raw == 0.0 || !max_raw.is_finite() {
+            return Ok(());
+        }
+        let eff_scale = match power {
+            0 => sqrt_w,
+            1 => sqrt_w / scale_h,
+            _ => (sqrt_w / scale_h) / scale_h,
+        };
+        let factor = if eff_scale.is_finite() && (eff_scale * max_raw).is_finite() {
+            let peak = eff_scale * max_raw;
+            if peak > GRAM_FACTOR_CAP {
+                GRAM_FACTOR_CAP / max_raw
+            } else {
+                eff_scale
+            }
+        } else {
+            GRAM_FACTOR_CAP / max_raw
+        };
+        for (dst, &src) in buf[..p1].iter_mut().zip(raw.iter()) {
+            *dst = src * factor;
+        }
+        for i in 0..p1 {
+            let row = col_start + i;
+            let fi = buf[i];
+            if fi == 0.0 {
+                continue;
+            }
+            for (j, &fj) in buf[..=i].iter().enumerate() {
+                if fj != 0.0 {
+                    out.add_lower(row, col_start + j, fi * fj)?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    #[allow(clippy::too_many_arguments)]
     let accumulate_node = |span: usize,
                            u: f64,
                            w_quad: f64,
                            ders_buf: &mut [f64],
+                           fbuf: &mut [f64],
                            scratch: &mut DersBasisScratch,
                            out_m0: &mut SymBandedMatrix,
                            out_e1: &mut SymBandedMatrix,
                            out_e2: &mut SymBandedMatrix|
      -> Result<(), NurbsError> {
         let col_start = span - degree;
-        ders_basis_funs_with_scratch(span, u, degree, max_order, &norm_knots, ders_buf, scratch);
-        let d0 = &ders_buf[0..p1];
-        for i in 0..p1 {
-            let row = col_start + i;
-            let w_d0i = w_quad * d0[i];
-            for (j, &d0j) in d0.iter().enumerate().take(i + 1) {
-                out_m0.add_lower(row, col_start + j, w_d0i * d0j)?;
-            }
-        }
+        let scale_h = ders_basis_funs_rescaled_with_scratch(
+            span,
+            u,
+            degree,
+            max_order,
+            &norm_knots,
+            ders_buf,
+            scratch,
+        );
+        let sqrt_w = w_quad.sqrt();
+        accumulate_outer(col_start, &ders_buf[0..p1], sqrt_w, scale_h, 0, fbuf, out_m0)?;
         if max_order >= 1 {
-            let d1 = &ders_buf[p1..2 * p1];
-            for i in 0..p1 {
-                let row = col_start + i;
-                let w_d1i = w_quad * d1[i];
-                for (j, &d1j) in d1.iter().enumerate().take(i + 1) {
-                    out_e1.add_lower(row, col_start + j, w_d1i * d1j)?;
-                }
-            }
+            accumulate_outer(
+                col_start,
+                &ders_buf[p1..2 * p1],
+                sqrt_w,
+                scale_h,
+                1,
+                fbuf,
+                out_e1,
+            )?;
         }
         if max_order >= 2 {
-            let d2 = &ders_buf[2 * p1..3 * p1];
-            for i in 0..p1 {
-                let row = col_start + i;
-                let w_d2i = w_quad * d2[i];
-                for (j, &d2j) in d2.iter().enumerate().take(i + 1) {
-                    out_e2.add_lower(row, col_start + j, w_d2i * d2j)?;
-                }
-            }
+            accumulate_outer(
+                col_start,
+                &ders_buf[2 * p1..3 * p1],
+                sqrt_w,
+                scale_h,
+                2,
+                fbuf,
+                out_e2,
+            )?;
         }
         Ok(())
     };
@@ -526,6 +579,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                         mid,
                         w_quad,
                         &mut ders,
+                        &mut factor_buf,
                         &mut basis_scratch,
                         &mut m0,
                         &mut e1,
@@ -538,6 +592,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                         mid - dx,
                         w_quad,
                         &mut ders,
+                        &mut factor_buf,
                         &mut basis_scratch,
                         &mut m0,
                         &mut e1,
@@ -548,6 +603,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                         mid + dx,
                         w_quad,
                         &mut ders,
+                        &mut factor_buf,
                         &mut basis_scratch,
                         &mut m0,
                         &mut e1,
@@ -568,9 +624,35 @@ pub(crate) fn surface_fairness_lower_triplets(
     degree_v: usize,
     nv: usize,
 ) -> Result<Vec<(usize, usize, f64)>, NurbsError> {
+    const MAX_FAIRNESS_TRIPLETS: usize = 64_000_000;
+    let n_total = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
+        reason: "surface fairness size overflows usize",
+    })?;
+    let max_entries = degree_u
+        .checked_add(1)
+        .and_then(|du1| {
+            degree_v
+                .checked_mul(2)
+                .and_then(|dv2| dv2.checked_add(1))
+                .and_then(|wv| du1.checked_mul(wv))
+        })
+        .and_then(|per_row| n_total.checked_mul(per_row))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "surface fairness triplet count overflows usize",
+        })?;
+    if max_entries > MAX_FAIRNESS_TRIPLETS {
+        return Err(NurbsError::InvalidRange {
+            reason: "surface fairness matrix exceeds available memory",
+        });
+    }
+    let mut triplets = Vec::new();
+    triplets
+        .try_reserve_exact(max_entries)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "surface fairness matrix exceeds available memory",
+        })?;
     let (m0_u, e1_u, e2_u) = bspline_gram_matrices_banded(knots_u, degree_u, nu)?;
     let (m0_v, e1_v, e2_v) = bspline_gram_matrices_banded(knots_v, degree_v, nv)?;
-    let mut triplets = Vec::new();
     for i1 in 0..nu {
         let i2_lo = i1.saturating_sub(degree_u);
         let i2_hi = (i1 + degree_u).min(nu - 1);
@@ -596,6 +678,11 @@ pub(crate) fn surface_fairness_lower_triplets(
                         (true, false) => e2u * m0v + 2.0 * e1u * e1v + m0u * e1v,
                         (false, false) => e1u * m0v + m0u * e1v,
                     };
+                    if !val.is_finite() {
+                        return Err(NurbsError::InvalidRange {
+                            reason: "surface fairness matrix entry overflowed",
+                        });
+                    }
                     if val != 0.0 || r == c {
                         triplets.push((r, c, val));
                     }

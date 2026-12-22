@@ -335,4 +335,37 @@ fn test_sparse_cholesky_plan_and_surface_fairness_invariants() {
     }
     let (q_energy, _) = surface_fairness_energy_and_grad(&quad_cp, 3, &fair);
     assert!((q_energy - 4.0).abs() < 1e-11, "paraboloid fairness energy={q_energy}");
+
+    let mismatched_triplets = vec![(0, 0, 4.0), (1, 1, 4.0), (1, 0, -0.5)];
+    let small_plan = SparseSymbolicPlan::analyze_lower(2, &[(0, 0, 4.0), (1, 1, 4.0)]).unwrap();
+    assert!(matches!(
+        small_plan.factor_numeric(&mismatched_triplets, LinalgPar::Seq),
+        Err(NurbsError::InvalidRange { .. })
+    ));
+
+    let rank_def = vec![(0, 0, 1.0), (1, 0, 1.0), (1, 1, 1.0 + 1e-16)];
+    assert!(matches!(
+        solve_sparse_spd_multi_rhs(2, &rank_def, &[1.0, 1.0], 1, LinalgPar::Seq),
+        Err(NurbsError::SingularSystem { .. })
+    ));
+
+    let ku_tiny = vec![0.0, 0.0, 0.0, 1e-160, 1.0, 1.0, 1.0];
+    let kv_unit = crate::knot::generate_uniform(2, 3).unwrap();
+    let fair_tiny = surface_fairness_lower_triplets(&ku_tiny, 2, 4, &kv_unit, 2, 3).unwrap();
+    assert!(fair_tiny.iter().all(|&(_, _, v)| v.is_finite()));
+    let gu_t = crate::knot::greville_abscissae(2, &ku_tiny).unwrap();
+    let gv_t = crate::knot::greville_abscissae(2, &kv_unit).unwrap();
+    let mut plane_tiny = Vec::with_capacity(4 * 3 * 3);
+    for &u in &gu_t {
+        for &v in &gv_t {
+            plane_tiny.extend_from_slice(&[u, v, 2.0 * u - 3.0 * v + 1.0]);
+        }
+    }
+    let (e_tiny, _) = surface_fairness_energy_and_grad(&plane_tiny, 3, &fair_tiny);
+    assert!(e_tiny <= 1e-10, "tiny-span plane fairness energy={e_tiny}");
+
+    assert!(matches!(
+        SymBandedMatrix::try_new(4_500_001, 4_500_000),
+        Err(NurbsError::InvalidRange { .. })
+    ));
 }

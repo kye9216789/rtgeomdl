@@ -552,6 +552,7 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
             4,
             Some(&ScatteredSurfaceFitOptions {
                 init_mode: SurfaceInitMode::Cylinder,
+                reparam: ScatteredReparamMode::Pdm,
                 ..Default::default()
             }),
             None,
@@ -560,6 +561,105 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
             None,
             None,
         ),
-        Err(NurbsError::InvalidDimension { dim: 2 })
+        Err(NurbsError::InvalidParameters { .. })
     ));
+    assert!(matches!(
+        fit_scattered_surface(
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            2,
+            1,
+            1,
+            2,
+            2,
+            Some(&ScatteredSurfaceFitOptions {
+                init_mode: SurfaceInitMode::Plane,
+                reparam: ScatteredReparamMode::Sdm,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(NurbsError::InvalidParameters { .. })
+    ));
+    assert!(matches!(
+        fit_scattered_surface(
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.2],
+            3,
+            2,
+            2,
+            150_000,
+            150_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(NurbsError::InvalidRange { .. })
+    ));
+    let init_3d = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        vec![0.0, 0.0, f64::from_bits(1), f64::from_bits(1)],
+        vec![0.0, 0.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let err_dim = fit_scattered_surface(
+        &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        2,
+        1,
+        1,
+        2,
+        2,
+        None,
+        None,
+        None,
+        Some(&init_3d),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_dim,
+        NurbsError::InvalidParameters {
+            reason: "initial_surface dimension must match points dimension"
+        }
+    ));
+    let mut sub_pts = Vec::with_capacity(60 * 3);
+    for i in 0..10 {
+        for j in 0..6 {
+            let u = i as f64 / 9.0;
+            let v = j as f64 / 5.0;
+            sub_pts.extend_from_slice(&[u, v, 0.2 * u * v]);
+        }
+    }
+    let sub_res = fit_scattered_surface(
+        &sub_pts,
+        3,
+        2,
+        2,
+        3,
+        3,
+        Some(&ScatteredSurfaceFitOptions {
+            reparam: ScatteredReparamMode::Sdm,
+            max_iter: 5,
+            ..Default::default()
+        }),
+        None,
+        None,
+        Some(&init_3d),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(sub_res.surface.ctrlpts().iter().all(|v| v.is_finite()));
 }

@@ -108,6 +108,28 @@ impl SymBandedMatrix {
         }
     }
 
+    pub(crate) fn try_new(n: usize, bandwidth: usize) -> Result<Self, NurbsError> {
+        const MAX_BANDED_ELEMS: usize = 64_000_000;
+        let len = bandwidth
+            .checked_add(1)
+            .and_then(|w| n.checked_mul(w))
+            .ok_or(NurbsError::InvalidRange {
+                reason: "symmetric banded matrix size overflows usize",
+            })?;
+        if len > MAX_BANDED_ELEMS {
+            return Err(NurbsError::InvalidRange {
+                reason: "symmetric banded matrix size exceeds available memory",
+            });
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "symmetric banded matrix size exceeds available memory",
+            })?;
+        data.resize(len, 0.0_f64);
+        Ok(Self { n, bandwidth, data })
+    }
+
     #[inline]
     pub fn dim(&self) -> usize {
         self.n

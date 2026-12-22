@@ -1,10 +1,11 @@
 use crate::basis::{basis_funs_into, find_span, Side};
 use crate::error::NurbsError;
-use crate::fitting::{normalize_data, scaled_max_rms};
+use crate::fitting::normalize_data;
 use crate::knot::{generate_uniform, validate_knot_vector};
 use crate::linalg::{
-    solve_dense_lu, solve_sparse_spd_multi_rhs, surface_fairness_energy_and_grad,
-    surface_fairness_lower_triplets, symmetric_eigen_dense, LinalgPar, SparseSymbolicPlan,
+    solve_dense_lu, solve_dense_qr_lstsq, solve_sparse_spd_multi_rhs,
+    surface_fairness_energy_and_grad, surface_fairness_lower_triplets, symmetric_eigen_dense,
+    LinalgPar, SparseSymbolicPlan,
 };
 use crate::param::{dist, dot, norm, safe_unit_vec};
 use crate::surface::{NurbsSurface, SurfaceProjectionOptions};
@@ -59,10 +60,50 @@ pub struct ScatteredSurfaceFitResult {
 }
 
 const DIRECT_ACCUM_MAX_ELEMS: usize = 4_000_000;
+const FALLBACK_TRIPLET_CAP: usize = 2_000_000;
 const LM_INIT_DAMPING: f64 = 1e-4;
 const LM_MIN_DAMPING: f64 = 1e-14;
 const LM_MAX_DAMPING: f64 = 1e8;
 const LM_MAX_TRIALS: usize = 12;
+const MAX_CENTER_NORM_RATIO: f64 = 1e5;
+
+#[inline]
+fn safe_span_positive(lo: f64, hi: f64) -> bool {
+    let span = hi - lo;
+    if span.is_finite() {
+        span > 0.0
+    } else {
+        let half = 0.5 * hi - 0.5 * lo;
+        half.is_finite() && half > 0.0
+    }
+}
+
+#[inline]
+fn safe_norm_ratio(val: f64, lo: f64, hi: f64) -> Option<f64> {
+    let span = hi - lo;
+    if span.is_finite() {
+        if span <= 0.0 {
+            return None;
+        }
+        Some(((val - lo) / span).clamp(0.0, 1.0))
+    } else {
+        let half = 0.5 * hi - 0.5 * lo;
+        if !half.is_finite() || half <= 0.0 {
+            return None;
+        }
+        Some(((0.5 * val - 0.5 * lo) / half).clamp(0.0, 1.0))
+    }
+}
+
+#[inline]
+fn safe_dom_tol(lo: f64, hi: f64) -> f64 {
+    let span = hi - lo;
+    if span.is_finite() {
+        1e-12 * span
+    } else {
+        2e-12 * (0.5 * hi - 0.5 * lo)
+    }
+}
 
 #[inline]
 fn interp_domain(lo: f64, hi: f64, t: f64) -> f64 {
@@ -74,6 +115,19 @@ fn interp_domain(lo: f64, hi: f64, t: f64) -> f64 {
         (1.0 - tc) * lo + tc * hi
     };
     val.clamp(lo, hi)
+}
+
+#[inline]
+fn point_weight_at(weights: Option<&[f64]>, k: usize) -> f64 {
+    weights.map_or(1.0, |ws| ws[k])
+}
+
+fn try_vec_zero(len: usize, reason: &'static str) -> Result<Vec<f64>, NurbsError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| NurbsError::InvalidRange { reason })?;
+    v.resize(len, 0.0_f64);
+    Ok(v)
 }
 
 fn validate_scattered_options(opts: &ScatteredSurfaceFitOptions) -> Result<(), NurbsError> {
@@ -120,8 +174,7 @@ pub(crate) fn resolve_surface_fit_knots(
             let mut k = generate_uniform(degree_u, num_ctrlpts_u)?;
             if let Some((us, _)) = init_params {
                 let (lo, hi) = finite_minmax(us, "params_u")?;
-                let half_span = 0.5 * hi - 0.5 * lo;
-                if !half_span.is_finite() || half_span <= 0.0 {
+                if !safe_span_positive(lo, hi) {
                     return Err(NurbsError::InvalidParameters {
                         reason: "init_params params_u must have strictly positive span",
                     });
@@ -142,8 +195,7 @@ pub(crate) fn resolve_surface_fit_knots(
             let mut k = generate_uniform(degree_v, num_ctrlpts_v)?;
             if let Some((_, vs)) = init_params {
                 let (lo, hi) = finite_minmax(vs, "params_v")?;
-                let half_span = 0.5 * hi - 0.5 * lo;
-                if !half_span.is_finite() || half_span <= 0.0 {
+                if !safe_span_positive(lo, hi) {
                     return Err(NurbsError::InvalidParameters {
                         reason: "init_params params_v must have strictly positive span",
                     });
@@ -182,10 +234,19 @@ fn finite_minmax(vals: &[f64], context: &'static str) -> Result<(f64, f64), Nurb
     Ok((lo, hi))
 }
 
-fn map_linear_to_domain(vals: &[f64], dom_min: f64, dom_max: f64) -> Option<Vec<f64>> {
+fn map_linear_to_domain_active(
+    vals: &[f64],
+    weights: Option<&[f64]>,
+    dom_min: f64,
+    dom_max: f64,
+    min_span: f64,
+) -> Option<Vec<f64>> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    for &v in vals {
+    for (k, &v) in vals.iter().enumerate() {
+        if point_weight_at(weights, k) <= 0.0 {
+            continue;
+        }
         if !v.is_finite() {
             return None;
         }
@@ -196,30 +257,45 @@ fn map_linear_to_domain(vals: &[f64], dom_min: f64, dom_max: f64) -> Option<Vec<
             hi = v;
         }
     }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
     let src_span = hi - lo;
-    if !src_span.is_finite() || src_span <= 1e-14 {
+    if !src_span.is_finite() || src_span <= min_span {
         return None;
     }
     let mut out = Vec::with_capacity(vals.len());
     for &v in vals {
-        let t = ((v - lo) / src_span).clamp(0.0, 1.0);
+        let t = if v.is_finite() {
+            ((v - lo) / src_span).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         out.push(interp_domain(dom_min, dom_max, t));
     }
     Some(out)
 }
 
-fn unwrap_angles_largest_gap(angles: &[f64]) -> Option<Vec<f64>> {
-    let m = angles.len();
-    if m < 2 {
+fn unwrap_angles_largest_gap_active(angles: &[f64], weights: Option<&[f64]>) -> Option<Vec<f64>> {
+    let mut sorted = Vec::with_capacity(angles.len());
+    for (k, &a) in angles.iter().enumerate() {
+        if point_weight_at(weights, k) > 0.0 {
+            if !a.is_finite() {
+                return None;
+            }
+            sorted.push(a);
+        }
+    }
+    if sorted.len() < 2 {
         return None;
     }
-    let mut sorted: Vec<f64> = angles.to_vec();
     sorted.sort_by(f64::total_cmp);
+    let n_act = sorted.len();
     let mut max_gap = -1.0_f64;
     let mut cut = 0.0_f64;
-    for i in 0..m {
+    for i in 0..n_act {
         let a = sorted[i];
-        let b = if i + 1 < m {
+        let b = if i + 1 < n_act {
             sorted[i + 1]
         } else {
             sorted[0] + TAU
@@ -233,8 +309,12 @@ fn unwrap_angles_largest_gap(angles: &[f64]) -> Option<Vec<f64>> {
     if cut > PI {
         cut -= TAU;
     }
-    let mut unwrapped = Vec::with_capacity(m);
+    let mut unwrapped = Vec::with_capacity(angles.len());
     for &a in angles {
+        if !a.is_finite() {
+            unwrapped.push(0.0);
+            continue;
+        }
         let mut shifted = a - cut;
         while shifted < 0.0 {
             shifted += TAU;
@@ -253,6 +333,142 @@ fn cross3(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+fn canonicalize_sign(v: &mut [f64]) {
+    for &x in v.iter() {
+        if x.abs() >= 1e-12 {
+            if x < 0.0 {
+                for slot in v.iter_mut() {
+                    *slot = -*slot;
+                }
+            }
+            return;
+        }
+    }
+}
+
+struct WeightedNormalizedData {
+    points: Vec<f64>,
+    center: Vec<f64>,
+    scale: f64,
+    active_indices: Vec<usize>,
+    has_zero_weights: bool,
+}
+
+impl WeightedNormalizedData {
+    fn unscale_ctrlpts(&self, ctrlpts: &mut [f64], dim: usize) {
+        for pt in ctrlpts.chunks_exact_mut(dim) {
+            for (d, slot) in pt.iter_mut().enumerate().take(dim) {
+                *slot = *slot * self.scale + self.center[d];
+            }
+        }
+    }
+}
+
+fn normalize_weighted_points(
+    points: &[f64],
+    dim: usize,
+    weights: Option<&[f64]>,
+) -> Result<WeightedNormalizedData, NurbsError> {
+    if dim == 0 {
+        return Err(NurbsError::InvalidDimension { dim });
+    }
+    if points.is_empty() {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    if points.len() % dim != 0 {
+        return Err(NurbsError::InvalidParameters {
+            reason: "points length must be a multiple of dim",
+        });
+    }
+    for (idx, &v) in points.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(NurbsError::NonFiniteValue {
+                context: "points",
+                index: idx,
+                value: v,
+            });
+        }
+    }
+    let m = points.len() / dim;
+    let Some(ws) = weights else {
+        let nd = normalize_data(points, dim)?;
+        return Ok(WeightedNormalizedData {
+            points: nd.points,
+            center: nd.center,
+            scale: nd.scale,
+            active_indices: (0..m).collect(),
+            has_zero_weights: false,
+        });
+    };
+    let mut active_indices = Vec::with_capacity(m);
+    let mut active_pts = Vec::with_capacity(points.len());
+    for (k, &w) in ws.iter().enumerate() {
+        if w > 0.0 {
+            active_indices.push(k);
+            active_pts.extend_from_slice(&points[k * dim..(k + 1) * dim]);
+        }
+    }
+    if active_indices.is_empty() {
+        return Err(NurbsError::InvalidParameters {
+            reason: "point_weights must contain at least one positive weight",
+        });
+    }
+    let has_zero_weights = active_indices.len() < m;
+    let nd_active = normalize_data(&active_pts, dim)?;
+    let mut norm_all = vec![0.0_f64; points.len()];
+    for (pos, &k) in active_indices.iter().enumerate() {
+        norm_all[k * dim..(k + 1) * dim]
+            .copy_from_slice(&nd_active.points[pos * dim..(pos + 1) * dim]);
+    }
+    if has_zero_weights {
+        for (k, &w) in ws.iter().enumerate() {
+            if w == 0.0 {
+                let src = &points[k * dim..(k + 1) * dim];
+                let dst = &mut norm_all[k * dim..(k + 1) * dim];
+                for d in 0..dim {
+                    let s = (src[d] - nd_active.center[d]) / nd_active.scale;
+                    dst[d] = if s.is_finite() { s } else { 0.0 };
+                }
+            }
+        }
+    }
+    Ok(WeightedNormalizedData {
+        points: norm_all,
+        center: nd_active.center,
+        scale: nd_active.scale,
+        active_indices,
+        has_zero_weights,
+    })
+}
+
+fn weighted_max_rms(dists: &[f64], weights: Option<&[f64]>) -> (f64, f64) {
+    let mut max_d = 0.0_f64;
+    let mut w_sum = 0.0_f64;
+    for (k, &d) in dists.iter().enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        if d > max_d {
+            max_d = d;
+        }
+        w_sum += w;
+    }
+    if max_d == 0.0 || w_sum == 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut sum_sq = 0.0_f64;
+    for (k, &d) in dists.iter().enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        let r = d / max_d;
+        sum_sq += w * r * r;
+    }
+    (max_d, max_d * (sum_sq / w_sum).sqrt())
 }
 
 struct PcaFrame {
@@ -274,58 +490,188 @@ struct ProjectedObjective {
     dists: Vec<f64>,
 }
 
-fn pca_frame(norm_pts: &[f64], m: usize, dim: usize) -> Result<PcaFrame, NurbsError> {
-    let mut mean = vec![0.0_f64; dim];
-    for pt in norm_pts.chunks_exact(dim) {
-        for d in 0..dim {
-            mean[d] += pt[d];
+fn leading_cov_eigenvector(
+    centered: &[f64],
+    m: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+) -> Result<Option<Vec<f64>>, NurbsError> {
+    let mut max_r = 0.0_f64;
+    let mut w_sum = 0.0_f64;
+    for k in 0..m {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        w_sum += w;
+        let r = norm(&centered[k * dim..(k + 1) * dim]);
+        if r > max_r {
+            max_r = r;
         }
     }
-    let inv_m = 1.0 / m as f64;
-    for v in &mut mean {
-        *v *= inv_m;
+    if max_r == 0.0 || !max_r.is_finite() || w_sum <= 0.0 {
+        return Ok(None);
     }
+    let inv_w = 1.0 / w_sum;
     let mut cov = vec![0.0_f64; dim * dim];
-    for pt in norm_pts.chunks_exact(dim) {
+    for k in 0..m {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        let wk = w * inv_w;
+        let pt = &centered[k * dim..(k + 1) * dim];
         for a in 0..dim {
-            let da = pt[a] - mean[a];
+            let da = pt[a] / max_r;
+            let w_da = wk * da;
             for b in 0..=a {
-                cov[a * dim + b] += da * (pt[b] - mean[b]);
+                cov[a * dim + b] += w_da * (pt[b] / max_r);
             }
         }
     }
     for a in 0..dim {
         for b in 0..=a {
-            let val = cov[a * dim + b] * inv_m;
-            cov[a * dim + b] = val;
-            cov[b * dim + a] = val;
+            cov[b * dim + a] = cov[a * dim + b];
         }
     }
-    let (_, mut evecs) = symmetric_eigen_dense(&cov, dim, LinalgPar::Seq)?;
-    for col in 0..dim {
-        let mut sign = 1.0_f64;
-        for row in 0..dim {
-            let v = evecs[row * dim + col];
-            if v.abs() >= 1e-12 {
-                if v < 0.0 {
-                    sign = -1.0;
+    let (_, evecs) = symmetric_eigen_dense(&cov, dim, LinalgPar::Seq)?;
+    let mut v = vec![0.0_f64; dim];
+    for d in 0..dim {
+        v[d] = evecs[d * dim + (dim - 1)];
+    }
+    let mut u = vec![0.0_f64; dim];
+    if safe_unit_vec(&v, &mut u).is_none() {
+        return Ok(None);
+    }
+    canonicalize_sign(&mut u);
+    Ok(Some(u))
+}
+
+fn pca_frame(
+    norm_pts: &[f64],
+    m: usize,
+    dim: usize,
+    weights: Option<&[f64]>,
+) -> Result<PcaFrame, NurbsError> {
+    let mut mean = vec![0.0_f64; dim];
+    let mut w_sum = 0.0_f64;
+    for k in 0..m {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        w_sum += w;
+        let pt = &norm_pts[k * dim..(k + 1) * dim];
+        for d in 0..dim {
+            mean[d] += w * pt[d];
+        }
+    }
+    if w_sum <= 0.0 {
+        return Err(NurbsError::InvalidParameters {
+            reason: "point_weights must contain at least one positive weight",
+        });
+    }
+    let inv_w = 1.0 / w_sum;
+    for v in &mut mean {
+        *v *= inv_w;
+    }
+
+    let mut centered = vec![0.0_f64; m * dim];
+    for k in 0..m {
+        if point_weight_at(weights, k) <= 0.0 {
+            continue;
+        }
+        let src = &norm_pts[k * dim..(k + 1) * dim];
+        let dst = &mut centered[k * dim..(k + 1) * dim];
+        for d in 0..dim {
+            dst[d] = src[d] - mean[d];
+        }
+    }
+
+    let mut basis_desc: Vec<Vec<f64>> = Vec::with_capacity(dim);
+    let mut work = centered;
+    for _ in 0..dim {
+        let cand = leading_cov_eigenvector(&work, m, dim, weights)?;
+        let mut next_vec = match cand {
+            Some(mut v) => {
+                for prev in &basis_desc {
+                    let p = dot(&v, prev);
+                    for d in 0..dim {
+                        v[d] -= p * prev[d];
+                    }
                 }
-                break;
+                let mut u = vec![0.0_f64; dim];
+                if safe_unit_vec(&v, &mut u).is_some() {
+                    canonicalize_sign(&mut u);
+                    Some(u)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        if next_vec.is_none() {
+            if dim == 3 && basis_desc.len() == 2 {
+                let a = [basis_desc[0][0], basis_desc[0][1], basis_desc[0][2]];
+                let b = [basis_desc[1][0], basis_desc[1][1], basis_desc[1][2]];
+                let c = cross3(&a, &b);
+                let mut u = [0.0_f64; 3];
+                if safe_unit_vec(&c, &mut u).is_some() {
+                    canonicalize_sign(&mut u);
+                    next_vec = Some(u.to_vec());
+                }
+            }
+            if next_vec.is_none() {
+                for axis in 0..dim {
+                    let mut e = vec![0.0_f64; dim];
+                    e[axis] = 1.0;
+                    for prev in &basis_desc {
+                        let p = dot(&e, prev);
+                        for d in 0..dim {
+                            e[d] -= p * prev[d];
+                        }
+                    }
+                    let mut u = vec![0.0_f64; dim];
+                    if safe_unit_vec(&e, &mut u).is_some() {
+                        canonicalize_sign(&mut u);
+                        next_vec = Some(u);
+                        break;
+                    }
+                }
             }
         }
-        if sign < 0.0 {
-            for row in 0..dim {
-                evecs[row * dim + col] = -evecs[row * dim + col];
+        let v = next_vec.ok_or(NurbsError::InvalidParameters {
+            reason: "failed to construct orthonormal PCA frame",
+        })?;
+        for k in 0..m {
+            if point_weight_at(weights, k) <= 0.0 {
+                continue;
             }
+            let row = &mut work[k * dim..(k + 1) * dim];
+            let p = dot(row, &v);
+            for d in 0..dim {
+                row[d] -= p * v[d];
+            }
+        }
+        basis_desc.push(v);
+    }
+
+    let mut evecs = vec![0.0_f64; dim * dim];
+    for col in 0..dim {
+        let src = &basis_desc[dim - 1 - col];
+        for row in 0..dim {
+            evecs[row * dim + col] = src[row];
         }
     }
     Ok(PcaFrame { mean, evecs })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parameterize_plane(
     norm_pts: &[f64],
     m: usize,
     dim: usize,
+    weights: Option<&[f64]>,
     mean: &[f64],
     evecs: &[f64],
     u_dom: (f64, f64),
@@ -338,7 +684,14 @@ fn parameterize_plane(
     let col_v = dim - 2;
     let mut s_vals = Vec::with_capacity(m);
     let mut t_vals = Vec::with_capacity(m);
-    for pt in norm_pts.chunks_exact(dim) {
+    let mut v1_max_abs = 0.0_f64;
+    for d in 0..dim {
+        v1_max_abs = v1_max_abs.max(evecs[d * dim + col_u].abs());
+    }
+    let mut s_lo = f64::INFINITY;
+    let mut s_hi = f64::NEG_INFINITY;
+    for k in 0..m {
+        let pt = &norm_pts[k * dim..(k + 1) * dim];
         let mut s = 0.0_f64;
         let mut t = 0.0_f64;
         for d in 0..dim {
@@ -346,39 +699,90 @@ fn parameterize_plane(
             s += delta * evecs[d * dim + col_u];
             t += delta * evecs[d * dim + col_v];
         }
+        if point_weight_at(weights, k) > 0.0 {
+            s_lo = s_lo.min(s);
+            s_hi = s_hi.max(s);
+        }
         s_vals.push(s);
         t_vals.push(t);
     }
-    let us = map_linear_to_domain(&s_vals, u_dom.0, u_dom.1)?;
-    let vs = map_linear_to_domain(&t_vals, v_dom.0, v_dom.1)?;
+    let s_span = s_hi - s_lo;
+    if !s_span.is_finite() || s_span <= 1e-14 {
+        return None;
+    }
+    let leak = (1.0 - v1_max_abs).max(0.0).sqrt();
+    let t_min_span = 16.0 * f64::EPSILON * s_span * leak;
+    let us = map_linear_to_domain_active(&s_vals, weights, u_dom.0, u_dom.1, 1e-14)?;
+    let vs = map_linear_to_domain_active(&t_vals, weights, v_dom.0, v_dom.1, t_min_span)?;
     Some((us, vs))
 }
 
-fn fit_circle_center_2d(xs: &[f64], ys: &[f64]) -> (f64, f64) {
+fn fit_circle_center_2d(xs: &[f64], ys: &[f64], weights: Option<&[f64]>) -> Option<(f64, f64)> {
     let mut ata = [0.0_f64; 9];
     let mut atb = [0.0_f64; 3];
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
+    for (k, (&x, &y)) in xs.iter().zip(ys.iter()).enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
         let row = [2.0 * x, 2.0 * y, 1.0];
         let rhs = x * x + y * y;
         for r in 0..3 {
-            atb[r] += row[r] * rhs;
+            atb[r] += w * row[r] * rhs;
             for c in 0..3 {
-                ata[r * 3 + c] += row[r] * row[c];
+                ata[r * 3 + c] += w * row[r] * row[c];
             }
         }
     }
-    if let Ok(sol) = solve_dense_lu(&ata, 3, &atb, 1, LinalgPar::Seq) {
-        let (cx, cy) = (sol[0], sol[1]);
-        if cx.is_finite() && cy.is_finite() && cx.hypot(cy) <= 10.0 {
-            return (cx, cy);
-        }
+    let sol = solve_dense_lu(&ata, 3, &atb, 1, LinalgPar::Seq).ok()?;
+    let (cx, cy) = (sol[0], sol[1]);
+    if !cx.is_finite() || !cy.is_finite() || cx.hypot(cy) > MAX_CENTER_NORM_RATIO {
+        return None;
     }
-    (0.0, 0.0)
+    let mut r_sum = 0.0_f64;
+    let mut w_sum = 0.0_f64;
+    let mut min_r = f64::INFINITY;
+    for (k, (&x, &y)) in xs.iter().zip(ys.iter()).enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        let r = (x - cx).hypot(y - cy);
+        if !r.is_finite() {
+            return None;
+        }
+        r_sum += w * r;
+        w_sum += w;
+        min_r = min_r.min(r);
+    }
+    if w_sum <= 0.0 {
+        return None;
+    }
+    let mean_r = r_sum / w_sum;
+    if !mean_r.is_finite() || mean_r <= 1e-10 || min_r < 0.25 * mean_r {
+        return None;
+    }
+    let mut var_r = 0.0_f64;
+    for (k, (&x, &y)) in xs.iter().zip(ys.iter()).enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        let dr = (x - cx).hypot(y - cy) - mean_r;
+        var_r += w * dr * dr;
+    }
+    let cv = (var_r / w_sum).sqrt() / mean_r;
+    if !cv.is_finite() || cv >= 0.35 {
+        return None;
+    }
+    Some((cx, cy))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parameterize_cylinder(
     norm_pts: &[f64],
     m: usize,
+    weights: Option<&[f64]>,
     mean: &[f64],
     evecs: &[f64],
     u_dom: (f64, f64),
@@ -412,35 +816,48 @@ fn parameterize_cylinder(
             ys.push(dot(&d, &c_axis));
             zs.push(dot(&d, &axis));
         }
-        let Some(vs) = map_linear_to_domain(&zs, v_dom.0, v_dom.1) else {
+        let Some(vs) = map_linear_to_domain_active(&zs, weights, v_dom.0, v_dom.1, 1e-14) else {
             continue;
         };
-        let (cx, cy) = fit_circle_center_2d(&xs, &ys);
-        let mut radii = Vec::with_capacity(m);
+        let (cx, cy) = fit_circle_center_2d(&xs, &ys, weights).unwrap_or((0.0, 0.0));
+        let mut r_sum = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        let mut min_r = f64::INFINITY;
         let mut angles = Vec::with_capacity(m);
-        for (&x, &y) in xs.iter().zip(ys.iter()) {
+        for (k, (&x, &y)) in xs.iter().zip(ys.iter()).enumerate() {
             let dx = x - cx;
             let dy = y - cy;
-            radii.push(dx.hypot(dy));
+            let r = dx.hypot(dy);
+            if point_weight_at(weights, k) > 0.0 {
+                let w = point_weight_at(weights, k);
+                r_sum += w * r;
+                w_sum += w;
+                min_r = min_r.min(r);
+            }
             angles.push(dy.atan2(dx));
         }
-        let mean_r = radii.iter().sum::<f64>() / m as f64;
-        if !mean_r.is_finite() || mean_r <= 1e-10 {
+        if w_sum <= 0.0 {
             continue;
         }
-        let var_r = radii
-            .iter()
-            .map(|&r| {
-                let dr = r - mean_r;
-                dr * dr
-            })
-            .sum::<f64>()
-            / m as f64;
-        let cv = var_r.sqrt() / mean_r;
-        let Some(unwrapped) = unwrap_angles_largest_gap(&angles) else {
+        let mean_r = r_sum / w_sum;
+        if !mean_r.is_finite() || mean_r <= 1e-10 || min_r < 0.1 * mean_r {
+            continue;
+        }
+        let mut var_r = 0.0_f64;
+        for (k, (&x, &y)) in xs.iter().zip(ys.iter()).enumerate() {
+            let w = point_weight_at(weights, k);
+            if w <= 0.0 {
+                continue;
+            }
+            let dr = (x - cx).hypot(y - cy) - mean_r;
+            var_r += w * dr * dr;
+        }
+        let cv = (var_r / w_sum).sqrt() / mean_r;
+        let Some(unwrapped) = unwrap_angles_largest_gap_active(&angles, weights) else {
             continue;
         };
-        let Some(us) = map_linear_to_domain(&unwrapped, u_dom.0, u_dom.1) else {
+        let Some(us) = map_linear_to_domain_active(&unwrapped, weights, u_dom.0, u_dom.1, 1e-14)
+        else {
             continue;
         };
         if cv < best_score {
@@ -451,54 +868,116 @@ fn parameterize_cylinder(
     best_params
 }
 
-fn fit_sphere_center_3d(norm_pts: &[f64], mean: &[f64]) -> [f64; 3] {
+fn fit_sphere_center_3d(
+    norm_pts: &[f64],
+    weights: Option<&[f64]>,
+    mean: &[f64],
+) -> Option<[f64; 3]> {
     let mut ata = [0.0_f64; 16];
     let mut atb = [0.0_f64; 4];
-    for pt in norm_pts.chunks_exact(3) {
+    for (k, pt) in norm_pts.chunks_exact(3).enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
         let x = pt[0] - mean[0];
         let y = pt[1] - mean[1];
         let z = pt[2] - mean[2];
         let row = [2.0 * x, 2.0 * y, 2.0 * z, 1.0];
         let rhs = x * x + y * y + z * z;
         for r in 0..4 {
-            atb[r] += row[r] * rhs;
+            atb[r] += w * row[r] * rhs;
             for c in 0..4 {
-                ata[r * 4 + c] += row[r] * row[c];
+                ata[r * 4 + c] += w * row[r] * row[c];
             }
         }
     }
-    if let Ok(sol) = solve_dense_lu(&ata, 4, &atb, 1, LinalgPar::Seq) {
-        let c = [sol[0], sol[1], sol[2]];
-        if c.iter().all(|v| v.is_finite()) && norm(&c) <= 10.0 {
-            return [mean[0] + c[0], mean[1] + c[1], mean[2] + c[2]];
-        }
+    let sol = solve_dense_lu(&ata, 4, &atb, 1, LinalgPar::Seq).ok()?;
+    let c = [sol[0], sol[1], sol[2]];
+    if !c.iter().all(|v| v.is_finite()) || norm(&c) > MAX_CENTER_NORM_RATIO {
+        return None;
     }
-    [mean[0], mean[1], mean[2]]
+    let center = [mean[0] + c[0], mean[1] + c[1], mean[2] + c[2]];
+    let mut r_sum = 0.0_f64;
+    let mut w_sum = 0.0_f64;
+    let mut min_r = f64::INFINITY;
+    for (k, pt) in norm_pts.chunks_exact(3).enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        let d = [pt[0] - center[0], pt[1] - center[1], pt[2] - center[2]];
+        let r = norm(&d);
+        if !r.is_finite() {
+            return None;
+        }
+        r_sum += w * r;
+        w_sum += w;
+        min_r = min_r.min(r);
+    }
+    if w_sum <= 0.0 {
+        return None;
+    }
+    let mean_r = r_sum / w_sum;
+    if !mean_r.is_finite() || mean_r <= 1e-10 || min_r < 0.25 * mean_r {
+        return None;
+    }
+    let mut var_r = 0.0_f64;
+    for (k, pt) in norm_pts.chunks_exact(3).enumerate() {
+        let w = point_weight_at(weights, k);
+        if w <= 0.0 {
+            continue;
+        }
+        let d = [pt[0] - center[0], pt[1] - center[1], pt[2] - center[2]];
+        let dr = norm(&d) - mean_r;
+        var_r += w * dr * dr;
+    }
+    let cv = (var_r / w_sum).sqrt() / mean_r;
+    if !cv.is_finite() || cv >= 0.35 {
+        return None;
+    }
+    Some(center)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parameterize_sphere(
     norm_pts: &[f64],
     m: usize,
+    weights: Option<&[f64]>,
     mean: &[f64],
     evecs: &[f64],
     u_dom: (f64, f64),
     v_dom: (f64, f64),
 ) -> Option<(Vec<f64>, Vec<f64>)> {
-    let center = fit_sphere_center_3d(norm_pts, mean);
+    let center = fit_sphere_center_3d(norm_pts, weights, mean)?;
     let mut dirs = Vec::with_capacity(m);
     let mut mean_dir = [0.0_f64; 3];
-    for pt in norm_pts.chunks_exact(3) {
+    let mut w_sum = 0.0_f64;
+    for (k, pt) in norm_pts.chunks_exact(3).enumerate() {
         let d = [pt[0] - center[0], pt[1] - center[1], pt[2] - center[2]];
         let mut u = [0.0_f64; 3];
-        safe_unit_vec(&d, &mut u)?;
-        for k in 0..3 {
-            mean_dir[k] += u[k];
+        let w = point_weight_at(weights, k);
+        if safe_unit_vec(&d, &mut u).is_none() {
+            if w > 0.0 {
+                return None;
+            }
+            dirs.push([1.0, 0.0, 0.0]);
+            continue;
+        }
+        if w > 0.0 {
+            for c in 0..3 {
+                mean_dir[c] += w * u[c];
+            }
+            w_sum += w;
         }
         dirs.push(u);
     }
-    let inv_m = 1.0 / m as f64;
+    if w_sum <= 0.0 {
+        return None;
+    }
+    let inv_w = 1.0 / w_sum;
     for v in &mut mean_dir {
-        *v *= inv_m;
+        *v *= inv_w;
     }
     let axes: [[f64; 3]; 3] = [
         [evecs[0], evecs[3], evecs[6]],
@@ -566,9 +1045,9 @@ fn parameterize_sphere(
         az.push(y.atan2(x));
         el.push(z.asin().clamp(-FRAC_PI_2, FRAC_PI_2));
     }
-    let unwrapped = unwrap_angles_largest_gap(&az)?;
-    let us = map_linear_to_domain(&unwrapped, u_dom.0, u_dom.1)?;
-    let vs = map_linear_to_domain(&el, v_dom.0, v_dom.1)?;
+    let unwrapped = unwrap_angles_largest_gap_active(&az, weights)?;
+    let us = map_linear_to_domain_active(&unwrapped, weights, u_dom.0, u_dom.1, 1e-14)?;
+    let vs = map_linear_to_domain_active(&el, weights, v_dom.0, v_dom.1, 1e-14)?;
     Some((us, vs))
 }
 
@@ -586,10 +1065,16 @@ fn eval_basis_rows_2d(
     let m = us.len();
     let p1 = degree_u + 1;
     let q1 = degree_v + 1;
+    let vals_u_len = m.checked_mul(p1).ok_or(NurbsError::InvalidRange {
+        reason: "basis row buffer overflows usize",
+    })?;
+    let vals_v_len = m.checked_mul(q1).ok_or(NurbsError::InvalidRange {
+        reason: "basis row buffer overflows usize",
+    })?;
     let mut spans_u = Vec::with_capacity(m);
     let mut spans_v = Vec::with_capacity(m);
-    let mut vals_u = vec![0.0_f64; m * p1];
-    let mut vals_v = vec![0.0_f64; m * q1];
+    let mut vals_u = try_vec_zero(vals_u_len, "basis row buffer exceeds available memory")?;
+    let mut vals_v = try_vec_zero(vals_v_len, "basis row buffer exceeds available memory")?;
     let mut left_u = vec![0.0_f64; p1];
     let mut right_u = vec![0.0_f64; p1];
     let mut left_v = vec![0.0_f64; q1];
@@ -628,6 +1113,13 @@ fn eval_basis_rows_2d(
     })
 }
 
+struct PdmNormalSystem {
+    triplets: Vec<(usize, usize, f64)>,
+    rhs: Vec<f64>,
+    max_diag: f64,
+    has_zero_diag: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_pdm_normal_triplets(
     rows: &BasisRows2d,
@@ -638,25 +1130,43 @@ fn assemble_pdm_normal_triplets(
     degree_v: usize,
     nu: usize,
     nv: usize,
-) -> (Vec<(usize, usize, f64)>, Vec<f64>, f64) {
+) -> Result<PdmNormalSystem, NurbsError> {
     let m = rows.spans_u.len();
-    let n_total = nu * nv;
+    let n_total = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
+        reason: "surface control net size overflows usize",
+    })?;
+    let rhs_len = n_total.checked_mul(dim).ok_or(NurbsError::InvalidRange {
+        reason: "surface rhs buffer overflows usize",
+    })?;
     let p1 = degree_u + 1;
     let q1 = degree_v + 1;
-    let wu = 2 * degree_u + 1;
-    let wv = 2 * degree_v + 1;
-    let slot_per_row = wu * wv;
-    let mut rhs = vec![0.0_f64; n_total * dim];
-    let mut diag = vec![0.0_f64; n_total];
+    let wu = degree_u
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "band width overflows usize",
+        })?;
+    let wv = degree_v
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "band width overflows usize",
+        })?;
+    let slot_per_row = wu.checked_mul(wv);
+    let mut rhs = try_vec_zero(rhs_len, "surface rhs buffer exceeds available memory")?;
+    let mut diag = try_vec_zero(n_total, "surface diagonal buffer exceeds available memory")?;
 
-    let use_direct = n_total
-        .checked_mul(slot_per_row)
-        .is_some_and(|sz| sz <= DIRECT_ACCUM_MAX_ELEMS);
+    let direct_elems = slot_per_row.and_then(|s| n_total.checked_mul(s));
+    let use_direct = direct_elems.is_some_and(|sz| sz <= DIRECT_ACCUM_MAX_ELEMS);
 
     if use_direct {
-        let mut band = vec![0.0_f64; n_total * slot_per_row];
+        let slot_per_row = slot_per_row.unwrap();
+        let mut band = try_vec_zero(
+            direct_elems.unwrap(),
+            "normal equation band exceeds available memory",
+        )?;
         for k in 0..m {
-            let wk = weights.map_or(1.0, |ws| ws[k]);
+            let wk = point_weight_at(weights, k);
             if wk == 0.0 {
                 continue;
             }
@@ -737,13 +1247,33 @@ fn assemble_pdm_normal_triplets(
                 }
             }
         }
+        let has_zero_diag = diag.contains(&0.0);
         let max_diag = diag.into_iter().fold(0.0_f64, f64::max);
-        return (triplets, rhs, max_diag);
+        return Ok(PdmNormalSystem {
+            triplets,
+            rhs,
+            max_diag,
+            has_zero_diag,
+        });
     }
 
-    let mut triplets = Vec::with_capacity(m * (p1 * q1) * (p1 * q1 + 1) / 2);
+    let active_m = match weights {
+        Some(ws) => ws.iter().filter(|&&w| w > 0.0).count(),
+        None => m,
+    };
+    let per_pt = p1
+        .checked_mul(q1)
+        .and_then(|s| s.checked_mul(s.saturating_add(1)))
+        .map_or(FALLBACK_TRIPLET_CAP, |v| v / 2);
+    let est = active_m.saturating_mul(per_pt).min(FALLBACK_TRIPLET_CAP);
+    let mut triplets = Vec::new();
+    triplets
+        .try_reserve(est)
+        .map_err(|_| NurbsError::InvalidRange {
+            reason: "normal equation triplet buffer exceeds available memory",
+        })?;
     for k in 0..m {
-        let wk = weights.map_or(1.0, |ws| ws[k]);
+        let wk = point_weight_at(weights, k);
         if wk == 0.0 {
             continue;
         }
@@ -785,8 +1315,95 @@ fn assemble_pdm_normal_triplets(
             }
         }
     }
+    let has_zero_diag = diag.contains(&0.0);
     let max_diag = diag.into_iter().fold(0.0_f64, f64::max);
-    (triplets, rhs, max_diag)
+    Ok(PdmNormalSystem {
+        triplets,
+        rhs,
+        max_diag,
+        has_zero_diag,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_pdm_dense_qr(
+    rows: &BasisRows2d,
+    norm_pts: &[f64],
+    weights: Option<&[f64]>,
+    dim: usize,
+    degree_u: usize,
+    degree_v: usize,
+    nu: usize,
+    nv: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    const MAX_QR_CTRLPTS: usize = 512;
+    const MAX_QR_ELEMS: usize = 16_000_000;
+    let m = rows.spans_u.len();
+    let n_total = nu * nv;
+    if n_total > MAX_QR_CTRLPTS {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
+    }
+    let active_m = match weights {
+        Some(ws) => ws.iter().filter(|&&w| w > 0.0).count(),
+        None => m,
+    };
+    if active_m < n_total {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
+    }
+    let a_len = active_m
+        .checked_mul(n_total)
+        .filter(|&len| len <= MAX_QR_ELEMS)
+        .ok_or(NurbsError::SingularSystem { rcond: 0.0 })?;
+    let b_len = active_m
+        .checked_mul(dim)
+        .ok_or(NurbsError::SingularSystem { rcond: 0.0 })?;
+    let mut a_mat = try_vec_zero(a_len, "dense QR design matrix exceeds available memory")?;
+    let mut b_mat = try_vec_zero(b_len, "dense QR rhs exceeds available memory")?;
+    let p1 = degree_u + 1;
+    let q1 = degree_v + 1;
+    let mut row_idx = 0usize;
+    for k in 0..m {
+        let wk = point_weight_at(weights, k);
+        if wk <= 0.0 {
+            continue;
+        }
+        let sw = wk.sqrt();
+        let iu0 = rows.spans_u[k] - degree_u;
+        let iv0 = rows.spans_v[k] - degree_v;
+        let bu = &rows.vals_u[k * p1..(k + 1) * p1];
+        let bv = &rows.vals_v[k * q1..(k + 1) * q1];
+        let a_row = &mut a_mat[row_idx * n_total..(row_idx + 1) * n_total];
+        for (a, &bu_a) in bu.iter().enumerate() {
+            if bu_a == 0.0 {
+                continue;
+            }
+            let r_base = (iu0 + a) * nv + iv0;
+            let s_bu = sw * bu_a;
+            for (b, &bv_b) in bv.iter().enumerate() {
+                if bv_b != 0.0 {
+                    a_row[r_base + b] += s_bu * bv_b;
+                }
+            }
+        }
+        let pk = &norm_pts[k * dim..(k + 1) * dim];
+        let b_row = &mut b_mat[row_idx * dim..(row_idx + 1) * dim];
+        for d in 0..dim {
+            b_row[d] = sw * pk[d];
+        }
+        row_idx += 1;
+    }
+    solve_dense_qr_lstsq(&a_mat, active_m, n_total, &b_mat, dim, LinalgPar::Seq)
+}
+
+fn fairness_max_abs(fairness: &[(usize, usize, f64)]) -> f64 {
+    let mut max_v = 0.0_f64;
+    for &(_, _, v) in fairness {
+        let av = v.abs();
+        if av > max_v {
+            max_v = av;
+        }
+    }
+    max_v
 }
 
 fn fairness_max_diag(fairness: &[(usize, usize, f64)]) -> f64 {
@@ -816,24 +1433,48 @@ fn solve_pdm_surface(
     smoothing_lambda: f64,
 ) -> Result<Vec<f64>, NurbsError> {
     let rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
-    let (base_triplets, rhs, max_diag) = assemble_pdm_normal_triplets(
+    let PdmNormalSystem {
+        triplets: base_triplets,
+        rhs,
+        max_diag,
+        has_zero_diag,
+    } = assemble_pdm_normal_triplets(
         &rows, norm_pts, weights, dim, degree_u, degree_v, nu, nv,
-    );
+    )?;
     let n_total = nu * nv;
     if smoothing_lambda > 0.0 {
-        let mut triplets = Vec::with_capacity(base_triplets.len() + fairness.len());
+        let mut triplets = Vec::new();
+        triplets
+            .try_reserve_exact(base_triplets.len() + fairness.len())
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "sparse system buffer exceeds available memory",
+            })?;
         triplets.extend_from_slice(&base_triplets);
         for &(r, c, v) in fairness {
             if v != 0.0 {
-                triplets.push((r, c, smoothing_lambda * v));
+                let lv = smoothing_lambda * v;
+                if !lv.is_finite() {
+                    return Err(NurbsError::InvalidRange {
+                        reason: "scaled smoothing_lambda overflowed fairness matrix",
+                    });
+                }
+                triplets.push((r, c, lv));
             }
         }
         return solve_sparse_spd_multi_rhs(n_total, &triplets, &rhs, dim, LinalgPar::Seq);
     }
 
-    if let Ok(sol) = solve_sparse_spd_multi_rhs(n_total, &base_triplets, &rhs, dim, LinalgPar::Seq) {
-        if sol.iter().all(|v| v.is_finite() && v.abs() <= 1e4) {
-            return Ok(sol);
+    if !has_zero_diag {
+        match solve_sparse_spd_multi_rhs(n_total, &base_triplets, &rhs, dim, LinalgPar::Seq) {
+            Ok(sol) => return Ok(sol),
+            Err(NurbsError::SingularSystem { .. }) => {
+                if let Ok(sol) = solve_pdm_dense_qr(
+                    &rows, norm_pts, weights, dim, degree_u, degree_v, nu, nv,
+                ) {
+                    return Ok(sol);
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
 
@@ -842,7 +1483,15 @@ fn solve_pdm_surface(
         let scale_ratio = max_diag / fair_diag;
         for &rel_eps in &[1e-10_f64, 1e-8, 1e-6] {
             let lam = rel_eps * scale_ratio;
-            let mut triplets = Vec::with_capacity(base_triplets.len() + fairness.len());
+            if !lam.is_finite() || lam <= 0.0 {
+                continue;
+            }
+            let mut triplets = Vec::new();
+            triplets
+                .try_reserve_exact(base_triplets.len() + fairness.len())
+                .map_err(|_| NurbsError::InvalidRange {
+                    reason: "sparse system buffer exceeds available memory",
+                })?;
             triplets.extend_from_slice(&base_triplets);
             for &(r, c, v) in fairness {
                 if v != 0.0 {
@@ -868,7 +1517,24 @@ fn sym_2x2_eigen(s11: f64, s12: f64, s22: f64) -> (f64, f64, [f64; 2], [f64; 2])
     (k1, k2, [c, s], [-s, c])
 }
 
-struct MetricSystem3d {
+fn collect_crease_knots(knots: &[f64], degree: usize, n_ctrl: usize) -> Vec<f64> {
+    let mut creases = Vec::new();
+    let mut i = degree + 1;
+    while i < n_ctrl {
+        let val = knots[i];
+        let mut mult = 1usize;
+        while i + mult < n_ctrl && knots[i + mult] == val {
+            mult += 1;
+        }
+        if mult >= degree {
+            creases.push(val);
+        }
+        i += mult;
+    }
+    creases
+}
+
+struct MetricSystemNd {
     triplets: Vec<(usize, usize, f64)>,
     diag_indices: Vec<usize>,
     grad: Vec<f64>,
@@ -876,114 +1542,145 @@ struct MetricSystem3d {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_point_metric_3d(
+fn compute_point_metric_nd(
     surface: &NurbsSurface,
     u: f64,
     v: f64,
     q: &[f64],
+    dim: usize,
     reparam: ScatteredReparamMode,
     u_dom: (f64, f64),
     v_dom: (f64, f64),
     du_tol: f64,
     dv_tol: f64,
+    kinks_u: &[f64],
+    kinks_v: &[f64],
     scratch: &mut crate::surface::SurfaceDersScratch,
-) -> Result<([f64; 6], [f64; 3]), NurbsError> {
-    let identity = [1.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    metric_out: &mut [f64],
+    res_out: &mut [f64],
+) -> Result<(), NurbsError> {
+    metric_out.fill(0.0);
+    for d in 0..dim {
+        metric_out[d * dim + d] = 1.0;
+    }
     let order = match reparam {
         ScatteredReparamMode::Tdm => 1,
         ScatteredReparamMode::Sdm => 2,
         _ => {
             let p = surface.eval(u, v)?;
-            return Ok((identity, [p[0] - q[0], p[1] - q[1], p[2] - q[2]]));
+            for d in 0..dim {
+                res_out[d] = p[d] - q[d];
+            }
+            return Ok(());
         }
     };
     let side_u = if u >= u_dom.1 { Side::Left } else { Side::Right };
     let side_v = if v >= v_dom.1 { Side::Left } else { Side::Right };
     surface.eval_ders_rescaled_side_into_with_scratch(u, v, order, side_u, side_v, scratch)?;
     let s = order + 1;
-    let ders = &scratch.out_buf[..s * s * 3];
-    let s00 = &ders[0..3];
-    let s01 = &ders[3..6];
-    let s10 = &ders[s * 3..(s + 1) * 3];
-    let r = [s00[0] - q[0], s00[1] - q[1], s00[2] - q[2]];
+    let ders = &scratch.out_buf[..s * s * dim];
+    let s00 = &ders[0..dim];
+    let s01 = &ders[dim..2 * dim];
+    let s10 = &ders[s * dim..(s + 1) * dim];
+    for d in 0..dim {
+        res_out[d] = s00[d] - q[d];
+    }
 
-    let mut t1 = [0.0_f64; 3];
+    let mut t1 = vec![0.0_f64; dim];
     let Some(a) = safe_unit_vec(s10, &mut t1) else {
-        return Ok((identity, r));
+        return Ok(());
     };
-    let mut sv_unit = [0.0_f64; 3];
+    let mut sv_unit = vec![0.0_f64; dim];
     if safe_unit_vec(s01, &mut sv_unit).is_none() {
-        return Ok((identity, r));
+        return Ok(());
     }
-    let raw_n = cross3(&t1, &sv_unit);
-    let mut n = [0.0_f64; 3];
-    let Some(sin_t) = safe_unit_vec(&raw_n, &mut n) else {
-        return Ok((identity, r));
+    let b = dot(s01, &t1);
+    let mut t2_raw = vec![0.0_f64; dim];
+    for d in 0..dim {
+        t2_raw[d] = s01[d] - b * t1[d];
+    }
+    let mut t2 = vec![0.0_f64; dim];
+    let Some(c_len) = safe_unit_vec(&t2_raw, &mut t2) else {
+        return Ok(());
     };
-    if sin_t <= 1e-10 {
-        return Ok((identity, r));
+    let s01_norm = norm(s01);
+    if s01_norm <= 0.0 || c_len / s01_norm <= 1e-10 {
+        return Ok(());
     }
 
-    let r_dot_tu = dot(&r, &t1);
-    let r_dot_tv = dot(&r, &sv_unit);
-    let at_u = ((u - u_dom.0) <= du_tol && r_dot_tu > 0.0)
+    let r_dot_tu = dot(res_out, &t1);
+    let r_dot_tv = dot(res_out, &sv_unit);
+    let at_kink_u = kinks_u.iter().any(|&uk| (u - uk).abs() <= du_tol);
+    let at_kink_v = kinks_v.iter().any(|&vk| (v - vk).abs() <= dv_tol);
+    let at_u = at_kink_u
+        || ((u - u_dom.0) <= du_tol && r_dot_tu > 0.0)
         || ((u_dom.1 - u) <= du_tol && r_dot_tu < 0.0);
-    let at_v = ((v - v_dom.0) <= dv_tol && r_dot_tv > 0.0)
+    let at_v = at_kink_v
+        || ((v - v_dom.0) <= dv_tol && r_dot_tv > 0.0)
         || ((v_dom.1 - v) <= dv_tol && r_dot_tv < 0.0);
+
     if at_u && at_v {
-        return Ok((identity, r));
+        return Ok(());
     }
     if at_u {
-        return Ok((
-            [
-                1.0 - sv_unit[0] * sv_unit[0],
-                -sv_unit[1] * sv_unit[0],
-                1.0 - sv_unit[1] * sv_unit[1],
-                -sv_unit[2] * sv_unit[0],
-                -sv_unit[2] * sv_unit[1],
-                1.0 - sv_unit[2] * sv_unit[2],
-            ],
-            r,
-        ));
+        for r in 0..dim {
+            for c in 0..dim {
+                metric_out[r * dim + c] -= sv_unit[r] * sv_unit[c];
+            }
+        }
+        return Ok(());
     }
     if at_v {
-        return Ok((
-            [
-                1.0 - t1[0] * t1[0],
-                -t1[1] * t1[0],
-                1.0 - t1[1] * t1[1],
-                -t1[2] * t1[0],
-                -t1[2] * t1[1],
-                1.0 - t1[2] * t1[2],
-            ],
-            r,
-        ));
+        for r in 0..dim {
+            for c in 0..dim {
+                metric_out[r * dim + c] -= t1[r] * t1[c];
+            }
+        }
+        return Ok(());
     }
 
-    let normal_proj = [
-        n[0] * n[0],
-        n[1] * n[0],
-        n[1] * n[1],
-        n[2] * n[0],
-        n[2] * n[1],
-        n[2] * n[2],
-    ];
+    for r in 0..dim {
+        for c in 0..dim {
+            metric_out[r * dim + c] -= t1[r] * t1[c] + t2[r] * t2[c];
+        }
+    }
     if reparam == ScatteredReparamMode::Tdm {
-        return Ok((normal_proj, r));
+        return Ok(());
     }
 
-    let t2 = cross3(&n, &t1);
-    let b = dot(s01, &t1);
-    let c_len = dot(s01, &t2);
-    if a <= 1e-12 || c_len.abs() <= 1e-12 {
-        return Ok((normal_proj, r));
+    if a <= 1e-12 || c_len <= 1e-12 {
+        return Ok(());
     }
-    let s02 = &ders[2 * 3..3 * 3];
-    let s11 = &ders[(s + 1) * 3..(s + 2) * 3];
-    let s20 = &ders[(2 * s) * 3..(2 * s + 1) * 3];
-    let l_ff = dot(s20, &n);
-    let m_ff = dot(s11, &n);
-    let n_ff = dot(s02, &n);
+    let mut n_dir = vec![0.0_f64; dim];
+    let d_n: f64;
+    if dim == 3 {
+        let raw_n = cross3(
+            &[t1[0], t1[1], t1[2]],
+            &[t2[0], t2[1], t2[2]],
+        );
+        if safe_unit_vec(&raw_n, &mut n_dir).is_none() {
+            return Ok(());
+        }
+        d_n = dot(res_out, &n_dir);
+    } else {
+        let r1 = dot(res_out, &t1);
+        let r2 = dot(res_out, &t2);
+        let mut r_perp = vec![0.0_f64; dim];
+        for d in 0..dim {
+            r_perp[d] = res_out[d] - r1 * t1[d] - r2 * t2[d];
+        }
+        let Some(rn) = safe_unit_vec(&r_perp, &mut n_dir) else {
+            return Ok(());
+        };
+        d_n = rn;
+    }
+
+    let s02 = &ders[2 * dim..3 * dim];
+    let s11 = &ders[(s + 1) * dim..(s + 2) * dim];
+    let s20 = &ders[(2 * s) * dim..(2 * s + 1) * dim];
+    let l_ff = dot(s20, &n_dir);
+    let m_ff = dot(s11, &n_dir);
+    let n_ff = dot(s02, &n_dir);
 
     let inv_a = 1.0 / a;
     let inv_c = 1.0 / c_len;
@@ -995,22 +1692,10 @@ fn compute_point_metric_3d(
     let w12 = j00 * (j01 * l_ff + j11 * m_ff);
     let w22 = j01 * (j01 * l_ff + j11 * m_ff) + j11 * (j01 * m_ff + j11 * n_ff);
     if !w11.is_finite() || !w12.is_finite() || !w22.is_finite() {
-        return Ok((normal_proj, r));
+        return Ok(());
     }
 
     let (k1, k2, v1, v2) = sym_2x2_eigen(w11, w12, w22);
-    let e1 = [
-        v1[0] * t1[0] + v1[1] * t2[0],
-        v1[0] * t1[1] + v1[1] * t2[1],
-        v1[0] * t1[2] + v1[1] * t2[2],
-    ];
-    let e2 = [
-        v2[0] * t1[0] + v2[1] * t2[0],
-        v2[0] * t1[1] + v2[1] * t2[1],
-        v2[0] * t1[2] + v2[1] * t2[2],
-    ];
-
-    let d_n = dot(&r, &n);
     let gamma = |kappa: f64| -> f64 {
         let dk = d_n * kappa;
         if dk.is_finite() && dk > 0.0 {
@@ -1021,40 +1706,39 @@ fn compute_point_metric_3d(
     };
     let g1 = gamma(k1);
     let g2 = gamma(k2);
-
-    Ok((
-        [
-            n[0] * n[0] + g1 * e1[0] * e1[0] + g2 * e2[0] * e2[0],
-            n[1] * n[0] + g1 * e1[1] * e1[0] + g2 * e2[1] * e2[0],
-            n[1] * n[1] + g1 * e1[1] * e1[1] + g2 * e2[1] * e2[1],
-            n[2] * n[0] + g1 * e1[2] * e1[0] + g2 * e2[2] * e2[0],
-            n[2] * n[1] + g1 * e1[2] * e1[1] + g2 * e2[2] * e2[1],
-            n[2] * n[2] + g1 * e1[2] * e1[2] + g2 * e2[2] * e2[2],
-        ],
-        r,
-    ))
-}
-
-#[inline]
-fn sym3_get(m: &[f64; 6], r: usize, c: usize) -> f64 {
-    let (rr, cc) = if r >= c { (r, c) } else { (c, r) };
-    match (rr, cc) {
-        (0, 0) => m[0],
-        (1, 0) => m[1],
-        (1, 1) => m[2],
-        (2, 0) => m[3],
-        (2, 1) => m[4],
-        _ => m[5],
+    if g1 > 0.0 {
+        let mut e1 = vec![0.0_f64; dim];
+        for d in 0..dim {
+            e1[d] = v1[0] * t1[d] + v1[1] * t2[d];
+        }
+        for r in 0..dim {
+            for c in 0..dim {
+                metric_out[r * dim + c] += g1 * e1[r] * e1[c];
+            }
+        }
     }
+    if g2 > 0.0 {
+        let mut e2 = vec![0.0_f64; dim];
+        for d in 0..dim {
+            e2[d] = v2[0] * t1[d] + v2[1] * t2[d];
+        }
+        for r in 0..dim {
+            for c in 0..dim {
+                metric_out[r * dim + c] += g2 * e2[r] * e2[c];
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assemble_metric_system_3d(
+fn assemble_metric_system_nd(
     surface: &NurbsSurface,
     us: &[f64],
     vs: &[f64],
     norm_pts: &[f64],
     weights: Option<&[f64]>,
+    dim: usize,
     degree_u: usize,
     degree_v: usize,
     nu: usize,
@@ -1065,11 +1749,16 @@ fn assemble_metric_system_3d(
     smoothing_lambda: f64,
     reparam: ScatteredReparamMode,
     lm_mu: f64,
-) -> Result<MetricSystem3d, NurbsError> {
+) -> Result<MetricSystemNd, NurbsError> {
     let rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
     let m = rows.spans_u.len();
     let n_total = nu * nv;
-    let n_sys = 3 * n_total;
+    let n_sys = n_total.checked_mul(dim).ok_or(NurbsError::InvalidRange {
+        reason: "metric system size overflows usize",
+    })?;
+    let dim_sq = dim.checked_mul(dim).ok_or(NurbsError::InvalidRange {
+        reason: "metric block size overflows usize",
+    })?;
     let p1 = degree_u + 1;
     let q1 = degree_v + 1;
     let order = if reparam == ScatteredReparamMode::Sdm {
@@ -1079,55 +1768,73 @@ fn assemble_metric_system_3d(
     };
     let u_dom = surface.domain_u();
     let v_dom = surface.domain_v();
-    let du_tol = 2e-12 * (0.5 * u_dom.1 - 0.5 * u_dom.0);
-    let dv_tol = 2e-12 * (0.5 * v_dom.1 - 0.5 * v_dom.0);
+    let du_tol = safe_dom_tol(u_dom.0, u_dom.1);
+    let dv_tol = safe_dom_tol(v_dom.0, v_dom.1);
+    let kinks_u = collect_crease_knots(knots_u, degree_u, nu);
+    let kinks_v = collect_crease_knots(knots_v, degree_v, nv);
     let mut scratch = surface.new_ders_scratch(order)?;
-    let mut metrics = Vec::with_capacity(m);
-    let mut residuals = Vec::with_capacity(m);
-    for k in 0..m {
-        let (mk, rk) = compute_point_metric_3d(
-            surface,
-            us[k],
-            vs[k],
-            &norm_pts[k * 3..(k + 1) * 3],
-            reparam,
-            u_dom,
-            v_dom,
-            du_tol,
-            dv_tol,
-            &mut scratch,
-        )?;
-        metrics.push(mk);
-        residuals.push(rk);
-    }
 
-    let wu = 2 * degree_u + 1;
-    let wv = 2 * degree_v + 1;
-    let slot_per_cp = wu * wv;
-    let mut grad = vec![0.0_f64; n_sys];
-    let mut diag = vec![0.0_f64; n_sys];
-    let use_direct = n_total
-        .checked_mul(slot_per_cp)
-        .and_then(|s| s.checked_mul(9))
-        .is_some_and(|sz| sz <= DIRECT_ACCUM_MAX_ELEMS);
+    let wu = degree_u
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "band width overflows usize",
+        })?;
+    let wv = degree_v
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "band width overflows usize",
+        })?;
+    let slot_per_cp = wu.checked_mul(wv);
+    let mut grad = try_vec_zero(n_sys, "metric gradient buffer exceeds available memory")?;
+    let mut diag = try_vec_zero(n_sys, "metric diagonal buffer exceeds available memory")?;
+    let direct_elems = slot_per_cp
+        .and_then(|s| n_total.checked_mul(s))
+        .and_then(|s| s.checked_mul(dim_sq));
+    let use_direct = direct_elems.is_some_and(|sz| sz <= DIRECT_ACCUM_MAX_ELEMS);
 
     let mut triplets = Vec::new();
     let mut diag_indices = vec![usize::MAX; n_sys];
+    let mut metric_k = vec![0.0_f64; dim_sq];
+    let mut res_k = vec![0.0_f64; dim];
+    let mut mr_k = vec![0.0_f64; dim];
 
     if use_direct {
-        let mut band = vec![0.0_f64; n_total * slot_per_cp * 9];
+        let slot_per_cp = slot_per_cp.unwrap();
+        let mut band = try_vec_zero(
+            direct_elems.unwrap(),
+            "metric band buffer exceeds available memory",
+        )?;
         for k in 0..m {
-            let wk = weights.map_or(1.0, |ws| ws[k]);
+            let wk = point_weight_at(weights, k);
             if wk == 0.0 {
                 continue;
             }
-            let mk = &metrics[k];
-            let rk = &residuals[k];
-            let mr = [
-                sym3_get(mk, 0, 0) * rk[0] + sym3_get(mk, 0, 1) * rk[1] + sym3_get(mk, 0, 2) * rk[2],
-                sym3_get(mk, 1, 0) * rk[0] + sym3_get(mk, 1, 1) * rk[1] + sym3_get(mk, 1, 2) * rk[2],
-                sym3_get(mk, 2, 0) * rk[0] + sym3_get(mk, 2, 1) * rk[1] + sym3_get(mk, 2, 2) * rk[2],
-            ];
+            compute_point_metric_nd(
+                surface,
+                us[k],
+                vs[k],
+                &norm_pts[k * dim..(k + 1) * dim],
+                dim,
+                reparam,
+                u_dom,
+                v_dom,
+                du_tol,
+                dv_tol,
+                &kinks_u,
+                &kinks_v,
+                &mut scratch,
+                &mut metric_k,
+                &mut res_k,
+            )?;
+            for d1 in 0..dim {
+                let mut acc = 0.0_f64;
+                for d2 in 0..dim {
+                    acc += metric_k[d1 * dim + d2] * res_k[d2];
+                }
+                mr_k[d1] = acc;
+            }
             let iu0 = rows.spans_u[k] - degree_u;
             let iv0 = rows.spans_v[k] - degree_v;
             let bu = &rows.vals_u[k * p1..(k + 1) * p1];
@@ -1145,8 +1852,8 @@ fn assemble_metric_system_3d(
                     }
                     let r = i1 * nv + j1;
                     let w_phi1 = wk * phi_1;
-                    for d in 0..3 {
-                        grad[r * 3 + d] += w_phi1 * mr[d];
+                    for d in 0..dim {
+                        grad[r * dim + d] += w_phi1 * mr_k[d];
                     }
                     let cp_off = r * slot_per_cp;
                     for (a2, &bu_a2) in bu.iter().enumerate().take(a + 1) {
@@ -1164,11 +1871,9 @@ fn assemble_metric_system_3d(
                             }
                             let dj = j2 + degree_v - j1;
                             let coeff = w_phi1 * phi_2;
-                            let blk_off = (cp_off + di * wv + dj) * 9;
-                            for d1 in 0..3 {
-                                for d2 in 0..3 {
-                                    band[blk_off + d1 * 3 + d2] += coeff * sym3_get(mk, d1, d2);
-                                }
+                            let blk_off = (cp_off + di * wv + dj) * dim_sq;
+                            for idx in 0..dim_sq {
+                                band[blk_off + idx] += coeff * metric_k[idx];
                             }
                         }
                     }
@@ -1197,13 +1902,13 @@ fn assemble_metric_system_3d(
                         if r < c {
                             continue;
                         }
-                        let blk_off = (cp_off + di * wv + dj) * 9;
-                        for d1 in 0..3 {
-                            let rr = r * 3 + d1;
-                            let d2_lim = if r == c { d1 + 1 } else { 3 };
+                        let blk_off = (cp_off + di * wv + dj) * dim_sq;
+                        for d1 in 0..dim {
+                            let rr = r * dim + d1;
+                            let d2_lim = if r == c { d1 + 1 } else { dim };
                             for d2 in 0..d2_lim {
-                                let cc = c * 3 + d2;
-                                let v = band[blk_off + d1 * 3 + d2];
+                                let cc = c * dim + d2;
+                                let v = band[blk_off + d1 * dim + d2];
                                 if rr == cc {
                                     diag[rr] = v;
                                     diag_indices[rr] = triplets.len();
@@ -1218,22 +1923,44 @@ fn assemble_metric_system_3d(
             }
         }
     } else {
+        triplets
+            .try_reserve(n_sys)
+            .map_err(|_| NurbsError::InvalidRange {
+                reason: "metric triplet buffer exceeds available memory",
+            })?;
         for (rr, slot) in diag_indices.iter_mut().enumerate().take(n_sys) {
             *slot = triplets.len();
             triplets.push((rr, rr, 0.0));
         }
         for k in 0..m {
-            let wk = weights.map_or(1.0, |ws| ws[k]);
+            let wk = point_weight_at(weights, k);
             if wk == 0.0 {
                 continue;
             }
-            let mk = &metrics[k];
-            let rk = &residuals[k];
-            let mr = [
-                sym3_get(mk, 0, 0) * rk[0] + sym3_get(mk, 0, 1) * rk[1] + sym3_get(mk, 0, 2) * rk[2],
-                sym3_get(mk, 1, 0) * rk[0] + sym3_get(mk, 1, 1) * rk[1] + sym3_get(mk, 1, 2) * rk[2],
-                sym3_get(mk, 2, 0) * rk[0] + sym3_get(mk, 2, 1) * rk[1] + sym3_get(mk, 2, 2) * rk[2],
-            ];
+            compute_point_metric_nd(
+                surface,
+                us[k],
+                vs[k],
+                &norm_pts[k * dim..(k + 1) * dim],
+                dim,
+                reparam,
+                u_dom,
+                v_dom,
+                du_tol,
+                dv_tol,
+                &kinks_u,
+                &kinks_v,
+                &mut scratch,
+                &mut metric_k,
+                &mut res_k,
+            )?;
+            for d1 in 0..dim {
+                let mut acc = 0.0_f64;
+                for d2 in 0..dim {
+                    acc += metric_k[d1 * dim + d2] * res_k[d2];
+                }
+                mr_k[d1] = acc;
+            }
             let iu0 = rows.spans_u[k] - degree_u;
             let iv0 = rows.spans_v[k] - degree_v;
             let bu = &rows.vals_u[k * p1..(k + 1) * p1];
@@ -1248,8 +1975,8 @@ fn assemble_metric_system_3d(
                     }
                     let r = i1 * nv + j1;
                     let w_phi1 = wk * phi_1;
-                    for d in 0..3 {
-                        grad[r * 3 + d] += w_phi1 * mr[d];
+                    for d in 0..dim {
+                        grad[r * dim + d] += w_phi1 * mr_k[d];
                     }
                     for (a2, &bu_a2) in bu.iter().enumerate().take(a + 1) {
                         let i2 = iu0 + a2;
@@ -1262,12 +1989,12 @@ fn assemble_metric_system_3d(
                             }
                             let c = i2 * nv + j2;
                             let coeff = w_phi1 * phi_2;
-                            for d1 in 0..3 {
-                                let rr = r * 3 + d1;
-                                let d2_lim = if r == c { d1 + 1 } else { 3 };
+                            for d1 in 0..dim {
+                                let rr = r * dim + d1;
+                                let d2_lim = if r == c { d1 + 1 } else { dim };
                                 for d2 in 0..d2_lim {
-                                    let cc = c * 3 + d2;
-                                    let v = coeff * sym3_get(mk, d1, d2);
+                                    let cc = c * dim + d2;
+                                    let v = coeff * metric_k[d1 * dim + d2];
                                     if rr == cc {
                                         diag[rr] += v;
                                         triplets[diag_indices[rr]].2 += v;
@@ -1286,7 +2013,10 @@ fn assemble_metric_system_3d(
     let max_data_diag = diag.iter().copied().fold(0.0_f64, f64::max);
     let mut has_unsupported = false;
     for r in 0..n_total {
-        let s_cp = diag[r * 3] + diag[r * 3 + 1] + diag[r * 3 + 2];
+        let mut s_cp = 0.0_f64;
+        for d in 0..dim {
+            s_cp += diag[r * dim + d];
+        }
         if s_cp <= 1e-15 * max_data_diag {
             has_unsupported = true;
             break;
@@ -1294,7 +2024,7 @@ fn assemble_metric_system_3d(
     }
 
     if smoothing_lambda > 0.0 {
-        let (_, ep) = surface_fairness_energy_and_grad(surface.ctrlpts(), 3, fairness);
+        let (_, ep) = surface_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness);
         for (g_slot, &ep_val) in grad.iter_mut().zip(ep.iter()) {
             *g_slot += smoothing_lambda * ep_val;
         }
@@ -1303,9 +2033,14 @@ fn assemble_metric_system_3d(
                 continue;
             }
             let lv = smoothing_lambda * v;
-            for d in 0..3 {
-                let rr = r * 3 + d;
-                let cc = c * 3 + d;
+            if !lv.is_finite() {
+                return Err(NurbsError::InvalidRange {
+                    reason: "scaled smoothing_lambda overflowed fairness matrix",
+                });
+            }
+            for d in 0..dim {
+                let rr = r * dim + d;
+                let cc = c * dim + d;
                 if rr == cc {
                     diag[rr] += lv;
                     triplets[diag_indices[rr]].2 += lv;
@@ -1318,27 +2053,29 @@ fn assemble_metric_system_3d(
         let fair_diag = fairness_max_diag(fairness);
         if fair_diag > 0.0 {
             let hole_lam = (1e-6 * lm_mu).min(1e-10) * (max_data_diag / fair_diag);
-            for &(r, c, v) in fairness {
-                if v == 0.0 {
-                    continue;
-                }
-                let lv = hole_lam * v;
-                for d in 0..3 {
-                    let rr = r * 3 + d;
-                    let cc = c * 3 + d;
-                    if rr == cc {
-                        diag[rr] += lv;
-                        triplets[diag_indices[rr]].2 += lv;
-                    } else {
-                        triplets.push((rr, cc, lv));
+            if hole_lam.is_finite() && hole_lam > 0.0 {
+                for &(r, c, v) in fairness {
+                    if v == 0.0 {
+                        continue;
+                    }
+                    let lv = hole_lam * v;
+                    for d in 0..dim {
+                        let rr = r * dim + d;
+                        let cc = c * dim + d;
+                        if rr == cc {
+                            diag[rr] += lv;
+                            triplets[diag_indices[rr]].2 += lv;
+                        } else {
+                            triplets.push((rr, cc, lv));
+                        }
                     }
                 }
             }
         }
     }
 
-    let max_diag = diag.into_iter().fold(0.0_f64, f64::max).max(1e-12);
-    Ok(MetricSystem3d {
+    let max_diag = diag.into_iter().fold(0.0_f64, f64::max);
+    Ok(MetricSystemNd {
         triplets,
         diag_indices,
         grad,
@@ -1358,13 +2095,16 @@ fn eval_scattered_objective(
     let dim = surface.dim();
     let m = us.len();
     let evals = surface.eval_batch(us, vs)?;
-    let mut dists = Vec::with_capacity(m);
+    let mut dists = vec![0.0_f64; m];
     let mut data_cost = 0.0_f64;
     for k in 0..m {
+        let wk = point_weight_at(weights, k);
+        if wk <= 0.0 {
+            continue;
+        }
         let d = dist(&evals[k * dim..(k + 1) * dim], &norm_pts[k * dim..(k + 1) * dim]);
-        let wk = weights.map_or(1.0, |ws| ws[k]);
         data_cost += 0.5 * wk * d * d;
-        dists.push(d);
+        dists[k] = d;
     }
     let reg_cost = if smoothing_lambda > 0.0 {
         let (e_val, _) = surface_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness);
@@ -1375,15 +2115,20 @@ fn eval_scattered_objective(
     Ok((data_cost + reg_cost, dists))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_projected_objective(
     surface: &NurbsSurface,
     norm_pts: &[f64],
     init_us: &[f64],
     init_vs: &[f64],
     weights: Option<&[f64]>,
+    active_indices: &[usize],
+    has_zero_weights: bool,
     fairness: &[(usize, usize, f64)],
     smoothing_lambda: f64,
 ) -> Result<ProjectedObjective, NurbsError> {
+    let dim = surface.dim();
+    let m = init_us.len();
     let proj_opts = SurfaceProjectionOptions {
         init_uv: None,
         point_tol: 1e-13,
@@ -1393,23 +2138,54 @@ fn eval_projected_objective(
         samples_per_span_v: 2,
         top_k: 1,
     };
-    let proj = surface.project_points_batch_with_inits(norm_pts, init_us, init_vs, Some(proj_opts))?;
+    let (params_u, params_v, dists) = if !has_zero_weights {
+        let proj =
+            surface.project_points_batch_with_inits(norm_pts, init_us, init_vs, Some(proj_opts))?;
+        (proj.params_u, proj.params_v, proj.distances)
+    } else {
+        let m_act = active_indices.len();
+        let mut act_pts = Vec::with_capacity(m_act * dim);
+        let mut act_u = Vec::with_capacity(m_act);
+        let mut act_v = Vec::with_capacity(m_act);
+        for &k in active_indices {
+            act_pts.extend_from_slice(&norm_pts[k * dim..(k + 1) * dim]);
+            act_u.push(init_us[k]);
+            act_v.push(init_vs[k]);
+        }
+        let proj = surface.project_points_batch_with_inits(
+            &act_pts,
+            &act_u,
+            &act_v,
+            Some(proj_opts),
+        )?;
+        let mut pu = init_us.to_vec();
+        let mut pv = init_vs.to_vec();
+        let mut ds = vec![0.0_f64; m];
+        for (pos, &k) in active_indices.iter().enumerate() {
+            pu[k] = proj.params_u[pos];
+            pv[k] = proj.params_v[pos];
+            ds[k] = proj.distances[pos];
+        }
+        (pu, pv, ds)
+    };
     let mut data_cost = 0.0_f64;
-    for (k, &d) in proj.distances.iter().enumerate() {
-        let wk = weights.map_or(1.0, |ws| ws[k]);
-        data_cost += 0.5 * wk * d * d;
+    for (k, &d) in dists.iter().enumerate() {
+        let wk = point_weight_at(weights, k);
+        if wk > 0.0 {
+            data_cost += 0.5 * wk * d * d;
+        }
     }
     let reg_cost = if smoothing_lambda > 0.0 {
-        let (e_val, _) = surface_fairness_energy_and_grad(surface.ctrlpts(), surface.dim(), fairness);
+        let (e_val, _) = surface_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness);
         smoothing_lambda * e_val
     } else {
         0.0
     };
     Ok(ProjectedObjective {
-        params_u: proj.params_u,
-        params_v: proj.params_v,
+        params_u,
+        params_v,
         cost: data_cost + reg_cost,
-        dists: proj.distances,
+        dists,
     })
 }
 
@@ -1418,12 +2194,13 @@ fn padded_param_domain(knots: &[f64], degree: usize, n_ctrl: usize, use_pad: boo
     if !use_pad {
         return dom;
     }
-    let half_total = 0.5 * dom.1 - 0.5 * dom.0;
-    if !half_total.is_finite() || half_total <= 0.0 {
+    let Some(first_frac) = safe_norm_ratio(knots[degree + 1], dom.0, dom.1) else {
         return dom;
-    }
-    let first_frac = ((0.5 * knots[degree + 1] - 0.5 * knots[degree]) / half_total).max(0.0);
-    let last_frac = ((0.5 * knots[n_ctrl] - 0.5 * knots[n_ctrl - 1]) / half_total).max(0.0);
+    };
+    let Some(last_pos) = safe_norm_ratio(knots[n_ctrl - 1], dom.0, dom.1) else {
+        return dom;
+    };
+    let last_frac = (1.0 - last_pos).max(0.0);
     let pad = 0.04_f64.min(0.25 * first_frac).min(0.25 * last_frac);
     if pad <= 0.0 {
         dom
@@ -1489,122 +2266,160 @@ pub(crate) fn parameterize_scattered_surface(
 
     if let Some(surf) = initial_surface {
         if surf.dim() != dim {
-            return Err(NurbsError::InvalidDimension { dim: surf.dim() });
+            return Err(NurbsError::InvalidParameters {
+                reason: "initial_surface dimension must match points dimension",
+            });
         }
         let proj = surf.project_points_batch(raw_points, None)?;
         let (su_min, su_max) = surf.domain_u();
         let (sv_min, sv_max) = surf.domain_v();
-        let su_half = 0.5 * su_max - 0.5 * su_min;
-        let sv_half = 0.5 * sv_max - 0.5 * sv_min;
-        let us = proj
-            .params_u
-            .iter()
-            .map(|&u| {
-                let t = ((0.5 * u - 0.5 * su_min) / su_half).clamp(0.0, 1.0);
-                interp_domain(u_dom.0, u_dom.1, t)
-            })
-            .collect();
-        let vs = proj
-            .params_v
-            .iter()
-            .map(|&v| {
-                let t = ((0.5 * v - 0.5 * sv_min) / sv_half).clamp(0.0, 1.0);
-                interp_domain(v_dom.0, v_dom.1, t)
-            })
-            .collect();
+        let mut us = Vec::with_capacity(m);
+        for &u in &proj.params_u {
+            let t = safe_norm_ratio(u, su_min, su_max).ok_or(NurbsError::InvalidParameters {
+                reason: "initial_surface domain_u must have strictly positive span",
+            })?;
+            us.push(interp_domain(u_dom.0, u_dom.1, t));
+        }
+        let mut vs = Vec::with_capacity(m);
+        for &v in &proj.params_v {
+            let t = safe_norm_ratio(v, sv_min, sv_max).ok_or(NurbsError::InvalidParameters {
+                reason: "initial_surface domain_v must have strictly positive span",
+            })?;
+            vs.push(interp_domain(v_dom.0, v_dom.1, t));
+        }
         return Ok((us, vs));
     }
 
     if matches!(init_mode, SurfaceInitMode::Cylinder | SurfaceInitMode::Sphere) && dim != 3 {
-        return Err(NurbsError::InvalidDimension { dim });
+        return Err(NurbsError::InvalidParameters {
+            reason: "cylinder and sphere init_mode require spatial dimension 3",
+        });
     }
-    let PcaFrame { mean, evecs } = pca_frame(norm_pts, m, dim)?;
+    let PcaFrame { mean, evecs } = pca_frame(norm_pts, m, dim, weights)?;
 
     match init_mode {
         SurfaceInitMode::Plane => {
-            parameterize_plane(norm_pts, m, dim, &mean, &evecs, eff_u_dom, eff_v_dom).ok_or(
-                NurbsError::InvalidParameters {
+            parameterize_plane(norm_pts, m, dim, weights, &mean, &evecs, eff_u_dom, eff_v_dom)
+                .ok_or(NurbsError::InvalidParameters {
                     reason: "scattered points are degenerate for planar parameterization",
-                },
-            )
+                })
         }
-        SurfaceInitMode::Cylinder => {
-            parameterize_cylinder(norm_pts, m, &mean, &evecs, eff_u_dom, eff_v_dom).ok_or(
-                NurbsError::InvalidParameters {
-                    reason: "scattered points are degenerate for cylindrical parameterization",
-                },
-            )
-        }
+        SurfaceInitMode::Cylinder => parameterize_cylinder(
+            norm_pts, m, weights, &mean, &evecs, eff_u_dom, eff_v_dom,
+        )
+        .or_else(|| {
+            parameterize_plane(norm_pts, m, dim, weights, &mean, &evecs, eff_u_dom, eff_v_dom)
+        })
+        .ok_or(NurbsError::InvalidParameters {
+            reason: "scattered points are degenerate for cylindrical parameterization",
+        }),
         SurfaceInitMode::Sphere => {
-            parameterize_sphere(norm_pts, m, &mean, &evecs, eff_u_dom, eff_v_dom).ok_or(
-                NurbsError::InvalidParameters {
+            parameterize_sphere(norm_pts, m, weights, &mean, &evecs, eff_u_dom, eff_v_dom)
+                .or_else(|| {
+                    parameterize_plane(
+                        norm_pts, m, dim, weights, &mean, &evecs, eff_u_dom, eff_v_dom,
+                    )
+                })
+                .ok_or(NurbsError::InvalidParameters {
                     reason: "scattered points are degenerate for spherical parameterization",
-                },
-            )
+                })
         }
         SurfaceInitMode::Auto => {
             if dim != 3 {
-                return parameterize_plane(norm_pts, m, dim, &mean, &evecs, eff_u_dom, eff_v_dom)
-                    .ok_or(NurbsError::InvalidParameters {
-                        reason: "scattered points are degenerate for planar parameterization",
-                    });
+                return parameterize_plane(
+                    norm_pts, m, dim, weights, &mean, &evecs, eff_u_dom, eff_v_dom,
+                )
+                .ok_or(NurbsError::InvalidParameters {
+                    reason: "scattered points are degenerate for planar parameterization",
+                });
             }
             let candidates = [
                 (
                     0.95_f64,
-                    parameterize_plane(norm_pts, m, dim, &mean, &evecs, eff_u_dom, eff_v_dom),
+                    parameterize_plane(
+                        norm_pts, m, dim, weights, &mean, &evecs, eff_u_dom, eff_v_dom,
+                    ),
                 ),
                 (
                     1.0_f64,
-                    parameterize_cylinder(norm_pts, m, &mean, &evecs, eff_u_dom, eff_v_dom),
+                    parameterize_cylinder(
+                        norm_pts, m, weights, &mean, &evecs, eff_u_dom, eff_v_dom,
+                    ),
                 ),
                 (
                     1.0_f64,
-                    parameterize_sphere(norm_pts, m, &mean, &evecs, eff_u_dom, eff_v_dom),
+                    parameterize_sphere(
+                        norm_pts, m, weights, &mean, &evecs, eff_u_dom, eff_v_dom,
+                    ),
                 ),
             ];
-            let probe_lam = smoothing_lambda.max(1e-6);
             let mut best_score = f64::INFINITY;
             let mut best: Option<(Vec<f64>, Vec<f64>)> = None;
+            let mut fatal_err: Option<NurbsError> = None;
             for (bias, cand) in candidates {
                 let Some((us, vs)) = cand else {
                     continue;
                 };
-                if let Ok(cp) = solve_pdm_surface(
-                    &us, &vs, norm_pts, weights, dim, degree_u, degree_v, nu, nv, knots_u, knots_v,
-                    fairness, probe_lam,
+                match solve_pdm_surface(
+                    &us,
+                    &vs,
+                    norm_pts,
+                    weights,
+                    dim,
+                    degree_u,
+                    degree_v,
+                    nu,
+                    nv,
+                    knots_u,
+                    knots_v,
+                    fairness,
+                    smoothing_lambda,
                 ) {
-                    if let Ok(surf) = NurbsSurface::new(
-                        degree_u,
-                        degree_v,
-                        nu,
-                        nv,
-                        dim,
-                        cp,
-                        knots_u.to_vec(),
-                        knots_v.to_vec(),
-                        None,
-                    ) {
-                        if let Ok((_, dists)) = eval_scattered_objective(
-                            &surf,
-                            &us,
-                            &vs,
-                            norm_pts,
-                            weights,
-                            fairness,
-                            0.0,
+                    Ok(cp) => {
+                        if let Ok(surf) = NurbsSurface::new(
+                            degree_u,
+                            degree_v,
+                            nu,
+                            nv,
+                            dim,
+                            cp,
+                            knots_u.to_vec(),
+                            knots_v.to_vec(),
+                            None,
                         ) {
-                            let (_, rms) = scaled_max_rms(&dists);
-                            let score = bias * rms;
-                            if score.is_finite() && score < best_score {
-                                best_score = score;
-                                best = Some((us, vs));
+                            if let Ok((_, dists)) = eval_scattered_objective(
+                                &surf,
+                                &us,
+                                &vs,
+                                norm_pts,
+                                weights,
+                                fairness,
+                                0.0,
+                            ) {
+                                let (_, rms) = weighted_max_rms(&dists, weights);
+                                let score = bias * rms;
+                                if score.is_finite() && score < best_score {
+                                    best_score = score;
+                                    best = Some((us, vs));
+                                }
                             }
+                        }
+                    }
+                    Err(NurbsError::SingularSystem { .. }) => {}
+                    Err(e) => {
+                        if fatal_err.is_none() {
+                            fatal_err = Some(e);
                         }
                     }
                 }
             }
-            best.ok_or(NurbsError::InvalidParameters {
+            if let Some(pair) = best {
+                return Ok(pair);
+            }
+            if let Some(err) = fatal_err {
+                return Err(err);
+            }
+            Err(NurbsError::InvalidParameters {
                 reason: "scattered points are degenerate for automatic parameterization",
             })
         }
@@ -1642,18 +2457,22 @@ pub(crate) fn validate_and_scale_point_weights(
             reason: "point_weights must contain at least one positive weight",
         });
     }
-    if !(1e-100..=1e100).contains(&max_w) {
-        let scaled_ws: Vec<f64> = ws.iter().map(|&w| w / max_w).collect();
-        let scaled_lam = smoothing_lambda / max_w;
-        if !scaled_lam.is_finite() {
+    if max_w == 1.0 {
+        return Ok((Some(ws.to_vec()), smoothing_lambda));
+    }
+    let scaled_ws: Vec<f64> = ws.iter().map(|&w| w / max_w).collect();
+    let scaled_lam = if smoothing_lambda == 0.0 {
+        0.0
+    } else {
+        let s = smoothing_lambda / max_w;
+        if !s.is_finite() || s == 0.0 {
             return Err(NurbsError::InvalidRange {
-                reason: "scaled smoothing_lambda overflowed",
+                reason: "scaled smoothing_lambda overflowed or underflowed",
             });
         }
-        Ok((Some(scaled_ws), scaled_lam))
-    } else {
-        Ok((Some(ws.to_vec()), smoothing_lambda))
-    }
+        s
+    };
+    Ok((Some(scaled_ws), scaled_lam))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1678,16 +2497,53 @@ pub fn fit_scattered_surface(
             reason: "cannot specify both init_params and initial_surface",
         });
     }
-    let norm_data = normalize_data(points, dim)?;
-    let m = norm_data.points.len() / dim;
+    if dim == 0 {
+        return Err(NurbsError::InvalidDimension { dim });
+    }
+    if points.is_empty() {
+        return Err(NurbsError::EmptyControlPoints);
+    }
+    if points.len() % dim != 0 {
+        return Err(NurbsError::InvalidParameters {
+            reason: "points length must be a multiple of dim",
+        });
+    }
+    if let Some(surf) = initial_surface {
+        if surf.dim() != dim {
+            return Err(NurbsError::InvalidParameters {
+                reason: "initial_surface dimension must match points dimension",
+            });
+        }
+    }
+    if matches!(
+        options.reparam,
+        ScatteredReparamMode::Tdm | ScatteredReparamMode::Sdm
+    ) && dim < 3
+    {
+        return Err(NurbsError::InvalidParameters {
+            reason: "tdm and sdm reparameterization require spatial dimension >= 3",
+        });
+    }
+    const MAX_SCATTERED_CTRLPTS: usize = 4_000_000;
+    let m = points.len() / dim;
     let n_total = num_ctrlpts_u
         .checked_mul(num_ctrlpts_v)
         .ok_or(NurbsError::InvalidRange {
             reason: "surface control net size overflows usize",
         })?;
+    if n_total > MAX_SCATTERED_CTRLPTS {
+        return Err(NurbsError::InvalidRange {
+            reason: "surface control net size exceeds available memory",
+        });
+    }
     let _ = n_total.checked_mul(dim).ok_or(NurbsError::InvalidRange {
         reason: "surface control buffer size overflows usize",
     })?;
+
+    let (scaled_weights, eff_lambda) =
+        validate_and_scale_point_weights(point_weights, m, options.smoothing_lambda)?;
+    let w_ref = scaled_weights.as_deref();
+    let norm_data = normalize_weighted_points(points, dim, w_ref)?;
 
     let (ku, kv) = resolve_surface_fit_knots(
         degree_u,
@@ -1698,11 +2554,16 @@ pub fn fit_scattered_surface(
         knots_v,
         init_params,
     )?;
-    let (scaled_weights, eff_lambda) =
-        validate_and_scale_point_weights(point_weights, m, options.smoothing_lambda)?;
-    let w_ref = scaled_weights.as_deref();
     let fairness =
         surface_fairness_lower_triplets(&ku, degree_u, num_ctrlpts_u, &kv, degree_v, num_ctrlpts_v)?;
+    if eff_lambda > 0.0 {
+        let fair_max = fairness_max_abs(&fairness);
+        if !(eff_lambda * fair_max).is_finite() {
+            return Err(NurbsError::InvalidRange {
+                reason: "smoothing_lambda multiplied by fairness matrix overflows f64",
+            });
+        }
+    }
 
     let (mut cur_u, mut cur_v) = parameterize_scattered_surface(
         &norm_data.points,
@@ -1760,8 +2621,8 @@ pub fn fit_scattered_surface(
             &fairness,
             eff_lambda,
         )?;
-        let (max_norm, rms_norm) = scaled_max_rms(&dists);
-        norm_data.unscale_ctrlpts(&mut cur_cp);
+        let (max_norm, rms_norm) = weighted_max_rms(&dists, w_ref);
+        norm_data.unscale_ctrlpts(&mut cur_cp, dim);
         let surface = NurbsSurface::new(
             degree_u,
             degree_v,
@@ -1796,6 +2657,8 @@ pub fn fit_scattered_surface(
         &cur_u,
         &cur_v,
         w_ref,
+        &norm_data.active_indices,
+        norm_data.has_zero_weights,
         &fairness,
         eff_lambda,
     )?;
@@ -1805,24 +2668,19 @@ pub fn fit_scattered_surface(
     let mut cur_dists = init_proj.dists;
 
     let total_weight = match w_ref {
-        Some(ws) => ws.iter().sum::<f64>().max(1.0),
-        None => (m as f64).max(1.0),
+        Some(ws) => ws.iter().copied().filter(|&w| w > 0.0).sum::<f64>(),
+        None => m as f64,
     };
-    let (init_max_norm, init_rms_norm) = scaled_max_rms(&cur_dists);
+    let (init_max_norm, init_rms_norm) = weighted_max_rms(&cur_dists, w_ref);
     let mut iterations = 0usize;
     let mut converged = init_max_norm <= options.tol;
-    let effective_mode = if dim == 3 {
-        options.reparam
-    } else {
-        ScatteredReparamMode::Pdm
-    };
     let mut lm_mu = init_rms_norm.clamp(1e-6, 1e-3);
 
     if !converged {
         for iter in 0..options.max_iter {
             iterations = iter + 1;
 
-            if effective_mode == ScatteredReparamMode::Pdm {
+            if options.reparam == ScatteredReparamMode::Pdm {
                 let cand_cp = solve_pdm_surface(
                     &cur_u,
                     &cur_v,
@@ -1873,10 +2731,12 @@ pub fn fit_scattered_surface(
                         &cur_u,
                         &cur_v,
                         w_ref,
+                        &norm_data.active_indices,
+                        norm_data.has_zero_weights,
                         &fairness,
                         eff_lambda,
                     )?;
-                    if trial_proj.cost <= cur_cost + 1e-15 * cur_cost.max(1.0) {
+                    if trial_proj.cost <= cur_cost * (1.0 + 1e-15) {
                         accepted = true;
                         next_cp = trial_cp;
                         next_surf = trial_surf;
@@ -1889,12 +2749,15 @@ pub fn fit_scattered_surface(
                 }
 
                 if !accepted {
-                    converged = scaled_max_rms(&cur_dists).0 <= options.tol;
+                    converged = weighted_max_rms(&cur_dists, w_ref).0 <= options.tol;
                     break;
                 }
 
-                let cost_drop = (cur_cost - next_cost).max(0.0);
-                let rel_drop = cost_drop / cur_cost.max(1e-30);
+                let rel_drop = if cur_cost > 0.0 {
+                    (cur_cost - next_cost).max(0.0) / cur_cost
+                } else {
+                    0.0
+                };
                 let mut max_cp_step = 0.0_f64;
                 for (&a, &b) in cur_cp.iter().zip(next_cp.iter()) {
                     let d = (b - a).abs();
@@ -1909,7 +2772,7 @@ pub fn fit_scattered_surface(
                 cur_cost = next_cost;
                 cur_dists = next_dists;
 
-                let (max_norm, _) = scaled_max_rms(&cur_dists);
+                let (max_norm, _) = weighted_max_rms(&cur_dists, w_ref);
                 let rel_tol = options.tol.max(1e-14);
                 if max_norm <= options.tol || (rel_drop <= rel_tol && max_cp_step <= options.tol) {
                     converged = true;
@@ -1918,12 +2781,13 @@ pub fn fit_scattered_surface(
                 continue;
             }
 
-            let mut sys = assemble_metric_system_3d(
+            let mut sys = assemble_metric_system_nd(
                 &cur_surf,
                 &cur_u,
                 &cur_v,
                 &norm_data.points,
                 w_ref,
+                dim,
                 degree_u,
                 degree_v,
                 num_ctrlpts_u,
@@ -1932,7 +2796,7 @@ pub fn fit_scattered_surface(
                 &kv,
                 &fairness,
                 eff_lambda,
-                effective_mode,
+                options.reparam,
                 lm_mu,
             )?;
             let grad_inf = sys
@@ -1941,14 +2805,6 @@ pub fn fit_scattered_surface(
                 .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
             let n_sys = sys.grad.len();
             let neg_grad: Vec<f64> = sys.grad.iter().map(|&v| -v).collect();
-            let plan = SparseSymbolicPlan::analyze_lower(n_sys, &sys.triplets)?;
-            let base_diag: Vec<f64> = sys
-                .diag_indices
-                .iter()
-                .map(|&idx| sys.triplets[idx].2)
-                .collect();
-            let diag_floor = 0.1 * sys.max_diag;
-
             let mut accepted = false;
             let mut step_inf = 0.0_f64;
             let mut next_cp = cur_cp.clone();
@@ -1958,71 +2814,83 @@ pub fn fit_scattered_surface(
             let mut next_cost = cur_cost;
             let mut next_dists = cur_dists.clone();
 
-            for _ in 0..LM_MAX_TRIALS {
-                for (i, &t_idx) in sys.diag_indices.iter().enumerate() {
-                    let scale_i = base_diag[i].max(diag_floor);
-                    sys.triplets[t_idx].2 = base_diag[i] + lm_mu * scale_i;
-                }
-                let dp = match plan
-                    .factor_numeric(&sys.triplets, LinalgPar::Seq)
-                    .and_then(|f| f.solve_multi(&neg_grad, 1, LinalgPar::Seq))
-                {
-                    Ok(v) => v,
-                    Err(_) => {
-                        lm_mu = (lm_mu * 5.0).min(LM_MAX_DAMPING);
-                        continue;
-                    }
-                };
+            if sys.max_diag > 0.0 {
+                let plan = SparseSymbolicPlan::analyze_lower(n_sys, &sys.triplets)?;
+                let base_diag: Vec<f64> = sys
+                    .diag_indices
+                    .iter()
+                    .map(|&idx| sys.triplets[idx].2)
+                    .collect();
+                let diag_floor = 0.1 * sys.max_diag;
 
-                for &alpha in &[1.0_f64, 0.5] {
-                    let mut trial_cp = Vec::with_capacity(n_sys);
-                    let mut local_step_inf = 0.0_f64;
-                    for i in 0..n_sys {
-                        let d = alpha * dp[i];
-                        trial_cp.push(cur_cp[i] + d);
-                        let ad = d.abs();
-                        if ad > local_step_inf {
-                            local_step_inf = ad;
+                for _ in 0..LM_MAX_TRIALS {
+                    for (i, &t_idx) in sys.diag_indices.iter().enumerate() {
+                        let scale_i = base_diag[i].max(diag_floor);
+                        sys.triplets[t_idx].2 = base_diag[i] + lm_mu * scale_i;
+                    }
+                    let dp = match plan
+                        .factor_numeric(&sys.triplets, LinalgPar::Seq)
+                        .and_then(|f| f.solve_multi(&neg_grad, 1, LinalgPar::Seq))
+                    {
+                        Ok(v) => v,
+                        Err(_) => {
+                            lm_mu = (lm_mu * 5.0).min(LM_MAX_DAMPING);
+                            continue;
+                        }
+                    };
+
+                    for &alpha in &[1.0_f64, 0.5] {
+                        let mut trial_cp = Vec::with_capacity(n_sys);
+                        let mut local_step_inf = 0.0_f64;
+                        for i in 0..n_sys {
+                            let d = alpha * dp[i];
+                            trial_cp.push(cur_cp[i] + d);
+                            let ad = d.abs();
+                            if ad > local_step_inf {
+                                local_step_inf = ad;
+                            }
+                        }
+                        let trial_surf = NurbsSurface::new(
+                            degree_u,
+                            degree_v,
+                            num_ctrlpts_u,
+                            num_ctrlpts_v,
+                            dim,
+                            trial_cp.clone(),
+                            ku.clone(),
+                            kv.clone(),
+                            None,
+                        )?;
+                        let trial_proj = eval_projected_objective(
+                            &trial_surf,
+                            &norm_data.points,
+                            &cur_u,
+                            &cur_v,
+                            w_ref,
+                            &norm_data.active_indices,
+                            norm_data.has_zero_weights,
+                            &fairness,
+                            eff_lambda,
+                        )?;
+                        if trial_proj.cost < cur_cost {
+                            let shrink = if alpha == 1.0 { 0.25 } else { 0.7 };
+                            lm_mu = (lm_mu * shrink).clamp(LM_MIN_DAMPING, LM_MAX_DAMPING);
+                            accepted = true;
+                            step_inf = local_step_inf;
+                            next_cp = trial_cp;
+                            next_surf = trial_surf;
+                            next_u = trial_proj.params_u;
+                            next_v = trial_proj.params_v;
+                            next_cost = trial_proj.cost;
+                            next_dists = trial_proj.dists;
+                            break;
                         }
                     }
-                    let trial_surf = NurbsSurface::new(
-                        degree_u,
-                        degree_v,
-                        num_ctrlpts_u,
-                        num_ctrlpts_v,
-                        dim,
-                        trial_cp.clone(),
-                        ku.clone(),
-                        kv.clone(),
-                        None,
-                    )?;
-                    let trial_proj = eval_projected_objective(
-                        &trial_surf,
-                        &norm_data.points,
-                        &cur_u,
-                        &cur_v,
-                        w_ref,
-                        &fairness,
-                        eff_lambda,
-                    )?;
-                    if trial_proj.cost < cur_cost {
-                        let shrink = if alpha == 1.0 { 0.25 } else { 0.7 };
-                        lm_mu = (lm_mu * shrink).clamp(LM_MIN_DAMPING, LM_MAX_DAMPING);
-                        accepted = true;
-                        step_inf = local_step_inf;
-                        next_cp = trial_cp;
-                        next_surf = trial_surf;
-                        next_u = trial_proj.params_u;
-                        next_v = trial_proj.params_v;
-                        next_cost = trial_proj.cost;
-                        next_dists = trial_proj.dists;
+                    if accepted {
                         break;
                     }
+                    lm_mu = (lm_mu * 5.0).min(LM_MAX_DAMPING);
                 }
-                if accepted {
-                    break;
-                }
-                lm_mu = (lm_mu * 5.0).min(LM_MAX_DAMPING);
             }
 
             if !accepted {
@@ -2058,6 +2926,8 @@ pub fn fit_scattered_surface(
                         &cur_u,
                         &cur_v,
                         w_ref,
+                        &norm_data.active_indices,
+                        norm_data.has_zero_weights,
                         &fairness,
                         eff_lambda,
                     )?;
@@ -2083,13 +2953,16 @@ pub fn fit_scattered_surface(
             }
 
             if !accepted {
-                converged = scaled_max_rms(&cur_dists).0 <= options.tol
+                converged = weighted_max_rms(&cur_dists, w_ref).0 <= options.tol
                     || grad_inf / total_weight <= options.tol * 1e-2;
                 break;
             }
 
-            let cost_drop = (cur_cost - next_cost).max(0.0);
-            let rel_drop = cost_drop / cur_cost.max(1e-30);
+            let rel_drop = if cur_cost > 0.0 {
+                (cur_cost - next_cost).max(0.0) / cur_cost
+            } else {
+                0.0
+            };
             cur_cp = next_cp;
             cur_surf = next_surf;
             cur_u = next_u;
@@ -2097,7 +2970,7 @@ pub fn fit_scattered_surface(
             cur_cost = next_cost;
             cur_dists = next_dists;
 
-            let (max_norm, _) = scaled_max_rms(&cur_dists);
+            let (max_norm, _) = weighted_max_rms(&cur_dists, w_ref);
             let rel_tol = options.tol.max(1e-14);
             if max_norm <= options.tol
                 || (rel_drop <= rel_tol && step_inf <= options.tol)
@@ -2109,8 +2982,8 @@ pub fn fit_scattered_surface(
         }
     }
 
-    let (max_norm, rms_norm) = scaled_max_rms(&cur_dists);
-    norm_data.unscale_ctrlpts(&mut cur_cp);
+    let (max_norm, rms_norm) = weighted_max_rms(&cur_dists, w_ref);
+    norm_data.unscale_ctrlpts(&mut cur_cp, dim);
     let surface = NurbsSurface::new(
         degree_u,
         degree_v,

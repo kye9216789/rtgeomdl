@@ -1,6 +1,7 @@
 use crate::convert::{
     as_c_slice_2d, as_c_slice_3d, freeze_array, opt_c_slice_1d, parse_param_method,
     parse_scattered_reparam_mode, parse_surface_init_mode, parse_tangent_method, to_py_err,
+    StrictF64, StrictUsize,
 };
 use crate::surface_py::PyNurbsSurface;
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods};
@@ -223,10 +224,10 @@ impl PyScatteredSurfaceFitResult {
     num_ctrlpts_u,
     num_ctrlpts_v,
     init_mode = "auto",
-    smoothing_lambda = 0.0,
+    smoothing_lambda = StrictF64(0.0),
     reparam = "sdm",
-    max_iter = 20,
-    tol = 1e-10,
+    max_iter = StrictUsize(20),
+    tol = StrictF64(1e-10),
     point_weights = None,
     params_u = None,
     params_v = None,
@@ -237,15 +238,15 @@ impl PyScatteredSurfaceFitResult {
 pub(crate) fn fit_scattered_surface(
     py: Python<'_>,
     points: PyReadonlyArray2<'_, f64>,
-    degree_u: usize,
-    degree_v: usize,
-    num_ctrlpts_u: usize,
-    num_ctrlpts_v: usize,
+    degree_u: StrictUsize,
+    degree_v: StrictUsize,
+    num_ctrlpts_u: StrictUsize,
+    num_ctrlpts_v: StrictUsize,
     init_mode: &str,
-    smoothing_lambda: f64,
+    smoothing_lambda: StrictF64,
     reparam: &str,
-    max_iter: usize,
-    tol: f64,
+    max_iter: StrictUsize,
+    tol: StrictF64,
     point_weights: Option<PyReadonlyArray1<'_, f64>>,
     params_u: Option<PyReadonlyArray1<'_, f64>>,
     params_v: Option<PyReadonlyArray1<'_, f64>>,
@@ -274,20 +275,20 @@ pub(crate) fn fit_scattered_surface(
     let init_surf = initial_surface.map(|s| s.as_core());
     let opts = ScatteredSurfaceFitOptions {
         init_mode: init_m,
-        smoothing_lambda,
+        smoothing_lambda: smoothing_lambda.0,
         reparam: reparam_m,
-        max_iter,
-        tol,
+        max_iter: max_iter.0,
+        tol: tol.0,
     };
     let res = py
         .detach(|| {
             core_fit_scattered_surface(
                 pts_slice,
                 dim,
-                degree_u,
-                degree_v,
-                num_ctrlpts_u,
-                num_ctrlpts_v,
+                degree_u.0,
+                degree_v.0,
+                num_ctrlpts_u.0,
+                num_ctrlpts_v.0,
                 Some(&opts),
                 weights_slice,
                 init_params,
