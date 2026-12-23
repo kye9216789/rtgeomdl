@@ -1934,7 +1934,18 @@ fn project_surface_chunk(
         let target = &targets[i * dim..(i + 1) * dim];
         validate_target_point(target, dim)?;
         let init_override = inits.map(|(iu, iv)| (iu[i], iv[i]));
-        let res = project_single_with_cache(cache, target, init_override, &mut ws)?;
+        let mut res = project_single_with_cache(cache, target, init_override, &mut ws)?;
+        // Fitting collocates returned UVs with right-sided evaluation.
+        if inits.is_some() {
+            if matches!(res.side_u, Side::Left) {
+                res.u = res.u.next_down();
+                res.side_u = Side::Right;
+            }
+            if matches!(res.side_v, Side::Left) {
+                res.v = res.v.next_down();
+                res.side_v = Side::Right;
+            }
+        }
         let pt_slot = &mut points[i * dim..(i + 1) * dim];
         if matches!(res.side_u, Side::Right) && matches!(res.side_v, Side::Right) {
             cache.surface.eval_into(res.u, res.v, pt_slot)?;

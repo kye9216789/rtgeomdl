@@ -96,23 +96,6 @@ fn safe_norm_ratio(val: f64, lo: f64, hi: f64) -> Option<f64> {
 }
 
 #[inline]
-fn safe_shifted_ratio(val: f64, ref_val: f64, lo: f64, hi: f64) -> Option<f64> {
-    let span = hi - lo;
-    if span.is_finite() {
-        if span <= 0.0 {
-            return None;
-        }
-        Some((val - ref_val) / span)
-    } else {
-        let half = 0.5 * hi - 0.5 * lo;
-        if !half.is_finite() || half <= 0.0 {
-            return None;
-        }
-        Some((0.5 * val - 0.5 * ref_val) / half)
-    }
-}
-
-#[inline]
 fn safe_dom_tol(lo: f64, hi: f64) -> f64 {
     let span = hi - lo;
     if span.is_finite() {
@@ -1219,9 +1202,7 @@ pub(crate) fn build_affine_nullspace(
 
     let mut cols: Vec<Vec<f64>> = Vec::with_capacity(k_est);
     for (u_lo, u_hi, u_creases) in &blocks_u {
-        let u_len = u_hi - u_lo;
         for (v_lo, v_hi, v_creases) in &blocks_v {
-            let v_len = v_hi - v_lo;
             let mut c_const = vec![0.0_f64; n_total];
             for i in *u_lo..*u_hi {
                 let row_off = i * nv;
@@ -1230,69 +1211,26 @@ pub(crate) fn build_affine_nullspace(
                 }
             }
             cols.push(c_const);
-
-            if degree_u >= 2 && u_len >= 2 {
-                let gu_ref = gu.as_ref()?;
-                let g_min = gu_ref[*u_lo];
-                let g_max = gu_ref[*u_hi - 1];
-                let mut c_u = vec![0.0_f64; n_total];
-                for (i, &u_val) in gu_ref.iter().enumerate().take(*u_hi).skip(*u_lo) {
-                    let t = safe_norm_ratio(u_val, g_min, g_max)?;
-                    let row_off = i * nv;
-                    for j in *v_lo..*v_hi {
-                        c_u[row_off + j] = t;
-                    }
+            // Unit ramps on successive crease intervals remain independent
+            // even when a terminal interval is much shorter than its neighbor.
+            for (axis, start, end, knots, greville) in [
+                (true, *u_lo, *u_hi, u_creases, gu.as_ref()),
+                (false, *v_lo, *v_hi, v_creases, gv.as_ref()),
+            ] {
+                let Some(g) = greville else { continue };
+                if end - start < 2 {
+                    continue;
                 }
-                cols.push(c_u);
-                for &(u_kink, kink_idx) in u_creases {
-                    let mut c_hinge = vec![0.0_f64; n_total];
-                    for (i, &u_val) in gu_ref.iter().enumerate().take(*u_hi).skip(kink_idx) {
-                        let h = safe_shifted_ratio(u_val, u_kink, g_min, g_max)?;
-                        if !h.is_finite() {
-                            return None;
-                        }
-                        let row_off = i * nv;
-                        for j in *v_lo..*v_hi {
-                            c_hinge[row_off + j] = h;
-                        }
-                    }
-                    cols.push(c_hinge);
-                }
-            }
-
-            if degree_v >= 2 && v_len >= 2 {
-                let gv_ref = gv.as_ref()?;
-                let g_min = gv_ref[*v_lo];
-                let g_max = gv_ref[*v_hi - 1];
-                let mut tv = Vec::with_capacity(v_len);
-                for &v_val in &gv_ref[*v_lo..*v_hi] {
-                    tv.push(safe_norm_ratio(v_val, g_min, g_max)?);
-                }
-                let mut c_v = vec![0.0_f64; n_total];
-                for i in *u_lo..*u_hi {
-                    let row_off = i * nv;
-                    for (off, &t) in tv.iter().enumerate() {
-                        c_v[row_off + *v_lo + off] = t;
-                    }
-                }
-                cols.push(c_v);
-                for &(v_kink, kink_idx) in v_creases {
-                    let mut hv = Vec::with_capacity(*v_hi - kink_idx);
-                    for &v_val in &gv_ref[kink_idx..*v_hi] {
-                        let h = safe_shifted_ratio(v_val, v_kink, g_min, g_max)?;
-                        if !h.is_finite() {
-                            return None;
-                        }
-                        hv.push(h);
-                    }
-                    let mut c_hinge = vec![0.0_f64; n_total];
+                let mut lo = g[start];
+                for hi in knots.iter().map(|x| x.0).chain([g[end - 1]]) {
+                    let mut col = vec![0.0; n_total];
                     for i in *u_lo..*u_hi {
-                        let row_off = i * nv;
-                        for (off, &h) in hv.iter().enumerate() {
-                            c_hinge[row_off + kink_idx + off] = h;
+                        for j in *v_lo..*v_hi {
+                            col[i * nv + j] = safe_norm_ratio(g[if axis { i } else { j }], lo, hi)?;
                         }
                     }
-                    cols.push(c_hinge);
+                    cols.push(col);
+                    lo = hi;
                 }
             }
         }
@@ -2148,10 +2086,11 @@ fn solve_pdm_large_lambda_woodbury(
         rows, norm_pts, weights, &ns.basis, dim, degree_u, degree_v, nv,
     )?;
     let r_mat = thin_qr_mgs(&mut q_cols)?;
+    let data_norm = norm(&b0);
     let mut r0 = b0;
     let qt_b0 = project_out_orthonormal_rows(&q_cols, &mut r0, active_m, dim);
     let inv_lam = 1.0 / smoothing_lambda;
-    if n_free == 0 || inv_lam == 0.0 {
+    if n_free == 0 || inv_lam == 0.0 || norm(&r0) <= 32.0 * f64::EPSILON * data_norm {
         let c0 = solve_upper_triangular(&r_mat, k, &qt_b0, dim)?;
         return Ok(combine_nullspace_and_delta(
             &ns.basis,
@@ -3586,7 +3525,7 @@ pub fn fit_scattered_surface(
         init_params,
     )?;
     let fairness =
-        surface_fairness_lower_triplets(&ku, degree_u, num_ctrlpts_u, &kv, degree_v, num_ctrlpts_v)?;
+        surface_fairness_lower_triplets(&ku, degree_u, num_ctrlpts_u, &kv, degree_v, num_ctrlpts_v, eff_lambda)?;
     if eff_lambda > 0.0 {
         let fair_max = fairness_max_abs(&fairness);
         if !(eff_lambda * fair_max).is_finite() {

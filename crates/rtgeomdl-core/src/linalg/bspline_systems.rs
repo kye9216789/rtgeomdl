@@ -410,6 +410,7 @@ pub(crate) fn bspline_gram_matrices_banded(
     knots: &[f64],
     degree: usize,
     num_ctrlpts: usize,
+    lambda: f64,
 ) -> Result<(SymBandedMatrix, SymBandedMatrix, SymBandedMatrix), NurbsError> {
     if num_ctrlpts == 0 {
         return Err(NurbsError::EmptyControlPoints);
@@ -462,8 +463,11 @@ pub(crate) fn bspline_gram_matrices_banded(
     let mut basis_scratch = DersBasisScratch::new(degree);
 
     const M0_FACTOR_CAP: f64 = 1e6;
-    const E1_FACTOR_CAP: f64 = 1.5e2;
-    const E2_FACTOR_CAP: f64 = 1e5;
+    // Bound the weighted penalty, accounting for two first-derivative
+    // factors in the mixed term and one second derivative in a pure term.
+    let scale = if lambda > 0.0 { lambda.min(1.0).sqrt() } else { 1.0 };
+    let e1_cap = (10.0 / scale.sqrt()).clamp(1.5e2, 1e70);
+    let e2_cap = (100.0 / scale).clamp(1e5, 1e145);
     let accumulate_outer = |col_start: usize,
                             raw: &[f64],
                             sqrt_w: f64,
@@ -478,8 +482,8 @@ pub(crate) fn bspline_gram_matrices_banded(
         }
         let (eff_scale, factor_cap) = match power {
             0 => (sqrt_w, M0_FACTOR_CAP),
-            1 => (sqrt_w / scale_h, E1_FACTOR_CAP),
-            _ => ((sqrt_w / scale_h) / scale_h, E2_FACTOR_CAP),
+            1 => (sqrt_w / scale_h, e1_cap),
+            _ => ((sqrt_w / scale_h) / scale_h, e2_cap),
         };
         let factor = if eff_scale.is_finite() && (eff_scale * max_raw).is_finite() {
             let peak = eff_scale * max_raw;
@@ -625,6 +629,7 @@ pub(crate) fn surface_fairness_lower_triplets(
     knots_v: &[f64],
     degree_v: usize,
     nv: usize,
+    lambda: f64,
 ) -> Result<Vec<(usize, usize, f64)>, NurbsError> {
     const MAX_FAIRNESS_TRIPLETS: usize = 64_000_000;
     let n_total = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
@@ -653,8 +658,8 @@ pub(crate) fn surface_fairness_lower_triplets(
         .map_err(|_| NurbsError::InvalidRange {
             reason: "surface fairness matrix exceeds available memory",
         })?;
-    let (m0_u, e1_u, e2_u) = bspline_gram_matrices_banded(knots_u, degree_u, nu)?;
-    let (m0_v, e1_v, e2_v) = bspline_gram_matrices_banded(knots_v, degree_v, nv)?;
+    let (m0_u, e1_u, e2_u) = bspline_gram_matrices_banded(knots_u, degree_u, nu, lambda)?;
+    let (m0_v, e1_v, e2_v) = bspline_gram_matrices_banded(knots_v, degree_v, nv, lambda)?;
     for i1 in 0..nu {
         let i2_lo = i1.saturating_sub(degree_u);
         let i2_hi = (i1 + degree_u).min(nu - 1);

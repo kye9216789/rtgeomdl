@@ -308,7 +308,9 @@ impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for StrictF64 {
     type Error = PyErr;
 
     fn extract(obj: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        if obj.is_instance_of::<PyBool>() {
+        if obj.is_instance_of::<PyBool>()
+            || obj.is_instance(&obj.py().import("numpy")?.getattr("bool_")?)?
+        {
             return Err(PyTypeError::new_err("float parameter cannot be bool"));
         }
         Ok(Self(obj.extract::<f64>()?))

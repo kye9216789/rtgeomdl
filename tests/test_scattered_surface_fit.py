@@ -550,3 +550,54 @@ def test_fit_scattered_surface_r3_woodbury_nonuniform_spans_and_large_creased_nu
             pts_cap, 3, 3, 6, 6, init_mode=im, smoothing_lambda=1e15, reparam=rep, max_iter=20
         )
         assert abs(r_cap.rms_error - svd_rms) < 1e-4
+
+
+@pytest.mark.parametrize("mode", ["pdm", "tdm", "sdm"])
+def test_scattered_jump_metrics_match_returned_uv(mode):
+    u, v = np.random.default_rng(22452).uniform(.02, .98, (2, 500))
+    points = np.c_[np.where(u < .5, u, 5 + u), v, np.where(u < .5, 0., 4.)]
+    edge = np.linspace(.05, .95, 24)
+    points = np.vstack([points, np.c_[np.full(24, .75), edge, np.zeros(24)]])
+    result = rt.fit_scattered_surface(
+        points, 2, 2, 6, 3, knots_u=np.repeat([0., .5, 1.], 3), knots_v=np.repeat([0., 1.], 3),
+        params_u=np.r_[u, np.full(24, .495)], params_v=np.r_[v, edge], reparam=mode, max_iter=5,
+    )
+    errors = np.linalg.norm(result.surface.eval_batch(result.params_u, result.params_v) - points, axis=1)
+    assert result.rms_error == pytest.approx(np.sqrt(np.mean(errors**2)), abs=1e-12)
+    assert result.max_error == pytest.approx(errors.max(), abs=1e-12)
+    assert errors.max() < .3
+
+
+def test_scattered_numpy_bool_smoothing():
+    with pytest.raises(TypeError, match="bool"):
+        rt.fit_scattered_surface(np.zeros((20, 3)), 2, 2, 3, 3, smoothing_lambda=np.bool_(True))
+
+
+def test_scattered_short_panel_curvature():
+    t, w = np.polynomial.legendre.leggauss(5)
+    t, w = (t + 1) / 2, w / 2
+    eps = 1e-9
+    u, v = [x.ravel() for x in np.meshgrid(np.r_[eps*t, eps+(1-eps)*t], t, indexing="ij")]
+    points = np.c_[u, v, np.where(u < eps, (u/eps)**2, 0.)]
+    result = rt.fit_scattered_surface(
+        points, 2, 2, 6, 3, params_u=u, params_v=v, knots_u=np.repeat([0., eps, 1.], 3),
+        knots_v=np.repeat([0., 1.], 3), point_weights=np.outer(np.r_[w, w], w).ravel(),
+        smoothing_lambda=eps**3, reparam="none",
+    )
+    basis = np.c_[(1-t)**2, 2*t*(1-t), t*t]
+    curvature = np.array([2., -4., 2.])
+    expected = np.linalg.solve(basis.T @ (w[:, None]*basis) + np.outer(curvature, curvature), basis.T @ (w*t*t))
+    np.testing.assert_allclose(result.surface.ctrlpts[:3, :, 2], np.tile(expected[:, None], (1, 3)), atol=1e-10)
+
+
+def test_scattered_short_crease_large_lambda():
+    eps = 1e-11
+    ku = np.r_[[0.]*4, [eps]*3, np.linspace(.08, .94, 10), [1.]*4]
+    kv = np.r_[[0.]*4, np.linspace(.04, .96, 13), [1.]*4]
+    tu = np.r_[eps*np.linspace(.03, .98, 9), np.linspace(.04, .98, 32)]
+    u, v = [x.ravel() for x in np.meshgrid(tu, np.linspace(.006, .994, 33), indexing="ij")]
+    result = rt.fit_scattered_surface(
+        np.c_[u, v, np.minimum(u/eps, 1.) + .25*v], 3, 3, 17, 17, knots_u=ku, knots_v=kv,
+        params_u=u, params_v=v, reparam="none", smoothing_lambda=1e12,
+    )
+    assert result.max_error < 1e-9
