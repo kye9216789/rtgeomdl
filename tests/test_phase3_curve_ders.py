@@ -318,3 +318,52 @@ def test_tangent_uses_both_coordinate_and_parameter_scale(size, width):
     c = NurbsCurve(1, np.array([[0., 0.], [2.**size, 2.**(size-1)]]), np.repeat([0., h], 2))
     for got in (c.tangent(h/2), c.tangent_batch(np.array([h/2]))[0]):
         np.testing.assert_allclose(got, np.array([2., 1.])/np.sqrt(5), rtol=1e-15)
+
+
+@pytest.mark.parametrize("dim", [2, 3, 7])
+@pytest.mark.parametrize("y", [np.nextafter(3., 0.), 3., np.nextafter(3., 4.)])
+def test_rational_endpoint_curvature_preserves_minor(dim, y):
+    s = 2.**-27
+    cp = np.zeros((3, dim))
+    cp[:, :2] = [[0., 0.], [s, 3*s], [1., y]]
+    w = np.array([3., 1., 2.])
+    # At the start v=2/3 P1 and a=4/3 P2 plus a multiple of v.
+    expected = 3 * (y - 3) / (s*s * 10**1.5)
+    for sign, u in [(1, 0.), (-1, 1.)]:
+        c = NurbsCurve(2, cp[::sign].copy(), np.repeat([0., 1.], 3),
+                       weights=w[::sign].copy())
+        for got in (c.curvature(u), c.curvature_batch(np.array([u]))[0]):
+            assert got == pytest.approx(abs(expected), rel=2e-14, abs=0.)
+        if dim == 2:
+            for got in (c.signed_curvature_2d(u), c.signed_curvature_2d_batch(np.array([u]))[0]):
+                assert got == pytest.approx(sign * expected, rel=2e-14, abs=0.)
+
+
+@pytest.mark.parametrize("dim", [3, 7])
+def test_curvature_projects_before_overflow(dim):
+    cp = np.zeros((3, dim))
+    cp[1, :2] = 2.**-513
+    cp[2, :2] = [-.6, .6]
+    c = NurbsCurve(2, cp, np.repeat([0., 1.], 3))
+    expected = math.ldexp(.6 * math.sqrt(2), 1024)
+    for got in (c.curvature(0.), c.curvature_batch(np.array([0.]))[0]):
+        assert got == pytest.approx(expected, rel=2e-14)
+
+
+@pytest.mark.parametrize("y", [np.nextafter(3., 0.), 3., np.nextafter(3., 4.)])
+def test_rational_slow_interior_curvature(y):
+    s = 2.**-27
+    cp = np.array([[0., 0.], [s, 3*s], [1., y]])
+    w = np.array([3., 1., 2.])
+    # For rational quadratic Bernstein curves det(C', C'') =
+    # 4*w0*w1*w2*det(P1-P0, P2-P0)/W(t)^3.
+    t = np.array([2.**-53, 2.**-32, s, 4*s])
+    W = 3*(1-t)**2 + 2*t*(1-t) + 2*t**2
+    v = (6*(1-t)**2*s + 12*t*(1-t) + 4*t**2*(1-s)) / W**2
+    expected = 24*s*(y-3) / W**3 / (v * math.sqrt(10))**3
+    for sign in (1, -1):
+        c = NurbsCurve(2, cp[::sign].copy(), np.repeat([0., 1.], 3),
+                       weights=w[::sign].copy())
+        u = t if sign == 1 else 1-t
+        for got in (c.signed_curvature_2d_batch(u), [c.signed_curvature_2d(x) for x in u]):
+            np.testing.assert_allclose(got, sign*expected, rtol=2e-14, atol=0.)

@@ -168,20 +168,190 @@ impl NurbsCurve {
         Ok(())
     }
 
-    // Form the determinant before normalizing either vector. Independent
-    // normalization can erase a small transverse acceleration or invent
-    // one on a straight segment. Scaled products also retain the low bits
-    // of the cancellation when the endpoint speed is small.
-    fn velocity_minor(v: &[f64], a: &[f64], i: usize, j: usize) -> ScaledF64 {
+    // At a clamped endpoint let V=P1-P0 and A=P2-P0 in inward order.
+    // C'=alpha V and C''=beta A + gamma V. Form V wedge A before
+    // rounding the weighted derivatives: gamma cancels identically.
+    // beta/alpha² = (p-1)/p * h1/h2 * w0*w2/w1², where h1,h2
+    // measure the first two knot distances from the endpoint.
+    fn endpoint_curvature(&self, u: f64, signed: bool) -> Option<Result<f64, NurbsError>> {
+        let p = self.degree;
+        let n = self.num_ctrlpts();
+        let (start, end) = self.domain();
+        let reverse = if u == start && self.knots[0] == start {
+            false
+        } else if u == end && self.knots[self.knots.len() - 1] == end {
+            true
+        } else {
+            return None;
+        };
+        if p < 2 {
+            return None;
+        }
         let s = ScaledF64::from_f64;
-        s(v[i]).mul(s(a[j])).sub(s(v[j]).mul(s(a[i])))
+        let idx = |i| if reverse { n - 1 - i } else { i };
+        let distance = |i| {
+            if reverse {
+                s(u).sub(s(self.knots[n - i]))
+            } else {
+                s(self.knots[p + i]).sub(s(u))
+            }
+        };
+        let h1 = distance(1);
+        if !h1.larger_abs(ScaledF64::ZERO) {
+            return None;
+        }
+        let mut factor = s((p - 1) as f64).div(s(p as f64)).mul(h1).div(distance(2));
+        if let Some(w) = &self.weights {
+            let w1 = s(w[idx(1)]);
+            factor = factor.mul(s(w[idx(0)])).mul(s(w[idx(2)])).div(w1.mul(w1));
+        }
+        if signed && reverse {
+            factor = factor.mul(s(-1.0));
+        }
+        let point = |i: usize, j: usize| s(self.ctrlpts[idx(i) * self.dim + j]);
+        let delta = |i, j| point(i, j).sub(point(0, j));
+        let mut stack = [0.; 4];
+        let mut heap;
+        let v = if self.dim <= 4 {
+            &mut stack[..self.dim]
+        } else {
+            heap = vec![0.; self.dim];
+            &mut heap[..]
+        };
+        // Only the direction uses rounded differences. Keep the scale and
+        // minors in extended range even if a subtraction exceeds f64::MAX.
+        let mut largest = ScaledF64::ZERO;
+        for j in 0..self.dim {
+            let x = delta(1, j);
+            if x.larger_abs(largest) {
+                largest = if x.to_f64().is_sign_negative() {
+                    s(-1.).mul(x)
+                } else {
+                    x
+                };
+            }
+        }
+        if !largest.larger_abs(ScaledF64::ZERO) {
+            return Some(Err(NurbsError::ZeroTangent { u }));
+        }
+        for (j, x) in v.iter_mut().enumerate() {
+            *x = delta(1, j).div(largest).to_f64();
+        }
+        // With v = V / largest the cubic speed divisor loses largest³.
+        factor = factor.div(largest.mul(largest).mul(largest));
+        Some(Self::curvature_from_minors(v, u, signed, |i, j| {
+            delta(1, i)
+                .mul(delta(2, j))
+                .sub(delta(1, j).mul(delta(2, i)))
+                .mul(factor)
+        }))
     }
 
-    fn curvature_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
-        if c1.len() == 2 {
-            return Self::signed_curvature_2d_from_ders(c1, c2, u).map(f64::abs);
+    fn curvature_at(
+        &self,
+        u: f64,
+        side: Side,
+        signed: bool,
+        ders: &[f64],
+    ) -> Result<f64, NurbsError> {
+        if let Some(result) = self.endpoint_curvature(u, signed) {
+            return result;
         }
-        let dim = c1.len();
+        let v = &ders[self.dim..2 * self.dim];
+        let a = &ders[2 * self.dim..3 * self.dim];
+        let s = ScaledF64::from_f64;
+        let k = Self::curvature_from_minors(v, u, signed, |i, j| {
+            s(v[i]).mul(s(a[j])).sub(s(v[j]).mul(s(a[i])))
+        })?;
+        if self.degree >= 2 {
+            let speed = v[crate::simd::dominant_basis(v)].abs();
+            let accel = a[crate::simd::dominant_basis(a)].abs();
+            // Revisit only near-parallel jets (at least half the significand
+            // lost) whose curvature roundoff can be amplified by >12 bits
+            // in local control-polygon units. Neither test sets k to zero.
+            if k.abs() * speed * speed < f64::EPSILON.sqrt() * accel {
+                let p = self.degree;
+                let first =
+                    crate::basis::find_span_side(self.num_ctrlpts() - 1, p, u, &self.knots, side)?
+                        - p;
+                let cp = &self.ctrlpts[first * self.dim..(first + p + 1) * self.dim];
+                let extent = cp
+                    .iter()
+                    .enumerate()
+                    .fold(0.0_f64, |m, (i, x)| m.max((x - cp[i % self.dim]).abs()));
+                if s(accel)
+                    .mul(s(extent))
+                    .larger_abs(s(speed).mul(s(speed)).mul(s(4096.)))
+                {
+                    return self.exact_curvature(u, first, cp, signed);
+                }
+            }
+        }
+        Ok(k)
+    }
+
+    // The integer quotient visitor gives numerator rows V and A over W²
+    // and W³. Parameter units cancel in curvature, leaving W / coord_unit.
+    // Contract and form the minors before converting to floating point.
+    #[cold]
+    fn exact_curvature(
+        &self,
+        u: f64,
+        first: usize,
+        cp: &[f64],
+        signed: bool,
+    ) -> Result<f64, NurbsError> {
+        use num_bigint::BigInt;
+        let p = self.degree;
+        let (rows, unit) = crate::basis::integer_basis_jet(first, p, &self.knots, u, 2);
+        let (grid, coord_unit) = crate::basis::integer_grid(cp.iter().copied());
+        let ones;
+        let weights = if let Some(w) = &self.weights {
+            &w[first..=first + p]
+        } else {
+            ones = vec![1.; p + 1];
+            &ones
+        };
+        let mut jet = Vec::<BigInt>::with_capacity(2 * self.dim);
+        let mut w = ScaledF64::ZERO;
+        crate::homog::integer_quotient_rows(
+            rows,
+            unit,
+            weights,
+            2,
+            Some(&mut |k, row, power, _| {
+                if k == 0 {
+                    w = ScaledF64::from_integer(power, -coord_unit);
+                } else {
+                    for d in 0..self.dim {
+                        jet.push(
+                            row.iter()
+                                .zip(grid[d..].iter().step_by(self.dim))
+                                .map(|(a, b)| a * b)
+                                .sum(),
+                        );
+                    }
+                }
+            }),
+        );
+        let (v, a) = jet.split_at(self.dim);
+        let bits = v.iter().map(BigInt::bits).max().unwrap_or(0) as i32;
+        let direction: Vec<_> = v
+            .iter()
+            .map(|x| ScaledF64::from_integer(x, -bits).to_f64())
+            .collect();
+        Self::curvature_from_minors(&direction, u, signed, |i, j| {
+            ScaledF64::from_integer(&(&v[i] * &a[j] - &v[j] * &a[i]), -3 * bits).mul(w)
+        })
+    }
+
+    fn curvature_from_minors(
+        v: &[f64],
+        u: f64,
+        signed: bool,
+        minor: impl Fn(usize, usize) -> ScaledF64,
+    ) -> Result<f64, NurbsError> {
+        let dim = v.len();
         let mut stack = [0.0; 8];
         let mut heap;
         let buf = if dim <= 4 {
@@ -191,33 +361,41 @@ impl NurbsCurve {
             &mut heap[..]
         };
         let (t, r) = buf.split_at_mut(dim);
-        safe_unit_vec(c1, t).ok_or(NurbsError::ZeroTangent { u })?;
-        // r = v[p] a - a[p] v. Its perpendicular part is v[p] a_perp.
-        // Choosing the largest velocity component keeps the final
-        // projection well conditioned and the work linear in dimension.
-        let p = crate::simd::dominant_basis(c1);
+        safe_unit_vec(v, t).ok_or(NurbsError::ZeroTangent { u })?;
+        let p = crate::simd::dominant_basis(v);
         let s = ScaledF64::from_f64;
-        let pivot = s(c1[p]);
+        let pivot = s(v[p]);
         let speed = pivot.div(s(t[p]));
+        if dim == 2 {
+            let k = minor(0, 1).div(speed.mul(speed).mul(speed)).to_f64();
+            return Ok(if signed { k } else { k.abs() });
+        }
+        // r = v[p] a - a[p] v. Its perpendicular part is v[p] a_perp.
         let divisor = pivot.mul(speed).mul(speed);
+        let mut scale = 1.;
         for (i, x) in r.iter_mut().enumerate() {
-            *x = Self::velocity_minor(c1, c2, p, i).div(divisor).to_f64();
+            *x = minor(p, i).div(divisor).to_f64();
+            if x.abs() > f64::MAX / (dim as f64 * 2.) {
+                // The unprojected row or its dot product may overflow even
+                // when the projected norm fits. Retry in power-of-two units.
+                scale = f64::from_bits((1023 + 512) << 52);
+                break;
+            }
+        }
+        if scale != 1. {
+            let scaled = divisor.mul(s(scale));
+            for (i, x) in r.iter_mut().enumerate() {
+                *x = minor(p, i).div(scaled).to_f64();
+                if x.is_infinite() {
+                    return Ok(f64::INFINITY);
+                }
+            }
         }
         let along = crate::param::dot(r, t);
         for (x, &ti) in r.iter_mut().zip(t.iter()) {
             *x -= along * ti;
         }
-        Ok(safe_norm(r))
-    }
-
-    fn signed_curvature_2d_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
-        let mut t = [0.0; 2];
-        safe_unit_vec(c1, &mut t).ok_or(NurbsError::ZeroTangent { u })?;
-        let p = usize::from(c1[1].abs() > c1[0].abs());
-        let speed = ScaledF64::from_f64(c1[p]).div(ScaledF64::from_f64(t[p]));
-        Ok(Self::velocity_minor(c1, c2, 0, 1)
-            .div(speed.mul(speed).mul(speed))
-            .to_f64())
+        Ok(safe_norm(r) * scale)
     }
 
     pub fn tangent(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
@@ -325,12 +503,7 @@ impl NurbsCurve {
     pub fn curvature_side(&self, u: f64, side: Side) -> Result<f64, NurbsError> {
         let mut scratch = self.new_ders_scratch(2)?;
         let _scale_h = self.eval_ders_rescaled_side_into_with_scratch(u, 2, side, &mut scratch)?;
-        let dim = self.dim;
-        Self::curvature_from_ders(
-            &scratch.out_buf[dim..2 * dim],
-            &scratch.out_buf[2 * dim..3 * dim],
-            u,
-        )
+        self.curvature_at(u, side, false, &scratch.out_buf)
     }
 
     pub fn curvature_batch(&self, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
@@ -389,7 +562,7 @@ impl NurbsCurve {
         }
         let mut scratch = self.new_ders_scratch(2)?;
         let _scale_h = self.eval_ders_rescaled_side_into_with_scratch(u, 2, side, &mut scratch)?;
-        Self::signed_curvature_2d_from_ders(&scratch.out_buf[2..4], &scratch.out_buf[4..6], u)
+        self.curvature_at(u, side, true, &scratch.out_buf)
     }
 
     pub fn signed_curvature_2d_batch(&self, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
@@ -459,31 +632,17 @@ impl NurbsCurve {
     ) -> Result<(), NurbsError> {
         let dim = self.dim;
         let mut hint = 0usize;
-        if dim <= 4 {
-            let mut ders = [0.0_f64; 12];
-            let d_slice = &mut ders[..3 * dim];
-            for (&u, slot) in params.iter().zip(out.iter_mut()) {
-                prep.eval_ders_side_into(u, 2, side, d_slice, &mut hint)?;
-                let c1 = &d_slice[dim..2 * dim];
-                let c2 = &d_slice[2 * dim..3 * dim];
-                *slot = if signed_2d {
-                    Self::signed_curvature_2d_from_ders(c1, c2, u)?
-                } else {
-                    Self::curvature_from_ders(c1, c2, u)?
-                };
-            }
+        let mut stack = [0.; 12];
+        let mut heap;
+        let ders = if dim <= 4 {
+            &mut stack[..3 * dim]
         } else {
-            let mut ders = vec![0.0_f64; 3 * dim];
-            for (&u, slot) in params.iter().zip(out.iter_mut()) {
-                prep.eval_ders_side_into(u, 2, side, &mut ders, &mut hint)?;
-                let c1 = &ders[dim..2 * dim];
-                let c2 = &ders[2 * dim..3 * dim];
-                *slot = if signed_2d {
-                    Self::signed_curvature_2d_from_ders(c1, c2, u)?
-                } else {
-                    Self::curvature_from_ders(c1, c2, u)?
-                };
-            }
+            heap = vec![0.; 3 * dim];
+            &mut heap[..]
+        };
+        for (&u, slot) in params.iter().zip(out.iter_mut()) {
+            prep.eval_ders_side_into(u, 2, side, ders, &mut hint)?;
+            *slot = self.curvature_at(u, side, signed_2d, ders)?;
         }
         Ok(())
     }
@@ -495,18 +654,11 @@ impl NurbsCurve {
         out: &mut [f64],
         signed_2d: bool,
     ) -> Result<(), NurbsError> {
-        let dim = self.dim;
         let mut scratch = self.new_ders_scratch(2)?;
         for (&u, slot) in params.iter().zip(out.iter_mut()) {
             let _scale_h =
                 self.eval_ders_rescaled_side_into_with_scratch(u, 2, side, &mut scratch)?;
-            let c1 = &scratch.out_buf[dim..2 * dim];
-            let c2 = &scratch.out_buf[2 * dim..3 * dim];
-            *slot = if signed_2d {
-                Self::signed_curvature_2d_from_ders(c1, c2, u)?
-            } else {
-                Self::curvature_from_ders(c1, c2, u)?
-            };
+            *slot = self.curvature_at(u, side, signed_2d, &scratch.out_buf)?;
         }
         Ok(())
     }

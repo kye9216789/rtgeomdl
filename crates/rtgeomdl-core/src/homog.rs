@@ -260,7 +260,7 @@ type ExactRowVisitor<'a> = dyn FnMut(
 
 /// For weighted A_j and W=sum A_j, store W^(k+1) (A_j/W)^(k).
 /// The common denominator of the basis and the weight unit cancel.
-fn integer_quotient_rows(
+pub(crate) fn integer_quotient_rows(
     mut rows: Vec<num_bigint::BigInt>,
     unit: i32,
     weights: &[f64],
