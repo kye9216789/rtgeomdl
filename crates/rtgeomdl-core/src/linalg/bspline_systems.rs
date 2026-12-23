@@ -1,7 +1,7 @@
 use super::banded::{BandedMatrix, SymBandedMatrix};
 use crate::basis::{
-    basis_funs_cached, ders_basis_funs_rescaled_with_scratch, ders_basis_funs_with_scratch,
-    find_span_from_hint, span_recip_len, DersBasisScratch,
+    basis_funs_cached, basis_funs_unchecked, ders_basis_funs_rescaled_with_scratch,
+    ders_basis_funs_with_scratch, find_span_from_hint, span_recip_len, DersBasisScratch,
 };
 use crate::error::NurbsError;
 use crate::knot::validate_knot_vector;
@@ -406,71 +406,127 @@ pub(crate) fn fairness_sqrt_rows(
     Ok((rows, n_rows))
 }
 
-/// Local coordinates ordered by knot span. A smooth join retains the
-/// first two shared controls as anchors. At a crease we instead store
-/// an endpoint difference and propagate it to the adjacent span.
+/// A run of short supports of the second derivative basis. On its
+/// Greville polygon, use two affine endpoints and one central tent.
+/// Additional peaks ramp up from the nearest endpoint and drop to
+/// zero in one interval toward the center. Full tents at nearby peaks
+/// would become indistinguishable when the data term dominates.
+/// Keep both cumulative distances to avoid subtracting nearly equal sums.
+pub(crate) struct SmoothRun {
+    pub(crate) first: usize,
+    left: Vec<f64>,
+    right: Vec<f64>,
+    gaps: Vec<f64>,
+    pivot: usize,
+}
+
+impl SmoothRun {
+    pub(crate) fn new(first: usize, gaps: &[f64]) -> Self {
+        let n = gaps.len();
+        let mut left = vec![0.0; n + 1];
+        let mut right = vec![0.0; n + 1];
+        for i in 0..n {
+            left[i + 1] = left[i] + gaps[i];
+            right[n - 1 - i] = right[n - i] + gaps[n - 1 - i];
+        }
+        let pivot = (1..n)
+            .max_by(|&i, &j| left[i].min(right[i]).total_cmp(&left[j].min(right[j])))
+            .unwrap_or(1);
+        Self {
+            first,
+            left,
+            right,
+            gaps: gaps.to_vec(),
+            pivot,
+        }
+    }
+
+    pub(crate) fn last(&self) -> usize {
+        self.first + self.left.len() - 1
+    }
+
+    pub(crate) fn value(&self, i: usize, j: usize) -> f64 {
+        let i = i - self.first;
+        let j = j - self.first;
+        if i == j {
+            return 1.0;
+        }
+        if j == 0 || (j >= self.pivot && i > j) {
+            self.right[i] / self.right[j]
+        } else if j == self.left.len() - 1 || (j <= self.pivot && i < j) {
+            self.left[i] / self.left[j]
+        } else {
+            0.0
+        }
+    }
+
+    fn slope(&self, i: usize, j: usize) -> f64 {
+        let i = i - self.first;
+        let j = j - self.first;
+        if j == 0 || (j >= self.pivot && i >= j) {
+            -1.0 / self.right[j]
+        } else if j == self.left.len() - 1 || (j <= self.pivot && i < j) {
+            1.0 / self.left[j]
+        } else if i == j {
+            -1.0 / self.gaps[i]
+        } else if i + 1 == j {
+            1.0 / self.gaps[i]
+        } else {
+            0.0
+        }
+    }
+}
+
+pub(crate) fn relative_gap(a: f64, b: f64, lo: f64, hi: f64) -> f64 {
+    let range = hi - lo;
+    if range.is_finite() {
+        if (b - a).is_finite() {
+            (b - a) / range
+        } else {
+            b / range - a / range
+        }
+    } else {
+        (0.5 * b - 0.5 * a) / (0.5 * hi - 0.5 * lo)
+    }
+}
+
 pub(crate) struct SpanTransform {
     pub(crate) span: usize,
     pub(crate) delta: usize,
     pub(crate) shared: bool,
-    pub(crate) smooth: Option<(usize, f64)>,
+    pub(crate) smooth: Option<SmoothRun>,
 }
 
 impl SpanTransform {
-    pub(crate) fn index(&self, p: usize, j: usize) -> usize {
-        if self.delta == 0 {
-            j
-        } else {
-            p - j
-        }
-    }
-
     pub(crate) fn find(panels: &[Self], span: usize) -> Option<&Self> {
         panels
             .binary_search_by_key(&span, |p| p.span)
             .ok()
             .map(|i| &panels[i])
+            .filter(|panel| panel.smooth.is_none())
     }
 
-    // The m exterior coefficients are departures from the line through
-    // the next two Greville sites. Apply the transpose to each basis row.
-    // Reconstruct the common coefficient from partition of unity to
-    // avoid cancelling derivatives of size h^-2.
     pub(crate) fn set_basis(&self, values: &mut [f64], t: f64, order: usize, dt: f64) {
         let p = values.len() - 1;
-        let index = |j| self.index(p, j);
         let sum = if order == 0 { 1.0 } else { 0.0 };
-        if let Some((m, ratio)) = self.smooth {
-            let next = index(m + 1);
-            if m + 1 == p && order == 2 {
-                // Only the two affine anchors remain.
-                values[next] = 0.0;
-            } else {
-                for j in 0..m {
-                    values[next] -= (m - j) as f64 * ratio * values[index(j)];
+        values[p - self.delta] = sum;
+        values[self.delta] = match order {
+            0 => {
+                if self.delta == 0 {
+                    1.0 - t
+                } else {
+                    t
                 }
             }
-            values[index(m)] = sum - (m + 1..=p).map(|j| values[index(j)]).sum::<f64>();
-        } else {
-            values[p - self.delta] = sum;
-            values[self.delta] = match order {
-                0 => {
-                    if self.delta == 0 {
-                        1.0 - t
-                    } else {
-                        t
-                    }
+            1 => {
+                if self.delta == 0 {
+                    -dt
+                } else {
+                    dt
                 }
-                1 => {
-                    if self.delta == 0 {
-                        -dt
-                    } else {
-                        dt
-                    }
-                }
-                _ => 0.0,
-            };
-        }
+            }
+            _ => 0.0,
+        };
     }
 
     // A run of shared differences extends support to its leftmost anchor.
@@ -487,28 +543,113 @@ impl SpanTransform {
             width = width.max(p + extra);
             last = Some(panel.span);
         }
-        width.min(n.saturating_sub(1))
+        let reach = panels
+            .iter()
+            .filter_map(|p| p.smooth.as_ref())
+            .map(|r| r.last() - r.first - 1)
+            .max()
+            .unwrap_or(0);
+        (width + 2 * reach).min(n.saturating_sub(1))
     }
 
-    // Extend a local row (value or derivative) into the common/difference
-    // basis of preceding shared spans. The returned index starts the row.
+    fn run_at(panels: &[Self], i: usize) -> Option<&SmoothRun> {
+        let idx = panels.partition_point(|x| x.span <= i);
+        panels.get(idx)?.smooth.as_ref().filter(|r| r.first <= i)
+    }
+
+    fn add_value(panels: &[Self], i: usize, v: f64, first: usize, out: &mut [f64]) {
+        if let Some(run) = Self::run_at(panels, i).filter(|r| i > r.first) {
+            for j in run.first..=run.last() {
+                out[j - first] += v * run.value(i, j);
+            }
+        } else {
+            out[i - first] += v;
+        }
+    }
+
+    // Evaluate differentiated splines via their derivative control
+    // polygons. Forming second differences of rounded affine controls
+    // instead would amplify cancellation by the inverse span squared.
+    fn add_slope(panels: &[Self], i: usize, v: f64, first: usize, out: &mut [f64], gap: f64) {
+        if let Some(run) = Self::run_at(panels, i) {
+            for j in run.first..=run.last() {
+                out[j - first] += v * run.slope(i, j);
+            }
+        } else {
+            Self::add_value(panels, i, -v / gap, first, out);
+            Self::add_value(panels, i + 1, v / gap, first, out);
+        }
+    }
+
+    fn row_start(panels: &[Self], start: usize, p: usize, width: usize) -> usize {
+        let end = start + p;
+        let last = Self::run_at(panels, end)
+            .filter(|r| r.first < end)
+            .map_or(end, SmoothRun::last);
+        last.saturating_sub(width)
+    }
+
+    fn propagate(panels: &[Self], start: usize, first: usize, out: &mut [f64]) {
+        let mut i = Self::run_at(panels, start).map_or(start, |r| r.first);
+        while let Some(panel) = Self::find(panels, i) {
+            if !panel.shared {
+                break;
+            }
+            let value = out[i - first];
+            i -= panel.delta;
+            out[i - first] += value;
+        }
+    }
+
     pub(crate) fn extend(panels: &[Self], start: usize, raw: &[f64], out: &mut [f64]) -> usize {
         if raw.len() == out.len() {
             out.copy_from_slice(raw);
             return start;
         }
-        let p = raw.len() - 1;
-        let first = (start + p + 1).saturating_sub(out.len());
+        let first = Self::row_start(panels, start, raw.len() - 1, out.len() - 1);
         out.fill(0.0);
-        out[start - first..=start - first + p].copy_from_slice(raw);
-        let mut i = start;
-        while let Some(panel) = Self::find(panels, i) {
-            if !panel.shared {
-                break;
-            }
-            i -= p;
-            out[i - first] = raw[0];
+        for (j, &v) in raw.iter().enumerate() {
+            Self::add_value(panels, start + j, v, first, out);
         }
+        Self::propagate(panels, start, first, out);
+        first
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn derivative(
+        panels: &[Self],
+        start: usize,
+        p: usize,
+        order: usize,
+        basis: &[f64],
+        knots: &[f64],
+        out: &mut [f64],
+        scale: f64,
+    ) -> usize {
+        let first = Self::row_start(panels, start, p, out.len() - 1);
+        let gap = |a: usize, b: usize| {
+            relative_gap(knots[a], knots[b], knots[p], knots[knots.len() - 1 - p])
+        };
+        let spacing = |i: usize| gap(i + 1, i + p + 1) / p as f64;
+        out.fill(0.0);
+        for (k, &v) in basis.iter().enumerate() {
+            let i = start + k;
+            if order == 1 {
+                Self::add_slope(panels, i, v * scale, first, out, spacing(i));
+            } else {
+                let weight = v * (p - 1) as f64 * (scale / gap(i + 2, i + p + 1)) * scale;
+                if let Some(run) = Self::run_at(panels, i).filter(|r| i + 1 < r.last()) {
+                    // Only the three neighboring peaks can change slope here.
+                    for j in i..=i + 2 {
+                        out[j - first] += weight * (run.slope(i + 1, j) - run.slope(i, j));
+                    }
+                } else {
+                    Self::add_slope(panels, i + 1, weight, first, out, spacing(i + 1));
+                    Self::add_slope(panels, i, -weight, first, out, spacing(i));
+                }
+            }
+        }
+        Self::propagate(panels, start, first, out);
         first
     }
 }
@@ -524,39 +665,7 @@ pub(crate) fn bspline_gram_matrices_banded(
         return Err(NurbsError::EmptyControlPoints);
     }
     let (u_min, u_max) = validate_knots_for_assembly(knots, degree, num_ctrlpts)?;
-    let span_total = u_max - u_min;
-    let norm_knots: Vec<f64> = if span_total.is_finite() && span_total > 0.0 {
-        let inv = 1.0 / span_total;
-        knots
-            .iter()
-            .map(|&t| {
-                let d = t - u_min;
-                let s = if inv.is_finite() {
-                    d * inv
-                } else {
-                    d / span_total
-                };
-                if s.is_finite() {
-                    s
-                } else {
-                    (t / span_total) - (u_min / span_total)
-                }
-            })
-            .collect()
-    } else {
-        let half_min = 0.5 * u_min;
-        let half_max = 0.5 * u_max;
-        let half_span = half_max - half_min;
-        if half_span.is_finite() && half_span > 0.0 {
-            knots
-                .iter()
-                .map(|&t| (0.5 * t - half_min) / half_span)
-                .collect()
-        } else {
-            knots.to_vec()
-        }
-    };
-
+    let has_runs = panels.iter().any(|p| p.smooth.is_some());
     let width = SpanTransform::bandwidth(panels, degree, num_ctrlpts);
     let mut m0 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
     let mut e1 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
@@ -576,6 +685,7 @@ pub(crate) fn bspline_gram_matrices_banded(
     let root = lambda.sqrt();
     let mixed_root = root.sqrt();
     let accumulate_outer = |col_start: usize,
+                            polygon: bool,
                             raw: &[f64],
                             sqrt_w: f64,
                             scale_h: f64,
@@ -583,7 +693,11 @@ pub(crate) fn bspline_gram_matrices_banded(
                             buf: &mut [f64],
                             out: &mut SymBandedMatrix|
      -> Result<(), NurbsError> {
-        let col_start = SpanTransform::extend(panels, col_start, raw, buf);
+        let col_start = if polygon {
+            SpanTransform::derivative(panels, col_start, degree, power, raw, knots, buf, scale_h)
+        } else {
+            SpanTransform::extend(panels, col_start, raw, buf)
+        };
         for dst in buf.iter_mut() {
             let src = *dst;
             *dst = match power {
@@ -613,22 +727,41 @@ pub(crate) fn bspline_gram_matrices_banded(
     };
 
     #[allow(clippy::too_many_arguments)]
-    let accumulate_node = |span: usize,
-                           local: &[f64],
-                           u: f64,
-                           w_quad: f64,
-                           ders_buf: &mut [f64],
-                           fbuf: &mut [f64],
-                           scratch: &mut DersBasisScratch,
-                           out_m0: &mut SymBandedMatrix,
-                           out_e1: &mut SymBandedMatrix,
-                           out_e2: &mut SymBandedMatrix|
+    let mut left = vec![0.0; p1];
+    let mut right = vec![0.0; p1];
+    let mut accumulate_node = |span: usize,
+                               local: &[f64],
+                               u: f64,
+                               w_quad: f64,
+                               ders_buf: &mut [f64],
+                               fbuf: &mut [f64],
+                               scratch: &mut DersBasisScratch,
+                               out_m0: &mut SymBandedMatrix,
+                               out_e1: &mut SymBandedMatrix,
+                               out_e2: &mut SymBandedMatrix|
      -> Result<(), NurbsError> {
         let col_start = span - degree;
         let scale_h = ders_basis_funs_rescaled_with_scratch(
             degree, u, degree, max_order, local, ders_buf, scratch,
         );
-        if let Some(panel) = SpanTransform::find(panels, span) {
+        let panel = SpanTransform::find(panels, span);
+        let polygon = has_runs
+            && panel.is_none()
+            && (col_start..span).any(|i| SpanTransform::run_at(panels, i).is_some());
+        if polygon {
+            for order in 1..=max_order {
+                basis_funs_unchecked(
+                    degree,
+                    u,
+                    degree - order,
+                    local,
+                    &mut ders_buf[order * p1..(order + 1) * p1],
+                    &mut left,
+                    &mut right,
+                );
+            }
+        }
+        if let Some(panel) = panel {
             // Differentiate the chord exactly. Summing Bernstein second
             // derivatives here would leave a spurious O(eps/h²) residual.
             let h = local[degree + 1];
@@ -640,6 +773,7 @@ pub(crate) fn bspline_gram_matrices_banded(
         let sqrt_w = w_quad.sqrt();
         accumulate_outer(
             col_start,
+            false,
             &ders_buf[0..p1],
             sqrt_w,
             scale_h,
@@ -650,7 +784,8 @@ pub(crate) fn bspline_gram_matrices_banded(
         if max_order >= 1 {
             accumulate_outer(
                 col_start,
-                &ders_buf[p1..2 * p1],
+                polygon,
+                &ders_buf[p1..2 * p1 - usize::from(polygon)],
                 sqrt_w,
                 scale_h,
                 1,
@@ -661,7 +796,8 @@ pub(crate) fn bspline_gram_matrices_banded(
         if max_order >= 2 {
             accumulate_outer(
                 col_start,
-                &ders_buf[2 * p1..3 * p1],
+                polygon,
+                &ders_buf[2 * p1..3 * p1 - 2 * usize::from(polygon)],
                 sqrt_w,
                 scale_h,
                 2,
@@ -676,23 +812,24 @@ pub(crate) fn bspline_gram_matrices_banded(
     // first would quantize a narrow span's nodes by O(eps / h).
     let mut local = vec![0.0; 2 * p1];
     for span in degree..num_ctrlpts {
-        let a = norm_knots[span];
-        let b = norm_knots[span + 1];
+        let a = knots[span];
+        let b = knots[span + 1];
         if b <= a {
             continue;
         }
         for (dst, &knot) in local
             .iter_mut()
-            .zip(&norm_knots[span - degree..=span + degree + 1])
+            .zip(&knots[span - degree..=span + degree + 1])
         {
-            *dst = knot - a;
+            *dst = relative_gap(a, knot, u_min, u_max);
         }
         basis_scratch.invalidate_cache();
-        let panel_len = (b - a) / sub_panels as f64;
+        let width = local[degree + 1];
+        let panel_len = width / sub_panels as f64;
         for panel in 0..sub_panels {
             let pa = panel as f64 * panel_len;
             let pb = if panel + 1 == sub_panels {
-                b - a
+                width
             } else {
                 pa + panel_len
             };

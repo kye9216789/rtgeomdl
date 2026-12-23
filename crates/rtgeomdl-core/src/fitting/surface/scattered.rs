@@ -3,9 +3,9 @@ use crate::error::NurbsError;
 use crate::fitting::normalize_data;
 use crate::knot::{generate_uniform, greville_abscissae, validate_knot_vector};
 use crate::linalg::{
-    solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq, solve_sparse_spd_multi_rhs,
-    surface_fairness_energy_and_grad, surface_fairness_lower_triplets, symmetric_eigen_dense,
-    SpanTransform, LinalgPar, SparseSymbolicPlan,
+    relative_gap, solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq,
+    solve_sparse_spd_multi_rhs, surface_fairness_energy_and_grad, surface_fairness_lower_triplets,
+    symmetric_eigen_dense, LinalgPar, SmoothRun, SpanTransform, SparseSymbolicPlan,
 };
 use crate::param::{dist, dot, norm, safe_unit_vec};
 use crate::surface::{NurbsSurface, SurfaceProjectionOptions};
@@ -2063,7 +2063,8 @@ fn solve_pdm_large_lambda_spectral(
 fn solve_pdm_large_lambda_woodbury(
     rows: &BasisRows2d,
     base_triplets: &[(usize, usize, f64)],
-    norm_pts: &[f64],
+    design: NullspaceDesignCols,
+    r_mat: Vec<f64>,
     weights: Option<&[f64]>,
     dim: usize,
     degree_u: usize,
@@ -2090,10 +2091,7 @@ fn solve_pdm_large_lambda_woodbury(
         }
     }
 
-    let (mut q_cols, b0, active_m) = build_nullspace_design_cols(
-        rows, norm_pts, weights, &ns.basis, dim, degree_u, degree_v, nv,
-    )?;
-    let r_mat = thin_qr_mgs(&mut q_cols)?;
+    let (q_cols, b0, active_m) = design;
     // Each spatial coordinate is an independent right-hand side. A large
     // affine component must not hide curvature on a smaller axis.
     let column_norms = |data: &[f64]| {
@@ -2277,96 +2275,73 @@ fn solve_pdm_large_lambda_woodbury(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn solve_pdm_large_lambda(
-    rows: &BasisRows2d,
-    base_triplets: &[(usize, usize, f64)],
-    norm_pts: &[f64],
-    weights: Option<&[f64]>,
-    dim: usize,
-    degree_u: usize,
-    degree_v: usize,
-    nu: usize,
-    nv: usize,
-    fairness: &[(usize, usize, f64)],
-    smoothing_lambda: f64,
-    nullspace: Option<&FairnessNullspace>,
-) -> Result<Vec<f64>, NurbsError> {
-    if let Some(ns) = nullspace {
-        if let Ok(sol) = solve_pdm_large_lambda_woodbury(
-            rows,
-            base_triplets,
-            norm_pts,
-            weights,
-            dim,
-            degree_u,
-            degree_v,
-            nu,
-            nv,
-            fairness,
-            smoothing_lambda,
-            ns,
-        ) {
-            return Ok(sol);
-        }
-    }
-    solve_pdm_large_lambda_spectral(
-        rows,
-        norm_pts,
-        weights,
-        dim,
-        degree_u,
-        degree_v,
-        nu,
-        nv,
-        fairness,
-        smoothing_lambda,
-    )
-}
-
-// Change coordinates before h^(1-2d) costs half the mantissa.
-// At a clamped boundary and an opposite knot of multiplicity m<p,
-// exactly m controls have support confined to this span. Consecutive
-// Greville spacings are h/p for those controls and H/p between the
-// next two anchors, where H reaches the next distinct knot.
+// A derivative control spans p-1 knot intervals. Group consecutive
+// short supports, including those straddling several smooth joins.
 fn short_span_transforms(knots: &[f64], p: usize, n: usize) -> Vec<SpanTransform> {
     let mut panels = Vec::new();
     let power = if p == 1 { 1 } else { 3 };
-    let length = knots[n] - knots[p];
+    let gap = |a: usize, b: usize| relative_gap(knots[a], knots[b], knots[p], knots[n]);
+    let short =
+        |a: usize, b: usize| knots[b] > knots[a] && gap(a, b).powi(power) < f64::EPSILON.sqrt();
     for span in p..n {
-        let a = knots[span];
-        let b = knots[span + 1];
-        if a >= b {
+        if !short(span, span + 1)
+            || knots[span - p + 1] != knots[span]
+            || knots[span + p] != knots[span + 1]
+        {
             continue;
         }
-        let h = if length.is_finite() {
-            (b - a) / length
-        } else {
-            (0.5 * b - 0.5 * a) / (0.5 * knots[n] - 0.5 * knots[p])
-        };
-        if h.powi(power) >= f64::EPSILON.sqrt() {
-            continue;
-        }
-        let left_free = knots[span - p] == a;
-        let right_free = knots[span + p + 1] == b;
-        let smooth = if knots[span - p + 1] == a && knots[span + p] == b {
-            None
-        } else if left_free {
-            let m = knots[span + 1..=span + p].partition_point(|&x| x == b);
-            safe_norm_ratio(b, a, knots[span + m + 1]).map(|ratio| (m, ratio))
-        } else if right_free {
-            let m = p - knots[span - p + 1..=span].partition_point(|&x| x < a);
-            safe_norm_ratio(-a, -b, -knots[span - m]).map(|ratio| (m, ratio))
-        } else {
-            continue;
-        };
+        let left_free = knots[span - p] == knots[span];
+        let right_free = knots[span + p + 1] == knots[span + 1];
         panels.push(SpanTransform {
             span,
             delta: if left_free { 0 } else { p },
             shared: !left_free && !right_free,
-            smooth,
+            smooth: None,
         });
     }
+    if p < 2 {
+        return panels;
+    }
+    // Compare like derivative supports. On a fine uniform mesh every
+    // interval can be short in absolute units, yet no local scale
+    // disparity exists and the original band must remain sparse.
+    let widest = (0..n - 2)
+        .map(|i| gap(i + 2, i + p + 1))
+        .fold(0.0_f64, f64::max);
+    let active = |i: usize| {
+        if !short(i + 2, i + p + 1)
+            || (gap(i + 2, i + p + 1) / widest).powi(3) >= f64::EPSILON.sqrt()
+        {
+            return false;
+        }
+        // A Bezier span already has its own exact chord coordinates.
+        let span = knots[i + 2..=i + p + 1].partition_point(|&x| x == knots[i + 2]) + i + 1;
+        SpanTransform::find(&panels, span).is_none()
+    };
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i + 2 < n {
+        if !active(i) {
+            i += 1;
+            continue;
+        }
+        let first = i;
+        while i + 2 < n && active(i) {
+            i += 1;
+        }
+        let gaps: Vec<_> = (first..=i)
+            .map(|j| gap(j + 1, j + p + 1) / p as f64)
+            .collect();
+        let run = SmoothRun::new(first, &gaps);
+        runs.push(SpanTransform {
+            span: run.last(),
+            delta: 0,
+            shared: false,
+            smooth: Some(run),
+        });
+    }
+    panels.extend(runs);
+    panels.sort_by_key(|panel| panel.span);
     panels
 }
 
@@ -2389,18 +2364,24 @@ fn transform_panel_controls(
     ] {
         for k in 0..axis.len() {
             let panel = &axis[if restore { k } else { axis.len() - 1 - k }];
+            let mut values = Vec::new();
             for row in cp.chunks_mut(row_len) {
                 for d in 0..stride {
                     let index = |j: usize| (panel.span - degree + j) * stride + d;
-                    if let Some((m, ratio)) = panel.smooth {
-                        let at = |j| index(panel.index(degree, j));
-                        let anchor = row[at(m)];
-                        let step = ratio * (anchor - row[at(m + 1)]);
-                        for j in 0..m {
-                            if restore {
-                                row[at(j)] += anchor + (m - j) as f64 * step;
-                            } else {
-                                row[at(j)] = 0.0;
+                    if let Some(run) = &panel.smooth {
+                        let at = |i: usize| i * stride + d;
+                        // Read the original coefficients before restoring overlapping ramps.
+                        if restore {
+                            values.clear();
+                            values.extend((run.first..=run.last()).map(|j| row[at(j)]));
+                            for i in run.first + 1..run.last() {
+                                row[at(i)] = (run.first..=run.last())
+                                    .map(|j| run.value(i, j) * values[j - run.first])
+                                    .sum();
+                            }
+                        } else {
+                            for i in run.first + 1..run.last() {
+                                row[at(i)] = 0.0;
                             }
                         }
                         continue;
@@ -2571,21 +2552,54 @@ fn solve_pdm_rows(
     if smoothing_lambda > 0.0 {
         let extreme_lambda_regime =
             fair_diag > 0.0 && max_diag > 0.0 && smoothing_lambda * fair_diag >= 1e10 * max_diag;
+        // A direction unseen by both data and fairness makes the fit
+        // non-unique. Test the analytical kernel before any numerical
+        // fallback can turn a zero eigenvalue into apparent support.
+        let prepare = || -> Result<_, NurbsError> {
+            nullspace
+                .map(|ns| {
+                    let mut design = build_nullspace_design_cols(
+                        rows, norm_pts, weights, &ns.basis, dim, degree_u, degree_v, nv,
+                    )?;
+                    let r_mat = thin_qr_mgs(&mut design.0)?;
+                    Ok((ns, design, r_mat))
+                })
+                .transpose()
+        };
+        let solve_large = |prepared| {
+            if let Some((ns, design, r_mat)) = prepared {
+                solve_pdm_large_lambda_woodbury(
+                    rows,
+                    &base_triplets,
+                    design,
+                    r_mat,
+                    weights,
+                    dim,
+                    degree_u,
+                    degree_v,
+                    nu,
+                    nv,
+                    fairness,
+                    smoothing_lambda,
+                    ns,
+                )
+            } else {
+                solve_pdm_large_lambda_spectral(
+                    rows,
+                    norm_pts,
+                    weights,
+                    dim,
+                    degree_u,
+                    degree_v,
+                    nu,
+                    nv,
+                    fairness,
+                    smoothing_lambda,
+                )
+            }
+        };
         if extreme_lambda_regime {
-            if let Ok(sol) = solve_pdm_large_lambda(
-                rows,
-                &base_triplets,
-                norm_pts,
-                weights,
-                dim,
-                degree_u,
-                degree_v,
-                nu,
-                nv,
-                fairness,
-                smoothing_lambda,
-                nullspace,
-            ) {
+            if let Ok(sol) = solve_large(prepare()?) {
                 return Ok(sol);
             }
         }
@@ -2615,20 +2629,7 @@ fn solve_pdm_rows(
                     && max_diag > 0.0
                     && smoothing_lambda * fair_diag >= 1e3 * max_diag
                 {
-                    solve_pdm_large_lambda(
-                        rows,
-                        &base_triplets,
-                        norm_pts,
-                        weights,
-                        dim,
-                        degree_u,
-                        degree_v,
-                        nu,
-                        nv,
-                        fairness,
-                        smoothing_lambda,
-                        nullspace,
-                    )
+                    solve_large(prepare()?)
                 } else {
                     Err(NurbsError::SingularSystem { rcond })
                 }

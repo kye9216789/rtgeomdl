@@ -996,3 +996,151 @@ def test_narrow_smooth_span_truncated_power_reference(degree, multiplicity, reve
         atol=1e-11,
         rtol=0,
     )
+
+
+@pytest.mark.parametrize(
+    "degree,edges,lam,expected",
+    [
+        (
+            3,
+            [0.0, 1e-6, 2e-6, 0.4, 1.0],
+            1.0,
+            [
+                0.9658530212502214,
+                0.9658528822831917,
+                0.9658526043491321,
+                0.9102657925261891,
+                0.7711435425994596,
+                0.6243602101561875,
+                0.5358328296128482,
+            ],
+        ),
+        (
+            2,
+            [0.0, 0.125, 0.125 + 1e-9, 0.125 + 2e-9, 0.4, 1.0],
+            1.0,
+            [
+                0.9733421905141376,
+                0.9459002423605171,
+                0.918379888468628,
+                0.9183798880283023,
+                0.857835110164772,
+                0.6624155674817749,
+                0.5247954864405926,
+            ],
+        ),
+        (
+            2,
+            [0.0, 0.125 + 1e-9, 0.125 + 2e-9, 0.125 + 3e-9, 0.125 + 4e-9, 0.4, 1.0],
+            1e-27,
+            [
+                -0.1599923076332239,
+                1.5867679275120103,
+                0.9785487848421032,
+                0.9391644393718368,
+                0.8849708847049031,
+                0.7776927725461793,
+                1.0229410023117778,
+                0.7511124723558129,
+            ],
+        ),
+    ],
+)
+def test_clustered_smooth_controls_match_high_precision(degree, edges, lam, expected):
+    # Reference is the 1D weighted normal system with integrated squared
+    # second derivatives. Decimal Cox-de Boor and four-point Gauss on
+    # each raw span agreed at 75 and 100 digits after conversion to f64.
+    t, w = np.polynomial.legendre.leggauss(6)
+    t, w = (1 + t) / 2, w / 2
+    knots = np.r_[[0.0] * degree, edges, [1.0] * degree]
+    samples = np.concatenate([a + (b - a) * t for a, b in zip(edges, edges[1:])])
+    z = np.concatenate(
+        [np.sin((i + 2) * t) + 0.17 * i + 0.4 * t * t for i in range(len(edges) - 1)]
+    )
+    u, v = (a.ravel() for a in np.meshgrid(samples, t, indexing="ij"))
+    fit = rt.fit_scattered_surface(
+        np.c_[u, v, np.repeat(z, len(t))],
+        degree,
+        2,
+        len(expected),
+        3,
+        knots_u=knots,
+        knots_v=np.repeat([0.0, 1.0], 3),
+        params_u=u,
+        params_v=v,
+        point_weights=np.outer(np.tile(w, len(edges) - 1), w).ravel(),
+        smoothing_lambda=lam,
+        reparam="none",
+    )
+    np.testing.assert_allclose(
+        fit.surface.ctrlpts[:, :, 2],
+        np.repeat(np.array(expected)[:, None], 3, axis=1),
+        rtol=0,
+        atol=1e-11,
+    )
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-200, 1e300])
+def test_offset_span_preserves_integrated_curvature(scale):
+    # The normalized endpoints round to 0.5, but all raw nodes differ.
+    h = 1e-20
+    edges = np.array([-scale, 0.0, 2 * h * scale, scale])
+    t, w = np.polynomial.legendre.leggauss(6)
+    t, w = (1 + t) / 2, w / 2
+    samples = np.concatenate([a + (b - a) * t for a, b in zip(edges, edges[1:])])
+    u, v = (a.ravel() for a in np.meshgrid(samples, t, indexing="ij"))
+    z = np.repeat(np.r_[np.zeros_like(t), t * t, np.zeros_like(t)], len(t))
+    fit = rt.fit_scattered_surface(
+        np.c_[np.repeat(np.tile(t, 3), len(t)), v, z],
+        2,
+        2,
+        9,
+        3,
+        knots_u=np.repeat(edges, 3),
+        knots_v=np.repeat([0.0, 1.0], 3),
+        params_u=u,
+        params_v=v,
+        point_weights=np.outer(np.tile(w, 3), w).ravel(),
+        smoothing_lambda=h**3,
+        reparam="none",
+    )
+    # lambda / h^3 = 1. The affine projection of t² is t - 1/6.
+    # Its orthogonal quadratic remainder shrinks by 1/(1+720).
+    line = t - 1 / 6
+    expected = line + (t * t - line) / 721
+    actual = fit.surface.eval_batch(u, v)[:, 2].reshape(3, len(t), len(t))[1]
+    np.testing.assert_allclose(
+        actual, np.repeat(expected[:, None], len(t), axis=1), atol=1e-11, rtol=0
+    )
+
+
+def test_smooth_cluster_disconnected_wide_panel_288_controls():
+    # Two short C1 spans precede a full jump. The right patch has
+    # z=t² in local coordinates and the solution is constant along v.
+    t, w = np.polynomial.legendre.leggauss(6)
+    t, w = (1 + t) / 2, w / 2
+    edges = np.array([0.0, 1e-6, 2e-6, 0.25, 1.0])
+    cuts = np.linspace(0.0, 1.0, 35)
+    uu, vv = [(a[:-1, None] + np.diff(a)[:, None] * t).ravel() for a in (edges, cuts)]
+    u, v = (a.ravel() for a in np.meshgrid(uu, vv, indexing="ij"))
+    z = np.repeat(np.r_[np.zeros(3 * len(t)), t * t], len(vv))
+    lam = 0.001
+    fit = rt.fit_scattered_surface(
+        np.c_[u, v, z],
+        2,
+        2,
+        8,
+        36,
+        knots_u=np.repeat(edges, [3, 1, 1, 3, 3]),
+        knots_v=np.r_[0.0, 0.0, cuts, 1.0, 1.0],
+        params_u=u,
+        params_v=v,
+        point_weights=np.outer(np.tile(w, 4), np.diff(cuts)[:, None] * w).ravel(),
+        smoothing_lambda=lam,
+        reparam="none",
+    )
+    affine = t - 1 / 6
+    ref = affine + (t * t - affine) / (1 + 720 * lam / 0.75**3)
+    count = len(t) * len(vv)
+    got = fit.surface.eval_batch(u[-count:], v[-count:])[:, 2]
+    np.testing.assert_allclose(got, np.repeat(ref, len(vv)), rtol=0, atol=1e-10)
