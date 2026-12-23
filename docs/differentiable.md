@@ -26,8 +26,8 @@ Neither `torch` nor `jax` is a required dependency. Framework-free analytic VJP/
 | Fixed evaluation grid `(u, v)`; neural decoders, PINNs, batched GPU/MPS training, HVP/Hessians | **Tier 1:**<br>Torch: `NurbsCurveLayer`, `NurbsSurfaceLayer`<br>JAX: `make_curve_eval_fn`, `make_surface_eval_fn` | `ctrlpts`, `weights` | Native CPU, CUDA, Apple MPS; `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`; `jax.jit`, `jax.vmap`, `jax.lax.scan` | 1st & 2nd | Dtype-aware `block_basis="auto" | True | False` (Torch); `persistent=False` (`state_dict() == {}`); autocast-safe forward & backward (`v0.3.4`) |
 | Sparse B-spline linear operators (non-rational) | **Sparse Basis:**<br>SciPy: `basis_matrix`<br>Torch: `basis_matrix_torch_csr`<br>JAX: `basis_matrix_jax_bcoo` | `ctrlpts` (via sparse matmul) | Torch CPU/CUDA eager only; JAX BCOO; SciPy CSR | Framework native | `basis_matrix_torch_csr` raises `NotImplementedError` on MPS and `RuntimeError` during CUDA Graph capture |
 | Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: host Rust `f64` VJP<br>JAX: `pure_callback(vmap_method="sequential")` + `custom_vjp` | 1st (`create_graph=True` raises `NotImplementedError`) | Supports arbitrary `(*batch, ...)`, `B=0`, and packed shared/singleton `(1, M)` weights; heterogeneous `(B, M)` weights use an internal Python loop |
-| Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Single unbatched curve `(M, D)` / surface `(Nu, Nv, D)` only**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
-| Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Single unbatched curve/surface only**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
+| Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Broadcast batch dimensions**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
+| Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Broadcast batch dimensions**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
 | Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | Same as Tier 2 Eval | 1st | `fit_curve_lsq` returns `(ctrlpts, knots, params)` with exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization and knots; `*_with_plan` differentiates linearly at fixed `(params, knots)` |
 | Framework-free optimization (SciPy `L-BFGS-B`, IPOPT, Rust) | **Core VJP/JVP:**<br>`curve_eval_vjp`, `project_curve_distance_vjp`, `CurveLsqDiffPlan`, etc. | `u`, `v`, `ctrlpts`, `weights`, `targets`, `points` | Pure Rust / NumPy CPU `float64` | 1st (JVP + VJP) | No PyTorch or JAX dependency |
 
@@ -44,7 +44,7 @@ flowchart TB
 
     subgraph T2["Tier 2 & Core: Analytic Rust Kernels (1st-Order AD, float64)"]
         E["Eval / Ders VJP & JVP (batched, B=0, singleton weights)"]
-        P["Projection: Envelope Theorem + 4-State KKT-IFT (unbatched)"]
+        P["Projection: Envelope Theorem + 4-State KKT-IFT (batched)"]
         L["Differentiable Linear LSQ (exact implicit VJP + *_with_plan)"]
     end
 
@@ -119,7 +119,7 @@ Every rational weight must satisfy $0 < w_i < \infty$.
 ### 5. Tier 2 Batching, Return Order, and Platform Limits
 
 - **Tier 2 `eval_*` weights:** Arbitrary leading batch dims `(*batch, M, D)`, empty batches `B=0`, shared weights `(M,)`, and broadcast singleton weights `(1, M)` dispatch through a single packed Rust call (`11.74×` speedup on Apple MPS at `B=16`). Multi-batch heterogeneous weights `w(B, M)` (`B > 1`) iterate in an internal Python loop (`2.0×–2.75×` overhead); use Tier 1 layers for batched heterogeneous weights.
-- **Tier 2 `project_*` is unbatched:** `project_curve_distance`, `project_surface_distance`, `project_curve`, and `project_surface` accept a single curve `(M, D)` or single surface `(Nu, Nv, D)` with `targets` of shape `(N_targets, D)`.
+- **Tier 2 `project_*` batching** broadcasts leading dimensions of targets `(..., N_targets, D)`, controls `(..., M, D)` or `(..., Nu, Nv, D)`, and optional weights `(..., M)` or `(..., Nu, Nv)`. All four projection and distance functions can share one geometry across target batches.
 - **Tier 2 `fit_*_lsq` return order:**
   - `fit_curve_lsq` returns `(ctrlpts, knots, params)`.
   - `fit_surface_lsq` returns `(ctrlpts, knots_u, knots_v, params_u, params_v)`.
