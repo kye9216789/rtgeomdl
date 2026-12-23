@@ -304,7 +304,7 @@ fn test_sparse_cholesky_plan_and_surface_fairness_invariants() {
 
     let ku = crate::knot::generate_uniform(3, 6).unwrap();
     let kv = crate::knot::generate_uniform(3, 5).unwrap();
-    let fair = surface_fairness_lower_triplets(&ku, 3, 6, &kv, 3, 5, 1.0, [None; 2])
+    let fair = surface_fairness_lower_triplets(&ku, 3, 6, &kv, 3, 5, 1.0, [&[]; 2])
         .unwrap()
         .entries;
     let mut plane_cp = Vec::with_capacity(6 * 5 * 3);
@@ -353,7 +353,7 @@ fn test_sparse_cholesky_plan_and_surface_fairness_invariants() {
 
     let ku_tiny = vec![0.0, 0.0, 0.0, 1e-160, 1.0, 1.0, 1.0];
     let kv_unit = crate::knot::generate_uniform(2, 3).unwrap();
-    let fair_tiny = surface_fairness_lower_triplets(&ku_tiny, 2, 4, &kv_unit, 2, 3, 1.0, [None; 2])
+    let fair_tiny = surface_fairness_lower_triplets(&ku_tiny, 2, 4, &kv_unit, 2, 3, 1.0, [&[]; 2])
         .unwrap()
         .entries;
     assert!(fair_tiny.iter().all(|&(_, _, v)| v.is_finite()));

@@ -820,3 +820,116 @@ def test_scattered_curvature_is_independent_of_other_coordinates(scale):
         rtol=0,
         atol=1e-11,
     )
+
+
+@pytest.mark.parametrize("nv", [4, 29])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_disconnected_panel_preserves_wide_panel_objective(nv, transpose):
+    # A full jump decouples the three panels. The left panel has a
+    # quadratic target independent of v, so its minimizer is a 3x3 solve.
+    x, w = np.polynomial.legendre.leggauss(5)
+    t, w = (x + 1) / 2, w / 2
+    grid = np.array([0.0, 0.25, 0.250001, 1.0])
+    cuts = np.linspace(0, 1, nv - 2)
+    u, v = [(a[:-1, None] + np.diff(a)[:, None] * t).ravel() for a in (grid, cuts)]
+    weights = np.outer(np.tile(w, 3), np.diff(cuts)[:, None] * w).ravel()
+    z = np.repeat(np.r_[t**2, np.zeros(2 * len(t))], len(v))
+    u, v = (a.ravel() for a in np.meshgrid(u, v, indexing="ij"))
+    ku, kv = np.repeat(grid, 3), np.r_[np.zeros(3), cuts, np.ones(3)]
+    args = (3, 2, nv, 9) if transpose else (2, 3, 9, nv)
+    if transpose:
+        u, v, ku, kv = v, u, kv, ku
+    lam = 0.001
+    fit = rt.fit_scattered_surface(
+        np.c_[u, v, z],
+        *args,
+        knots_u=ku,
+        knots_v=kv,
+        params_u=u,
+        params_v=v,
+        smoothing_lambda=lam,
+        point_weights=weights,
+        reparam="none",
+    )
+    b = np.c_[(1 - t) ** 2, 2 * t * (1 - t), t**2]
+    d = np.array([2.0, -4.0, 2.0])
+    ref = np.linalg.solve(
+        b.T @ (w[:, None] * b) + lam / grid[1] ** 3 * np.outer(d, d), b.T @ (w * t**2)
+    )
+    heights = fit.surface.ctrlpts[:, :, 2]
+    got = heights.T if transpose else heights
+    np.testing.assert_allclose(
+        got[:3], np.broadcast_to(ref[:, None], (3, nv)), atol=1e-9, rtol=0
+    )
+
+
+def test_unregularized_tiny_panel_does_not_require_penalty():
+    h = 1e-210
+    t = np.linspace(0.02, 0.98, 6)
+    u, v = (a.ravel() for a in np.meshgrid(np.r_[h * t, t], t, indexing="ij"))
+    z = np.r_[np.repeat(t, 6) ** 2, np.zeros(36)]
+    fit = rt.fit_scattered_surface(
+        np.c_[u, v, z],
+        2,
+        2,
+        6,
+        3,
+        params_u=u,
+        params_v=v,
+        knots_u=np.repeat([0.0, h, 1.0], 3),
+        knots_v=np.repeat([0.0, 1.0], 3),
+        smoothing_lambda=0.0,
+        reparam="none",
+    )
+    assert fit.max_error < 1e-12
+
+
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_shared_narrow_panels_match_piecewise_quadratic_qr(adjacent):
+    # Each span has two shared endpoint values and one independent
+    # departure from its chord. Only that departure contributes to S_uu.
+    h = 2.0**-45
+    cuts = np.array(
+        [0.0, 0.25, 0.25 + h, 0.25 + 2 * h, 1.0]
+        if adjacent
+        else [0.0, 0.25, 0.25 + h, 0.7, 0.7 + h, 1.0]
+    )
+    x, w = np.polynomial.legendre.leggauss(7)
+    t, w = (1 + x) / 2, w / 2
+    widths = np.diff(cuts)
+    n = len(widths)
+    samples = cuts[:-1, None] + widths[:, None] * t
+    local = (samples - cuts[:-1, None]) / widths[:, None]
+    target = (local**2 + np.arange(n)[:, None] % 2).ravel()
+    design = np.zeros((samples.size, 2 * n + 1))
+    for j, a in enumerate(local):
+        design[j * len(t) : (j + 1) * len(t), [j, j + 1, n + 1 + j]] = np.c_[
+            1 - a, a, 2 * a * (1 - a)
+        ]
+    root = np.sqrt(np.tile(w, n))
+    penalty = np.zeros((n, 2 * n + 1))
+    penalty[:, n + 1 :] = np.diag(4 / widths**1.5)
+    matrix = np.vstack([design * root[:, None], penalty])
+    scale = np.linalg.norm(matrix, axis=0)
+    solution, _, rank, _ = np.linalg.lstsq(
+        matrix / scale, np.r_[root * target, np.zeros(n)], rcond=None
+    )
+    assert rank == 2 * n + 1
+    ref = design @ (solution / scale)
+    u, v = (a.ravel() for a in np.meshgrid(samples.ravel(), t, indexing="ij"))
+    fit = rt.fit_scattered_surface(
+        np.c_[u, v, np.repeat(target, len(t))],
+        2,
+        3,
+        2 * n + 1,
+        4,
+        knots_u=np.r_[0.0, np.repeat(cuts, 2), 1.0],
+        knots_v=np.repeat([0.0, 1.0], 4),
+        params_u=u,
+        params_v=v,
+        point_weights=np.outer(np.tile(w, n), w).ravel(),
+        smoothing_lambda=1.0,
+        reparam="none",
+    )
+    got = fit.surface.eval_batch(u, v)[:, 2]
+    np.testing.assert_allclose(got, np.repeat(ref, len(t)), atol=1e-10, rtol=0)

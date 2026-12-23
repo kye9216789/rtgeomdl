@@ -406,12 +406,76 @@ pub(crate) fn fairness_sqrt_rows(
     Ok((rows, n_rows))
 }
 
+/// Local coordinates for a Bezier span sorted by its knot index.
+/// Store one endpoint as a difference from the other. If both are
+/// shared, the right-hand neighbor also needs the common value.
+pub(crate) struct BezierPanel {
+    pub(crate) span: usize,
+    pub(crate) delta: usize,
+    pub(crate) shared: bool,
+}
+
+impl BezierPanel {
+    pub(crate) fn find(panels: &[Self], span: usize) -> Option<&Self> {
+        panels
+            .binary_search_by_key(&span, |p| p.span)
+            .ok()
+            .map(|i| &panels[i])
+    }
+
+    pub(crate) fn set_basis(&self, values: &mut [f64], t: f64) {
+        let p = values.len() - 1;
+        values[0] = 1.0 - t;
+        values[p] = t;
+        values[p - self.delta] = 1.0;
+    }
+
+    // A run of shared differences extends support to its leftmost anchor.
+    pub(crate) fn bandwidth(panels: &[Self], p: usize, n: usize) -> usize {
+        let mut extra = 0;
+        let mut width = p;
+        let mut last = None;
+        for panel in panels.iter().filter(|panel| panel.shared) {
+            extra = if last == Some(panel.span - p) {
+                extra + p
+            } else {
+                p
+            };
+            width = width.max(p + extra);
+            last = Some(panel.span);
+        }
+        width.min(n.saturating_sub(1))
+    }
+
+    // Extend a local row (value or derivative) into the common/difference
+    // basis of preceding shared spans. The returned index starts the row.
+    pub(crate) fn extend(panels: &[Self], start: usize, raw: &[f64], out: &mut [f64]) -> usize {
+        if raw.len() == out.len() {
+            out.copy_from_slice(raw);
+            return start;
+        }
+        let p = raw.len() - 1;
+        let first = (start + p + 1).saturating_sub(out.len());
+        out.fill(0.0);
+        out[start - first..=start - first + p].copy_from_slice(raw);
+        let mut i = start;
+        while let Some(panel) = Self::find(panels, i) {
+            if !panel.shared {
+                break;
+            }
+            i -= p;
+            out[i - first] = raw[0];
+        }
+        first
+    }
+}
+
 pub(crate) fn bspline_gram_matrices_banded(
     knots: &[f64],
     degree: usize,
     num_ctrlpts: usize,
     lambda: f64,
-    edge: Option<usize>,
+    panels: &[BezierPanel],
 ) -> Result<(SymBandedMatrix, SymBandedMatrix, SymBandedMatrix), NurbsError> {
     if num_ctrlpts == 0 {
         return Err(NurbsError::EmptyControlPoints);
@@ -450,9 +514,10 @@ pub(crate) fn bspline_gram_matrices_banded(
         }
     };
 
-    let mut m0 = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
-    let mut e1 = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
-    let mut e2 = SymBandedMatrix::try_new(num_ctrlpts, degree)?;
+    let width = BezierPanel::bandwidth(panels, degree, num_ctrlpts);
+    let mut m0 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
+    let mut e1 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
+    let mut e2 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
     let max_order = degree.min(2);
     let req_order = degree + 1;
     let sub_panels = req_order.div_ceil(16);
@@ -460,7 +525,7 @@ pub(crate) fn bspline_gram_matrices_banded(
     let half_rule = gauss_legendre_half_rule(gl_order)?;
     let p1 = degree + 1;
     let mut ders = vec![0.0_f64; (max_order + 1) * p1];
-    let mut factor_buf = vec![0.0_f64; p1];
+    let mut factor_buf = vec![0.0_f64; width + 1];
     let mut basis_scratch = DersBasisScratch::new(degree);
 
     // Distribute lambda across the tensor factors before forming outer products.
@@ -475,7 +540,9 @@ pub(crate) fn bspline_gram_matrices_banded(
                             buf: &mut [f64],
                             out: &mut SymBandedMatrix|
      -> Result<(), NurbsError> {
-        for (dst, &src) in buf[..p1].iter_mut().zip(raw.iter()) {
+        let col_start = BezierPanel::extend(panels, col_start, raw, buf);
+        for dst in buf.iter_mut() {
+            let src = *dst;
             *dst = match power {
                 0 => src * sqrt_w,
                 1 => (src * sqrt_w / scale_h) * mixed_root,
@@ -487,7 +554,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                 });
             }
         }
-        for i in 0..p1 {
+        for i in 0..buf.len() {
             let row = col_start + i;
             let fi = buf[i];
             if fi == 0.0 {
@@ -523,27 +590,17 @@ pub(crate) fn bspline_gram_matrices_banded(
             ders_buf,
             scratch,
         );
-        if let Some(i) = edge {
-            if i == col_start || i == span {
-                // Endpoint difference and common value span the affine part.
-                // Differentiate those two functions analytically to avoid
-                // cancellation of second derivatives proportional to h^-2.
-                let outer = i - col_start;
-                let inner = degree - outer;
-                let h = norm_knots[span + 1] - norm_knots[span];
-                let t = (u - norm_knots[span]) / h;
-                ders_buf[outer] = if outer == 0 { 1.0 - t } else { t };
-                ders_buf[inner] = 1.0;
-                ders_buf[p1 + outer] = if outer == 0 {
-                    -scale_h / h
-                } else {
-                    scale_h / h
-                };
-                ders_buf[p1 + inner] = 0.0;
-                if max_order == 2 {
-                    ders_buf[2 * p1 + outer] = 0.0;
-                    ders_buf[2 * p1 + inner] = 0.0;
-                }
+        if let Some(panel) = BezierPanel::find(panels, span) {
+            // Differentiate the chord exactly. Summing Bernstein second
+            // derivatives here would leave a spurious O(eps/h²) residual.
+            let h = norm_knots[span + 1] - norm_knots[span];
+            panel.set_basis(&mut ders_buf[..p1], (u - norm_knots[span]) / h);
+            ders_buf[p1] = -scale_h / h;
+            ders_buf[p1 + degree] = scale_h / h;
+            ders_buf[p1 + degree - panel.delta] = 0.0;
+            if max_order == 2 {
+                ders_buf[2 * p1] = 0.0;
+                ders_buf[2 * p1 + degree] = 0.0;
             }
         }
         let sqrt_w = w_quad.sqrt();
@@ -648,17 +705,18 @@ pub(crate) fn surface_fairness_lower_triplets(
     degree_v: usize,
     nv: usize,
     lambda: f64,
-    edges: [Option<usize>; 2],
+    panels: [&[BezierPanel]; 2],
 ) -> Result<SurfaceFairness, NurbsError> {
     const MAX_FAIRNESS_TRIPLETS: usize = 64_000_000;
     let n_total = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
         reason: "surface fairness size overflows usize",
     })?;
-    let max_entries = degree_u
+    let wu = BezierPanel::bandwidth(panels[0], degree_u, nu);
+    let wv = BezierPanel::bandwidth(panels[1], degree_v, nv);
+    let max_entries = wu
         .checked_add(1)
         .and_then(|du1| {
-            degree_v
-                .checked_mul(2)
+            wv.checked_mul(2)
                 .and_then(|dv2| dv2.checked_add(1))
                 .and_then(|wv| du1.checked_mul(wv))
         })
@@ -709,19 +767,21 @@ pub(crate) fn surface_fairness_lower_triplets(
         });
     }
     let root = weight.sqrt();
-    let (m0_u, e1_u, e2_u) = bspline_gram_matrices_banded(knots_u, degree_u, nu, weight, edges[0])?;
-    let (m0_v, e1_v, e2_v) = bspline_gram_matrices_banded(knots_v, degree_v, nv, weight, edges[1])?;
+    let (m0_u, e1_u, e2_u) =
+        bspline_gram_matrices_banded(knots_u, degree_u, nu, weight, panels[0])?;
+    let (m0_v, e1_v, e2_v) =
+        bspline_gram_matrices_banded(knots_v, degree_v, nv, weight, panels[1])?;
     for i1 in 0..nu {
-        let i2_lo = i1.saturating_sub(degree_u);
-        let i2_hi = (i1 + degree_u).min(nu - 1);
+        let i2_lo = i1.saturating_sub(wu);
+        let i2_hi = (i1 + wu).min(nu - 1);
         for i2 in i2_lo..=i2_hi {
             let m0u = m0_u.get(i1, i2);
             let e1u = e1_u.get(i1, i2);
             let e2u = e2_u.get(i1, i2);
             for j1 in 0..nv {
                 let r = i1 * nv + j1;
-                let j2_lo = j1.saturating_sub(degree_v);
-                let j2_hi = (j1 + degree_v).min(nv - 1);
+                let j2_lo = j1.saturating_sub(wv);
+                let j2_hi = (j1 + wv).min(nv - 1);
                 for j2 in j2_lo..=j2_hi {
                     let c = i2 * nv + j2;
                     if r < c {

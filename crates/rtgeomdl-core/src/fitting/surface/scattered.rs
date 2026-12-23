@@ -5,7 +5,7 @@ use crate::knot::{generate_uniform, greville_abscissae, validate_knot_vector};
 use crate::linalg::{
     solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq, solve_sparse_spd_multi_rhs,
     surface_fairness_energy_and_grad, surface_fairness_lower_triplets, symmetric_eigen_dense,
-    LinalgPar, SparseSymbolicPlan,
+    BezierPanel, LinalgPar, SparseSymbolicPlan,
 };
 use crate::param::{dist, dot, norm, safe_unit_vec};
 use crate::surface::{NurbsSurface, SurfaceProjectionOptions};
@@ -1168,7 +1168,7 @@ fn build_affine_nullspace(
     nv: usize,
     fairness: &[(usize, usize, f64)],
     physical_lambda: f64,
-    edges: [Option<usize>; 2],
+    panels: [&[BezierPanel]; 2],
 ) -> Option<FairnessNullspace> {
     const MAX_NULLSPACE_DIM: usize = 512;
     let n_total = nu.checked_mul(nv)?;
@@ -1237,9 +1237,9 @@ fn build_affine_nullspace(
         }
     }
 
-    if edges != [None; 2] {
+    if panels.iter().any(|axis| !axis.is_empty()) {
         for col in &mut cols {
-            transform_edge_controls(col, 1, nv, degree_u, degree_v, edges, false);
+            transform_panel_controls(col, 1, nv, degree_u, degree_v, panels, false);
         }
     }
     let k_null = cols.len();
@@ -2324,59 +2324,72 @@ fn solve_pdm_large_lambda(
     )
 }
 
-// A terminal Bezier segment adjacent to a C0 crease has no shared
-// interior coefficients. Change coordinates before the derivative Gram
-// loses more than half the mantissa to h^(1-2d) scaling.
-fn short_bezier_edge(knots: &[f64], p: usize, n: usize) -> Option<usize> {
-    if n <= p + 1 || knots[0] != knots[p] || knots[n] != knots[n + p] {
-        return None;
-    }
-    let first = safe_norm_ratio(knots[p + 1], knots[p], knots[n])?;
-    let last = safe_norm_ratio(-knots[n - 1], -knots[n], -knots[p])?;
+// At multiplicity >= p, only endpoints can be shared with other
+// spans. Change coordinates before h^(1-2d) costs half the mantissa.
+fn short_bezier_panels(knots: &[f64], p: usize, n: usize) -> Vec<BezierPanel> {
+    let mut panels = Vec::new();
     let power = if p == 1 { 1 } else { 3 };
-    if first <= last && first.powi(power) < f64::EPSILON.sqrt() && knots[p + 1] == knots[2 * p] {
-        Some(0)
-    } else if last.powi(power) < f64::EPSILON.sqrt() && knots[n - 1] == knots[n - p] {
-        Some(n - 1)
-    } else {
-        None
+    for span in p..n {
+        let a = knots[span];
+        let b = knots[span + 1];
+        if a >= b || knots[span - p + 1] != a || knots[span + p] != b {
+            continue;
+        }
+        let length = knots[n] - knots[p];
+        let h = if length.is_finite() {
+            (b - a) / length
+        } else {
+            (0.5 * b - 0.5 * a) / (0.5 * knots[n] - 0.5 * knots[p])
+        };
+        if h.powi(power) < f64::EPSILON.sqrt() {
+            let left_free = knots[span - p] == a;
+            let right_free = knots[span + p + 1] == b;
+            panels.push(BezierPanel {
+                span,
+                delta: if left_free { 0 } else { p },
+                shared: !left_free && !right_free,
+            });
+        }
     }
+    panels
 }
 
-// The inner endpoint stores the common value, the outer endpoint the
-// difference, and interior coefficients the departures from the chord.
-// Analytical nullspace columns are exactly affine here.
-fn transform_edge_controls(
+// Interior coordinates are departures from the endpoint chord. They
+// vanish identically on the analytical piecewise affine nullspace.
+// Restore left to right so a shared difference sees its decoded anchor.
+// Encode in reverse order to read both original endpoints.
+fn transform_panel_controls(
     cp: &mut [f64],
     dim: usize,
     nv: usize,
     p: usize,
     q: usize,
-    edges: [Option<usize>; 2],
+    panels: [&[BezierPanel]; 2],
     restore: bool,
 ) {
-    for (edge, degree, stride, width) in
-        [(edges[0], p, nv * dim, nv * dim), (edges[1], q, dim, dim)]
-    {
-        let Some(i) = edge else { continue };
-        let row_len = if stride == dim { nv * dim } else { cp.len() };
-        for row in cp.chunks_mut(row_len) {
-            for d in 0..width {
-                let index = |j: usize| (if i == 0 { j } else { i - j }) * stride + d;
-                let common = row[index(degree)];
-                let delta = row[index(0)];
-                for j in 1..degree {
-                    if restore {
-                        row[index(j)] += common + (degree - j) as f64 / degree as f64 * delta;
-                    } else {
-                        row[index(j)] = 0.0;
+    for (axis, degree, stride, row_len) in [
+        (panels[0], p, nv * dim, cp.len()),
+        (panels[1], q, dim, nv * dim),
+    ] {
+        for k in 0..axis.len() {
+            let panel = &axis[if restore { k } else { axis.len() - 1 - k }];
+            for row in cp.chunks_mut(row_len) {
+                for d in 0..stride {
+                    let index = |j: usize| (panel.span - degree + j) * stride + d;
+                    {
+                        let j = panel.delta;
+                        let common = row[index(degree - j)];
+                        row[index(j)] += if restore { common } else { -common };
+                    }
+                    for j in 1..degree {
+                        if restore {
+                            let t = j as f64 / degree as f64;
+                            row[index(j)] += (1.0 - t) * row[index(0)] + t * row[index(degree)];
+                        } else {
+                            row[index(j)] = 0.0;
+                        }
                     }
                 }
-                row[index(0)] = if restore {
-                    common + delta
-                } else {
-                    delta - common
-                };
             }
         }
     }
@@ -2400,51 +2413,64 @@ fn solve_pdm_surface(
     nullspace: Option<&FairnessNullspace>,
 ) -> Result<Vec<f64>, NurbsError> {
     let mut rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
-    let edges = [
-        short_bezier_edge(knots_u, degree_u, nu),
-        short_bezier_edge(knots_v, degree_v, nv),
-    ];
+    let u_panels = short_bezier_panels(knots_u, degree_u, nu);
+    let v_panels = short_bezier_panels(knots_v, degree_v, nv);
+    let panels = [u_panels.as_slice(), v_panels.as_slice()];
     if let Some(lambda) = nullspace
         .map(|ns| ns.physical_lambda)
-        .filter(|&x| x > 0.0 && edges != [None; 2])
+        .filter(|&x| x > 0.0 && panels.iter().any(|axis| !axis.is_empty()))
     {
-        for (edge, spans, vals, params, knots, p) in [
+        let wu = BezierPanel::bandwidth(panels[0], degree_u, nu);
+        let wv = BezierPanel::bandwidth(panels[1], degree_v, nv);
+        for (axis, spans, vals, params, knots, p, width) in [
             (
-                edges[0],
-                &rows.spans_u,
+                panels[0],
+                &mut rows.spans_u,
                 &mut rows.vals_u,
                 us,
                 knots_u,
                 degree_u,
+                wu,
             ),
             (
-                edges[1],
-                &rows.spans_v,
+                panels[1],
+                &mut rows.spans_v,
                 &mut rows.vals_v,
                 vs,
                 knots_v,
                 degree_v,
+                wv,
             ),
         ] {
-            if let Some(i) = edge {
-                for ((&span, basis), &u) in
-                    spans.iter().zip(vals.chunks_exact_mut(p + 1)).zip(params)
-                {
-                    if span == i || span == i + p {
-                        let outer = i + p - span;
-                        let t = safe_norm_ratio(u, knots[span], knots[span + 1]).ok_or(
-                            NurbsError::InvalidRange {
-                                reason: "invalid terminal knot span",
-                            },
-                        )?;
-                        basis[outer] = if outer == 0 { 1.0 - t } else { t };
-                        basis[p - outer] = 1.0;
-                    }
+            for ((&span, basis), &u) in spans.iter().zip(vals.chunks_exact_mut(p + 1)).zip(params) {
+                if let Some(panel) = BezierPanel::find(axis, span) {
+                    let t = safe_norm_ratio(u, knots[span], knots[span + 1]).ok_or(
+                        NurbsError::InvalidRange {
+                            reason: "invalid Bezier knot span",
+                        },
+                    )?;
+                    panel.set_basis(basis, t);
                 }
+            }
+            if width > p {
+                let reason = "extended surface basis exceeds available memory";
+                let len = spans
+                    .len()
+                    .checked_mul(width + 1)
+                    .ok_or(NurbsError::InvalidRange { reason })?;
+                let mut extended = try_vec_zero(len, reason)?;
+                for ((span, raw), out) in spans
+                    .iter_mut()
+                    .zip(vals.chunks_exact(p + 1))
+                    .zip(extended.chunks_exact_mut(width + 1))
+                {
+                    *span = BezierPanel::extend(axis, *span - p, raw, out) + width;
+                }
+                *vals = extended;
             }
         }
         let penalty = surface_fairness_lower_triplets(
-            knots_u, degree_u, nu, knots_v, degree_v, nv, lambda, edges,
+            knots_u, degree_u, nu, knots_v, degree_v, nv, lambda, panels,
         )?;
         let ns = build_affine_nullspace(
             knots_u,
@@ -2455,25 +2481,27 @@ fn solve_pdm_surface(
             nv,
             &penalty.entries,
             lambda,
-            edges,
+            panels,
         );
         let mut cp = solve_pdm_rows(
+            [knots_u, knots_v],
             &rows,
             norm_pts,
             weights,
             dim,
-            degree_u,
-            degree_v,
+            wu,
+            wv,
             nu,
             nv,
             &penalty.entries,
             penalty.multiplier,
             ns.as_ref(),
         )?;
-        transform_edge_controls(&mut cp, dim, nv, degree_u, degree_v, edges, true);
+        transform_panel_controls(&mut cp, dim, nv, degree_u, degree_v, panels, true);
         return Ok(cp);
     }
     solve_pdm_rows(
+        [knots_u, knots_v],
         &rows,
         norm_pts,
         weights,
@@ -2490,6 +2518,7 @@ fn solve_pdm_surface(
 
 #[allow(clippy::too_many_arguments)]
 fn solve_pdm_rows(
+    knots: [&[f64]; 2],
     rows: &BasisRows2d,
     norm_pts: &[f64],
     weights: Option<&[f64]>,
@@ -2593,6 +2622,20 @@ fn solve_pdm_rows(
         }
     }
 
+    // A full-rank unregularized solve never needs derivative Grams.
+    // Assemble them only for the existing hole-bridging fallback.
+    let fallback = surface_fairness_lower_triplets(
+        knots[0],
+        degree_u,
+        nu,
+        knots[1],
+        degree_v,
+        nv,
+        0.0,
+        [&[]; 2],
+    )?;
+    let fairness = fallback.entries.as_slice();
+    let fair_diag = fairness_max_diag(fairness);
     if max_diag > 0.0 && fair_diag > 0.0 {
         let scale_ratio = max_diag / fair_diag;
         for &rel_eps in &[1e-10_f64, 1e-8, 1e-6, 1e-4] {
@@ -3196,6 +3239,17 @@ fn assemble_metric_system_nd(
             }
         }
     } else if has_unsupported && max_data_diag > 0.0 {
+        let fallback = surface_fairness_lower_triplets(
+            knots_u,
+            degree_u,
+            nu,
+            knots_v,
+            degree_v,
+            nv,
+            0.0,
+            [&[]; 2],
+        )?;
+        let fairness = fallback.entries.as_slice();
         let fair_diag = fairness_max_diag(fairness);
         if fair_diag > 0.0 {
             let hole_lam = 1e-10 * (max_data_diag / fair_diag);
@@ -3722,24 +3776,28 @@ pub fn fit_scattered_surface(
         knots_v,
         init_params,
     )?;
-    let penalty = surface_fairness_lower_triplets(
-        &ku,
-        degree_u,
-        num_ctrlpts_u,
-        &kv,
-        degree_v,
-        num_ctrlpts_v,
-        eff_lambda,
-        [None; 2],
-    )?;
-    let fairness = penalty.entries;
+    let (fairness, multiplier) = if eff_lambda == 0.0 {
+        (Vec::new(), 0.0)
+    } else {
+        let penalty = surface_fairness_lower_triplets(
+            &ku,
+            degree_u,
+            num_ctrlpts_u,
+            &kv,
+            degree_v,
+            num_ctrlpts_v,
+            eff_lambda,
+            [&[]; 2],
+        )?;
+        (penalty.entries, penalty.multiplier)
+    };
     if eff_lambda > 1.0 && !(eff_lambda * fairness_max_abs(&fairness)).is_finite() {
         return Err(NurbsError::InvalidRange {
             reason: "smoothing_lambda multiplied by fairness matrix overflows f64",
         });
     }
     let physical_lambda = eff_lambda;
-    let eff_lambda = penalty.multiplier;
+    let eff_lambda = multiplier;
     let nullspace = build_affine_nullspace(
         &ku,
         &kv,
@@ -3749,7 +3807,7 @@ pub fn fit_scattered_surface(
         num_ctrlpts_v,
         &fairness,
         physical_lambda,
-        [None; 2],
+        [&[]; 2],
     );
 
     let (mut cur_u, mut cur_v) = parameterize_scattered_surface(
