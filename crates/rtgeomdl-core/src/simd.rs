@@ -579,6 +579,20 @@ pub(crate) fn contract_grid_tile_cubic_rat_d3(
     })
 }
 
+// The first control can be inactive, even for nonzero derivatives.
+// Centering on it then subtracting nearly equal large offsets can
+// destroy every significant bit of a well-conditioned local result.
+#[inline]
+pub(crate) fn dominant_basis(basis: &[f64]) -> usize {
+    let mut anchor = 0;
+    for j in 1..basis.len() {
+        if basis[j] > basis[anchor] {
+            anchor = j;
+        }
+    }
+    anchor
+}
+
 struct ContractBasisDersTile<'a> {
     spans: &'a [usize],
     ders: &'a [f64],
@@ -608,7 +622,9 @@ impl WithSimd for ContractBasisDersTile<'_> {
             let first_cp = span - p;
             let ders_sample = &self.ders[i * ders_sample_stride..(i + 1) * ders_sample_stride];
             let sample_out = &mut self.out[i * sample_out_stride..(i + 1) * sample_out_stride];
-            let cp0 = &self.ctrlpts[first_cp * dim..(first_cp + 1) * dim];
+            let anchor = dominant_basis(&ders_sample[..basis_stride]);
+            let offset = (first_cp + anchor) * dim;
+            let cp0 = &self.ctrlpts[offset..offset + dim];
 
             {
                 let row_out = &mut sample_out[..dim];
@@ -651,8 +667,8 @@ impl WithSimd for ContractBasisDersTile<'_> {
                 let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
                 let (ov, ot) = S::as_mut_simd_f64s(row_out);
                 let mut initialized = false;
-                for (j, &nd) in ders_row.iter().enumerate().skip(1) {
-                    if nd == 0.0 {
+                for (j, &nd) in ders_row.iter().enumerate() {
+                    if j == anchor || nd == 0.0 {
                         continue;
                     }
                     let cp_off = (first_cp + j) * dim;

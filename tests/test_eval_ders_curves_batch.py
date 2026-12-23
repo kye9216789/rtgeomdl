@@ -285,3 +285,81 @@ def test_eval_ders_curves_batch_round1_adversarial_regressions() -> None:
     assert np.all(np.isfinite(single32))
     assert np.all(np.isfinite(batch32))
     np.testing.assert_allclose(batch32[0, 0], single32, rtol=1e-12, atol=1e-300)
+
+
+@pytest.mark.parametrize("scale", [1e20, 1e200])
+@pytest.mark.parametrize("rescale_weights", [False, True])
+def test_rational_ders_dominant_last_control(scale, rescale_weights):
+    knots = np.array([0.0, 0.0, 1.0, 1.0])
+    cp = np.array([[scale, 1.0], [1.0, 1.0]])
+    w = np.array([1.0, scale])
+    if rescale_weights:
+        w /= scale
+    u = np.array([0.5, np.nextafter(1.0, 0.0), 1.0])
+    # C = 1 + (1-u)(1-1/s)/(u+(1-u)/s). Differentiate the
+    # quotient in this scaled form so the reference never squares s.
+    q = u + (1 - u) / scale
+    a = 1 - 1 / scale
+    ref = np.column_stack([1 + (1 - u) * a / q, -a / q**2, 2 * a * a / q**3])
+    curve = rtgeomdl.NurbsCurve(1, cp, knots, w)
+    for weights in (w, np.stack([w, w])):
+        result = rtgeomdl.eval_ders_curves_batch(
+            knots, 1, np.stack([cp, cp]), u, 2, weights=weights
+        )
+        np.testing.assert_allclose(result[:, :, :, 0], np.stack([ref, ref]), rtol=2e-14)
+        np.testing.assert_array_equal(result[:, :, 1:, 1], 0.0)
+    single = np.stack([curve.eval_ders(float(x), 2) for x in u])
+    np.testing.assert_allclose(single[:, :, 0], ref, rtol=2e-14)
+
+
+@pytest.mark.parametrize("dim", [2, 3, 7])
+@pytest.mark.parametrize("scale", [1e20, 1e200])
+def test_cubic_endpoint_derivatives_ignore_inactive_control(dim, scale):
+    cp = np.repeat(np.array([[[scale], [1.0], [2.0], [3.0]]]), dim, axis=2)
+    knots = np.repeat([0.0, 1.0], 4)
+    u = np.array([1.0, np.nextafter(1.0, 0.0)])
+    # C(u) = 3u + s(1-u)^3. The leading control has zero first
+    # and second derivative coefficients at the clamped right end.
+    t = 1 - u
+    ref = np.column_stack([3 * u + scale * t**3, 3 - 3 * scale * t**2, 6 * scale * t])
+    for w in (None, np.ones(4)):
+        got = rtgeomdl.eval_ders_curves_batch(knots, 3, cp, u, 2, weights=w)
+        np.testing.assert_allclose(
+            got[0], np.repeat(ref[:, :, None], dim, axis=2), rtol=2e-14, atol=1e-14
+        )
+
+
+@pytest.mark.parametrize("width", [1.0, 1e-100])
+def test_rational_derivative_keeps_representable_weighted_products(width):
+    knots = np.array([0.0, 0.0, width, width])
+    cp = np.array([[1e200, 0.0], [0.0, 1.0]])
+    w = np.array([1e-200, 1e200])
+    u = np.array([0.5 * width])
+    # The weight ratio is 1e-400. Both the x numerator and its
+    # physical derivatives are normal, as is y'' on the short span.
+    expected = np.array(
+        [
+            [1e-200, 1.0],
+            [-4e-200 / width, 4e-300 if width < 1 else 0.0],
+            [16e-200 / width / width, -16e-200 if width < 1 else 0.0],
+        ]
+    )
+    result = rtgeomdl.eval_ders_curves_batch(knots, 1, cp[None], u, 2, weights=w)
+    single = rtgeomdl.NurbsCurve(1, cp, knots, w).eval_ders(u[0], 2)
+    for got in [result[0, 0], single]:
+        np.testing.assert_allclose(got, expected, rtol=2e-14, atol=0.0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_derivative_recovers_underflowed_coordinate_product(reverse):
+    h = 1e-100
+    cp = np.array([[1e-100, 0.0], [0.0, 1.0]])
+    w = np.array([1e-250, 1.0])
+    if reverse:
+        cp, w = cp[::-1].copy(), w[::-1].copy()
+    # x itself rounds to zero, but both physical derivatives are normal.
+    got = rtgeomdl.eval_ders_curves_batch(
+        np.repeat([0.0, h], 2), 1, cp[None], np.array([h / 2]), 2, weights=w
+    )
+    ref = [0.0, 4e-250 if reverse else -4e-250, 1.6e-149]
+    np.testing.assert_allclose(got[0, 0, :, 0], ref, rtol=2e-14, atol=0.0)

@@ -137,7 +137,6 @@ pub(crate) fn pow2_ceil_scale(w_max: f64) -> (f64, bool, i32) {
     }
 }
 
-#[cfg(feature = "diff")]
 #[inline]
 pub(crate) fn scale_pow2(mut val: f64, mut exp2: i32) -> f64 {
     if val == 0.0 || exp2 == 0 || !val.is_finite() {
@@ -162,7 +161,6 @@ pub(crate) fn scale_pow2(mut val: f64, mut exp2: i32) -> f64 {
     val
 }
 
-#[cfg(feature = "diff")]
 #[inline]
 pub(crate) fn scale_pow2_i64(val: f64, exp2: i64) -> f64 {
     if val == 0.0 || exp2 == 0 || !val.is_finite() {
@@ -179,6 +177,30 @@ pub(crate) fn scale_pow2_i64(val: f64, exp2: i64) -> f64 {
         return 0.0;
     }
     scale_pow2(val, exp2 as i32)
+}
+
+#[inline]
+pub(crate) fn div_pow_k_pow2(val: f64, h: f64, k: usize, exp2: i64) -> f64 {
+    if val == 0.0 || !val.is_finite() {
+        return val;
+    }
+    if h == 1.0 || k == 0 {
+        return scale_pow2_i64(val, exp2);
+    }
+    let v_exp = binary_exp(val.abs()) as i64;
+    let mut acc = scale_pow2_i64(val, -v_exp);
+    let h_exp = binary_exp(h) as i64;
+    let h_mant = scale_pow2_i64(h, -h_exp);
+    let mut total_exp = v_exp + exp2 - (k as i64) * h_exp;
+    for _ in 0..k {
+        acc /= h_mant;
+        let ae = binary_exp(acc.abs());
+        if ae.abs() > 256 {
+            acc = scale_pow2_i64(acc, -(ae as i64));
+            total_exp += ae as i64;
+        }
+    }
+    scale_pow2_i64(acc, total_exp)
 }
 
 #[inline]

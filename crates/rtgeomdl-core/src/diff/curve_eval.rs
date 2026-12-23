@@ -7,7 +7,7 @@ use crate::bezier::binomial;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::homog::{
-    binary_exp, cp_needs_weight_norm, cp_scale_bounds, pow2_ceil_scale, pow2_max_scale,
+    binary_exp, cp_needs_weight_norm, cp_scale_bounds, div_pow_k_pow2, pow2_ceil_scale, pow2_max_scale,
     rat_deriv_quotient_1d_unchecked, scale_pow2_i64,
 };
 use crate::knot::validate_knot_vector;
@@ -222,30 +222,6 @@ pub(super) fn mul_div_pow_k(mut a: f64, mut b: f64, h: f64, k: usize) -> f64 {
         }
     }
     a * b
-}
-
-#[inline]
-fn div_pow_k_pow2(val: f64, h: f64, k: usize, exp2: i64) -> f64 {
-    if val == 0.0 || !val.is_finite() {
-        return val;
-    }
-    if h == 1.0 || k == 0 {
-        return scale_pow2_i64(val, exp2);
-    }
-    let v_exp = binary_exp(val.abs()) as i64;
-    let mut acc = scale_pow2_i64(val, -v_exp);
-    let h_exp = binary_exp(h) as i64;
-    let h_mant = scale_pow2_i64(h, -h_exp);
-    let mut total_exp = v_exp + exp2 - (k as i64) * h_exp;
-    for _ in 0..k {
-        acc /= h_mant;
-        let ae = binary_exp(acc.abs());
-        if ae.abs() > 256 {
-            acc = scale_pow2_i64(acc, -(ae as i64));
-            total_exp += ae as i64;
-        }
-    }
-    scale_pow2_i64(acc, total_exp)
 }
 
 #[inline]

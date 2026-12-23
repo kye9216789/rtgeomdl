@@ -6,12 +6,12 @@ use crate::basis::{
 };
 use crate::error::NurbsError;
 use crate::homog::{
-    cp_needs_weight_norm, geometric_weight_scale, lift_strided_scaled, pow2_ceil_scale,
-    rat_deriv_quotient_1d_unchecked,
+    binary_exp, cp_needs_weight_norm, div_pow_k_pow2, geometric_weight_scale, lift_strided_scaled,
+    pow2_ceil_scale, rat_deriv_quotient_1d_unchecked, scale_pow2_i64,
 };
 use crate::knot::validate_knot_vector;
 use crate::parallel::{try_for_each_chunk_1, try_for_each_indexed_chunk_mut};
-use crate::simd::contract_basis_ders_tile;
+use crate::simd::{contract_basis_ders_tile, dominant_basis};
 
 const DERS_BASIS_OVERHEAD_WORK: usize = 24;
 
@@ -21,12 +21,21 @@ fn active_weight_scale_ceil(
     weights: &[f64],
     first: usize,
     force_normalize: bool,
-) -> Option<(f64, bool)> {
+) -> Option<(f64, bool, usize)> {
+    // Use the largest rational basis contribution as the translation
+    // origin. In particular, clamped endpoints use their active control.
+    let mut anchor = 0;
+    let mut peak = 0.0;
     let mut w_min = f64::INFINITY;
     let mut w_max = 0.0_f64;
     for (j, &n_j) in basis0.iter().enumerate() {
         if n_j != 0.0 {
             let wj = weights[first + j];
+            let score = n_j * wj;
+            if score > peak {
+                peak = score;
+                anchor = j;
+            }
             if wj < w_min {
                 w_min = wj;
             }
@@ -39,21 +48,24 @@ fn active_weight_scale_ceil(
         return None;
     }
     if !force_normalize && w_min >= 1e-30 && w_max <= 1e30 {
-        Some((1.0, false))
+        Some((1.0, false, anchor))
     } else {
         let (s, extra_half, _) = pow2_ceil_scale(w_max);
-        Some((s, extra_half))
+        if peak < f64::MIN_POSITIVE {
+            // Compare before subnormal rounding discards the ratios.
+            peak = 0.0;
+            for (j, &n) in basis0.iter().enumerate() {
+                if n != 0.0 {
+                    let score = n * (weights[first + j] / s);
+                    if score > peak {
+                        peak = score;
+                        anchor = j;
+                    }
+                }
+            }
+        }
+        Some((s, extra_half, anchor))
     }
-}
-
-#[inline]
-fn active_weight_scale(
-    basis0: &[f64],
-    weights: &[f64],
-    first: usize,
-    force_normalize: bool,
-) -> Option<f64> {
-    active_weight_scale_ceil(basis0, weights, first, force_normalize).map(|(s, _)| s)
 }
 
 #[inline]
@@ -92,9 +104,9 @@ fn scale_w(w: f64, scale: f64, inv_scale: f64, use_mul: bool) -> f64 {
 }
 
 #[inline]
-fn span_shift_finite(ctrlpts: &[f64], first_cp: usize, count: usize, dim: usize) -> bool {
-    let cp0 = &ctrlpts[first_cp * dim..(first_cp + 1) * dim];
-    for j in 1..count {
+fn span_shift_finite(ctrlpts: &[f64], first_cp: usize, count: usize, cp0: &[f64]) -> bool {
+    let dim = cp0.len();
+    for j in 0..count {
         let off = (first_cp + j) * dim;
         let cp = &ctrlpts[off..off + dim];
         for d in 0..dim {
@@ -571,11 +583,11 @@ impl NurbsCurve {
 
         let first_cp = span - p;
         let basis_stride = p + 1;
-        let shift_ok = scale_h != 1.0 && span_shift_finite(&self.ctrlpts, first_cp, basis_stride, dim);
-        let cp0 = &self.ctrlpts[first_cp * dim..(first_cp + 1) * dim];
-
         match &self.weights {
             None => {
+                let offset = (first_cp + dominant_basis(&ders_buf[..basis_stride])) * dim;
+                let cp0 = &self.ctrlpts[offset..offset + dim];
+                let shift_ok = scale_h != 1.0 && span_shift_finite(&self.ctrlpts, first_cp, basis_stride, cp0);
                 out.fill(0.0);
                 for k in 0..=du {
                     let row_out = &mut out[k * dim..(k + 1) * dim];
@@ -613,107 +625,11 @@ impl NurbsCurve {
                 Ok(scale_h)
             }
             Some(weights) => {
-                let rat_shift_ok = span_shift_finite(&self.ctrlpts, first_cp, basis_stride, dim);
                 let force_w_norm = span_max_abs_cp(&self.ctrlpts, first_cp, basis_stride, dim) > 1e100;
-                let Some(scale) =
-                    active_weight_scale(&ders_buf[..basis_stride], weights, first_cp, force_w_norm)
-                else {
-                    return Err(NurbsError::ZeroRationalDenominator { u });
-                };
-                let inv_scale = 1.0 / scale;
-                let use_mul = inv_scale.is_finite();
-                ad_buf.fill(0.0);
-                wd_buf.fill(0.0);
-                let mut deriv_overflow = false;
-                let mut overflow_idx = 0usize;
-                let span_weights_equal = weights[first_cp..first_cp + basis_stride]
-                    .iter()
-                    .all(|&w| w == weights[first_cp]);
-                for k in 0..=du {
-                    let ad_row = &mut ad_buf[k * dim..(k + 1) * dim];
-                    let ders_row = &ders_buf[k * basis_stride..(k + 1) * basis_stride];
-                    let mut w_k = 0.0;
-                    for (j, &nd) in ders_row.iter().enumerate() {
-                        if nd == 0.0 {
-                            continue;
-                        }
-                        let cp_idx = first_cp + j;
-                        let wj = scale_w(weights[cp_idx], scale, inv_scale, use_mul);
-                        let nw = nd * wj;
-                        if !wj.is_finite() || !nw.is_finite() {
-                            deriv_overflow = true;
-                            overflow_idx = cp_idx;
-                            break;
-                        }
-                        if k == 0 || !span_weights_equal {
-                            w_k += nw;
-                        }
-                        let cp_off = cp_idx * dim;
-                        let cp = &self.ctrlpts[cp_off..cp_off + dim];
-                        if rat_shift_ok {
-                            for d in 0..dim {
-                                ad_row[d] += nw * (cp[d] - cp0[d]);
-                            }
-                        } else {
-                            for (acc, &coord) in ad_row.iter_mut().zip(cp.iter()) {
-                                *acc += nw * coord;
-                            }
-                        }
-                    }
-                    if deriv_overflow {
-                        break;
-                    }
-                    if w_k.is_finite() {
-                        wd_buf[k] = w_k;
-                    } else {
-                        deriv_overflow = true;
-                        overflow_idx = k * dim;
-                        break;
-                    }
-                    if ad_row.iter().any(|v| !v.is_finite()) {
-                        deriv_overflow = true;
-                        overflow_idx = k * dim;
-                        break;
-                    }
-                }
-                if deriv_overflow {
-                    let w0 = wd_buf[0];
-                    if !w0.is_finite() || w0 == 0.0 {
-                        return Err(NurbsError::ZeroRationalDenominator { u });
-                    }
-                    if span_pts_equal(&self.ctrlpts, first_cp, basis_stride, dim) {
-                        out[..dim].copy_from_slice(cp0);
-                        out[dim..].fill(0.0);
-                        return Ok(scale_h);
-                    }
-                    return Err(NurbsError::NonFiniteValue {
-                        context: "eval_ders",
-                        index: overflow_idx,
-                        value: f64::INFINITY,
-                    });
-                }
-                rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, out)?;
-                if rat_shift_ok {
-                    for d in 0..dim {
-                        out[d] += cp0[d];
-                    }
-                }
-                for (idx, slot) in out.iter_mut().enumerate() {
-                    let val = *slot;
-                    if !val.is_finite() {
-                        if idx >= dim
-                            && span_pts_equal(&self.ctrlpts, first_cp, basis_stride, dim)
-                        {
-                            *slot = 0.0;
-                        } else {
-                            return Err(NurbsError::NonFiniteValue {
-                                context: "eval_ders",
-                                index: idx,
-                                value: val,
-                            });
-                        }
-                    }
-                }
+                let scale_h = rational_sample(
+                    u, &self.ctrlpts, weights, first_cp, basis_stride, ders_buf, du, order, dim,
+                    force_w_norm, scale_h, ad_buf, wd_buf, out, "eval_ders",
+                )?;
                 let u_min = self.knots[p];
                 let u_max = self.knots[num_ctrlpts];
                 if u == u_min && self.knots[0] == u_min {
@@ -1129,8 +1045,9 @@ fn eval_curve_tile_nonrat_safe(
         let sample_out = &mut out[i * sample_stride..(i + 1) * sample_stride];
         sample_out.fill(0.0);
 
-        let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, dim);
-        let cp0 = &ctrlpts[first_cp * dim..(first_cp + 1) * dim];
+        let offset = (first_cp + dominant_basis(&ders_sample[..basis_stride])) * dim;
+        let cp0 = &ctrlpts[offset..offset + dim];
+        let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, cp0);
         for k in 0..=du {
             let row_out = &mut sample_out[k * dim..(k + 1) * dim];
             let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
@@ -1180,6 +1097,233 @@ fn eval_curve_tile_nonrat_safe(
     Ok(())
 }
 
+/// Return one exponent per coordinate shared across all derivative
+/// orders so the quotient recurrence stays linear in the scaled numerator.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn rescaled_numerators(
+    ctrlpts: &[f64],
+    weights: &[f64],
+    ders_sample: &[f64],
+    du: usize,
+    cp0: &[f64],
+    shift_ok: bool,
+    denom_exp: i64,
+    w0: f64,
+    ad_buf: &mut [f64],
+) -> Vec<i64> {
+    let dim = cp0.len();
+    let basis_stride = weights.len();
+    let mut exps = vec![0_i64; dim];
+    for d in 0..dim {
+        let coord = |j: usize| {
+            let x = ctrlpts[j * dim + d];
+            if shift_ok {
+                x - cp0[d]
+            } else {
+                x
+            }
+        };
+        let mut peak = i64::MIN;
+        for j in 0..basis_stride {
+            let x = coord(j);
+            if x != 0.0 {
+                let wx = binary_exp(weights[j]) as i64 + binary_exp(x.abs()) as i64;
+                for k in 0..=du {
+                    let nd = ders_sample[k * basis_stride + j];
+                    if nd != 0.0 {
+                        peak = peak.max(wx + binary_exp(nd.abs()) as i64);
+                    }
+                }
+            }
+        }
+        if peak == i64::MIN {
+            continue;
+        }
+        // Keep the largest term near the denominator, including when
+        // the only active basis for a large weight is itself subnormal.
+        peak -= binary_exp(w0) as i64;
+        exps[d] = peak - denom_exp;
+        for k in 0..=du {
+            let mut sum = 0.0;
+            for j in 0..basis_stride {
+                let nd = ders_sample[k * basis_stride + j];
+                let x = coord(j);
+                if nd == 0.0 || x == 0.0 {
+                    continue;
+                }
+                let w = weights[j];
+                let we = binary_exp(w) as i64;
+                let ne = binary_exp(nd.abs()) as i64;
+                sum += scale_pow2_i64(nd, -ne) * scale_pow2_i64(w, -we)
+                    * scale_pow2_i64(x, we + ne - peak);
+            }
+            ad_buf[k * dim + d] = sum;
+        }
+    }
+    exps
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rational_sample(
+    u: f64,
+    ctrlpts: &[f64],
+    weights: &[f64],
+    first_cp: usize,
+    basis_stride: usize,
+    ders_sample: &[f64],
+    du: usize,
+    order: usize,
+    dim: usize,
+    force_w_norm: bool,
+    scale_h: f64,
+    ad_buf: &mut [f64],
+    wd_buf: &mut [f64],
+    sample_out: &mut [f64],
+    context: &'static str,
+) -> Result<f64, NurbsError> {
+    let Some((scale, extra_half, anchor)) = active_weight_scale_ceil(
+        &ders_sample[..basis_stride],
+        weights,
+        first_cp,
+        force_w_norm,
+    ) else {
+        return Err(NurbsError::ZeroRationalDenominator { u });
+    };
+    let offset = (first_cp + anchor) * dim;
+    let cp0 = &ctrlpts[offset..offset + dim];
+    let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, cp0);
+    let inv_scale = 1.0 / scale;
+    let use_mul = inv_scale.is_finite();
+    ad_buf.fill(0.0);
+    wd_buf.fill(0.0);
+    let mut deriv_overflow = false;
+    let mut lost_scale = false;
+    let mut overflow_idx = 0usize;
+
+    let span_weights_equal = weights[first_cp..first_cp + basis_stride]
+        .iter()
+        .all(|&w| w == weights[first_cp]);
+
+    for k in 0..=du {
+        let ad_row = &mut ad_buf[k * dim..(k + 1) * dim];
+        let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+        let mut w_k = 0.0;
+        for (j, &nd) in ders_row.iter().enumerate() {
+            if nd == 0.0 {
+                continue;
+            }
+            let cp_idx = first_cp + j;
+            let wj = scale_w_ceil(weights[cp_idx], scale, inv_scale, use_mul, extra_half);
+            let nw = nd * wj;
+            lost_scale |= nw.abs() < f64::MIN_POSITIVE || wj < f64::MIN_POSITIVE;
+            if !wj.is_finite() || !nw.is_finite() {
+                deriv_overflow = true;
+                overflow_idx = cp_idx;
+                break;
+            }
+            if k == 0 || !span_weights_equal {
+                w_k += nw;
+            }
+            if shift_ok && j == anchor {
+                continue;
+            }
+            let cp_off = cp_idx * dim;
+            let cp = &ctrlpts[cp_off..cp_off + dim];
+            if shift_ok {
+                for d in 0..dim {
+                    let delta = cp[d] - cp0[d];
+                    let term = nw * delta;
+                    lost_scale |= delta != 0.0 && term.abs() < f64::MIN_POSITIVE;
+                    ad_row[d] += term;
+                }
+            } else {
+                for (acc, &coord) in ad_row.iter_mut().zip(cp.iter()) {
+                    let term = nw * coord;
+                    lost_scale |= coord != 0.0 && term.abs() < f64::MIN_POSITIVE;
+                    *acc += term;
+                }
+            }
+        }
+        if deriv_overflow {
+            break;
+        }
+        if w_k.is_finite() {
+            wd_buf[k] = w_k;
+        } else {
+            deriv_overflow = true;
+            overflow_idx = k * dim;
+            break;
+        }
+        if ad_row.iter().any(|v| !v.is_finite()) {
+            deriv_overflow = true;
+            overflow_idx = k * dim;
+            break;
+        }
+    }
+
+    if deriv_overflow {
+        let w0 = wd_buf[0];
+        if !w0.is_finite() || w0 == 0.0 {
+            return Err(NurbsError::ZeroRationalDenominator { u });
+        }
+        if span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
+            sample_out[..dim].copy_from_slice(cp0);
+            sample_out[dim..].fill(0.0);
+        } else {
+            return Err(NurbsError::NonFiniteValue {
+                context,
+                index: overflow_idx,
+                value: f64::INFINITY,
+            });
+        }
+    } else {
+        // When a normalized weight underflows, multiplying it by the
+        // control afterwards cannot recover a representable numerator.
+        // Factor each coordinate separately and restore its exponent
+        // together with the physical parameter scale after the quotient.
+        let exponents = if lost_scale {
+            Some(rescaled_numerators(
+                &ctrlpts[first_cp * dim..(first_cp + basis_stride) * dim],
+                &weights[first_cp..first_cp + basis_stride],
+                ders_sample, du, cp0, shift_ok,
+                binary_exp(scale) as i64 + i64::from(extra_half), wd_buf[0], ad_buf,
+            ))
+        } else {
+            None
+        };
+        rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, sample_out)?;
+        if let Some(exps) = exponents {
+            for (k, row) in sample_out.chunks_exact_mut(dim).enumerate() {
+                for (v, &e) in row.iter_mut().zip(&exps) {
+                    *v = div_pow_k_pow2(*v, scale_h, k, e);
+                }
+            }
+        }
+        if shift_ok {
+            for d in 0..dim {
+                sample_out[d] += cp0[d];
+            }
+        }
+        for (idx, slot) in sample_out.iter_mut().enumerate() {
+            let val = *slot;
+            if !val.is_finite() {
+                if idx >= dim && span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
+                    *slot = 0.0;
+                } else {
+                    return Err(NurbsError::NonFiniteValue {
+                        context,
+                        index: idx,
+                        value: val,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(if lost_scale { 1.0 } else { scale_h })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_curve_tile_rational(
     params_tile: &[f64],
@@ -1211,111 +1355,11 @@ fn eval_curve_tile_rational(
         let scale_h = scales_h[i];
         let ders_sample = &ders_tile[i * ders_sample_stride..(i + 1) * ders_sample_stride];
         let sample_out = &mut out[i * sample_stride..(i + 1) * sample_stride];
-        let cp0 = &ctrlpts[first_cp * dim..(first_cp + 1) * dim];
-        let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, dim);
-
-        let Some((scale, extra_half)) =
-            active_weight_scale_ceil(&ders_sample[..basis_stride], weights, first_cp, force_w_norm)
-        else {
-            return Err(NurbsError::ZeroRationalDenominator { u });
-        };
-        let inv_scale = 1.0 / scale;
-        let use_mul = inv_scale.is_finite();
-        ad_buf.fill(0.0);
-        wd_buf.fill(0.0);
-        let mut deriv_overflow = false;
-        let mut overflow_idx = 0usize;
-
-        let span_weights_equal = weights[first_cp..first_cp + basis_stride]
-            .iter()
-            .all(|&w| w == weights[first_cp]);
-
-        for k in 0..=du {
-            let ad_row = &mut ad_buf[k * dim..(k + 1) * dim];
-            let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
-            let mut w_k = 0.0;
-            for (j, &nd) in ders_row.iter().enumerate() {
-                if nd == 0.0 {
-                    continue;
-                }
-                let cp_idx = first_cp + j;
-                let wj = scale_w_ceil(weights[cp_idx], scale, inv_scale, use_mul, extra_half);
-                let nw = nd * wj;
-                if !wj.is_finite() || !nw.is_finite() {
-                    deriv_overflow = true;
-                    overflow_idx = cp_idx;
-                    break;
-                }
-                if k == 0 || !span_weights_equal {
-                    w_k += nw;
-                }
-                let cp_off = cp_idx * dim;
-                let cp = &ctrlpts[cp_off..cp_off + dim];
-                if shift_ok {
-                    for d in 0..dim {
-                        ad_row[d] += nw * (cp[d] - cp0[d]);
-                    }
-                } else {
-                    for (acc, &coord) in ad_row.iter_mut().zip(cp.iter()) {
-                        *acc += nw * coord;
-                    }
-                }
-            }
-            if deriv_overflow {
-                break;
-            }
-            if w_k.is_finite() {
-                wd_buf[k] = w_k;
-            } else {
-                deriv_overflow = true;
-                overflow_idx = k * dim;
-                break;
-            }
-            if ad_row.iter().any(|v| !v.is_finite()) {
-                deriv_overflow = true;
-                overflow_idx = k * dim;
-                break;
-            }
-        }
-
-        if deriv_overflow {
-            let w0 = wd_buf[0];
-            if !w0.is_finite() || w0 == 0.0 {
-                return Err(NurbsError::ZeroRationalDenominator { u });
-            }
-            if span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
-                sample_out[..dim].copy_from_slice(cp0);
-                sample_out[dim..].fill(0.0);
-            } else {
-                return Err(NurbsError::NonFiniteValue {
-                    context: "eval_ders_curves_batch",
-                    index: overflow_idx,
-                    value: f64::INFINITY,
-                });
-            }
-        } else {
-            rat_deriv_quotient_1d_unchecked(&ad_buf, &wd_buf, dim, order, u, sample_out)?;
-            if shift_ok {
-                for d in 0..dim {
-                    sample_out[d] += cp0[d];
-                }
-            }
-            for (idx, slot) in sample_out.iter_mut().enumerate() {
-                let val = *slot;
-                if !val.is_finite() {
-                    if idx >= dim && span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
-                        *slot = 0.0;
-                    } else {
-                        return Err(NurbsError::NonFiniteValue {
-                            context: "eval_ders_curves_batch",
-                            index: idx,
-                            value: val,
-                        });
-                    }
-                }
-            }
-            unscale_curve_ders(sample_out, dim, order, scale_h, "eval_ders_curves_batch")?;
-        }
+        let remaining_scale = rational_sample(
+            u, ctrlpts, weights, first_cp, basis_stride, ders_sample, du, order, dim,
+            force_w_norm, scale_h, &mut ad_buf, &mut wd_buf, sample_out, "eval_ders_curves_batch",
+        )?;
+        unscale_curve_ders(sample_out, dim, order, remaining_scale, "eval_ders_curves_batch")?;
 
         match endpoint_flags[i] {
             1 => sample_out[..dim].copy_from_slice(&ctrlpts[..dim]),
