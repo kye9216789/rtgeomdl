@@ -2656,3 +2656,70 @@ def test_torch_layers_inference_mode_meta_to_empty_and_forward_ad_cpu() -> None:
         lambda a: torch.func.hessian(lambda t: l_ad(t).square().sum())(a)
     )(x_ad[0].detach())
     torch.testing.assert_close(hs_c, hs_e, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_curve_backward_diagnostics(device, monkeypatch):
+    from rtgeomdl.torch import _triton_kernels as tk
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    knots, degree, cp, weights = _curve_fixture()
+    cp, weights = cp.to(device), weights.to(device)
+    params = np.linspace(0, 1, 17)
+    layer = rtt.NurbsCurveLayer(knots, degree, params, device=device, block_basis=False)
+    events = []
+    out = layer(cp, weights, on_backward=lambda *event: events.append(event))
+    assert events == []
+    with monkeypatch.context() as patch:
+        patch.setattr(tk, "_TRITON_ENABLED", False)
+        reference = rtt.NurbsCurveLayer(knots, degree, params, device=device, block_basis=False)
+        expected = torch.autograd.grad(reference(cp, weights).square().sum(), (cp, weights))
+        assert events == []
+    actual = torch.autograd.grad(out.square().sum(), (cp, weights))
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol=1e-12, rtol=1e-12)
+    if device == "cpu":
+        assert events == [("dense", "non_cuda", tk._TRITON_IMPORT_FAILURE)]
+    elif tk._is_triton_available():
+        assert events == [("triton", None, None)]
+        events.clear()
+        out = layer(cp, on_backward=lambda *event: events.append(event))
+        seeds = torch.stack([torch.ones_like(out), out.detach()])
+        got, = torch.autograd.grad(out, cp, seeds, is_grads_batched=True)
+        assert events == [("dense", "legacy_batched_grad", None)]
+        monkeypatch.setattr(tk, "_TRITON_ENABLED", False)
+        want = torch.stack([torch.autograd.grad(reference(cp), cp, seed)[0] for seed in seeds])
+        torch.testing.assert_close(got, want, atol=1e-12, rtol=1e-12)
+    else:
+        assert events == [("dense", tk._TRITON_IMPORT_FAILURE, tk._TRITON_IMPORT_FAILURE)]
+
+
+def test_triton_import_failure_diagnostics():
+    from rtgeomdl.torch import _triton_kernels as tk
+
+    assert tk._import_failure_reason(ModuleNotFoundError(name="triton")) == "triton_absent"
+    for exc in (ModuleNotFoundError(name="triton.language"), RuntimeError("driver")):
+        assert tk._import_failure_reason(exc) == "triton_initialization_failed"
+
+
+@pytest.mark.parametrize("shape, count", [((0, 2, 3), 2), ((2, 0), 2), ((2, 3), 0)])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_curve_backward_zero_extent_diagnostics(shape, count, device):
+    from rtgeomdl.torch import _triton_kernels as tk
+
+    if device == "cuda" and not (torch.cuda.is_available() and tk._is_triton_available()):
+        pytest.skip("CUDA with Triton unavailable")
+    params = np.array([0.25, 0.75])[:count]
+    layer = rtt.NurbsCurveLayer([0., 0., 1., 1.], 1, params, block_basis=False, device=device)
+    points = torch.ones(shape, dtype=torch.float64, device=device, requires_grad=True)
+    events = []
+    out = layer(points, on_backward=lambda *event: events.append(event))
+    assert out.numel() == 0
+    out.sum().backward()
+    if device == "cuda":
+        assert events == [("empty", "empty_input", None)]
+    else:
+        backend = "dense" if count else "banded"
+        assert events == [(backend, "non_cuda", tk._TRITON_IMPORT_FAILURE)]
+    torch.testing.assert_close(points.grad, torch.zeros_like(points), rtol=0, atol=0)

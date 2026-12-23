@@ -9,12 +9,21 @@ from torch import Tensor
 
 from rtgeomdl.torch._common import _autocast_disabled_active, _is_functorch_tensor
 
+
+def _import_failure_reason(exc: Exception) -> str:
+    if isinstance(exc, ModuleNotFoundError) and exc.name == "triton":
+        return "triton_absent"
+    return "triton_initialization_failed"
+
+
+_TRITON_IMPORT_FAILURE: str | None = None
 try:
     import triton
     import triton.language as tl
 
     _HAS_TRITON = True
-except Exception:
+except Exception as exc:
+    _TRITON_IMPORT_FAILURE = _import_failure_reason(exc)
     triton = None
     tl = None
     _HAS_TRITON = False
@@ -28,24 +37,25 @@ def _is_triton_available() -> bool:
     return bool(_HAS_TRITON and _TRITON_ENABLED)
 
 
-def _triton_curve_eligible(
+def _triton_fallback_reason(
     field: Tensor, n_ctrl: int, n_samples: int, k1: int, p1: int
-) -> bool:
-    if not (
-        _is_triton_available()
-        and field.device.type == "cuda"
-        and field.dtype in (torch.float32, torch.float64)
-        and not _is_functorch_tensor(field)
-        and n_ctrl > 0
-        and 1 <= p1 <= _TRITON_MAX_P1
-        and 1 <= k1 <= _TRITON_MAX_K1
-        and n_samples * p1 < (1 << 31)
-    ):
-        return False
+) -> str | None:
+    if field.device.type != "cuda":
+        return "non_cuda"
+    if not _is_triton_available():
+        return _TRITON_IMPORT_FAILURE or "triton_disabled"
+    if field.dtype not in (torch.float32, torch.float64):
+        return "unsupported_dtype"
+    if _is_functorch_tensor(field):
+        return "functorch"
+    if n_ctrl <= 0 or not 1 <= p1 <= _TRITON_MAX_P1 or not 1 <= k1 <= _TRITON_MAX_K1:
+        return "unsupported_plan"
     bsz = math.prod(field.shape[:-2]) if field.ndim > 2 else 1
-    dim = field.shape[-1]
     grid_n = (n_samples + 31) // 32
-    return bsz * max(n_ctrl, grid_n) < (1 << 31) and dim <= 65535 * 64
+    if (n_samples * p1 >= (1 << 31) or bsz * max(n_ctrl, grid_n) >= (1 << 31)
+            or field.shape[-1] > 65535 * 64):
+        return "grid_limit"
+    return None
 
 
 def _build_triton_csr_np(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
@@ -43,12 +44,13 @@ from rtgeomdl.torch._kernels import (
     _select_basis_tensor,
 )
 from rtgeomdl.torch._triton_kernels import (
+    _TRITON_IMPORT_FAILURE,
     _TRITON_MAX_K1,
     _TRITON_MAX_P1,
     _build_triton_csr_np,
     _contract_triton_1d,
     _is_triton_available,
-    _triton_curve_eligible,
+    _triton_fallback_reason,
 )
 
 _TRITON_F64_PREWARM_MAX_BYTES: int = 4 * 1024 * 1024
@@ -377,13 +379,34 @@ class NurbsCurveLayer(nn.Module):
             return chunks[0]
         return torch.cat(chunks, dim=-2 if self.deriv_order == 0 else -3)
 
-    def _contract_field(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
+    def _contract_field(
+        self, field: Tensor, guard_autocast: bool = False,
+        on_backward: Callable[[str, str | None, str | None], None] | None = None,
+    ) -> Tensor:
         acc_dtype = field.dtype
         dev = field.device
         k1 = self.deriv_order + 1
-        if _triton_curve_eligible(
+        reason = _triton_fallback_reason(
             field, self.num_ctrlpts, self.num_samples, k1, self.degree + 1
-        ) and self._can_use_triton_compiled(dev, acc_dtype):
+        )
+        if reason is None and not self._can_use_triton_compiled(dev, acc_dtype):
+            reason = "compiled_plan_unavailable"
+        if on_backward is not None and field.requires_grad and torch.is_grad_enabled():
+            # A distinct edge keeps hooks off shared leaves and unrelated calls.
+            field = field.view_as(field)
+            triton_early_exit = reason is None and (field.numel() == 0 or self.num_samples == 0)
+
+            def report(grad: Tensor) -> None:
+                if triton_early_exit:
+                    on_backward("empty", "empty_input", _TRITON_IMPORT_FAILURE)
+                elif backend == "triton" and torch._C._functorch.is_legacy_batchedtensor(grad):
+                    on_backward("dense", "legacy_batched_grad", _TRITON_IMPORT_FAILURE)
+                else:
+                    on_backward(backend, reason, _TRITON_IMPORT_FAILURE)
+
+            field.register_hook(report)
+        if reason is None:
+            backend = "triton"
             col_i32, basis_t, row_ptr, sample_idx, cp_basis = self._ensure_triton_tensors(
                 dev, acc_dtype
             )
@@ -400,12 +423,14 @@ class NurbsCurveLayer(nn.Module):
                 self.degree + 1,
             )
         if self.dense_basis is not None:
+            backend = "dense"
             dense = _select_buf(self, self.dense_basis, "_dense_basis_f64", dev, acc_dtype)
             return _contract_dense_1d(
                 dense, field, self.num_ctrlpts, self.num_samples, k1, guard_autocast
             )
 
         if self.block_basis is not None:
+            backend = "block"
             bb = _select_buf(self, self.block_basis, "_block_basis_f64", dev, acc_dtype)
             perm = (
                 None
@@ -443,6 +468,7 @@ class NurbsCurveLayer(nn.Module):
                     field, bb, perm, inv_perm, self.num_samples, k1, self._block_meta
                 )
 
+        backend = "banded"
         if (dev, acc_dtype) in self._triton_val_cache:
             basis = self._triton_val_cache[(dev, acc_dtype)][0]
         elif acc_dtype == torch.float32 and (dev, torch.float64) in self._triton_val_cache:
@@ -458,18 +484,24 @@ class NurbsCurveLayer(nn.Module):
         if _is_mps_deterministic(dev) or (
             dev.type == "cuda" and torch.are_deterministic_algorithms_enabled()
         ):
+            backend = "dense_chunked"
             return self._contract_field_chunked(field, guard_autocast)
         return _BandedCurveChunkedFwd.apply(field, basis, idx, k1)
 
-    def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
+    def forward(
+        self, ctrlpts: Tensor, weights: Tensor | None = None, *,
+        on_backward: Callable[[str, str | None, str | None], None] | None = None,
+    ) -> Tensor:
+        """Optionally report (backend, fallback reason, Triton import failure) in eager backward."""
         dev = ctrlpts.device
         if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                return self._forward_acc(ctrlpts, weights, True)
-        return self._forward_acc(ctrlpts, weights, False)
+                return self._forward_acc(ctrlpts, weights, True, on_backward)
+        return self._forward_acc(ctrlpts, weights, False, on_backward)
 
     def _forward_acc(
-        self, ctrlpts: Tensor, weights: Tensor | None = None, guard_autocast: bool = False
+        self, ctrlpts: Tensor, weights: Tensor | None = None, guard_autocast: bool = False,
+        on_backward: Callable[[str, str | None, str | None], None] | None = None,
     ) -> Tensor:
         if ctrlpts.ndim < 2:
             raise ValueError(f"expected ctrlpts with ndim >= 2, got shape {tuple(ctrlpts.shape)}")
@@ -488,7 +520,7 @@ class NurbsCurveLayer(nn.Module):
                 else torch.promote_types(_accum_dtype(work_dtype), _accum_dtype(ret_dtype))
             )
             ctrl_w = ctrlpts if ctrlpts.dtype == acc_dtype else ctrlpts.to(dtype=acc_dtype)
-            out = self._contract_field(ctrl_w, guard_autocast)
+            out = self._contract_field(ctrl_w, guard_autocast, on_backward)
             return out if out.dtype == ret_dtype else out.to(dtype=ret_dtype)
 
         _require_same_device(ctrlpts, ("weights", weights))
@@ -508,7 +540,7 @@ class NurbsCurveLayer(nn.Module):
         w_exp = _normalize_weights_torch(w_w, -1).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
         homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
-        out_h = self._contract_field(homog, guard_autocast)
+        out_h = self._contract_field(homog, guard_autocast, on_backward)
 
         if self.deriv_order == 0:
             res = out_h[..., :-1] / out_h[..., -1:]

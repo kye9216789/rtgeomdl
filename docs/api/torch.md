@@ -85,6 +85,44 @@ Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_ord
 
 ```
 
+#### Inspect a curve backward pass
+
+Pass an optional callback to a single eager `NurbsCurveLayer` call. It runs when
+the gradient reaches that call's basis contraction input, including the
+homogeneous input for rational curves. The callback receives three arguments.
+
+```python
+import torch
+from rtgeomdl.torch import NurbsCurveLayer
+
+layer = NurbsCurveLayer([0., 0., 1., 1.], 1, [0.25, 0.75])
+points = torch.tensor([[0., 1.], [2., 3.]], requires_grad=True)
+events = []
+values = layer(points, on_backward=lambda *event: events.append(event))
+assert not events
+values.sum().backward()
+print(events)  # CPU without Triton gives [('dense', 'non_cuda', 'triton_absent')]
+```
+
+- `backend` identifies the contraction as `triton` (fused), `dense`, `dense_chunked`,
+  `block`, or `banded`. These Torch fallback paths retain their labels even
+  with zero-sized inputs. Only the Triton path reports `empty` with reason
+  `empty_input` when zero batches, samples, or channels bypass the fused
+  backward kernel. Allocating or zeroing gradients may still require work.
+- `reason` is `None` for fused execution. Examples include `non_cuda`,
+  `unsupported_plan`, `grid_limit`, and `legacy_batched_grad`. The last case
+  uses a dense transpose for batched VJPs even after a Triton forward.
+- `import_failure` is `triton_absent` for a missing top-level package,
+  `triton_initialization_failed` for other exceptions during `import triton`
+  or `import triton.language`, or `None` when both imports succeed. Subsequent
+  kernel decorator or operator registration failures can prevent importing
+  `rtgeomdl.torch` even on CPU. Compilation and launch errors also propagate.
+
+Each traversal of the edge reports once. Inference and unused edges produce
+no events. Use this for eager reverse-mode debugging only. Omit the callback
+for `torch.compile`, CUDA graph capture/replay, and `torch.func` transforms.
+It does not profile device completion, surface layers, or dynamic evaluation.
+
 ### `NurbsSurfaceLayer`
 
 ::: rtgeomdl.torch.NurbsSurfaceLayer
