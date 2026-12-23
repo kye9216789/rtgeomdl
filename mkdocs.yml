@@ -62,6 +62,7 @@ nav:
       - Overview: api/index.md
       - Core Engine (rtgeomdl): api/core.md
       - PyTorch Bridge (rtgeomdl.torch): api/torch.md
+      - Batched Optimization (rtgeomdl.optim): api/optim.md
       - JAX Bridge (rtgeomdl.jax): api/jax.md
       - SciPy Interop & Mesh Adapters: api/interop.md
       - geomdl Compatibility (rtgeomdl.compat): api/compat.md

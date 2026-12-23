@@ -1,6 +1,6 @@
-# API Reference (`v0.3.5`)
+# API Reference
 
-This reference documents every public Python module in `rtgeomdl`. Signatures and type annotations are extracted directly from `python/rtgeomdl/_core.pyi` and `python/rtgeomdl/` (`interop.py`, `adapters.py`, `torch/`, `jax/`, `compat/`) via `mkdocstrings[python]` (`allow_inspection: false`), paired with NumPy-style parameter, return, exception, and example sections.
+This reference follows the source tree. Generated signatures come from `python/rtgeomdl/_core.pyi` and the Python modules via `mkdocstrings[python]`. When reproducing a result from a development build, record the Git commit alongside the package version.
 
 For the pure-Rust crate API, see [docs.rs/rtgeomdl-core](https://docs.rs/rtgeomdl-core). For a compact machine-readable index, see [`llms.txt`](../llms.txt).
 
@@ -12,6 +12,7 @@ For the pure-Rust crate API, see [docs.rs/rtgeomdl-core](https://docs.rs/rtgeomd
 | :--- | :--- | :--- |
 | [Core Engine (`rtgeomdl`)](core.md) | `NurbsCurve`, `NurbsSurface`, `TriangleMesh`, fitting/projection result types, analytic VJP/JVP kernels, LSQ plans, and exceptions | `pip install rtgeomdl` |
 | [PyTorch Bridge (`rtgeomdl.torch`)](torch.md) | Tier 1 GPU/MPS layers (`NurbsCurveLayer`, `NurbsSurfaceLayer`, `basis_matrix_torch_csr`) and Tier 2 dynamic eval, projection, and LSQ autograd ops | `pip install "rtgeomdl[torch]"` |
+| [Batched Optimization (`rtgeomdl.optim`)](optim.md) | Trajectory bounds, L-BFGS, and constrained optimization with per-row diagnostics | `pip install "rtgeomdl[torch]"` |
 | [JAX Bridge (`rtgeomdl.jax`)](jax.md) | Tier 1 pure-JAX evaluators (`make_curve_eval_fn`, `make_surface_eval_fn`, `basis_matrix_jax_bcoo`) and Tier 2 `pure_callback`/`custom_vjp` ops | `pip install "rtgeomdl[jax]"` *(Linux GPU: `jax-cuda12` / `jax-cuda13`)* |
 | [SciPy Interop & Mesh Adapters](interop.md) | Sparse CSR `basis_matrix` helpers, bidirectional `BSpline`/`NdBSpline` converters, and `to_trimesh` / `to_meshio` / `to_pyvista` | `pip install "rtgeomdl[scipy,mesh]"` *(+ `pyvista` separately)* |
 | [`geomdl` Compatibility (`rtgeomdl.compat`)](compat.md) | Drop-in `BSpline`, `NURBS`, `fitting`, `operations`, `knotvector`, `helpers`, and `exchange` JSON layer | `pip install rtgeomdl` |

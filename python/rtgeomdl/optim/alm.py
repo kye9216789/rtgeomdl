@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -222,6 +223,51 @@ class AugmentedLagrangianState:
         return _impl()
 
 
+@torch.no_grad()
+def _final_diagnostics(
+    x: Tensor,
+    objective_fn: Callable[[Tensor], Tensor],
+    constraints_fn: Callable[[Tensor], Tensor] | None,
+    num_constraints: int,
+    tol: float,
+) -> dict[str, Tensor]:
+    batch = x.shape[0]
+    finite = torch.isfinite(x).all(dim=1)
+    violation = x.new_zeros(batch)
+    if batch:
+        objective = objective_fn(x.clone())
+        _require_real_float_tensor(objective, "objective_fn(x)")
+        if objective.shape != (batch,) or objective.device != x.device:
+            raise ValueError(f"expected objective_fn output of shape ({batch},) on {x.device}")
+        finite &= torch.isfinite(objective)
+        if constraints_fn is not None:
+            g = constraints_fn(x.clone())
+            _require_real_float_tensor(g, "constraints_fn(x)")
+            if g.shape != (batch, num_constraints) or g.device != x.device:
+                raise ValueError(
+                    f"expected constraints_fn output of shape ({batch}, {num_constraints}) on {x.device}"
+                )
+            if num_constraints:
+                valid = torch.isfinite(g).all(dim=1)
+                finite &= valid
+                violation = g.amax(dim=1).clamp_min(0).masked_fill(~valid, float("inf"))
+    comparison_dtype = _accum_dtype(violation.dtype)
+    if comparison_dtype == torch.float32:
+        # Round the host scalar down so a device cast cannot admit a residual
+        # above the requested tolerance. MPS cannot promote to float64.
+        threshold = np.float32(min(tol, float(np.finfo(np.float32).max)))
+        if float(threshold) > tol:
+            threshold = np.nextafter(threshold, np.float32(0))
+        tol = float(threshold)
+    return {
+        "finite": finite,
+        "max_violation": violation,
+        "feasible": finite & (violation.to(comparison_dtype) <= tol),
+        "budget_exhausted": torch.ones_like(finite),
+        "convergence_known": torch.zeros_like(finite),
+    }
+
+
 def solve_batched_alm(
     x_init: Tensor,
     objective_fn: Callable[[Tensor], Tensor],
@@ -232,7 +278,14 @@ def solve_batched_alm(
     alm_cfg: ALMConfig | None = None,
     use_cuda_graph: bool = False,
     warmup_iters: int = 2,
-) -> tuple[Tensor, dict[str, float]]:
+    feasibility_tol: float | None = None,
+) -> tuple[Tensor, dict[str, Any]]:
+    """Run a fixed iteration budget. Set feasibility_tol to include final per-row
+    diagnostics in info["diagnostics"] for raw constraints g(x) <= 0.
+    Feasibility does not imply convergence. See docs/api/optim.md.
+    """
+    if feasibility_tol is not None:
+        feasibility_tol = _require_nonneg_finite_real(feasibility_tol, "feasibility_tol")
     if torch.is_inference_mode_enabled():
         raise RuntimeError(
             "solve_batched_alm requires autograd and cannot run inside torch.inference_mode(); "
@@ -272,11 +325,17 @@ def solve_batched_alm(
     _validate_alm_cfg_dtype(acfg, dtype)
 
     if bsz == 0:
-        return x_init.detach().clone(), {
+        info: dict[str, Any] = {
             "capture_ms": 0.0,
             "solve_ms": 0.0,
             "total_inner_steps": 0.0,
         }
+
+        if feasibility_tol is not None:
+            info["diagnostics"] = _final_diagnostics(
+                x_init, objective_fn, constraints_fn, 0, feasibility_tol
+            )
+        return x_init.detach().clone(), info
 
     if use_cuda_graph and device.type != "cuda":
         use_cuda_graph = False
@@ -397,4 +456,10 @@ def solve_batched_alm(
         "solve_ms": float(solve_ms),
         "total_inner_steps": float(n_out * acfg.inner_iters),
     }
+    if feasibility_tol is not None:
+        info["diagnostics"] = _run_guarded(
+            lambda: _final_diagnostics(
+                x_buf, objective_fn, constraints_fn, alm.C if alm is not None else 0, feasibility_tol
+            )
+        )
     return x_buf.detach(), info

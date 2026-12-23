@@ -468,7 +468,9 @@ def test_optim_mps_parity() -> None:
 
     acfg = ropt.ALMConfig(outer_iters=3, inner_iters=80, reset_lbfgs_on_outer=False)
     out_cpu, _ = ropt.solve_batched_alm(x0_cpu, obj_c, con_c, alm_cfg=acfg)
-    out_mps, _ = ropt.solve_batched_alm(x0_mps, obj_m, con_m, alm_cfg=acfg)
+    out_mps, info = ropt.solve_batched_alm(x0_mps, obj_m, con_m, alm_cfg=acfg, feasibility_tol=0.0)
+    assert all(t.device == x0_mps.device for t in info["diagnostics"].values())
+    torch.testing.assert_close(info["diagnostics"]["max_violation"], con_m(out_mps).amax(1).clamp_min(0))
     torch.testing.assert_close(obj_m(out_mps).cpu(), obj_c(out_cpu), atol=1e-5, rtol=1e-4)
     torch.testing.assert_close(out_mps.cpu(), out_cpu, atol=2e-3, rtol=2e-3)
 
@@ -503,7 +505,11 @@ def test_optim_cuda_graph_bit_exact_with_out_of_box_project() -> None:
 
     acfg = ropt.ALMConfig(outer_iters=3, inner_iters=20)
     out_eager, _ = ropt.solve_batched_alm(x0, obj, con, project_fn=proj, alm_cfg=acfg, use_cuda_graph=False)
-    out_graph, info = ropt.solve_batched_alm(x0, obj, con, project_fn=proj, alm_cfg=acfg, use_cuda_graph=True)
+    out_graph, info = ropt.solve_batched_alm(
+        x0, obj, con, project_fn=proj, alm_cfg=acfg, use_cuda_graph=True, feasibility_tol=0.0
+    )
+    assert all(t.device == x0.device for t in info["diagnostics"].values())
+    torch.testing.assert_close(info["diagnostics"]["max_violation"], con(out_graph).amax(1).clamp_min(0))
     assert info["capture_ms"] > 0.0
     assert torch.equal(out_graph, out_eager)
 
@@ -928,3 +934,93 @@ def test_translated_polynomial_derivative_bounds(device: str) -> None:
                 violations[key], expected.abs().flatten() - limit, atol=2e-5, rtol=2e-6
             )
     assert bounds.violations(x)["jerk"].max() > 0
+
+
+def test_alm_diagnostics_fixed_budget_infeasible_solution() -> None:
+    x = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
+
+    def objective(z):
+        return 0.5 * (z[:, 0] - 4.0).square()
+
+    def constraints(z):
+        return z - 1.0
+
+    baseline, timing = ropt.solve_batched_alm(x, objective, constraints)
+    assert set(timing) == {"capture_ms", "solve_ms", "total_inner_steps"}
+    result, info = ropt.solve_batched_alm(x, objective, constraints, feasibility_tol=1e-6)
+    assert torch.equal(result, baseline)
+    torch.testing.assert_close(result, torch.full_like(x, 1.1875))
+    d = info["diagnostics"]
+    torch.testing.assert_close(d["max_violation"], result[:, 0] - 1)
+    assert d["finite"].all() and not d["feasible"].any()
+    assert d["budget_exhausted"].all() and not d["convergence_known"].any()
+
+
+def test_alm_diagnostics_raw_mixed_rows_and_invalid_values() -> None:
+    x = torch.tensor([[0.0], [0.25], [0.5], [1.0], [2.0], [float("nan")]], requires_grad=True)
+
+    def constraints(z):
+        return torch.cat([z, torch.where(z == 1, -torch.inf, -1.0)], dim=1)
+
+    _, info = ropt.solve_batched_alm(
+        x, lambda z: 1 / (z[:, 0] - 2), constraints,
+        alm_cfg=ropt.ALMConfig(outer_iters=1, inner_iters=0, normalize_residuals=True),
+        feasibility_tol=0.25,
+    )
+    d = info["diagnostics"]
+    assert all(t.shape == (6,) and t.device == x.device and not t.requires_grad for t in d.values())
+    assert d["finite"].tolist() == [True, True, True, False, False, False]
+    assert d["feasible"].tolist() == [True, True, False, False, False, False]
+    assert d["max_violation"].tolist() == [0, 0.25, 0.5, math.inf, 2, math.inf]
+
+
+@pytest.mark.parametrize("batch", [0, 2])
+@pytest.mark.parametrize("unconstrained", [True, False])
+def test_alm_diagnostics_empty_constraints(batch, unconstrained) -> None:
+    def objective(z):
+        assert batch
+        return z.sum(dim=1)
+
+    _, info = ropt.solve_batched_alm(
+        torch.zeros(batch, 1), objective, None if unconstrained else lambda z: z[:, :0],
+        alm_cfg=ropt.ALMConfig(inner_iters=0), feasibility_tol=0,
+    )
+    d = info["diagnostics"]
+    assert all(t.shape == (batch,) for t in d.values())
+    assert d["feasible"].all() and not d["max_violation"].any()
+
+
+@pytest.mark.parametrize("tol", [-1, math.nan, math.inf, True])
+def test_alm_diagnostics_invalid_tolerance(tol) -> None:
+    with pytest.raises((ValueError, TypeError), match="feasibility_tol"):
+        ropt.solve_batched_alm(torch.zeros(0, 1), lambda z: z[:, 0], feasibility_tol=tol)
+
+
+def test_alm_diagnostics_mixed_after_iterations() -> None:
+    result, info = ropt.solve_batched_alm(
+        torch.tensor([[-1.0], [1.0]], dtype=torch.float64),
+        lambda z: 0.5 * (z[:, 0].abs() - 4).square(),
+        lambda z: z - 1,
+        feasibility_tol=1e-6,
+    )
+    torch.testing.assert_close(result[:, 0], result.new_tensor([-4.0, 1.1875]))
+    assert info["diagnostics"]["feasible"].tolist() == [True, False]
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")),
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")),
+])
+@pytest.mark.parametrize("tol", [
+    1 - 2**-24, 1 - 2**-26, math.nextafter(1.0, 0.0), 1.0,
+    math.nextafter(1.0, math.inf), 1 + 2**-23, 1e100,
+])
+def test_alm_diagnostics_fp32_threshold(device, tol) -> None:
+    residuals = [1 - 2**-24, 1.0, 1 + 2**-23]
+    x = torch.tensor(residuals, dtype=torch.float32, device=device)[:, None]
+    _, info = ropt.solve_batched_alm(
+        x, lambda z: z[:, 0].square(), lambda z: z,
+        alm_cfg=ropt.ALMConfig(outer_iters=1, inner_iters=0), feasibility_tol=tol,
+    )
+    assert info["diagnostics"]["feasible"].tolist() == [r <= tol for r in residuals]
