@@ -860,3 +860,29 @@ def test_optim_r2_atomic_apply_load_state_sync_fp16_alm_and_unclamped_knots() ->
             assert wm.grad is not None and torch.all(torch.isfinite(wm.grad))
         finally:
             torch.use_deterministic_algorithms(prev_det)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
+def test_translated_polynomial_derivative_bounds(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS not available")
+    knots = [0.0] * 4 + [0.3, 0.7] + [1.0] * 4
+    bounds = ropt.ConvexHullBounds(
+        knots, 3, [-2e4], [2e4], [0.0], [0.0], j_max=[16.9], dtype=torch.float32, device=device
+    )
+    x = torch.tensor([0, 0.1, 0.2, 0.5, 0.8, 1], dtype=torch.float32, device=device)[:, None] + 10000
+    # Subtract after quantization so the two curves differ by exactly a translation.
+    for cp in (x, torch.full_like(x, 10000)):
+        ref = bounds.derivative_ctrlpts(cp - 10000)
+        violations = bounds.violations(cp)
+        for key, actual, expected in zip(
+            ("vel", "acc", "jerk"), bounds.derivative_ctrlpts(cp), ref, strict=True
+        ):
+            torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-6)
+            limit = 16.9 if key == "jerk" else 0.0
+            torch.testing.assert_close(
+                violations[key], expected.abs().flatten() - limit, atol=2e-5, rtol=2e-6
+            )
+    assert bounds.violations(x)["jerk"].max() > 0

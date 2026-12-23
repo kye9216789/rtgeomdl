@@ -215,6 +215,14 @@ def _align_duration_tensor(
     return t.reshape(*t.shape, *([1] * trailing_ones))
 
 
+def _center_for_derivatives(cp: Tensor) -> Tensor:
+    # D_k annihilates translations. Remove the common offset before the rounded
+    # matrix product. The origin is arbitrary, so its derivative is unnecessary.
+    x = cp.detach()
+    # Preserve axes that already straddle zero.
+    return cp - (x.amin(dim=-2, keepdim=True).clamp_min(0) + x.amax(dim=-2, keepdim=True).clamp_max(0))
+
+
 def _safe_mul(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
     a_b, b_b = torch.broadcast_tensors(a, b)
     prod = a_b * b_b
@@ -669,6 +677,7 @@ class ConvexHullBounds(nn.Module):
                 if self.D3 is not None and self._d3_f64 is not None
                 else None
             )
+            cp = _center_for_derivatives(cp)
             if isinstance(duration, Tensor):
                 t = _align_duration_tensor(duration, cp.shape[:-2], 2, dev, calc_dtype)
                 inv_t = self.param_span * torch.reciprocal(t) if self.param_span != 1.0 else torch.reciprocal(t)
@@ -933,6 +942,7 @@ class ConvexHullBounds(nn.Module):
                     if j_viol is not None:
                         j_viol = torch.where(w_ok_3, j_viol, w_bad_3)
             else:
+                cp = _center_for_derivatives(cp)
                 p1 = torch.matmul(d1, cp) * inv_t
                 p2 = torch.matmul(d2, cp) * inv_t2
                 v_viol = p1.abs() - v_lim
