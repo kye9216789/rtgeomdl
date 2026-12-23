@@ -15,6 +15,7 @@ Thank you for contributing to `rtgeomdl`!
 ## Local Verification Checklist
 
 ```bash
+python3 scripts/check_design_compliance.py
 cargo clippy -p rtgeomdl-core --no-default-features --all-targets -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p rtgeomdl-core
@@ -22,4 +23,10 @@ cargo test -p rtgeomdl-core --no-default-features
 cargo test -p rtgeomdl-core
 uv run --no-sync maturin develop --release
 uv run --no-sync pytest -v
+```
+
+For changes to the PyTorch bridge or optimization, run the following in a development environment with PyTorch installed. Check the skip summary to distinguish unavailable devices from a missing dependency.
+
+```bash
+uv run --no-sync pytest -v -rs tests/test_diff_torch.py tests/test_optim.py
 ```

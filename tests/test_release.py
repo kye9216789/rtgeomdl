@@ -1,0 +1,115 @@
+"""Exercise release checks without publishing or requiring a toolchain."""
+
+import io
+import runpy
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+checks = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/check_release.py"))
+release_version = checks["release_version"]
+check_distributions = checks["check_distributions"]
+
+
+@pytest.mark.parametrize("tag", [None, "v1.2.3"])
+def test_cargo_packages_must_agree_even_on_manual_builds(tag):
+    packages = [
+        {"name": "rtgeomdl-core", "version": "1.2.3"},
+        {"name": "rtgeomdl-py", "version": "1.2.3"},
+    ]
+    assert release_version(packages, tag) == "1.2.3"
+    with pytest.raises(ValueError, match="Inconsistent"):
+        release_version(packages, "v1.2.4")
+    packages[1]["version"] = "1.2.4"
+    with pytest.raises(ValueError, match="Inconsistent"):
+        release_version(packages, tag)
+
+
+PLATFORMS = [
+    "manylinux_2_28_x86_64.manylinux_2_29_x86_64",
+    "manylinux_2_28_aarch64",
+    "musllinux_1_2_x86_64",
+    "musllinux_1_2_aarch64",
+    "macosx_11_0_arm64",
+    "macosx_10_12_x86_64",
+]
+
+
+def make_matrix(directory, tags, wheel_version="1.2.3", source_version="1.2.3", *, expand=False):
+    with tarfile.open(directory / "rtgeomdl-1.2.3.tar.gz", "w:gz") as archive:
+        data = f"Name: rtgeomdl\nVersion: {source_version}\n".encode()
+        member = tarfile.TarInfo("rtgeomdl-1.2.3/PKG-INFO")
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+    for tag in tags:
+        with zipfile.ZipFile(directory / f"rtgeomdl-1.2.3-{tag}.whl", "w") as wheel:
+            wheel.writestr("rtgeomdl-1.2.3.dist-info/METADATA", f"Name: rtgeomdl\nVersion: {wheel_version}\n")
+            if expand:
+                tag = tag.replace(".", "\nTag: cp312-cp312-")
+            wheel.writestr("rtgeomdl-1.2.3.dist-info/WHEEL", f"Tag: {tag}\n")
+
+
+@pytest.mark.parametrize("replacement", [
+    "cp312-cp312-win_amd64",
+    "cp312-cp312-macosx_14_0_arm64",
+    "cp311-cp311-macosx_10_12_x86_64",
+    "cp312-abi3-macosx_10_12_x86_64",
+    "cp312-cp312-manylinux_2_28_x86_64.macosx_10_12_x86_64",
+])
+def test_six_wheels_cannot_mask_missing_intel_mac(tmp_path, replacement):
+    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in PLATFORMS[:-1]] + [replacement])
+    with pytest.raises(ValueError):
+        check_distributions(tmp_path, "1.2.3")
+
+
+@pytest.mark.parametrize("field", ["wheel_version", "source_version"])
+@pytest.mark.parametrize("bad_version", ["1.2.4", "1.2.3\nVersion: 1.2.4"])
+def test_matching_filename_cannot_mask_bad_metadata(tmp_path, field, bad_version):
+    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in PLATFORMS], **{field: bad_version})
+    with pytest.raises(ValueError, match="metadata"):
+        check_distributions(tmp_path, "1.2.3")
+
+
+@pytest.mark.parametrize("index", range(6))
+def test_each_platform_is_required(tmp_path, index):
+    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in PLATFORMS])
+    check_distributions(tmp_path, "1.2.3")
+    with pytest.raises(ValueError, match="Unexpected artifact"):
+        check_distributions(tmp_path, "1.2.4")
+    next(tmp_path.glob(f"*-{PLATFORMS[index]}.whl")).unlink()
+    with pytest.raises(ValueError, match="missing"):
+        check_distributions(tmp_path, "1.2.3")
+
+
+def test_renamed_wheel_is_rejected(tmp_path):
+    make_matrix(tmp_path, ["cp312-cp312-win_amd64"])
+    wheel = next(tmp_path.glob("*.whl"))
+    wheel.rename(wheel.with_name(wheel.name.replace("win_amd64", "macosx_14_0_x86_64")))
+    with pytest.raises(ValueError, match="disagree"):
+        check_distributions(tmp_path, "1.2.3", rebuilt=True)
+
+
+@pytest.mark.parametrize("tag", [
+    "manylinux_2_17_x86_64",
+    "manylinux_2_28_x86_64.manylinux_2_28_aarch64",
+    "musllinux_1_2_aarch64.manylinux_2_28_aarch64",
+])
+def test_linux_tag_requires_correct_baseline_and_consistent_target(tag):
+    with pytest.raises(ValueError):
+        checks["release_target"](tag.split("."))
+
+
+def test_expanded_linux_headers_and_newer_mac_deployment(tmp_path):
+    platforms = [
+        "manylinux2014_x86_64.manylinux_2_28_x86_64",
+        *PLATFORMS[1:4],
+        "macosx_14_0_arm64",
+        "macosx_13_0_x86_64",
+    ]
+    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in platforms], expand=True)
+    check_distributions(tmp_path, "1.2.3")
+    next(tmp_path.glob("*.tar.gz")).unlink()
+    with pytest.raises(ValueError, match="one sdist"):
+        check_distributions(tmp_path, "1.2.3")

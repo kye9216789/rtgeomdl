@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   rust:
@@ -22,6 +23,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check repository design invariants
+        run: python3 scripts/check_design_compliance.py
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo check extension-module
@@ -101,3 +104,5 @@ jobs:
         run: |
           uv run --no-sync pytest -v tests/test_diff_jax_x32.py
           uv run --no-sync pytest -v tests/test_diff_core.py tests/test_diff_torch.py tests/test_diff_jax.py tests/test_dl_training_integration.py
+      - name: Run optimizer CPU tests and report CUDA skips
+        run: uv run --no-sync pytest -v -rs tests/test_optim.py
