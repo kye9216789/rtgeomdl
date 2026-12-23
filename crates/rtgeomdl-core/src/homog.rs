@@ -145,6 +145,58 @@ pub(crate) fn curve_shape_rows(
     scaled_rational_rows(rows, n, weights, order)
 }
 
+/// Bound all remaining physical derivative orders, including their use
+/// in the pullback. A zero or subnormal derivative alone proves nothing
+/// about the next order.
+///
+/// Let A be the weighted polynomial basis vector, W = sum A, R = A/W.
+/// Choose rho = 2^s so ||A^(i)||_1 / W <= rho^i for every i > 0.
+/// Taylor division then gives ||R^(k)||_1 / k! <= (2 rho)^k by induction:
+/// the numerator term contributes at most rho^k and the denominator
+/// terms contribute at most sum_{i=1..k} rho^i (2 rho)^(k-i).
+/// Replacing k! by order^k gives a single geometric bound for the jet.
+fn retained_quotient_order(
+    rows: &[num_bigint::BigInt],
+    n: usize,
+    unit: i32,
+    denominator_bits: u64,
+    order: usize,
+) -> usize {
+    use num_bigint::BigUint;
+    if order == 0 {
+        return 0;
+    }
+    let mut s = i64::MIN;
+    for (i, row) in rows.chunks_exact(n).enumerate().skip(1) {
+        let norm: BigUint = row.iter().map(|v| v.magnitude()).sum();
+        if norm.bits() == 0 {
+            continue;
+        }
+        // norm < 2^bits, W >= 2^(bits(W)-1). Each derivative
+        // restores one inverse grid unit. Round the exponent upward.
+        let e = norm.bits() as i64 + 1 - denominator_bits as i64;
+        let ceil = -(-e).div_euclid(i as i64);
+        s = s.max(ceil - i64::from(unit));
+    }
+    if s == i64::MIN {
+        return 0;
+    }
+    let decay = -(s + 1 + i64::from(order.next_power_of_two().ilog2()));
+    if decay <= 0 {
+        return order;
+    }
+
+    // The largest amplification is the weight adjoint of order k:
+    // dC/dw_j = R_j (P_j - C) / w_j. Leibniz costs at most k+2
+    // copies of the same majorant, times the largest control and
+    // cotangent (<2^1024 each), and inverse weight (<=2^1074).
+    // A sample contains fewer than 2^usize::BITS cotangent entries.
+    // Keep even the half-minimum-subnormal boundary (2^-1075).
+    let guard = 1075 + 2 * 1024 + 1074 + i64::from(usize::BITS)
+        + i64::from((order + 2).next_power_of_two().ilog2());
+    order.min((guard / decay) as usize)
+}
+
 /// For weighted A_j and W=sum A_j, store W^(k+1) (A_j/W)^(k).
 /// The common denominator of the basis and the weight unit cancel.
 fn integer_quotient_rows(
@@ -161,7 +213,8 @@ fn integer_quotient_rows(
         *a *= &w[j % n];
     }
     let denom: Vec<BigInt> = rows.chunks_exact(n).map(|r| r.iter().sum()).collect();
-    let du = denom.len() - 1;
+    let order = retained_quotient_order(&rows, n, unit, denom[0].bits(), order);
+    let du = (denom.len() - 1).min(order);
     let mut powers = vec![BigInt::from(1)];
     for i in 0..du {
         powers.push(&powers[i] * &denom[0]);
@@ -1012,6 +1065,25 @@ pub fn rat_deriv_quotient_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_jet_stops_only_after_a_uniform_tail_bound() {
+        // The retained work on an enormous domain must be independent
+        // of the requested tail length. Avoid a wall-clock assertion.
+        let w = [1., 2., 4.];
+        let jet = |width: f64, order| {
+            let knots = [0., 0., 0., width, width, width];
+            let (rows, unit) = crate::basis::integer_basis_jet(0, 2, &knots, width / 2., 2);
+            integer_quotient_rows(rows, unit, &w, order)
+        };
+        let wide = jet(2.0_f64.powi(700), 128);
+        assert!(wide.len() <= 3 * 10);
+        // R_2'' is exactly zero here, but the third derivative is not.
+        let ordinary = jet(1., 128);
+        assert_eq!(ordinary.len(), 3 * 129);
+        assert_eq!(ordinary[8].to_f64(), 0.);
+        assert_ne!(ordinary[11].to_f64(), 0.);
+    }
 
     #[test]
     fn test_lift_and_project_roundtrip_and_nonpositive_weight() {

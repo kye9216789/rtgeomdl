@@ -1357,6 +1357,12 @@ fn rational_sample(
         return extended(sample_out);
     }
     rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, sample_out)?;
+    // Beyond the polynomial degree, all remaining terms come from
+    // lower quotient rows. Reusing a rounded subnormal can change
+    // even the zero/nonzero decision on the next derivative.
+    if order > du && !span_weights_equal && sample_out.iter().any(|x| x.is_subnormal()) {
+        return extended(sample_out);
+    }
     if sparse
         && !span_weights_equal
         && sparse_cancellation(

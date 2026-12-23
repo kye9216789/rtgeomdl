@@ -1084,3 +1084,44 @@ def test_offset_sparse_stationary_neighbor_is_not_clipped():
     for got in (c.eval_ders(u, 2)[2, 0],
                 eval_ders_curves_batch(k, 2, cp[None], np.array([u]), 2, weights=w)[0, 0, 2, 0]):
         np.testing.assert_allclose(got, expected, rtol=2e-14)
+
+
+def test_wide_domain_jet_keeps_subnormals_and_recoverable_adjoint():
+    # At zero, R2(t) = 4t^2/(1+t)^2 has second derivative 8 and
+    # third derivative -48. A large cotangent recovers the latter
+    # even after the physical forward derivative rounds to zero.
+    h = 2.**538
+    k = np.repeat([0., h], 3)
+    w = np.array([1., 2., 4.])
+    cp = np.array([[0.], [0.], [1.]])
+    u = np.array([0.])
+    c = NurbsCurve(2, cp, k, weights=w)
+    for row in (c.eval_ders(0., 128)[:, 0],
+                eval_ders_curves_batch(k, 2, cp[None], u, 128, weights=w)[0, 0, :, 0]):
+        assert row[2] == np.ldexp(1., -1073)
+        np.testing.assert_equal(row[3:], 0.)
+    g = np.zeros((1, 129, 1))
+    g[0, 2, 0] = 2.**900
+    g[0, -1, 0] = 1.
+    expected = np.ldexp(-48., 900 - 3 * 538)
+    for r in (curve_eval_ders_vjp(c, u, 128, g),
+              curve_eval_ders_vjp_batch(k, 2, cp[None], u, 128, g[None], weights=w)):
+        np.testing.assert_equal(r.grad_u, [expected])
+
+
+def test_high_order_quotient_does_not_reuse_rounded_subnormals():
+    from fractions import Fraction
+    from math import factorial
+
+    h = 2.**17
+    k = np.repeat([0., h], 3)
+    cp = np.array([[0.], [0.], [2.**900]])
+    w = np.array([1., 2., 4.])
+    c = NurbsCurve(2, cp, k, weights=w)
+    # At u=0 the order-j derivative is 4 A (-1)^j (j-1) j! / h^j.
+    # Order 182 is about 0.336 of the smallest positive subnormal.
+    expected = [float(Fraction((-1)**j * (j - 1) * factorial(j), 2**(17*j - 902)))
+                for j in range(178, 184)]
+    for row in (c.eval_ders(0., 183)[:, 0],
+                eval_ders_curves_batch(k, 2, cp[None], np.zeros(1), 183, weights=w)[0, 0, :, 0]):
+        np.testing.assert_array_equal(row[178:], expected)
