@@ -367,3 +367,33 @@ def test_rational_slow_interior_curvature(y):
         u = t if sign == 1 else 1-t
         for got in (c.signed_curvature_2d_batch(u), [c.signed_curvature_2d(x) for x in u]):
             np.testing.assert_allclose(got, sign*expected, rtol=2e-14, atol=0.)
+
+
+@pytest.mark.parametrize("op", ["curvature", "signed_curvature_2d"])
+def test_linear_rational_curvature_extreme_weights(op):
+    c = NurbsCurve(1, [[0., 0.], [1., 3.]], [0., 0., 1., 1.], weights=[3., 2.**-52])
+    u = np.array([0., 2.**-26, .5, 1.])
+    scalar = [getattr(c, op)(x) for x in u]
+    batch = getattr(c, op + "_batch")(u)
+    np.testing.assert_array_equal(scalar, np.zeros_like(u))
+    np.testing.assert_array_equal(batch, np.zeros_like(u))
+
+
+@pytest.mark.parametrize("op", ["curvature", "signed_curvature_2d"])
+@pytest.mark.parametrize("batch_size", [0, 1, 2])
+def test_linear_rational_curvature_validates_selected_span(op, batch_size):
+    c = NurbsCurve(1, [[0., 0.], [0., 0.], [1., 3.]], [0., 0., .5, 1., 1.],
+                   weights=[1., 3., 2.**-52])
+    evaluate = getattr(c, op + ("_batch" if batch_size else ""))
+
+    def sample(u):
+        return np.full(batch_size, u) if batch_size else u
+
+    np.testing.assert_array_equal(evaluate(sample(.5), side="right"), sample(0.))
+    with pytest.raises(ValueError, match="tangent"):
+        evaluate(sample(.5), side="left")
+    with pytest.raises(ValueError, match="tangent"):
+        evaluate(sample(.25))
+    for invalid in (-1., np.nan):
+        with pytest.raises(ValueError):
+            evaluate(sample(invalid))

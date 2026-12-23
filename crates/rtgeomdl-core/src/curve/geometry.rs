@@ -239,7 +239,7 @@ impl NurbsCurve {
         }
         // With v = V / largest the cubic speed divisor loses largest³.
         factor = factor.div(largest.mul(largest).mul(largest));
-        Some(Self::curvature_from_minors(v, u, signed, |i, j| {
+        Some(self.curvature_from_minors(v, u, signed, |i, j| {
             delta(1, i)
                 .mul(delta(2, j))
                 .sub(delta(1, j).mul(delta(2, i)))
@@ -260,7 +260,7 @@ impl NurbsCurve {
         let v = &ders[self.dim..2 * self.dim];
         let a = &ders[2 * self.dim..3 * self.dim];
         let s = ScaledF64::from_f64;
-        let k = Self::curvature_from_minors(v, u, signed, |i, j| {
+        let k = self.curvature_from_minors(v, u, signed, |i, j| {
             s(v[i]).mul(s(a[j])).sub(s(v[j]).mul(s(a[i])))
         })?;
         if self.degree >= 2 {
@@ -340,12 +340,13 @@ impl NurbsCurve {
             .iter()
             .map(|x| ScaledF64::from_integer(x, -bits).to_f64())
             .collect();
-        Self::curvature_from_minors(&direction, u, signed, |i, j| {
+        self.curvature_from_minors(&direction, u, signed, |i, j| {
             ScaledF64::from_integer(&(&v[i] * &a[j] - &v[j] * &a[i]), -3 * bits).mul(w)
         })
     }
 
     fn curvature_from_minors(
+        &self,
         v: &[f64],
         u: f64,
         signed: bool,
@@ -362,6 +363,11 @@ impl NurbsCurve {
         };
         let (t, r) = buf.split_at_mut(dim);
         safe_unit_vec(v, t).ok_or(NurbsError::ZeroTangent { u })?;
+        // Positive weights change the speed along a linear span only.
+        // Validate the selected one-sided tangent before using this identity.
+        if self.degree == 1 {
+            return Ok(0.0);
+        }
         let p = crate::simd::dominant_basis(v);
         let s = ScaledF64::from_f64;
         let pivot = s(v[p]);
