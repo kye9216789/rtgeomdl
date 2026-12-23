@@ -1168,8 +1168,13 @@ fn scaled_curve_ders_vjp(
         return 0.0;
     }
     let mut rows = curve_shape_rows(first, knots, u, n, order + 1, ws, local, dim);
+    // A weight derivative is a convolution of two retained jets.
+    // With last row L, only k <= 2L and i, k-i <= L can contribute.
+    // Keep the extra zero row used by the parameter pullback.
+    let last = rows.len() / n - 1;
+    let order = order.min(if ws.is_some() { 2 * last } else { last });
     rows.resize((order + 2) * n, S::ZERO);
-    let mut gu = Vec::with_capacity(g.len());
+    let mut gu = Vec::with_capacity((order + 1) * dim);
     let mut bar_w = vec![S::ZERO; n];
     let mut jet = vec![S::ZERO; order + 2];
     let anchors: Vec<_> = rows.chunks_exact(n).map(largest_scaled).collect();
@@ -1194,7 +1199,7 @@ fn scaled_curve_ders_vjp(
                 if let Some(w) = ws {
                     let delta = super::point_residual(x(j), x(anchors[0]), value, jet[0]);
                     let mut dw = r.mul(delta);
-                    for i in 1..=k {
+                    for i in k.saturating_sub(last).max(1)..=k.min(last) {
                         dw = dw.sub(
                             rows[(k - i) * n + j]
                                 .mul(jet[i])

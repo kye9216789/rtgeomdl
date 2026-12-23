@@ -223,7 +223,11 @@ fn integer_quotient_rows(
     let mut out = Vec::with_capacity(n * (order + 1));
     // Only the last du numerator rows are needed by Leibniz's rule.
     let mut history = vec![BigInt::ZERO; (du + 1) * n];
-    for k in 0..=order {
+    // Once the numerator is exhausted, an exactly affine denominator
+    // leaves a single product, with no further subtractive cancellation.
+    let affine = order > du && denom.iter().skip(2).all(|d| d == &BigInt::ZERO);
+    let exact_end = if affine { du } else { order };
+    for k in 0..=exact_end {
         let pos = (k % (du + 1)) * n;
         for j in 0..n {
             history[pos + j] = if k <= du {
@@ -249,6 +253,15 @@ fn integer_quotient_rows(
                 .iter()
                 .map(|v| S::from_integer(v, -unit * k as i32).div(scale)),
         );
+    }
+    if affine && denom[1] != BigInt::ZERO {
+        let ratio = S::from_integer(&(-&denom[1]), -unit).div(S::from_integer(&denom[0], 0));
+        for k in du + 1..=order {
+            let factor = ratio.mul(S::from_f64(k as f64));
+            for j in 0..n {
+                out.push(out[(k - 1) * n + j].mul(factor));
+            }
+        }
     }
     out
 }

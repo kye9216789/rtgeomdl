@@ -1125,3 +1125,72 @@ def test_high_order_quotient_does_not_reuse_rounded_subnormals():
     for row in (c.eval_ders(0., 183)[:, 0],
                 eval_ders_curves_batch(k, 2, cp[None], np.zeros(1), 183, weights=w)[0, 0, :, 0]):
         np.testing.assert_array_equal(row[178:], expected)
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+@pytest.mark.parametrize("exp", [53, 121, 360])
+def test_subnormal_midpoint_uses_low_significand(sign, exp):
+    from fractions import Fraction
+
+    h = 2.**exp
+    k = np.repeat([0., h], 3)
+    w = np.array([1., 2., 4.])
+    a = float(Fraction(2)**(3 * exp - 1075) / 48)
+    for amp in (np.nextafter(a, 0.), a, np.nextafter(a, np.inf)):
+        cp = np.array([[0.], [0.], [sign * amp]])
+        curve = NurbsCurve(2, cp, k, weights=w)
+        expected = float(-48 * Fraction(float(sign * amp)) / 2**(3 * exp))
+        for got in (curve.eval_ders(0., 3)[3, 0],
+                    eval_ders_curves_batch(k, 2, cp[None], np.zeros(1), 3, weights=w)[0, 0, 3, 0]):
+            assert got.hex() == expected.hex()
+
+
+def test_dense_pullback_respects_retained_jet_support():
+    p = 8
+    h = 2.**700
+    rng = np.random.default_rng(149066)
+    k = np.r_[[0.] * (p + 1), np.sort(rng.uniform(.15, .85, p + 3)), [1.] * (p + 1)] * h
+    n = len(k) - p - 1
+    cp = np.ones((1, n, 1))
+    cp[0, n // 2, 0] = 1e30
+    w = np.linspace(.75, 3., n)
+    u = np.array([.37 * h])
+
+    def pullback(order):
+        g = np.ones((1, 1, order + 1, 1))
+        return curve_eval_ders_vjp_batch(k, p, cp, u, order, g, weights=w)
+
+    short, full = pullback(4), pullback(1024)
+    for field in ("grad_ctrlpts", "grad_weights", "grad_u"):
+        np.testing.assert_array_equal(getattr(short, field), getattr(full, field))
+
+
+def test_affine_weight_denominator_high_order_jet():
+    from fractions import Fraction
+    from math import factorial
+
+    s = Fraction(1, 2**20)
+    w = np.array([1., float(1 + s / 2), float(1 + s)])
+    cp = np.array([[0.], [0.], [1e30]])
+    k = np.repeat([0., 1.], 3)
+    curve = NurbsCurve(2, cp, k, weights=w)
+    # C(u) = A (1+s) u^2 / (1+s*u).
+    expected = [0., 0.] + [
+        float(Fraction(1e30) * (1 + s) * (-s)**(i - 2) * factorial(i))
+        for i in range(2, 65)
+    ]
+    for row in (curve.eval_ders(0., 64)[:, 0],
+                eval_ders_curves_batch(k, 2, cp[None], np.zeros(1), 64, weights=w)[0, 0, :, 0]):
+        np.testing.assert_allclose(row, expected, rtol=2e-15, atol=0.)
+
+
+def test_equal_weights_pullback_keeps_twice_the_degree():
+    k = np.repeat([0., 1.], 3)
+    cp = np.array([[[0.], [0.], [1e100]]])
+    g = np.zeros((1, 1, 129, 1))
+    g[0, 0, [4, 128], 0] = 1.
+    out = curve_eval_ders_vjp_batch(k, 2, cp, np.zeros(1), 128, g, weights=np.ones(3))
+    # dC/dw_j = B_j (P_j - A u^2) has degree four even though C has degree two.
+    np.testing.assert_array_equal(out.grad_ctrlpts, 0.)
+    np.testing.assert_array_equal(out.grad_u, 0.)
+    np.testing.assert_array_equal(out.grad_weights.ravel(), 1e100 * np.array([-24., 48., -24.]))

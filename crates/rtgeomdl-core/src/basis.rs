@@ -1787,15 +1787,26 @@ impl ScaledF64 {
         if self.e == 1024 {
             return (self.m * 2.0) * f64::from_bits(2046u64 << 52);
         }
-        if self.e < -1075 {
-            return 0.0;
+        if self.e >= -1021 {
+            return self.m * f64::from_bits(((1023 + self.e) as u64) << 52);
         }
-        if self.e >= -1022 {
-            self.m * f64::from_bits(((1023 + self.e) as u64) << 52)
+        if self.e < -1074 {
+            return 0.0_f64.copysign(self.m);
+        }
+        // Express the normalized high part in exact multiples of 2^-1074.
+        // Only at a half-integer can the nonoverlapping low part change
+        // rounding. Scaling the high part directly would round twice.
+        let units = self.m * f64::from_bits(((1023 + self.e + 1074) as u64) << 52);
+        let nearest = if units.fract().abs() == 0.5 && self.lo != 0.0 {
+            if self.lo > 0.0 {
+                units.ceil()
+            } else {
+                units.floor()
+            }
         } else {
-            let v = self.m * f64::from_bits(((1023 + self.e + 64) as u64) << 52);
-            v * f64::from_bits((1023u64 - 64) << 52)
-        }
+            units.round_ties_even()
+        };
+        nearest * f64::from_bits(1)
     }
 }
 
@@ -2252,6 +2263,23 @@ pub fn hodograph_matrix_csr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subnormal_midpoints_round_once_with_sign() {
+        use ScaledF64 as S;
+        let unit = f64::from_bits(1);
+        for sign in [-1.0_f64, 1.0] {
+            for n in [0.0_f64, 1.0, 2.0, (1_u64 << 52) as f64 - 1.0] {
+                let mid = n + 0.5;
+                let step = mid * 2.0_f64.powi(-60);
+                for (offset, want) in [(-step, n), (0., mid.round_ties_even()), (step, n + 1.)] {
+                    let x = S::from_f64(sign * mid).add(S::from_f64(sign * offset));
+                    let result = x.mul(S::from_f64(unit)).to_f64();
+                    assert_eq!(result.to_bits(), (sign * want * unit).to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_find_span_clamped_cubic() {

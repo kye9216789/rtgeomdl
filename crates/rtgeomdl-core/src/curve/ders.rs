@@ -1224,8 +1224,12 @@ fn sparse_cancellation(
             let lhs = (sample_out[pos] * wd_buf[0]).abs();
             let mut bound = ad_buf[pos].abs();
             for i in 1..=k.min(du) {
-                bound +=
-                    (crate::bezier::binomial(k, i) * wd_buf[i] * sample_out[pos - i * dim]).abs();
+                let prev = sample_out[pos - i * dim];
+                let term = (crate::bezier::binomial(k, i) * wd_buf[i] * prev).abs();
+                if term < f64::MIN_POSITIVE && wd_buf[i] != 0.0 && prev != 0.0 {
+                    return true;
+                }
+                bound += term;
             }
             if lhs * 4096.0 < bound {
                 return true;
@@ -1360,6 +1364,18 @@ fn rational_sample(
     // Beyond the polynomial degree, all remaining terms come from
     // lower quotient rows. Reusing a rounded subnormal can change
     // even the zero/nonzero decision on the next derivative.
+    // A normal local derivative can also become subnormal on return
+    // to physical units. Check the growing normal threshold before
+    // rounding away the low part of the local quotient.
+    if scale_h > 1.0 {
+        let mut threshold = f64::MIN_POSITIVE;
+        for row in sample_out.chunks_exact(dim).skip(1) {
+            threshold *= scale_h;
+            if row.iter().any(|&x| x != 0.0 && x.abs() <= threshold) {
+                return extended(sample_out);
+            }
+        }
+    }
     if order > du && !span_weights_equal && sample_out.iter().any(|x| x.is_subnormal()) {
         return extended(sample_out);
     }
