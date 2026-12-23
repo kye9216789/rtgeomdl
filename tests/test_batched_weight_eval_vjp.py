@@ -1225,3 +1225,40 @@ def test_physical_derivative_rounding_is_prefix_stable(sign, case):
             scalar = curve.eval_ders(u, order)[j, 0]
             batch = eval_ders_curves_batch(k, 2, cp[None], np.array([u]), order, weights=w)
             assert scalar.hex() == batch[0, 0, j, 0].hex() == float(exact).hex()
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_affine_denominator_tail_does_not_amplify_basis_noise(dense):
+    from fractions import Fraction as F
+    from math import factorial
+
+    p = 8
+    k = np.repeat([0., 1.], p + 1)
+    w = 1. + np.arange(p + 1) / 32768
+    cp = np.full((p + 1, 1), 3. if dense else 0.)
+    cp[-1] += 2.**20
+    u = np.array([.37])
+    curve = NurbsCurve(p, cp, k, weights=w)
+    # Above degree p only the simple pole of t^p / (1+s*t) contributes.
+    s = F(1, 4096)
+    for j in (12, 16, 128):
+        expected = float(2**20 * (1+s) * factorial(j) * (-s)**(j-p)
+                         / (1+s*F(float(u[0])))**(j+1))
+        for order in {j, 128}:
+            batch = eval_ders_curves_batch(k, p, cp[None], u, order, weights=w)
+            assert curve.eval_ders(u[0], order)[j, 0] == batch[0, 0, j, 0] == expected
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+def test_polynomial_midpoint_matches_unit_weights(sign):
+    h = 2.**53
+    k = np.repeat([0., h], 4)
+    cp = np.array([[0.], [0.], [sign * 2.**-970], [0.]])
+    u = np.array([0., np.nextafter(0., 1.), 2.**-80])
+    # C'' = 1.5 subnormal units times (1 - 3*u/h), up to the sign.
+    expected = sign * np.nextafter(0., 1.) * np.array([2., 1., 1.])
+    for w in (None, np.ones(4)):
+        curve = NurbsCurve(3, cp, k, weights=w)
+        batch = eval_ders_curves_batch(k, 3, cp[None], u, 2, weights=w)
+        np.testing.assert_array_equal(batch[0, :, 2, 0], expected)
+        np.testing.assert_array_equal([curve.eval_ders(t, 2)[2, 0] for t in u], expected)

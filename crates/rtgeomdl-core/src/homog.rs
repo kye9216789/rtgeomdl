@@ -136,7 +136,7 @@ pub(crate) fn curve_shape_rows(
         p > 1
             && order > 0
             && w.iter().any(|&x| x != w[0])
-            && (min < f64::EPSILON.sqrt() * max || single_control_axis(controls, dim))
+            && (order > p || min < f64::EPSILON.sqrt() * max || single_control_axis(controls, dim))
     }) {
         let (rows, unit) = crate::basis::integer_basis_jet(first, p, knots, t, p.min(order));
         return integer_quotient_rows(rows, unit, w, order, None);
@@ -214,17 +214,29 @@ pub(crate) fn round_curve_midpoints(
     let (cp, cp_unit) = crate::basis::integer_grid(controls.iter().copied());
     let last = indices[indices.len() - 1] / dim;
     let mut pending = indices.iter().copied().peekable();
-    let mut round = |k: usize, row: &[BigInt], power: &BigInt| {
-        while let Some(index) = pending.next_if(|i| *i / dim == k) {
+    let mut round = |k: usize, row: &[BigInt], power: &BigInt, affine: Option<(&BigInt, &BigInt)>| {
+        while let Some(index) = pending.next_if(|i| *i / dim == k || affine.is_some()) {
+            let target = index / dim;
             let d = index % dim;
-            let dot: BigInt = row
+            let mut dot: BigInt = row
                 .iter()
                 .zip(cp[d..].iter().step_by(dim))
                 .map(|(a, b)| a * b)
                 .sum();
-            let shift = 1074 + cp_unit - unit * k as i32;
+            // Once W is affine and k reaches the degree, contract
+            // first. Advance only requested components by
+            // (target!/k!) (-W'/W)^(target-k) in grid units.
+            let mut divisor = power.clone();
+            if let Some((slope, value)) = affine.filter(|_| target > k) {
+                let gcd = slope.gcd(value);
+                let steps = (target - k) as u32;
+                dot *= (-slope / &gcd).pow(steps);
+                dot *= (k + 1..=target).map(BigInt::from).product::<BigInt>();
+                divisor *= (value / gcd).pow(steps);
+            }
+            let shift = 1074 + cp_unit - unit * target as i32;
             let num = dot.magnitude() << shift.max(0) as usize;
-            let den = power.magnitude() << (-shift).max(0) as usize;
+            let den = divisor.magnitude() << (-shift).max(0) as usize;
             let (q, rem) = num.div_rem(&den);
             let twice = rem << 1usize;
             let up = twice > den || (twice == den && q.is_odd());
@@ -239,7 +251,12 @@ pub(crate) fn round_curve_midpoints(
     integer_quotient_rows(rows, unit, weights, last, Some(&mut round));
 }
 
-type ExactRowVisitor<'a> = dyn FnMut(usize, &[num_bigint::BigInt], &num_bigint::BigInt) + 'a;
+type ExactRowVisitor<'a> = dyn FnMut(
+    usize,
+    &[num_bigint::BigInt],
+    &num_bigint::BigInt,
+    Option<(&num_bigint::BigInt, &num_bigint::BigInt)>,
+) + 'a;
 
 /// For weighted A_j and W=sum A_j, store W^(k+1) (A_j/W)^(k).
 /// The common denominator of the basis and the weight unit cancel.
@@ -274,7 +291,7 @@ fn integer_quotient_rows(
     let mut history = vec![BigInt::ZERO; (du + 1) * n];
     // Once the numerator is exhausted, an exactly affine denominator
     // leaves a single product, with no further subtractive cancellation.
-    let affine = visit.is_none() && order > du && denom.iter().skip(2).all(|d| d == &BigInt::ZERO);
+    let affine = order > du && denom.iter().skip(2).all(|d| d == &BigInt::ZERO);
     let exact_end = if affine { du } else { order };
     for k in 0..=exact_end {
         let pos = (k % (du + 1)) * n;
@@ -297,7 +314,8 @@ fn integer_quotient_rows(
         }
         power *= &denom[0];
         if let Some(f) = visit.as_mut() {
-            f(k, &history[pos..pos + n], &power);
+            let tail = (affine && k == du).then(|| (&denom[1], &denom[0]));
+            f(k, &history[pos..pos + n], &power, tail);
             continue;
         }
         let scale = S::from_integer(&power, 0);
@@ -307,7 +325,7 @@ fn integer_quotient_rows(
                 .map(|v| S::from_integer(v, -unit * k as i32).div(scale)),
         );
     }
-    if affine && denom[1] != BigInt::ZERO {
+    if visit.is_none() && affine && denom[1] != BigInt::ZERO {
         let ratio = S::from_integer(&(-&denom[1]), -unit).div(S::from_integer(&denom[0], 0));
         for k in du + 1..=order {
             let factor = ratio.mul(S::from_f64(k as f64));
@@ -1135,6 +1153,21 @@ pub fn rat_deriv_quotient_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affine_midpoint_replay_visits_only_polynomial_rows() {
+        let knots = [0., 0., 0., 1., 1., 1.];
+        let (rows, unit) = crate::basis::integer_basis_jet(0, 2, &knots, 0.375, 2);
+        let mut seen = Vec::new();
+        integer_quotient_rows(
+            rows,
+            unit,
+            &[1., 1.25, 1.5],
+            256,
+            Some(&mut |k, _, _, tail| seen.push((k, tail.is_some()))),
+        );
+        assert_eq!(seen, [(0, false), (1, false), (2, true)]);
+    }
 
     #[test]
     fn exact_jet_stops_only_after_a_uniform_tail_bound() {

@@ -151,6 +151,35 @@ fn unscale_curve_ders(
 }
 
 impl NurbsCurve {
+    // Geometry consumers retain local units for scale-invariant ratios.
+    // Only physical derivative APIs should round a rescaled jet here.
+    fn finish_physical_jet(
+        &self,
+        u: f64,
+        side: Side,
+        out: &mut [f64],
+        order: usize,
+        scale_h: f64,
+    ) -> Result<(), NurbsError> {
+        if near_physical_underflow(out, self.dim, scale_h) {
+            let p = self.degree;
+            let span = find_span_side(self.num_ctrlpts() - 1, p, u, &self.knots, side)?;
+            extended_sample(
+                &self.knots,
+                u,
+                span - p,
+                p + 1,
+                &self.ctrlpts,
+                self.weights.as_deref(),
+                self.dim,
+                out,
+                "eval_ders",
+            )?;
+            return Ok(());
+        }
+        unscale_curve_ders(out, self.dim, order, scale_h, "eval_ders")
+    }
+
     #[inline]
     pub(crate) fn eval_ders_work_per_item(&self, order: usize) -> usize {
         let p1 = self.degree.saturating_add(1);
@@ -256,7 +285,7 @@ impl NurbsCurve {
                 None,
                 &mut hint,
             )?;
-            return unscale_curve_ders(out, self.dim, order, scale_h, "eval_ders");
+            return self.finish_physical_jet(u, side, out, order, scale_h);
         }
         if ders_len <= 85 && expected <= 20 && order <= 4 {
             let mut ders_buf = [0.0_f64; 85];
@@ -273,7 +302,7 @@ impl NurbsCurve {
                 None,
                 &mut hint,
             )?;
-            return unscale_curve_ders(out, self.dim, order, scale_h, "eval_ders");
+            return self.finish_physical_jet(u, side, out, order, scale_h);
         }
         let mut scratch = self.new_ders_scratch(order)?;
         self.eval_ders_side_with_scratch(u, order, side, out, &mut scratch)
@@ -442,7 +471,7 @@ impl NurbsCurve {
                 &mut scratch.hint,
             )?
         };
-        unscale_curve_ders(out, self.dim, order, scale_h, "eval_ders")
+        self.finish_physical_jet(u, side, out, order, scale_h)
     }
 
     pub(crate) fn eval_ders_rescaled_side_into_with_scratch(
@@ -504,7 +533,7 @@ impl NurbsCurve {
     ) -> Result<&'a [f64], NurbsError> {
         let expected = self.ders_stride(order)?;
         let scale_h = self.eval_ders_rescaled_side_into_with_scratch(u, order, side, scratch)?;
-        unscale_curve_ders(&mut scratch.out_buf[..expected], self.dim, order, scale_h, "eval_ders")?;
+        self.finish_physical_jet(u, side, &mut scratch.out_buf[..expected], order, scale_h)?;
         Ok(&scratch.out_buf[..expected])
     }
 
@@ -1050,6 +1079,24 @@ fn needs_extended_jet(span: usize, u: f64, knots: &[f64], n: usize, jet: &[f64])
         })
 }
 
+fn near_physical_underflow(sample_out: &[f64], dim: usize, scale_h: f64) -> bool {
+    // A normal local derivative can also become subnormal on return
+    // to physical units. Check the growing normal threshold before
+    // rounding away the low part of the local quotient.
+    // Include the first normal binade so an upward rounding error
+    // at the boundary cannot suppress refinement of the last row.
+    if scale_h > 1.0 {
+        let mut threshold = 2.0 * f64::MIN_POSITIVE;
+        for row in sample_out.chunks_exact(dim).skip(1) {
+            threshold *= scale_h;
+            if row.iter().any(|&x| x != 0.0 && x.abs() <= threshold) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A non-normal product can recover after restoring physical units.
 /// Signal the caller before that information is lost in a rounded row.
 fn contract_polynomial_jet(
@@ -1135,6 +1182,7 @@ fn eval_curve_tile_nonrat_safe(
                 true,
                 sample_out,
             )
+            || near_physical_underflow(sample_out, dim, scale_h)
         {
             extended_sample(
                 knots,
@@ -1198,10 +1246,18 @@ fn extended_sample(
         dim,
     );
     let midpoints = scaled_curve_jet(rows, cp, dim, out, context)?;
-    if let Some(w) = weights.filter(|_| !midpoints.is_empty()) {
+    if !midpoints.is_empty() {
+        let ones;
+        let local_weights = match weights {
+            Some(w) => &w[first..first + n],
+            None => {
+                ones = vec![1.0; n];
+                &ones
+            }
+        };
         let last = midpoints[midpoints.len() - 1] / dim;
         let (basis, unit) = crate::basis::integer_basis_jet(first, n - 1, knots, u, last.min(n - 1));
-        crate::homog::round_curve_midpoints(basis, unit, &w[first..first + n], cp, &midpoints, out);
+        crate::homog::round_curve_midpoints(basis, unit, local_weights, cp, &midpoints, out);
     }
     Ok(1.0)
 }
@@ -1304,6 +1360,7 @@ fn rational_sample(
         let ad_row = &mut ad_buf[k * dim..(k + 1) * dim];
         let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
         let mut w_k = 0.0;
+        let mut weight_norm = 0.0;
         for (j, &nd) in ders_row.iter().enumerate() {
             if nd == 0.0 {
                 continue;
@@ -1317,6 +1374,7 @@ fn rational_sample(
             }
             if k == 0 || !span_weights_equal {
                 w_k += nw;
+                weight_norm += nw.abs();
             }
             if shift_ok && j == anchor {
                 continue;
@@ -1341,7 +1399,16 @@ fn rational_sample(
         // A stationary anchor can erase an entire derivative when
         // subtracting it from the other controls. Use derivative-specific
         // rational basis rows in that case.
+        // Beyond the numerator degree, even a tiny spurious W^(k)
+        // seeds every subsequent quotient row. Recompute on the exact
+        // grid when the contraction loses half its significand or more.
+        let cancelled_weight = order > du
+            && k > 0
+            && !span_weights_equal
+            && weight_norm > 0.0
+            && w_k.abs() <= f64::EPSILON.sqrt() * weight_norm;
         if lost_scale
+            || cancelled_weight
             || !w_k.is_finite()
             || ad_row.iter().any(|v| !v.is_finite())
             || (k == 1
@@ -1369,20 +1436,6 @@ fn rational_sample(
     // Beyond the polynomial degree, all remaining terms come from
     // lower quotient rows. Reusing a rounded subnormal can change
     // even the zero/nonzero decision on the next derivative.
-    // A normal local derivative can also become subnormal on return
-    // to physical units. Check the growing normal threshold before
-    // rounding away the low part of the local quotient.
-    // Include the first normal binade so an upward rounding error
-    // at the boundary cannot suppress refinement of the last row.
-    if scale_h > 1.0 {
-        let mut threshold = 2.0 * f64::MIN_POSITIVE;
-        for row in sample_out.chunks_exact(dim).skip(1) {
-            threshold *= scale_h;
-            if row.iter().any(|&x| x != 0.0 && x.abs() <= threshold) {
-                return extended(sample_out);
-            }
-        }
-    }
     if !span_weights_equal
         && sample_out
             .iter()
@@ -1478,7 +1531,21 @@ fn eval_curve_tile_rational(
             u, ctrlpts, weights, first_cp, basis_stride, ders_sample, du, order, dim,
             force_w_norm, scale_h, &mut ad_buf, &mut wd_buf, sample_out, "eval_ders_curves_batch",
         )?;
-        unscale_curve_ders(sample_out, dim, order, remaining_scale, "eval_ders_curves_batch")?;
+        if near_physical_underflow(sample_out, dim, remaining_scale) {
+            extended_sample(
+                knots,
+                u,
+                first_cp,
+                basis_stride,
+                ctrlpts,
+                Some(weights),
+                dim,
+                sample_out,
+                "eval_ders_curves_batch",
+            )?;
+        } else {
+            unscale_curve_ders(sample_out, dim, order, remaining_scale, "eval_ders_curves_batch")?;
+        }
 
         match sample_flags[i].endpoint {
             1 => sample_out[..dim].copy_from_slice(&ctrlpts[..dim]),
@@ -1507,6 +1574,7 @@ fn eval_curve_tile(
     dim: usize,
     curve_cp_bounds: (f64, f64),
     tile_needs_safe_nonrat: bool,
+    min_abs_ders: f64,
     has_special_samples: bool,
     out: &mut [f64],
 ) -> Result<(), NurbsError> {
@@ -1550,7 +1618,12 @@ fn eval_curve_tile(
             out,
         );
     }
-    if tile_needs_safe_nonrat || curve_cp_bounds.0 > 1e150 {
+    // The SIMD contraction cannot recover a product rounded into
+    // the subnormal range. Bound all nonzero products in this tile.
+    if tile_needs_safe_nonrat
+        || curve_cp_bounds.0 > 1e150
+        || min_abs_ders * curve_cp_bounds.1 < 2.0 * f64::MIN_POSITIVE
+    {
         return eval_curve_tile_nonrat_safe(
             knots,
             params_tile,
@@ -1678,6 +1751,7 @@ fn eval_ders_curves_batch_validated_into(
         let mut all_unit_scale = true;
         let mut has_special_samples = false;
         let mut max_abs_ders = 0.0_f64;
+        let mut min_abs_ders = f64::INFINITY;
 
         for (i, &u) in params_tile.iter().enumerate() {
             let span = match side {
@@ -1727,6 +1801,9 @@ fn eval_ders_curves_batch_validated_into(
             }
             for &val in dst.iter() {
                 let a = val.abs();
+                if a > 0.0 && a < min_abs_ders {
+                    min_abs_ders = a;
+                }
                 if a > max_abs_ders {
                     max_abs_ders = a;
                 }
@@ -1785,6 +1862,7 @@ fn eval_ders_curves_batch_validated_into(
                             dim,
                             curve_cp_bounds[b],
                             tile_needs_safe_nonrat,
+                            min_abs_ders,
                             has_special_samples,
                             tile_out,
                         )?;
@@ -1822,6 +1900,7 @@ fn eval_ders_curves_batch_validated_into(
                         dim,
                         cp_bounds_0,
                         tile_needs_safe_nonrat,
+                        min_abs_ders,
                         has_special_samples,
                         out_sub,
                     )
