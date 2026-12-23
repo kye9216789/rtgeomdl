@@ -1262,3 +1262,40 @@ def test_polynomial_midpoint_matches_unit_weights(sign):
         batch = eval_ders_curves_batch(k, 3, cp[None], u, 2, weights=w)
         np.testing.assert_array_equal(batch[0, :, 2, 0], expected)
         np.testing.assert_array_equal([curve.eval_ders(t, 2)[2, 0] for t in u], expected)
+
+
+@pytest.mark.parametrize("h", [2.**-700, 1e-160, 1., 2.**700])
+@pytest.mark.parametrize("line", [False, True])
+def test_refined_geometry_preserves_local_units(h, line):
+    if line:
+        cp, w = [[0., 0.], [1., 1.]], [1., 1. + 2.**-30]
+        t, tangent, signed = .5, np.full(2, 1 / np.sqrt(2)), 0.
+    else:
+        # At t=1/4 the middle rational basis is stationary.
+        cp, w = [[0., 0.], [0., 2.], [2., 0.]], [1., 4., 9.]
+        t, tangent, signed = .25, np.array([1., 0.]), -8 / 3
+    k = np.repeat([0., h], len(w))
+    c = NurbsCurve(len(w) - 1, np.array(cp), k, weights=np.array(w))
+    for method, batch, expected in (
+        (c.tangent, c.tangent_batch, tangent),
+        (c.curvature, c.curvature_batch, abs(signed)),
+        (c.signed_curvature_2d, c.signed_curvature_2d_batch, signed),
+    ):
+        for got in (method(t*h), batch(np.array([t*h]))[0]):
+            np.testing.assert_allclose(got, expected, rtol=2e-14, atol=2e-15)
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+def test_polynomial_prefix_at_smallest_normal(sign):
+    from fractions import Fraction as F
+
+    h = 2.**17
+    k = np.repeat([0., h], 3)
+    u = np.nextafter(h / 8, np.inf)
+    amp = sign * float.fromhex("0x1.5555555555555p-1006")
+    cp = np.array([[0.], [amp], [0.]])
+    expected = float(2 * F(amp) * (1 - 2 * F(float(u)) / F(h)) / F(h))
+    curve = NurbsCurve(2, cp, k)
+    for order in (1, 2, 8):
+        batch = eval_ders_curves_batch(k, 2, cp[None], np.array([u]), order)
+        assert curve.eval_ders(u, order)[1, 0] == batch[0, 0, 1, 0] == expected

@@ -374,13 +374,19 @@ pub(crate) fn scaled_curve_jet(
     dim: usize,
     out: &mut [f64],
     context: &'static str,
+    scale_h: f64,
 ) -> Result<Vec<usize>, NurbsError> {
     use ScaledF64 as S;
     let n = controls.len() / dim;
 
     let mut midpoints = Vec::new();
+    let scale = S::from_f64(scale_h);
+    let mut power = S::from_f64(1.0);
     out.fill(0.0);
     for (k, row) in rows.chunks_exact(n).enumerate() {
+        if k > 0 && scale_h != 1.0 {
+            power = power.mul(scale);
+        }
         let anchor = largest_scaled(row);
         for d in 0..dim {
             let origin = if k == 0 {
@@ -390,7 +396,8 @@ pub(crate) fn scaled_curve_jet(
             };
             let sum = scaled_component(row, controls, dim, d, origin);
             let index = k * dim + d;
-            if sum.subnormal_midpoint() {
+            let sum = if scale_h == 1.0 { sum } else { sum.mul(power) };
+            if scale_h == 1.0 && sum.subnormal_midpoint() {
                 midpoints.push(index);
             }
             let value = sum.to_f64();

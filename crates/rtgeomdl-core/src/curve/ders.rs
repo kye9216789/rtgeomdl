@@ -15,6 +15,12 @@ use crate::simd::{contract_basis_ders_tile, dominant_basis};
 
 const DERS_BASIS_OVERHEAD_WORK: usize = 24;
 
+#[derive(Clone, Copy)]
+enum JetUnits {
+    Physical,
+    Local,
+}
+
 #[inline]
 fn active_weight_scale_ceil(
     basis0: &[f64],
@@ -275,6 +281,7 @@ impl NurbsCurve {
             let mut ad_buf = [0.0_f64; 20];
             let mut wd_buf = [0.0_f64; 5];
             let scale_h = self.eval_ders_rescaled_with_buffers(
+                JetUnits::Physical,
                 u,
                 order,
                 side,
@@ -292,6 +299,7 @@ impl NurbsCurve {
             let mut ad_buf = [0.0_f64; 20];
             let mut wd_buf = [0.0_f64; 5];
             let scale_h = self.eval_ders_rescaled_with_buffers(
+                JetUnits::Physical,
                 u,
                 order,
                 side,
@@ -448,6 +456,7 @@ impl NurbsCurve {
                 scratch.wd_buf.resize(order + 1, 0.0);
             }
             self.eval_ders_rescaled_with_buffers(
+                JetUnits::Physical,
                 u,
                 order,
                 side,
@@ -460,6 +469,7 @@ impl NurbsCurve {
             )?
         } else {
             self.eval_ders_rescaled_with_buffers(
+                JetUnits::Physical,
                 u,
                 order,
                 side,
@@ -481,6 +491,17 @@ impl NurbsCurve {
         side: Side,
         scratch: &mut CurveDersScratch,
     ) -> Result<f64, NurbsError> {
+        self.eval_scratch_jet(u, order, side, scratch, JetUnits::Local)
+    }
+
+    fn eval_scratch_jet(
+        &self,
+        u: f64,
+        order: usize,
+        side: Side,
+        scratch: &mut CurveDersScratch,
+        units: JetUnits,
+    ) -> Result<f64, NurbsError> {
         let expected = self.ders_stride(order)?;
         let du = order.min(self.degree);
         let ders_len = (du + 1) * (self.degree + 1);
@@ -499,6 +520,7 @@ impl NurbsCurve {
                 scratch.wd_buf.resize(order + 1, 0.0);
             }
             self.eval_ders_rescaled_with_buffers(
+                units,
                 u,
                 order,
                 side,
@@ -511,6 +533,7 @@ impl NurbsCurve {
             )
         } else {
             self.eval_ders_rescaled_with_buffers(
+                units,
                 u,
                 order,
                 side,
@@ -532,7 +555,7 @@ impl NurbsCurve {
         scratch: &'a mut CurveDersScratch,
     ) -> Result<&'a [f64], NurbsError> {
         let expected = self.ders_stride(order)?;
-        let scale_h = self.eval_ders_rescaled_side_into_with_scratch(u, order, side, scratch)?;
+        let scale_h = self.eval_scratch_jet(u, order, side, scratch, JetUnits::Physical)?;
         self.finish_physical_jet(u, side, &mut scratch.out_buf[..expected], order, scale_h)?;
         Ok(&scratch.out_buf[..expected])
     }
@@ -540,6 +563,7 @@ impl NurbsCurve {
     #[allow(clippy::too_many_arguments)]
     fn eval_ders_rescaled_with_buffers(
         &self,
+        units: JetUnits,
         u: f64,
         order: usize,
         side: Side,
@@ -604,6 +628,24 @@ impl NurbsCurve {
 
         let first_cp = span - p;
         let basis_stride = p + 1;
+        // A physical derivative may overflow or vanish even when the
+        // local jet is finite. Keep h^k inside the scaled contraction
+        // before any refinement exit can round the physical derivative.
+        if matches!(units, JetUnits::Local) && scale_h != 1.0 {
+            let cp = &self.ctrlpts[first_cp * dim..(span + 1) * dim];
+            let rows = crate::homog::curve_shape_rows(
+                first_cp,
+                &self.knots,
+                u,
+                basis_stride,
+                order,
+                self.weights.as_ref().map(|w| &w[first_cp..=span]),
+                cp,
+                dim,
+            );
+            scaled_curve_jet(rows, cp, dim, out, "eval_ders", scale_h)?;
+            return Ok(scale_h);
+        }
         let bounds = cp_scale_bounds(&self.ctrlpts[first_cp * dim..(span + 1) * dim]);
         if wide_control_range(bounds)
             || needs_extended_jet(span, u, &self.knots, basis_stride, ders_buf)
@@ -1125,7 +1167,7 @@ fn contract_polynomial_jet(
                 let x = cp[(first + j) * dim + d];
                 let v = if center { x - origin[d] } else { x };
                 let term = nd * v;
-                if v != 0.0 && !term.is_normal() {
+                if v != 0.0 && (!term.is_finite() || term.abs() < 2.0 * f64::MIN_POSITIVE) {
                     return false;
                 }
                 dst[d] += term;
@@ -1136,7 +1178,9 @@ fn contract_polynomial_jet(
                 dst[d] += origin[d];
             }
         }
-        if dst.iter().any(|x| !x.is_finite()) {
+        if dst.iter().any(|&x| {
+            !x.is_finite() || (x != 0.0 && x.abs() < 2.0 * f64::MIN_POSITIVE)
+        }) {
             return false;
         }
     }
@@ -1245,7 +1289,7 @@ fn extended_sample(
         cp,
         dim,
     );
-    let midpoints = scaled_curve_jet(rows, cp, dim, out, context)?;
+    let midpoints = scaled_curve_jet(rows, cp, dim, out, context, 1.0)?;
     if !midpoints.is_empty() {
         let ones;
         let local_weights = match weights {
