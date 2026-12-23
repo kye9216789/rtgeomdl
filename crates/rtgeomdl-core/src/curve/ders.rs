@@ -1,13 +1,13 @@
 use super::{CurveDersScratch, NurbsCurve, PreparedCurve, STACK_DEGREE_LIMIT};
 use crate::basis::{
     all_basis_funs_into, ders_basis_funs_into, ders_basis_funs_rescaled_with_scratch, div_pow_k,
-    find_span_from_hint, find_span_side, needs_ders_rescale, DersBasisScratch, Side,
-    MAX_DERIV_ORDER,
+    find_span_from_hint, find_span_side, needs_ders_rescale, needs_scaled_basis, scaled_basis_jet,
+    DersBasisScratch, Side, MAX_DERIV_ORDER,
 };
 use crate::error::NurbsError;
 use crate::homog::{
-    binary_exp, cp_needs_weight_norm, div_pow_k_pow2, geometric_weight_scale, lift_strided_scaled,
-    pow2_ceil_scale, rat_deriv_quotient_1d_unchecked, scale_pow2_i64,
+    cp_needs_weight_norm, cp_scale_bounds, geometric_weight_scale, lift_strided_scaled,
+    pow2_ceil_scale, rat_deriv_quotient_1d_unchecked, scaled_curve_jet,
 };
 use crate::knot::validate_knot_vector;
 use crate::parallel::{try_for_each_chunk_1, try_for_each_indexed_chunk_mut};
@@ -78,18 +78,10 @@ fn scale_w_ceil(w: f64, scale: f64, inv_scale: f64, use_mul: bool, extra_half: b
     }
 }
 
-#[inline]
-fn span_max_abs_cp(ctrlpts: &[f64], first_cp: usize, count: usize, dim: usize) -> f64 {
-    let start = first_cp * dim;
-    let end = (first_cp + count) * dim;
-    let mut m = 0.0_f64;
-    for &v in &ctrlpts[start..end] {
-        let a = v.abs();
-        if a > m {
-            m = a;
-        }
-    }
-    m
+// Losing half the significand in a control difference can turn an
+// adjacent-to-stationary derivative into an order-one relative error.
+fn wide_control_range((max, min): (f64, f64)) -> bool {
+    min < max * f64::EPSILON.sqrt()
 }
 
 #[inline]
@@ -583,15 +575,32 @@ impl NurbsCurve {
 
         let first_cp = span - p;
         let basis_stride = p + 1;
+        let bounds = cp_scale_bounds(&self.ctrlpts[first_cp * dim..(span + 1) * dim]);
+        if wide_control_range(bounds)
+            || needs_extended_jet(span, u, &self.knots, basis_stride, ders_buf)
+        {
+            return extended_sample(
+                &self.knots,
+                u,
+                first_cp,
+                basis_stride,
+                &self.ctrlpts,
+                self.weights.as_deref(),
+                dim,
+                out,
+                "eval_ders",
+            );
+        }
         match &self.weights {
             None => {
-                let offset = (first_cp + dominant_basis(&ders_buf[..basis_stride])) * dim;
-                let cp0 = &self.ctrlpts[offset..offset + dim];
-                let shift_ok = scale_h != 1.0 && span_shift_finite(&self.ctrlpts, first_cp, basis_stride, cp0);
                 out.fill(0.0);
                 for k in 0..=du {
                     let row_out = &mut out[k * dim..(k + 1) * dim];
                     let ders_row = &ders_buf[k * basis_stride..(k + 1) * basis_stride];
+                    let offset = (first_cp + dominant_basis(ders_row)) * dim;
+                    let cp0 = &self.ctrlpts[offset..offset + dim];
+                    let shift_ok = scale_h != 1.0
+                        && span_shift_finite(&self.ctrlpts, first_cp, basis_stride, cp0);
                     for (j, &nd) in ders_row.iter().enumerate() {
                         if nd == 0.0 {
                             continue;
@@ -608,10 +617,10 @@ impl NurbsCurve {
                             }
                         }
                     }
-                }
-                if shift_ok {
-                    for d in 0..dim {
-                        out[d] += cp0[d];
+                    if shift_ok && k == 0 {
+                        for d in 0..dim {
+                            row_out[d] += cp0[d];
+                        }
                     }
                 }
                 let u_min = self.knots[p];
@@ -625,8 +634,10 @@ impl NurbsCurve {
                 Ok(scale_h)
             }
             Some(weights) => {
-                let force_w_norm = span_max_abs_cp(&self.ctrlpts, first_cp, basis_stride, dim) > 1e100;
+                let force_w_norm = cp_needs_weight_norm(bounds.0, bounds.1);
                 let scale_h = rational_sample(
+                    false,
+                    &self.knots,
                     u, &self.ctrlpts, weights, first_cp, basis_stride, ders_buf, du, order, dim,
                     force_w_norm, scale_h, ad_buf, wd_buf, out, "eval_ders",
                 )?;
@@ -1019,11 +1030,37 @@ fn validate_curve_batch_inputs<'a>(
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct SampleFlags {
+    endpoint: u8,
+    extended: bool,
+    refined: bool,
+}
+
+// Relative cancellation in a derivative of a substantial basis function
+// can consume half the binary64 significand near a stationary point.
+// Weight by the value basis to avoid treating ordinary support tails
+// as cancellation. The guard only selects precision, never clips a term.
+fn needs_extended_jet(span: usize, u: f64, knots: &[f64], n: usize, jet: &[f64]) -> bool {
+    let basis = &jet[..n];
+    needs_scaled_basis(span, u, knots, basis)
+        || jet[n..].chunks_exact(n).any(|row| {
+            let peak = row[dominant_basis(row)].abs();
+            !peak.is_finite()
+                || row
+                    .iter()
+                    .zip(basis)
+                    .any(|(&v, &b)| v != 0.0 && v.abs() < f64::EPSILON.sqrt() * peak * b)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_curve_tile_nonrat_safe(
+    knots: &[f64],
+    params_tile: &[f64],
     spans: &[usize],
     scales_h: &[f64],
-    endpoint_flags: &[u8],
+    sample_flags: &[SampleFlags],
     ders_tile: &[f64],
     ctrlpts: &[f64],
     num_ctrlpts: usize,
@@ -1045,12 +1082,27 @@ fn eval_curve_tile_nonrat_safe(
         let sample_out = &mut out[i * sample_stride..(i + 1) * sample_stride];
         sample_out.fill(0.0);
 
-        let offset = (first_cp + dominant_basis(&ders_sample[..basis_stride])) * dim;
-        let cp0 = &ctrlpts[offset..offset + dim];
-        let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, cp0);
+        let u = params_tile[i];
+        if sample_flags[i].extended {
+            extended_sample(
+                knots,
+                u,
+                first_cp,
+                basis_stride,
+                ctrlpts,
+                None,
+                dim,
+                sample_out,
+                "eval_ders_curves_batch",
+            )?;
+            continue;
+        }
         for k in 0..=du {
             let row_out = &mut sample_out[k * dim..(k + 1) * dim];
             let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+            let offset = (first_cp + dominant_basis(ders_row)) * dim;
+            let cp0 = &ctrlpts[offset..offset + dim];
+            let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, cp0);
             for (j, &nd) in ders_row.iter().enumerate() {
                 if nd == 0.0 {
                     continue;
@@ -1067,10 +1119,10 @@ fn eval_curve_tile_nonrat_safe(
                     }
                 }
             }
-        }
-        if shift_ok {
-            for d in 0..dim {
-                sample_out[d] += cp0[d];
+            if shift_ok && k == 0 {
+                for d in 0..dim {
+                    row_out[d] += cp0[d];
+                }
             }
         }
         unscale_curve_ders(sample_out, dim, order, scale_h, "eval_ders_curves_batch")?;
@@ -1088,7 +1140,7 @@ fn eval_curve_tile_nonrat_safe(
                 }
             }
         }
-        match endpoint_flags[i] {
+        match sample_flags[i].endpoint {
             1 => sample_out[..dim].copy_from_slice(&ctrlpts[..dim]),
             2 => sample_out[..dim].copy_from_slice(&ctrlpts[last_cp..last_cp + dim]),
             _ => {}
@@ -1097,75 +1149,38 @@ fn eval_curve_tile_nonrat_safe(
     Ok(())
 }
 
-/// Return one exponent per coordinate shared across all derivative
-/// orders so the quotient recurrence stays linear in the scaled numerator.
 #[cold]
 #[allow(clippy::too_many_arguments)]
-fn rescaled_numerators(
+fn extended_sample(
+    knots: &[f64],
+    u: f64,
+    first: usize,
+    n: usize,
     ctrlpts: &[f64],
-    weights: &[f64],
-    ders_sample: &[f64],
-    du: usize,
-    cp0: &[f64],
-    shift_ok: bool,
-    denom_exp: i64,
-    w0: f64,
-    ad_buf: &mut [f64],
-) -> Vec<i64> {
-    let dim = cp0.len();
-    let basis_stride = weights.len();
-    let mut exps = vec![0_i64; dim];
-    for d in 0..dim {
-        let coord = |j: usize| {
-            let x = ctrlpts[j * dim + d];
-            if shift_ok {
-                x - cp0[d]
-            } else {
-                x
-            }
-        };
-        let mut peak = i64::MIN;
-        for j in 0..basis_stride {
-            let x = coord(j);
-            if x != 0.0 {
-                let wx = binary_exp(weights[j]) as i64 + binary_exp(x.abs()) as i64;
-                for k in 0..=du {
-                    let nd = ders_sample[k * basis_stride + j];
-                    if nd != 0.0 {
-                        peak = peak.max(wx + binary_exp(nd.abs()) as i64);
-                    }
-                }
-            }
-        }
-        if peak == i64::MIN {
-            continue;
-        }
-        // Keep the largest term near the denominator, including when
-        // the only active basis for a large weight is itself subnormal.
-        peak -= binary_exp(w0) as i64;
-        exps[d] = peak - denom_exp;
-        for k in 0..=du {
-            let mut sum = 0.0;
-            for j in 0..basis_stride {
-                let nd = ders_sample[k * basis_stride + j];
-                let x = coord(j);
-                if nd == 0.0 || x == 0.0 {
-                    continue;
-                }
-                let w = weights[j];
-                let we = binary_exp(w) as i64;
-                let ne = binary_exp(nd.abs()) as i64;
-                sum += scale_pow2_i64(nd, -ne) * scale_pow2_i64(w, -we)
-                    * scale_pow2_i64(x, we + ne - peak);
-            }
-            ad_buf[k * dim + d] = sum;
-        }
-    }
-    exps
+    weights: Option<&[f64]>,
+    dim: usize,
+    out: &mut [f64],
+    context: &'static str,
+) -> Result<f64, NurbsError> {
+    let p = n - 1;
+    let du = p.min(out.len() / dim - 1);
+    let rows = scaled_basis_jet(first + p, u, knots, p, du);
+    let cp = &ctrlpts[first * dim..(first + n) * dim];
+    scaled_curve_jet(
+        rows,
+        weights.map(|w| &w[first..first + n]),
+        cp,
+        dim,
+        out,
+        context,
+    )?;
+    Ok(1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rational_sample(
+    refined: bool,
+    knots: &[f64],
     u: f64,
     ctrlpts: &[f64],
     weights: &[f64],
@@ -1182,6 +1197,19 @@ fn rational_sample(
     sample_out: &mut [f64],
     context: &'static str,
 ) -> Result<f64, NurbsError> {
+    let extended = |out: &mut [f64]| {
+        extended_sample(
+            knots,
+            u,
+            first_cp,
+            basis_stride,
+            ctrlpts,
+            Some(weights),
+            dim,
+            out,
+            context,
+        )
+    };
     let Some((scale, extra_half, anchor)) = active_weight_scale_ceil(
         &ders_sample[..basis_stride],
         weights,
@@ -1197,9 +1225,7 @@ fn rational_sample(
     let use_mul = inv_scale.is_finite();
     ad_buf.fill(0.0);
     wd_buf.fill(0.0);
-    let mut deriv_overflow = false;
     let mut lost_scale = false;
-    let mut overflow_idx = 0usize;
 
     let span_weights_equal = weights[first_cp..first_cp + basis_stride]
         .iter()
@@ -1218,9 +1244,7 @@ fn rational_sample(
             let nw = nd * wj;
             lost_scale |= nw.abs() < f64::MIN_POSITIVE || wj < f64::MIN_POSITIVE;
             if !wj.is_finite() || !nw.is_finite() {
-                deriv_overflow = true;
-                overflow_idx = cp_idx;
-                break;
+                return extended(sample_out);
             }
             if k == 0 || !span_weights_equal {
                 w_k += nw;
@@ -1245,91 +1269,44 @@ fn rational_sample(
                 }
             }
         }
-        if deriv_overflow {
-            break;
+        // A stationary anchor can erase an entire derivative when
+        // subtracting it from the other controls. Use derivative-specific
+        // rational basis rows in that case.
+        if lost_scale
+            || !w_k.is_finite()
+            || ad_row.iter().any(|v| !v.is_finite())
+            || (k > 0 && ders_row[anchor] == 0.0 && w_k == 0.0)
+            || (refined
+                && k > 0
+                && ders_row[anchor].abs()
+                    < f64::EPSILON.sqrt() * ders_row[dominant_basis(ders_row)].abs())
+        {
+            return extended(sample_out);
         }
-        if w_k.is_finite() {
-            wd_buf[k] = w_k;
-        } else {
-            deriv_overflow = true;
-            overflow_idx = k * dim;
-            break;
-        }
-        if ad_row.iter().any(|v| !v.is_finite()) {
-            deriv_overflow = true;
-            overflow_idx = k * dim;
-            break;
+        wd_buf[k] = w_k;
+    }
+    if wd_buf[0] == 0.0 {
+        return extended(sample_out);
+    }
+    rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, sample_out)?;
+    if shift_ok {
+        for d in 0..dim {
+            sample_out[d] += cp0[d];
         }
     }
-
-    if deriv_overflow {
-        let w0 = wd_buf[0];
-        if !w0.is_finite() || w0 == 0.0 {
-            return Err(NurbsError::ZeroRationalDenominator { u });
-        }
-        if span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
-            sample_out[..dim].copy_from_slice(cp0);
-            sample_out[dim..].fill(0.0);
-        } else {
-            return Err(NurbsError::NonFiniteValue {
-                context,
-                index: overflow_idx,
-                value: f64::INFINITY,
-            });
-        }
-    } else {
-        // When a normalized weight underflows, multiplying it by the
-        // control afterwards cannot recover a representable numerator.
-        // Factor each coordinate separately and restore its exponent
-        // together with the physical parameter scale after the quotient.
-        let exponents = if lost_scale {
-            Some(rescaled_numerators(
-                &ctrlpts[first_cp * dim..(first_cp + basis_stride) * dim],
-                &weights[first_cp..first_cp + basis_stride],
-                ders_sample, du, cp0, shift_ok,
-                binary_exp(scale) as i64 + i64::from(extra_half), wd_buf[0], ad_buf,
-            ))
-        } else {
-            None
-        };
-        rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, sample_out)?;
-        if let Some(exps) = exponents {
-            for (k, row) in sample_out.chunks_exact_mut(dim).enumerate() {
-                for (v, &e) in row.iter_mut().zip(&exps) {
-                    *v = div_pow_k_pow2(*v, scale_h, k, e);
-                }
-            }
-        }
-        if shift_ok {
-            for d in 0..dim {
-                sample_out[d] += cp0[d];
-            }
-        }
-        for (idx, slot) in sample_out.iter_mut().enumerate() {
-            let val = *slot;
-            if !val.is_finite() {
-                if idx >= dim && span_pts_equal(ctrlpts, first_cp, basis_stride, dim) {
-                    *slot = 0.0;
-                } else {
-                    return Err(NurbsError::NonFiniteValue {
-                        context,
-                        index: idx,
-                        value: val,
-                    });
-                }
-            }
-        }
+    if sample_out.iter().any(|v| !v.is_finite()) {
+        return extended(sample_out);
     }
-
-    Ok(if lost_scale { 1.0 } else { scale_h })
+    Ok(scale_h)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn eval_curve_tile_rational(
+    knots: &[f64],
     params_tile: &[f64],
     spans: &[usize],
     scales_h: &[f64],
-    endpoint_flags: &[u8],
+    sample_flags: &[SampleFlags],
     ders_tile: &[f64],
     ctrlpts: &[f64],
     weights: &[f64],
@@ -1355,13 +1332,29 @@ fn eval_curve_tile_rational(
         let scale_h = scales_h[i];
         let ders_sample = &ders_tile[i * ders_sample_stride..(i + 1) * ders_sample_stride];
         let sample_out = &mut out[i * sample_stride..(i + 1) * sample_stride];
+        if sample_flags[i].extended {
+            extended_sample(
+                knots,
+                u,
+                first_cp,
+                basis_stride,
+                ctrlpts,
+                Some(weights),
+                dim,
+                sample_out,
+                "eval_ders_curves_batch",
+            )?;
+            continue;
+        }
         let remaining_scale = rational_sample(
+            sample_flags[i].refined,
+            knots,
             u, ctrlpts, weights, first_cp, basis_stride, ders_sample, du, order, dim,
             force_w_norm, scale_h, &mut ad_buf, &mut wd_buf, sample_out, "eval_ders_curves_batch",
         )?;
         unscale_curve_ders(sample_out, dim, order, remaining_scale, "eval_ders_curves_batch")?;
 
-        match endpoint_flags[i] {
+        match sample_flags[i].endpoint {
             1 => sample_out[..dim].copy_from_slice(&ctrlpts[..dim]),
             2 => sample_out[..dim].copy_from_slice(&ctrlpts[last_cp..last_cp + dim]),
             _ => {}
@@ -1372,10 +1365,12 @@ fn eval_curve_tile_rational(
 
 #[allow(clippy::too_many_arguments)]
 fn eval_curve_tile(
+    anchors: &[usize],
+    knots: &[f64],
     params_tile: &[f64],
     spans: &[usize],
     scales_h: &[f64],
-    endpoint_flags: &[u8],
+    sample_flags: &[SampleFlags],
     ders_tile: &[f64],
     ctrlpts: &[f64],
     weights: Option<&[f64]>,
@@ -1386,15 +1381,37 @@ fn eval_curve_tile(
     dim: usize,
     curve_cp_bounds: (f64, f64),
     tile_needs_safe_nonrat: bool,
-    has_clamped_endpoints: bool,
+    has_special_samples: bool,
     out: &mut [f64],
 ) -> Result<(), NurbsError> {
+    if wide_control_range(curve_cp_bounds) {
+        let stride = (order + 1) * dim;
+        for ((&span, &u), sample) in spans
+            .iter()
+            .zip(params_tile)
+            .zip(out.chunks_exact_mut(stride))
+        {
+            extended_sample(
+                knots,
+                u,
+                span - degree,
+                degree + 1,
+                ctrlpts,
+                weights,
+                dim,
+                sample,
+                "eval_ders_curves_batch",
+            )?;
+        }
+        return Ok(());
+    }
     if let Some(w) = weights {
         return eval_curve_tile_rational(
+            knots,
             params_tile,
             spans,
             scales_h,
-            endpoint_flags,
+            sample_flags,
             ders_tile,
             ctrlpts,
             w,
@@ -1409,9 +1426,11 @@ fn eval_curve_tile(
     }
     if tile_needs_safe_nonrat || curve_cp_bounds.0 > 1e150 {
         return eval_curve_tile_nonrat_safe(
+            knots,
+            params_tile,
             spans,
             scales_h,
-            endpoint_flags,
+            sample_flags,
             ders_tile,
             ctrlpts,
             num_ctrlpts,
@@ -1422,15 +1441,30 @@ fn eval_curve_tile(
             out,
         );
     }
-    contract_basis_ders_tile(spans, ders_tile, ctrlpts, degree, du, order, dim, out);
-    if has_clamped_endpoints {
+    contract_basis_ders_tile(
+        anchors, spans, ders_tile, ctrlpts, degree, du, order, dim, out,
+    );
+    if has_special_samples {
         let sample_stride = (order + 1) * dim;
         let last_cp = (num_ctrlpts - 1) * dim;
-        for (i, &flag) in endpoint_flags.iter().enumerate() {
-            if flag == 1 {
+        for (i, &flag) in sample_flags.iter().enumerate() {
+            if flag.extended {
+                let off = i * sample_stride;
+                extended_sample(
+                    knots,
+                    params_tile[i],
+                    spans[i] - degree,
+                    degree + 1,
+                    ctrlpts,
+                    None,
+                    dim,
+                    &mut out[off..off + sample_stride],
+                    "eval_ders_curves_batch",
+                )?;
+            } else if flag.endpoint == 1 {
                 let off = i * sample_stride;
                 out[off..off + dim].copy_from_slice(&ctrlpts[..dim]);
-            } else if flag == 2 {
+            } else if flag.endpoint == 2 {
                 let off = i * sample_stride;
                 out[off..off + dim].copy_from_slice(&ctrlpts[last_cp..last_cp + dim]);
             }
@@ -1489,9 +1523,12 @@ fn eval_ders_curves_batch_validated_into(
     let clamped_start = knots[0] == u_min;
     let clamped_end = knots[knots.len() - 1] == u_max;
 
+    // A derivative row has the same translation origin for every
+    // polynomial curve. Share the search across the batch.
+    let mut anchors = vec![0usize; tile_cap * du];
     let mut spans = vec![0usize; tile_cap];
     let mut scales_h = vec![1.0_f64; tile_cap];
-    let mut endpoint_flags = vec![0u8; tile_cap];
+    let mut sample_flags = vec![SampleFlags::default(); tile_cap];
     let mut ders_tile = vec![0.0_f64; tile_cap * ders_sample_stride];
     let mut basis_scratch = DersBasisScratch::new(degree);
     let mut hint = degree;
@@ -1513,7 +1550,7 @@ fn eval_ders_curves_batch_validated_into(
         let tile_len = tile_end - tile_start;
         let params_tile = &params[tile_start..tile_end];
         let mut all_unit_scale = true;
-        let mut has_clamped_endpoints = false;
+        let mut has_special_samples = false;
         let mut max_abs_ders = 0.0_f64;
 
         for (i, &u) in params_tile.iter().enumerate() {
@@ -1537,6 +1574,28 @@ fn eval_ders_curves_batch_validated_into(
                 &mut basis_scratch,
             );
             scales_h[i] = sh;
+            let refined = needs_extended_jet(span, u, knots, basis_stride, dst);
+            let mut extended = refined;
+            // If only cancellation affected the basis, round the
+            // corrected rows once here and reuse them for every curve in this tile.
+            if extended && sh == 1.0 && !needs_scaled_basis(span, u, knots, &dst[..basis_stride]) {
+                let rows = scaled_basis_jet(span, u, knots, degree, du);
+                extended = false;
+                for (slot, v) in dst.iter_mut().zip(rows) {
+                    *slot = v.to_f64();
+                    extended |= !slot.is_finite()
+                        || (!slot.is_normal() && v.larger_abs(crate::basis::ScaledF64::ZERO));
+                }
+            }
+            if !w_layout.is_some() {
+                for (a, row) in anchors[i * du..(i + 1) * du]
+                    .iter_mut()
+                    .zip(dst[basis_stride..].chunks_exact(basis_stride))
+                {
+                    *a = dominant_basis(row);
+                }
+            }
+            has_special_samples |= extended;
             if sh != 1.0 {
                 all_unit_scale = false;
             }
@@ -1547,21 +1606,25 @@ fn eval_ders_curves_batch_validated_into(
                 }
             }
             let flag = if clamped_start && u == u_min {
-                has_clamped_endpoints = true;
+                has_special_samples = true;
                 1
             } else if clamped_end && u == u_max {
-                has_clamped_endpoints = true;
+                has_special_samples = true;
                 2
             } else {
                 0
             };
-            endpoint_flags[i] = flag;
+            sample_flags[i] = SampleFlags {
+                endpoint: flag,
+                extended,
+                refined,
+            };
         }
 
         let tile_needs_safe_nonrat = !all_unit_scale || max_abs_ders > 1e150;
         let spans_slice = &spans[..tile_len];
         let scales_slice = &scales_h[..tile_len];
-        let flags_slice = &endpoint_flags[..tile_len];
+        let flags_slice = &sample_flags[..tile_len];
         let ders_slice = &ders_tile[..tile_len * ders_sample_stride];
 
         if batch_size >= 2 {
@@ -1580,6 +1643,8 @@ fn eval_ders_curves_batch_validated_into(
                         let tile_off = local_b * curve_out_stride + tile_start * sample_stride;
                         let tile_out = &mut out_chunk[tile_off..tile_off + tile_len * sample_stride];
                         eval_curve_tile(
+                            &anchors[..tile_len * du],
+                            knots,
                             params_tile,
                             spans_slice,
                             scales_slice,
@@ -1594,7 +1659,7 @@ fn eval_ders_curves_batch_validated_into(
                             dim,
                             curve_cp_bounds[b],
                             tile_needs_safe_nonrat,
-                            has_clamped_endpoints,
+                            has_special_samples,
                             tile_out,
                         )?;
                     }
@@ -1615,6 +1680,8 @@ fn eval_ders_curves_batch_validated_into(
                     let sub_len = out_sub.len() / sample_stride;
                     let end_i = start_i + sub_len;
                     eval_curve_tile(
+                        &anchors[start_i * du..end_i * du],
+                        knots,
                         &params_tile[start_i..end_i],
                         &spans_slice[start_i..end_i],
                         &scales_slice[start_i..end_i],
@@ -1629,7 +1696,7 @@ fn eval_ders_curves_batch_validated_into(
                         dim,
                         cp_bounds_0,
                         tile_needs_safe_nonrat,
-                        has_clamped_endpoints,
+                        has_special_samples,
                         out_sub,
                     )
                 },

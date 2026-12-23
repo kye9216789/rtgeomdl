@@ -1658,18 +1658,27 @@ pub fn basis_matrix_csr(
 }
 
 #[derive(Clone, Copy)]
-struct ScaledF64 {
+pub(crate) struct ScaledF64 {
     m: f64,
+    lo: f64,
     e: i32,
 }
 
 impl ScaledF64 {
-    const ZERO: Self = Self { m: 0.0, e: 0 };
+    pub(crate) const ZERO: Self = Self {
+        lo: 0.0,
+        m: 0.0,
+        e: 0,
+    };
 
     #[inline]
-    fn from_f64(x: f64) -> Self {
+    pub(crate) fn from_f64(x: f64) -> Self {
         if x == 0.0 || !x.is_finite() {
-            return Self { m: x, e: 0 };
+            return Self {
+                lo: 0.0,
+                m: x,
+                e: 0,
+            };
         }
         let bits = x.to_bits();
         let sign = bits & (1u64 << 63);
@@ -1681,78 +1690,90 @@ impl ScaledF64 {
             let mant = f64::from_bits(sign | (1022u64 << 52) | (sb & 0x000f_ffff_ffff_ffff));
             Self {
                 m: mant,
+                lo: 0.0,
                 e: s_exp - 1022 - 64,
             }
         } else {
             let mant = f64::from_bits(sign | (1022u64 << 52) | (bits & 0x000f_ffff_ffff_ffff));
             Self {
                 m: mant,
+                lo: 0.0,
                 e: raw_exp - 1022,
             }
         }
     }
 
+    // TwoSum retains the low part when adjacent knot differences or
+    // derivative terms cancel. A single mantissa loses half the slope
+    // at next_down(0.5) for the quadratic middle Bernstein basis.
     #[inline]
-    fn normalize(m: f64, e: i32) -> Self {
-        if m == 0.0 || !m.is_finite() {
-            return Self { m, e: 0 };
-        }
-        let s = Self::from_f64(m);
-        Self {
-            m: s.m,
-            e: e.saturating_add(s.e),
-        }
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let hi = a + b;
+        let v = hi - a;
+        (hi, (a - (hi - v)) + (b - v))
     }
 
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
+    fn normalize(m: f64, lo: f64, e: i32) -> Self {
+        let (hi, rem) = Self::two_sum(m, lo);
+        let mut s = Self::from_f64(hi);
+        if hi != 0.0 {
+            if rem != 0.0 {
+                s.lo = rem * 2.0_f64.powi(-s.e);
+            }
+            s.e = e.saturating_add(s.e);
+        }
+        s
+    }
+
+    pub(crate) fn add(self, rhs: Self) -> Self {
+        if self.m == 0.0 {
+            return rhs;
+        }
         if rhs.m == 0.0 {
             return self;
         }
-        if self.m == 0.0 {
-            return Self {
-                m: -rhs.m,
-                e: rhs.e,
-            };
-        }
-        if self.e >= rhs.e {
-            let diff = self.e - rhs.e;
-            if diff > 56 {
-                return self;
-            }
-            let rhs_scaled = rhs.m * f64::from_bits(((1023 - diff) as u64) << 52);
-            Self::normalize(self.m - rhs_scaled, self.e)
+        let (a, b) = if self.e >= rhs.e {
+            (self, rhs)
         } else {
-            let diff = rhs.e - self.e;
-            if diff > 56 {
-                return Self {
-                    m: -rhs.m,
-                    e: rhs.e,
-                };
-            }
-            let self_scaled = self.m * f64::from_bits(((1023 - diff) as u64) << 52);
-            Self::normalize(self_scaled - rhs.m, rhs.e)
+            (rhs, self)
+        };
+        let diff = a.e - b.e;
+        // Two binary64 significands plus guard bits.
+        if diff > 110 {
+            return a;
         }
+        let scale = f64::from_bits(((1023 - diff) as u64) << 52);
+        let (hi, err) = Self::two_sum(a.m, b.m * scale);
+        Self::normalize(hi, err + (a.lo + b.lo * scale), a.e)
+    }
+
+    pub(crate) fn larger_abs(self, rhs: Self) -> bool {
+        self.m != 0.0
+            && (rhs.m == 0.0 || self.e > rhs.e || (self.e == rhs.e && self.m.abs() > rhs.m.abs()))
+    }
+
+    pub(crate) fn sub(self, rhs: Self) -> Self {
+        self.add(Self {
+            m: -rhs.m,
+            lo: -rhs.lo,
+            e: rhs.e,
+        })
+    }
+
+    pub(crate) fn mul(self, rhs: Self) -> Self {
+        let hi = self.m * rhs.m;
+        let err = self.m.mul_add(rhs.m, -hi) + (self.m * rhs.lo + self.lo * rhs.m);
+        Self::normalize(hi, err, self.e.saturating_add(rhs.e))
+    }
+
+    pub(crate) fn div(self, rhs: Self) -> Self {
+        let q = self.m / rhs.m;
+        let err = (-q).mul_add(rhs.m, self.m) + (self.lo - q * rhs.lo);
+        Self::normalize(q, err / rhs.m, self.e.saturating_sub(rhs.e))
     }
 
     #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        if self.m == 0.0 || rhs.m == 0.0 {
-            return Self::ZERO;
-        }
-        Self::normalize(self.m * rhs.m, self.e.saturating_add(rhs.e))
-    }
-
-    #[inline]
-    fn div(self, rhs: Self) -> Self {
-        if self.m == 0.0 {
-            return Self::ZERO;
-        }
-        Self::normalize(self.m / rhs.m, self.e.saturating_sub(rhs.e))
-    }
-
-    #[inline]
-    fn to_f64(self) -> f64 {
+    pub(crate) fn to_f64(self) -> f64 {
         if self.m == 0.0 || !self.m.is_finite() {
             return self.m;
         }
@@ -1776,6 +1797,58 @@ impl ScaledF64 {
             v * f64::from_bits((1023u64 - 64) << 52)
         }
     }
+}
+
+/// A positive basis may round to zero before its weight or control is
+/// applied. At knots, exclude structural zeros on the selected side.
+pub(crate) fn needs_scaled_basis(span: usize, u: f64, knots: &[f64], row: &[f64]) -> bool {
+    let p = row.len() - 1;
+    if row[0].is_normal() && row[p].is_normal() {
+        return false;
+    }
+    row.iter().enumerate().any(|(j, &v)| {
+        !v.is_finite() || (!v.is_normal() && knots[span - p + j] < u && u < knots[span + j + 1])
+    })
+}
+
+/// Compute physical derivatives without rounding the intermediate basis
+/// to the exponent range of f64. Descending derivative order preserves
+/// the previous degree until both adjacent children have consumed it.
+pub(crate) fn scaled_basis_jet(
+    span: usize,
+    u: f64,
+    knots: &[f64],
+    p: usize,
+    du: usize,
+) -> Vec<ScaledF64> {
+    use ScaledF64 as S;
+    let n = p + 1;
+    let mut rows = vec![S::ZERO; (du + 1) * n];
+    rows[p] = S::from_f64(1.0);
+    let t = S::from_f64(u);
+    for q in 1..=p {
+        let start = p - q;
+        for k in (0..=du.min(q)).rev() {
+            let mut left = S::ZERO;
+            for j in start + 1..=p {
+                let i = span - p + j;
+                let a = S::from_f64(knots[i]);
+                let b = S::from_f64(knots[i + q]);
+                // Every interval includes the selected positive span.
+                let v = rows[k.saturating_sub(1) * n + j].div(b.sub(a));
+                let (right, next) = if k == 0 {
+                    (b.sub(t).mul(v), t.sub(a).mul(v))
+                } else {
+                    let d = S::from_f64(q as f64).mul(v);
+                    (S::ZERO.sub(d), d)
+                };
+                rows[k * n + j - 1] = left.add(right);
+                left = next;
+            }
+            rows[k * n + p] = left;
+        }
+    }
+    rows
 }
 
 fn hodograph_band_scaled(

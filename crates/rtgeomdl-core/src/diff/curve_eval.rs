@@ -318,6 +318,7 @@ pub(super) fn scale_w(w: f64, divisor: f64) -> f64 {
 
 #[allow(clippy::too_many_arguments)]
 fn accumulate_curve_point_vjp_precomputed(
+    knots: &[f64],
     ctrlpts: &[f64],
     weights: Option<&[f64]>,
     dim: usize,
@@ -333,6 +334,19 @@ fn accumulate_curve_point_vjp_precomputed(
     grad_weights: Option<&mut [f64]>,
 ) -> Result<f64, NurbsError> {
     let p1 = n0.len();
+    if crate::basis::needs_scaled_basis(first + p1 - 1, u, knots, n0) {
+        return Ok(super::scaled_point_vjp(
+            (knots, first, p1 - 1, u),
+            None,
+            1,
+            ctrlpts,
+            weights,
+            grad_c,
+            grad_ctrlpts,
+            grad_weights,
+        )
+        .0);
+    }
     let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
 
     match weights {
@@ -646,6 +660,7 @@ pub(crate) fn accumulate_curve_point_vjp(
     let n1 = &nders[p1..2 * p1];
     let mut c_pt = vec![0.0_f64; dim];
     accumulate_curve_point_vjp_precomputed(
+        knots,
         curve.ctrlpts(),
         curve.weights(),
         dim,
@@ -1108,6 +1123,7 @@ pub fn curve_eval_jvp(
 
 #[allow(clippy::too_many_arguments)]
 fn accumulate_curve_ders_point_vjp_precomputed(
+    knots: &[f64],
     ctrlpts: &[f64],
     weights: Option<&[f64]>,
     dim: usize,
@@ -1147,6 +1163,7 @@ fn accumulate_curve_ders_point_vjp_precomputed(
             &mut cd[..0]
         };
         return accumulate_curve_point_vjp_precomputed(
+            knots,
             ctrlpts,
             weights,
             dim,
@@ -1574,6 +1591,7 @@ pub fn curve_eval_ders_vjp(
             );
             let first = span - p;
             *gu_slot = accumulate_curve_ders_point_vjp_precomputed(
+                knots,
                 ctrlpts,
                 weights,
                 dim,
@@ -2158,6 +2176,7 @@ pub fn curve_eval_vjp_batch(
                                 let idx = tile_start + t;
                                 let gc = &grad_out[g_base + idx * dim..g_base + (idx + 1) * dim];
                                 gu_b[t] = accumulate_curve_point_vjp_precomputed(
+                                    knots,
                                     cp_b,
                                     None,
                                     dim,
@@ -2207,6 +2226,7 @@ pub fn curve_eval_vjp_batch(
                                 let idx = tile_start + t;
                                 let gc = &grad_out[g_base + idx * dim..g_base + (idx + 1) * dim];
                                 gu_b[t] = accumulate_curve_point_vjp_precomputed(
+                                    knots,
                                     cp_b,
                                     w_b,
                                     dim,
@@ -2432,6 +2452,7 @@ pub fn curve_eval_ders_vjp_batch(
                                 let g_sample = &grad_out
                                     [g_base + idx * sample_stride..g_base + (idx + 1) * sample_stride];
                                 gu_b[t] = accumulate_curve_ders_point_vjp_precomputed(
+                                    knots,
                                     cp_b,
                                     None,
                                     dim,
@@ -2495,6 +2516,7 @@ pub fn curve_eval_ders_vjp_batch(
                                 let g_sample = &grad_out
                                     [g_base + idx * sample_stride..g_base + (idx + 1) * sample_stride];
                                 gu_b[t] = accumulate_curve_ders_point_vjp_precomputed(
+                                    knots,
                                     cp_b,
                                     w_b,
                                     dim,

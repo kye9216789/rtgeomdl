@@ -8,7 +8,7 @@ use super::{
 };
 use crate::basis::{
     ders_basis_funs_rescaled_with_scratch, div_pow_k, find_span_from_hint, find_span_side,
-    DersBasisScratch, Side,
+    needs_scaled_basis, DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
 use crate::homog::{
@@ -264,6 +264,9 @@ fn strip_weight_divisor_if_safe(
 
 #[allow(clippy::too_many_arguments)]
 fn accumulate_surface_point_vjp_precomputed(
+    knots_u: &[f64],
+    knots_v: &[f64],
+    v: f64,
     ctrlpts: &[f64],
     weights: Option<&[f64]>,
     nv: usize,
@@ -285,6 +288,20 @@ fn accumulate_surface_point_vjp_precomputed(
 ) -> Result<(f64, f64), NurbsError> {
     let pu1 = nu0.len();
     let pv1 = nv0.len();
+    if needs_scaled_basis(first_u + pu1 - 1, u, knots_u, nu0)
+        || needs_scaled_basis(first_v + pv1 - 1, v, knots_v, nv0)
+    {
+        return Ok(super::scaled_point_vjp(
+            (knots_u, first_u, pu1 - 1, u),
+            Some((knots_v, first_v, pv1 - 1, v)),
+            nv,
+            ctrlpts,
+            weights,
+            grad_s,
+            grad_ctrlpts,
+            grad_weights,
+        ));
+    }
     let base0 = (first_u * nv + first_v) * dim;
     let cp0 = &ctrlpts[base0..base0 + dim];
 
@@ -744,6 +761,9 @@ pub(crate) fn accumulate_surface_point_vjp(
     let nv1 = &nders_v[pv1..2 * pv1];
     let mut s_pt = vec![0.0_f64; dim];
     accumulate_surface_point_vjp_precomputed(
+        knots_u,
+        knots_v,
+        v,
         surface.ctrlpts(),
         surface.weights(),
         nv,
@@ -1538,7 +1558,9 @@ pub fn surface_eval_grid_vjp(
                 &mut scratch,
             );
             v_scales[c] = scale_hv;
-            if scale_hv != 1.0 {
+            if scale_hv != 1.0
+                || needs_scaled_basis(span, v, knots_v, &v_ders[c * 2 * pv1..c * 2 * pv1 + pv1])
+            {
                 has_extreme_v_scale = true;
             }
         }
@@ -1574,6 +1596,9 @@ pub fn surface_eval_grid_vjp(
             let nu1 = &u_ders[r * 2 * pu1 + pu1..(r + 1) * 2 * pu1];
             let g_row = &grad_out[r * row_g_stride..(r + 1) * row_g_stride];
             *gu_slot = surface_grid_row_vjp_precomputed(
+                knots_u,
+                knots_v,
+                vs,
                 ctrlpts,
                 weights,
                 pu,
@@ -2014,6 +2039,9 @@ fn alloc_zero_vec(len: usize, reason: &'static str) -> Result<Vec<f64>, NurbsErr
 
 #[allow(clippy::too_many_arguments)]
 fn surface_grid_row_vjp_precomputed(
+    knots_u: &[f64],
+    knots_v: &[f64],
+    vs: &[f64],
     ctrlpts: &[f64],
     weights: Option<&[f64]>,
     pu: usize,
@@ -2166,6 +2194,7 @@ fn surface_grid_row_vjp_precomputed(
 
     if scale_hu != 1.0
         || has_extreme_v_scale
+        || needs_scaled_basis(span_u, u_val, knots_u, nu0)
         || !strip_shift_ok
         || nonrat_overflow_risk
         || (is_rat && strip_w_div.is_none())
@@ -2177,6 +2206,9 @@ fn surface_grid_row_vjp_precomputed(
             let nv1 = &v_ders[c * 2 * pv1 + pv1..(c + 1) * 2 * pv1];
             let gs = &grad_out_row[c * dim..(c + 1) * dim];
             let (du, dv) = accumulate_surface_point_vjp_precomputed(
+                knots_u,
+                knots_v,
+                vs[c],
                 ctrlpts,
                 weights,
                 nv,
@@ -2547,6 +2579,9 @@ pub fn surface_eval_vjp_batch(
                                 let idx = tile_start + t;
                                 let gs = &grad_out[g_base + idx * dim..g_base + (idx + 1) * dim];
                                 let (du, dv) = accumulate_surface_point_vjp_precomputed(
+                                    knots_u,
+                                    knots_v,
+                                    vs[idx],
                                     cp_b,
                                     None,
                                     nv,
@@ -2601,6 +2636,9 @@ pub fn surface_eval_vjp_batch(
                                 let idx = tile_start + t;
                                 let gs = &grad_out[g_base + idx * dim..g_base + (idx + 1) * dim];
                                 let (du, dv) = accumulate_surface_point_vjp_precomputed(
+                                    knots_u,
+                                    knots_v,
+                                    vs[idx],
                                     cp_b,
                                     w_b,
                                     nv,
@@ -2800,7 +2838,9 @@ pub fn surface_eval_grid_vjp_batch(
                 &mut scratch,
             );
             v_scales[c] = scale_hv;
-            if scale_hv != 1.0 {
+            if scale_hv != 1.0
+                || needs_scaled_basis(span, v, knots_v, &v_ders[c * 2 * pv1..c * 2 * pv1 + pv1])
+            {
                 has_extreme_v_scale = true;
             }
         }
@@ -2862,6 +2902,9 @@ pub fn surface_eval_grid_vjp_batch(
                             let nu1 = &u_ders[r * 2 * pu1 + pu1..(r + 1) * 2 * pu1];
                             let g_row = &grad_out[g_base + r * row_g_stride..g_base + (r + 1) * row_g_stride];
                             *gu_slot = surface_grid_row_vjp_precomputed(
+                                knots_u,
+                                knots_v,
+                                vs,
                                 cp_b,
                                 None,
                                 degree_u,
@@ -2932,6 +2975,9 @@ pub fn surface_eval_grid_vjp_batch(
                             let nu1 = &u_ders[r * 2 * pu1 + pu1..(r + 1) * 2 * pu1];
                             let g_row = &grad_out[g_base + r * row_g_stride..g_base + (r + 1) * row_g_stride];
                             *gu_slot = surface_grid_row_vjp_precomputed(
+                                knots_u,
+                                knots_v,
+                                vs,
                                 cp_b,
                                 w_b,
                                 degree_u,

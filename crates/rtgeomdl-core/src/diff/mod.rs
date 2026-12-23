@@ -132,3 +132,76 @@ pub(crate) fn checked_product_3(
         .and_then(|ab| ab.checked_mul(c))
         .ok_or(NurbsError::InvalidRange { reason })
 }
+
+/// Evaluate the adjoint before rounding tiny tensor products. A curve is
+/// the one-column case with constant v basis. Retain the parameter units
+/// of the original knots throughout the contraction.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn scaled_point_vjp(
+    u: (&[f64], usize, usize, f64),
+    v: Option<(&[f64], usize, usize, f64)>,
+    nv: usize,
+    cp: &[f64],
+    weights: Option<&[f64]>,
+    g: &[f64],
+    gp: &mut [f64],
+    mut gw: Option<&mut [f64]>,
+) -> (f64, f64) {
+    use crate::basis::{scaled_basis_jet, ScaledF64 as S};
+    let axis = |(knots, first, p, t)| scaled_basis_jet(first + p, t, knots, p, 1);
+    let a = axis(u);
+    let one = S::from_f64(1.0);
+    let b = v.map(axis).unwrap_or_else(|| vec![one, S::ZERO]);
+    let m = a.len() / 2;
+    let n = b.len() / 2;
+    let first = u.1 * nv + v.map_or(0, |x| x.1);
+    let dim = g.len();
+    let mut terms = Vec::with_capacity(m * n);
+    let mut denom = S::ZERO;
+    let mut peak = S::ZERO;
+    let mut anchor = first;
+    for i in 0..m {
+        for j in 0..n {
+            let idx = first + i * nv + j;
+            let w = weights.map_or(one, |ws| S::from_f64(ws[idx]));
+            let basis = a[i].mul(b[j]);
+            let r = basis.mul(w);
+            if r.larger_abs(peak) {
+                peak = r;
+                anchor = idx;
+            }
+            denom = denom.add(r);
+            terms.push((
+                idx,
+                basis,
+                r,
+                a[i + m].mul(b[j]).mul(w),
+                a[i].mul(b[j + n]).mul(w),
+            ));
+        }
+    }
+    let mut gu = S::ZERO;
+    let mut gv = S::ZERO;
+    for (d, &gd) in g.iter().enumerate() {
+        let origin = S::from_f64(cp[anchor * dim + d]);
+        let delta = |idx: usize| S::from_f64(cp[idx * dim + d]).sub(origin);
+        let mean = terms
+            .iter()
+            .fold(S::ZERO, |acc, &(idx, _, r, _, _)| {
+                acc.add(r.mul(delta(idx)))
+            })
+            .div(denom);
+        let factor = S::from_f64(gd).div(denom);
+        for &(idx, basis, r, ru, rv) in &terms {
+            let adj = factor.mul(delta(idx).sub(mean));
+            gp[idx * dim + d] += factor.mul(r).to_f64();
+            if let Some(ref mut bar) = gw {
+                bar[idx] += adj.mul(basis).to_f64();
+            }
+            gu = gu.add(adj.mul(ru));
+            gv = gv.add(adj.mul(rv));
+        }
+    }
+    (gu.to_f64(), gv.to_f64())
+}

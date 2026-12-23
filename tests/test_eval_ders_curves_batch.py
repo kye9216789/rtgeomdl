@@ -363,3 +363,74 @@ def test_derivative_recovers_underflowed_coordinate_product(reverse):
     )
     ref = [0.0, 4e-250 if reverse else -4e-250, 1.6e-149]
     np.testing.assert_allclose(got[0, 0, :, 0], ref, rtol=2e-14, atol=0.0)
+
+
+def _check_bezier_jet(cp, w, h, u, expected):
+    p = len(cp) - 1
+    knots = np.repeat([0.0, h], p + 1)
+    cp = np.array(cp, dtype=float)[:, None].copy()
+    w = None if w is None else np.array(w, dtype=float)
+    order = len(expected) - 1
+    batch = rtgeomdl.eval_ders_curves_batch(
+        knots, p, cp[None], np.array([u]), order, weights=w
+    )
+    single = rtgeomdl.NurbsCurve(p, cp, knots, w).eval_ders(u, order)
+    for jet in (batch[0, 0], single):
+        np.testing.assert_allclose(jet[:, 0], expected, rtol=3e-14, atol=0.0)
+
+
+@pytest.mark.parametrize("h", [1.0, 1e-80])
+@pytest.mark.parametrize("middle", [None, 1.0, 2.0, 1e20])
+def test_tangent_excludes_stationary_dominant_control(middle, h):
+    w = None if middle is None else [1, middle, 1]
+    m = middle or 1.0
+    # The derivative of both the middle basis and the denominator vanishes.
+    _check_bezier_jet([1, 1e20, 2], w, h, h / 2, [(1.5 + m * 1e20) / (1 + m), 2 / (1 + m) / h])
+
+
+@pytest.mark.parametrize("cp,w,expected", [
+    ([0, 0, 1e300], None, [1e-100]),
+    ([0, 0, 0, 1e300], None, [1e-300, 3e-100]),
+    ([0, 0, 1e200], [1, 1, 1e300], [1e100]),
+])
+def test_basis_underflow_before_contraction(cp, w, expected):
+    _check_bezier_jet(cp, w, 1.0, 1e-200, expected)
+
+
+@pytest.mark.parametrize("h", [1.0, 1e50])
+def test_endpoint_inactive_weight_overflows_ratio(h):
+    _check_bezier_jet([0, 1e-300], [1e-300, 1e300], h, 0.0, [0, 1e300 / h])
+    _check_bezier_jet([1e-300, 0], [1e300, 1e-300], h, h, [0, -1e300 / h])
+
+
+def test_quotient_restores_physical_units_before_rounding():
+    _check_bezier_jet([0, 1e-50], [1, 1e200], 1e200, 0.0, [0, 1e-50, -2e-50])
+    # C(t) = 2t/(1+t), t = u/h. All orders above three round to zero.
+    _check_bezier_jet([0, 1], [1, 2], 1e100, 5e99,
+                      [2/3, 8e-100/9, -32e-200/27, 64e-300/27] + [0.0] * 247)
+
+
+@pytest.mark.parametrize("middle", [None, 1.0, 2.0, 1e20])
+def test_tangent_neighbors_of_stationary_control(middle):
+    # Differentiate the rational quadratic around its symmetry axis.
+    # z = 2u - 1, W = (1+m + (1-m)z²)/2.
+    from decimal import Decimal as D, localcontext
+
+    with localcontext() as ctx:
+        ctx.prec = 110
+        m = D(middle or 1.0)
+        for u in [np.nextafter(0.5, 0.0), np.nextafter(0.5, 1.0)]:
+            z = 2 * D(float(u)) - 1
+            den = 1 + m + (1 - m) * z**2
+            num = D("1.5") * (1 + z**2) + z + m * D("1e20") * (1 - z**2)
+            dnum = 3 * z + 1 - 2 * m * D("1e20") * z
+            slope = 2 * (dnum * den - num * 2 * (1 - m) * z) / den**2
+            w = None if middle is None else [1, middle, 1]
+            _check_bezier_jet([1, 1e20, 2], w, 1.0, u, [float(num / den), float(slope)])
+
+
+def test_nearly_stationary_basis_with_zero_outer_controls():
+    u = np.nextafter(0.5, 0.0)
+    for w in (None, [1, 1, 1]):
+        _check_bezier_jet([0, 1, 0], w, 1.0, u, [0.5, 2 * (1 - 2 * u)])
+    _check_bezier_jet([0, 1, 0], [1, 2, 1], 1.0, u, [2 / 3, 16 * (1 - 2 * u) / 9])

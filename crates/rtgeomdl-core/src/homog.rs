@@ -1,5 +1,86 @@
+use crate::basis::ScaledF64;
 use crate::bezier::binomial;
 use crate::error::NurbsError;
+
+/// Exceptional A4.2 path. Divide each weighted basis jet before multiplying
+/// by controls. The dominant value basis is recovered by partition of unity
+/// for derivatives, avoiding subtraction of two nearly equal quotient terms.
+pub(crate) fn scaled_curve_jet(
+    mut rows: Vec<ScaledF64>,
+    weights: Option<&[f64]>,
+    controls: &[f64],
+    dim: usize,
+    out: &mut [f64],
+    context: &'static str,
+) -> Result<(), NurbsError> {
+    use ScaledF64 as S;
+    let n = controls.len() / dim;
+    let du = rows.len() / n - 1;
+    let order = out.len() / dim - 1;
+    if let Some(w) = weights.filter(|w| w.iter().any(|&v| v != w[0])) {
+        let mut denom = vec![S::ZERO; du + 1];
+        for (row, total) in rows.chunks_exact_mut(n).zip(&mut denom) {
+            for (v, &weight) in row.iter_mut().zip(w) {
+                *v = v.mul(S::from_f64(weight));
+                *total = total.add(*v);
+            }
+        }
+        let pivot = largest_scaled(&rows[..n]);
+        rows.resize((order + 1) * n, S::ZERO);
+        for k in 0..=order {
+            let mut rest = S::ZERO;
+            for j in 0..n {
+                if k > 0 && j == pivot {
+                    continue;
+                }
+                let mut a = rows[k * n + j];
+                for i in 1..=k.min(du) {
+                    let term = denom[i].mul(rows[(k - i) * n + j]);
+                    a = a.sub(term.mul(S::from_f64(binomial(k, i))));
+                }
+                let v = a.div(denom[0]);
+                rows[k * n + j] = v;
+                rest = rest.add(v);
+            }
+            if k > 0 {
+                rows[k * n + pivot] = S::ZERO.sub(rest);
+            }
+        }
+    }
+    out.fill(0.0);
+    for (k, row) in rows.chunks_exact(n).enumerate() {
+        let anchor = largest_scaled(row);
+        for d in 0..dim {
+            let origin = S::from_f64(controls[anchor * dim + d]);
+            let mut sum = S::ZERO;
+            for (j, &nd) in row.iter().enumerate() {
+                let x = S::from_f64(controls[j * dim + d]);
+                sum = sum.add(nd.mul(if k == 0 { x } else { x.sub(origin) }));
+            }
+            let index = k * dim + d;
+            let value = sum.to_f64();
+            if !value.is_finite() {
+                return Err(NurbsError::NonFiniteValue {
+                    context,
+                    index,
+                    value,
+                });
+            }
+            out[index] = value;
+        }
+    }
+    Ok(())
+}
+
+fn largest_scaled(row: &[ScaledF64]) -> usize {
+    let mut best = 0;
+    for j in 1..row.len() {
+        if row[j].larger_abs(row[best]) {
+            best = j;
+        }
+    }
+    best
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomogCurve {
@@ -137,6 +218,7 @@ pub(crate) fn pow2_ceil_scale(w_max: f64) -> (f64, bool, i32) {
     }
 }
 
+#[cfg(feature = "diff")]
 #[inline]
 pub(crate) fn scale_pow2(mut val: f64, mut exp2: i32) -> f64 {
     if val == 0.0 || exp2 == 0 || !val.is_finite() {
@@ -161,6 +243,7 @@ pub(crate) fn scale_pow2(mut val: f64, mut exp2: i32) -> f64 {
     val
 }
 
+#[cfg(feature = "diff")]
 #[inline]
 pub(crate) fn scale_pow2_i64(val: f64, exp2: i64) -> f64 {
     if val == 0.0 || exp2 == 0 || !val.is_finite() {
@@ -179,6 +262,7 @@ pub(crate) fn scale_pow2_i64(val: f64, exp2: i64) -> f64 {
     scale_pow2(val, exp2 as i32)
 }
 
+#[cfg(feature = "diff")]
 #[inline]
 pub(crate) fn div_pow_k_pow2(val: f64, h: f64, k: usize, exp2: i64) -> f64 {
     if val == 0.0 || !val.is_finite() {

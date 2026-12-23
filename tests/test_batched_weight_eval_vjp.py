@@ -721,3 +721,32 @@ def test_r2_per_dim_order_decoupling_active_strip_and_high_n_binomial() -> None:
     d10_single = c10_single.eval_ders(0.37, 1024)
     assert np.all(np.isfinite(d10_single))
     assert np.max(np.abs(d10_single[11:, 0])) == 0.0
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_underflowed_basis_vjp_preserves_tensor_and_weight_terms(transpose):
+    k = np.repeat([0.0, 1.0], 3)
+    l = np.repeat([0.0, 1.0], 2)
+    u, v = np.array([1e-200]), np.array([0.25])
+    cp = np.array([[[0.0], [0.0], [1e100]]])
+    w = np.array([[1.0, 1.0, 1e200]])
+    g = np.array([[[1e100]]])
+    # N2 = 1e-400, W rounds to 1. The upstream gradient rescues
+    # both the weight derivative and the control derivative.
+    curve = curve_eval_vjp_batch(k, 2, cp, u, g, weights=w)
+    np.testing.assert_allclose(curve.grad_u, [2e200], rtol=2e-14)
+    np.testing.assert_allclose(curve.grad_ctrlpts[0, 2, 0], 1e-100, rtol=2e-14)
+    np.testing.assert_allclose(curve.grad_weights[0, 2], 1e-200, rtol=2e-14)
+    c = np.repeat(cp[:, :, None], 2, axis=2)
+    weights = np.repeat(w[:, :, None], 2, axis=2)
+    if transpose:
+        c, weights = c.swapaxes(1, 2).copy(), weights.swapaxes(1, 2).copy()
+        args = (l, k, 1, 2, c, v, u)
+    else:
+        args = (k, l, 2, 1, c, u, v)
+    for result in (surface_eval_vjp_batch(*args, g, weights=weights),
+                   surface_eval_grid_vjp_batch(*args, g[:, :, None], weights=weights)):
+        np.testing.assert_allclose(result.grad_v if transpose else result.grad_u, [2e200], rtol=2e-14)
+        index = (0, 1, 2) if transpose else (0, 2, 1)
+        np.testing.assert_allclose(result.grad_ctrlpts[index], [2.5e-101], rtol=2e-14)
+        np.testing.assert_allclose(result.grad_weights[index], 2.5e-201, rtol=2e-14)

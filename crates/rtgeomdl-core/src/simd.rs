@@ -586,7 +586,7 @@ pub(crate) fn contract_grid_tile_cubic_rat_d3(
 pub(crate) fn dominant_basis(basis: &[f64]) -> usize {
     let mut anchor = 0;
     for j in 1..basis.len() {
-        if basis[j] > basis[anchor] {
+        if basis[j].abs() > basis[anchor].abs() {
             anchor = j;
         }
     }
@@ -594,6 +594,7 @@ pub(crate) fn dominant_basis(basis: &[f64]) -> usize {
 }
 
 struct ContractBasisDersTile<'a> {
+    anchors: &'a [usize],
     spans: &'a [usize],
     ders: &'a [f64],
     ctrlpts: &'a [f64],
@@ -622,10 +623,6 @@ impl WithSimd for ContractBasisDersTile<'_> {
             let first_cp = span - p;
             let ders_sample = &self.ders[i * ders_sample_stride..(i + 1) * ders_sample_stride];
             let sample_out = &mut self.out[i * sample_out_stride..(i + 1) * sample_out_stride];
-            let anchor = dominant_basis(&ders_sample[..basis_stride]);
-            let offset = (first_cp + anchor) * dim;
-            let cp0 = &self.ctrlpts[offset..offset + dim];
-
             {
                 let row_out = &mut sample_out[..dim];
                 let ders_row = &ders_sample[..basis_stride];
@@ -661,10 +658,12 @@ impl WithSimd for ContractBasisDersTile<'_> {
                 }
             }
 
-            let (c0v, c0t) = S::as_simd_f64s(cp0);
             for k in 1..du1 {
                 let row_out = &mut sample_out[k * dim..(k + 1) * dim];
                 let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
+                let anchor = self.anchors[i * self.du + k - 1];
+                let offset = (first_cp + anchor) * dim;
+                let (c0v, c0t) = S::as_simd_f64s(&self.ctrlpts[offset..offset + dim]);
                 let (ov, ot) = S::as_mut_simd_f64s(row_out);
                 let mut initialized = false;
                 for (j, &nd) in ders_row.iter().enumerate() {
@@ -709,6 +708,7 @@ impl WithSimd for ContractBasisDersTile<'_> {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn contract_basis_ders_tile(
+    anchors: &[usize],
     spans: &[usize],
     ders: &[f64],
     ctrlpts: &[f64],
@@ -719,6 +719,7 @@ pub(crate) fn contract_basis_ders_tile(
     out: &mut [f64],
 ) {
     Arch::new().dispatch(ContractBasisDersTile {
+        anchors,
         spans,
         ders,
         ctrlpts,
