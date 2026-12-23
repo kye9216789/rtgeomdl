@@ -1,5 +1,5 @@
 use super::{CurveDersScratch, NurbsCurve, PreparedCurve};
-use crate::basis::Side;
+use crate::basis::{ScaledF64, Side};
 use crate::error::NurbsError;
 use crate::parallel::try_for_each_chunk_1;
 use crate::param::{norm as safe_norm, safe_unit_vec};
@@ -168,69 +168,56 @@ impl NurbsCurve {
         Ok(())
     }
 
+    // Form the determinant before normalizing either vector. Independent
+    // normalization can erase a small transverse acceleration or invent
+    // one on a straight segment. Scaled products also retain the low bits
+    // of the cancellation when the endpoint speed is small.
+    fn velocity_minor(v: &[f64], a: &[f64], i: usize, j: usize) -> ScaledF64 {
+        let s = ScaledF64::from_f64;
+        s(v[i]).mul(s(a[j])).sub(s(v[j]).mul(s(a[i])))
+    }
+
     fn curvature_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
-        let dim = c1.len();
-        if dim <= 4 {
-            let mut t = [0.0_f64; 4];
-            let Some(speed) = safe_unit_vec(c1, &mut t[..dim]) else {
-                return Err(NurbsError::ZeroTangent { u });
-            };
-            let mut a = [0.0_f64; 4];
-            let Some(c2_norm) = safe_unit_vec(c2, &mut a[..dim]) else {
-                if c2.iter().all(|x| x.is_finite()) {
-                    return Ok(0.0);
-                }
-                return Ok(f64::NAN);
-            };
-            let mut a_dot_t = 0.0;
-            for d in 0..dim {
-                a_dot_t += a[d] * t[d];
-            }
-            let mut perp = [0.0_f64; 4];
-            for d in 0..dim {
-                perp[d] = a[d] - a_dot_t * t[d];
-            }
-            let perp_norm = safe_norm(&perp[..dim]);
-            Ok((c2_norm / speed) * (perp_norm / speed))
-        } else {
-            let mut t = vec![0.0_f64; dim];
-            let Some(speed) = safe_unit_vec(c1, &mut t) else {
-                return Err(NurbsError::ZeroTangent { u });
-            };
-            let mut a = vec![0.0_f64; dim];
-            let Some(c2_norm) = safe_unit_vec(c2, &mut a) else {
-                if c2.iter().all(|x| x.is_finite()) {
-                    return Ok(0.0);
-                }
-                return Ok(f64::NAN);
-            };
-            let mut a_dot_t = 0.0;
-            for d in 0..dim {
-                a_dot_t += a[d] * t[d];
-            }
-            let mut perp = vec![0.0_f64; dim];
-            for d in 0..dim {
-                perp[d] = a[d] - a_dot_t * t[d];
-            }
-            let perp_norm = safe_norm(&perp);
-            Ok((c2_norm / speed) * (perp_norm / speed))
+        if c1.len() == 2 {
+            return Self::signed_curvature_2d_from_ders(c1, c2, u).map(f64::abs);
         }
+        let dim = c1.len();
+        let mut stack = [0.0; 8];
+        let mut heap;
+        let buf = if dim <= 4 {
+            &mut stack[..2 * dim]
+        } else {
+            heap = vec![0.0; 2 * dim];
+            &mut heap[..]
+        };
+        let (t, r) = buf.split_at_mut(dim);
+        safe_unit_vec(c1, t).ok_or(NurbsError::ZeroTangent { u })?;
+        // r = v[p] a - a[p] v. Its perpendicular part is v[p] a_perp.
+        // Choosing the largest velocity component keeps the final
+        // projection well conditioned and the work linear in dimension.
+        let p = crate::simd::dominant_basis(c1);
+        let s = ScaledF64::from_f64;
+        let pivot = s(c1[p]);
+        let speed = pivot.div(s(t[p]));
+        let divisor = pivot.mul(speed).mul(speed);
+        for (i, x) in r.iter_mut().enumerate() {
+            *x = Self::velocity_minor(c1, c2, p, i).div(divisor).to_f64();
+        }
+        let along = crate::param::dot(r, t);
+        for (x, &ti) in r.iter_mut().zip(t.iter()) {
+            *x -= along * ti;
+        }
+        Ok(safe_norm(r))
     }
 
     fn signed_curvature_2d_from_ders(c1: &[f64], c2: &[f64], u: f64) -> Result<f64, NurbsError> {
-        let mut t = [0.0_f64; 2];
-        let Some(speed) = safe_unit_vec(&c1[..2], &mut t) else {
-            return Err(NurbsError::ZeroTangent { u });
-        };
-        let mut a = [0.0_f64; 2];
-        let Some(c2_norm) = safe_unit_vec(&c2[..2], &mut a) else {
-            if c2[..2].iter().all(|x| x.is_finite()) {
-                return Ok(0.0);
-            }
-            return Ok(f64::NAN);
-        };
-        let cross = t[0] * a[1] - t[1] * a[0];
-        Ok((c2_norm / speed) * (cross / speed))
+        let mut t = [0.0; 2];
+        safe_unit_vec(c1, &mut t).ok_or(NurbsError::ZeroTangent { u })?;
+        let p = usize::from(c1[1].abs() > c1[0].abs());
+        let speed = ScaledF64::from_f64(c1[p]).div(ScaledF64::from_f64(t[p]));
+        Ok(Self::velocity_minor(c1, c2, 0, 1)
+            .div(speed.mul(speed).mul(speed))
+            .to_f64())
     }
 
     pub fn tangent(&self, u: f64) -> Result<Vec<f64>, NurbsError> {

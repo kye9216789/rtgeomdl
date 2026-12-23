@@ -284,3 +284,37 @@ def test_phase3_batch_diff_geom_signed_curvature_resampling_and_edge_cases():
         ccw.tangent_batch(u[::2])
     with pytest.raises(ValueError, match="C-contiguous"):
         ccw.curvature_batch(u[::2])
+
+
+@pytest.mark.parametrize("dim", [2, 3, 7])
+@pytest.mark.parametrize("drift", [1., np.nextafter(1., 0.), np.nextafter(1., 2.)])
+def test_slow_endpoint_curvature(dim, drift):
+    step = 2.**-27
+    cp = np.zeros((3, dim))
+    cp[1, :2] = step
+    cp[2, :2] = (1., drift)
+    # det(C',C'') = 4 step (drift - 1). Reversing flips orientation.
+    expected = 4 * step * (drift - 1) / (2 * math.sqrt(2) * step)**3
+    for sign, u in [(1, 0.), (-1, 1.)]:
+        c = NurbsCurve(2, cp[::sign].copy(), np.repeat([0., 1.], 3))
+        for got in (c.curvature(u), c.curvature_batch(np.array([u]))[0]):
+            assert got == pytest.approx(abs(expected), rel=2e-14, abs=0.)
+        if dim == 2:
+            for got in (c.signed_curvature_2d(u), c.signed_curvature_2d_batch(np.array([u]))[0]):
+                assert got == pytest.approx(sign * expected, rel=2e-14, abs=0.)
+
+
+@pytest.mark.parametrize("exp", [274, 649])
+def test_curvature_preserves_transverse_acceleration(exp):
+    cp = np.array([[0., 0.], [2.**-401, 0.], [2.**exp, 2.**-801]])
+    c = NurbsCurve(2, cp, np.repeat([0., 1.], 3))
+    assert c.curvature(0.) == pytest.approx(1., rel=1e-14)
+    assert c.signed_curvature_2d(0.) == pytest.approx(1., rel=1e-14)
+
+
+@pytest.mark.parametrize("size,width", [(-1000, 74), (-1000, 75), (1000, -30)])
+def test_tangent_uses_both_coordinate_and_parameter_scale(size, width):
+    h = 2.**width
+    c = NurbsCurve(1, np.array([[0., 0.], [2.**size, 2.**(size-1)]]), np.repeat([0., h], 2))
+    for got in (c.tangent(h/2), c.tangent_batch(np.array([h/2]))[0]):
+        np.testing.assert_allclose(got, np.array([2., 1.])/np.sqrt(5), rtol=1e-15)

@@ -628,11 +628,22 @@ impl NurbsCurve {
 
         let first_cp = span - p;
         let basis_stride = p + 1;
+        let cp = &self.ctrlpts[first_cp * dim..(span + 1) * dim];
+        let bounds = cp_scale_bounds(cp);
+        // The basis range check alone cannot see a small coordinate
+        // divided by a large span (or vice versa). Reserve half the
+        // exponent range for products when choosing local units.
+        let local_scale = if scale_h == 1.0
+            && (bounds.1 < f64::MIN_POSITIVE.sqrt() || bounds.0 > f64::MAX.sqrt())
+        {
+            self.knots[span + 1] - self.knots[span]
+        } else {
+            scale_h
+        };
         // A physical derivative may overflow or vanish even when the
         // local jet is finite. Keep h^k inside the scaled contraction
         // before any refinement exit can round the physical derivative.
-        if matches!(units, JetUnits::Local) && scale_h != 1.0 {
-            let cp = &self.ctrlpts[first_cp * dim..(span + 1) * dim];
+        if matches!(units, JetUnits::Local) && local_scale != 1.0 {
             let rows = crate::homog::curve_shape_rows(
                 first_cp,
                 &self.knots,
@@ -643,10 +654,9 @@ impl NurbsCurve {
                 cp,
                 dim,
             );
-            scaled_curve_jet(rows, cp, dim, out, "eval_ders", scale_h)?;
-            return Ok(scale_h);
+            scaled_curve_jet(rows, cp, dim, out, "eval_ders", local_scale)?;
+            return Ok(local_scale);
         }
-        let bounds = cp_scale_bounds(&self.ctrlpts[first_cp * dim..(span + 1) * dim]);
         if wide_control_range(bounds)
             || needs_extended_jet(span, u, &self.knots, basis_stride, ders_buf)
         {
