@@ -143,7 +143,14 @@ fn wide_weights<'a>(weights: impl Iterator<Item = &'a f64>) -> bool {
     min < f64::EPSILON.cbrt() * max
 }
 
-fn wide_controls<'a>(controls: impl Iterator<Item = &'a f64>) -> bool {
+// Independent coordinate units do not indicate a loss of precision
+// within a coordinate. Only inspect individual axes after a wide span.
+fn wide_controls<'a>(controls: impl Iterator<Item = &'a f64> + Clone, dim: usize) -> bool {
+    wide_range(controls.clone())
+        && (dim == 1 || (0..dim).any(|d| wide_range(controls.clone().skip(d).step_by(dim))))
+}
+
+fn wide_range<'a>(controls: impl Iterator<Item = &'a f64>) -> bool {
     let (min, max) = controls.fold((f64::INFINITY, 0.0_f64), |(lo, hi), &x| {
         let v = x.abs();
         (if v == 0.0 { lo } else { lo.min(v) }, hi.max(v))
@@ -230,18 +237,24 @@ fn tensor_tangent(
     let mut line = vec![S::ZERO; transverse.len()];
     let mut mass = Vec::with_capacity(n);
     let mut points = vec![S::ZERO; n * dim];
+    // Rank-one weights factor as w(i,0) w(0,j) / w(0,0).
+    // Compare exact binary64 products in scaled double-double form so
+    // neither near-separable inputs nor extreme exponents cause snapping.
+    let weight = |i, j| S::from_f64(weights.map_or(1.0, |w| w[index(i, j)]));
+    let separable = weights.is_none()
+        || (1..n).all(|i| {
+            (1..transverse.len()).all(|j| {
+                let lhs = weight(i, j).mul(weight(0, 0));
+                let rhs = weight(i, 0).mul(weight(0, j));
+                !lhs.sub(rhs).larger_abs(S::ZERO)
+            })
+        });
     for i in 0..n {
         for (j, &v) in transverse.iter().enumerate() {
-            line[j] = v.mul(S::from_f64(weights.map_or(1.0, |w| w[index(i, j)])));
+            line[j] = v.mul(weight(if separable { 0 } else { i }, j));
         }
         let total = scaled_sum(line.iter().copied());
-        // Partition of unity makes a constant transverse weight exact.
-        // Do not let a rounded transverse sum perturb stationarity.
-        let uniform = weights.and_then(|w| {
-            let first = w[index(i, 0)];
-            (1..line.len()).all(|j| w[index(i, j)] == first).then_some(first)
-        });
-        mass.push(uniform.map_or(total, S::from_f64));
+        mass.push(if separable { weight(i, 0) } else { total });
         let anchor = largest_scaled(&line);
 
         for d in 0..dim {
@@ -264,7 +277,9 @@ fn tensor_tangent(
             points[i * dim + d] = origin.add(shift.div(total));
         }
     }
-    if weights.is_some() {
+    if !separable {
+        crate::homog::tensor_quotient_derivative(&mut rows, transverse, &mass, weight);
+    } else if weights.is_some() {
         scaled_quotient_rows(&mut rows, &mass, 1);
     }
     let derivative = &rows[n..];

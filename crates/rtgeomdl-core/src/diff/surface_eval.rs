@@ -290,10 +290,13 @@ fn accumulate_surface_point_vjp_precomputed(
     let pv1 = nv0.len();
     if needs_scaled_axis(first_u + pu1 - 1, u, knots_u, nu0, nu1)
         || needs_scaled_axis(first_v + pv1 - 1, v, knots_v, nv0, nv1)
-        || super::wide_controls((first_u..first_u + pu1).flat_map(|i| {
-            let start = (i * nv + first_v) * dim;
-            &ctrlpts[start..start + pv1 * dim]
-        }))
+        || super::wide_controls(
+            (first_u..first_u + pu1).flat_map(|i| {
+                let start = (i * nv + first_v) * dim;
+                &ctrlpts[start..start + pv1 * dim]
+            }),
+            dim,
+        )
         || weights.is_some_and(|w| {
             super::stationary_patch((nu0, nu1), (nv0, nv1), &w[first_u * nv + first_v..], nv)
                 || super::wide_weights((first_u..first_u + pu1).flat_map(|i| {
@@ -2215,6 +2218,7 @@ fn surface_grid_row_vjp_precomputed(
         || super::wide_controls(
             (first_u..first_u + pu1)
                 .flat_map(|i| &ctrlpts[(i * nv + j_min) * dim..(i * nv + j_max + 1) * dim]),
+            dim,
         )
         || !strip_shift_ok
         || nonrat_overflow_risk

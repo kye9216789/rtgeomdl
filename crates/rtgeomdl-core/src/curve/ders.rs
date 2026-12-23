@@ -577,6 +577,12 @@ impl NurbsCurve {
         let basis_stride = p + 1;
         let bounds = cp_scale_bounds(&self.ctrlpts[first_cp * dim..(span + 1) * dim]);
         if wide_control_range(bounds)
+            || (order >= 2
+                && self.weights.is_some()
+                && crate::homog::single_control_axis(
+                    &self.ctrlpts[first_cp * dim..(span + 1) * dim],
+                    dim,
+                ))
             || needs_extended_jet(span, u, &self.knots, basis_stride, ders_buf)
         {
             return extended_sample(
@@ -1348,13 +1354,23 @@ fn eval_curve_tile_rational(
     let mut ad_buf = vec![0.0_f64; sample_stride];
     let mut wd_buf = vec![0.0_f64; order + 1];
 
+    // Consecutive parameters on a span share the same control support.
+    let mut previous = None;
+    let mut single_axis = false;
     for i in 0..spans.len() {
         let u = params_tile[i];
         let first_cp = spans[i] - degree;
         let scale_h = scales_h[i];
         let ders_sample = &ders_tile[i * ders_sample_stride..(i + 1) * ders_sample_stride];
         let sample_out = &mut out[i * sample_stride..(i + 1) * sample_stride];
-        if sample_flags[i].extended {
+        if order >= 2 && previous != Some(first_cp) {
+            previous = Some(first_cp);
+            single_axis = crate::homog::single_control_axis(
+                &ctrlpts[first_cp * dim..(first_cp + basis_stride) * dim],
+                dim,
+            );
+        }
+        if single_axis || sample_flags[i].extended {
             extended_sample(
                 knots,
                 u,

@@ -16,6 +16,46 @@ pub(crate) fn stationary_quotient(value: &[f64], deriv: &[f64], w: f64, dw: f64)
     })
 }
 
+// A coordinate supported by one control is itself a multiple of a
+// rational basis. Its zero neighbors do not enter nonzero range bounds.
+pub(crate) fn single_control_axis(local: &[f64], dim: usize) -> bool {
+    local.contains(&0.0)
+        && (0..dim).any(|d| {
+            local[d..]
+                .iter()
+                .step_by(dim)
+                .filter(|&&v| v != 0.0)
+                .take(2)
+                .count()
+                == 1
+        })
+}
+
+// Strip a common odd significand before taking denominator powers.
+// Every finite positive binary64 weight is an integer times a power
+// of two. Dividing by this gcd is exact in scaled representation.
+fn common_weight_factor(weights: &[f64]) -> ScaledF64 {
+    let mut gcd = 0;
+    for &w in weights {
+        let bits = w.to_bits();
+        let mut mantissa = bits & ((1u64 << 52) - 1);
+        if bits >> 52 != 0 {
+            mantissa |= 1u64 << 52;
+        }
+        if mantissa == 0 {
+            continue;
+        }
+        mantissa >>= mantissa.trailing_zeros();
+        while mantissa != 0 {
+            (gcd, mantissa) = (mantissa, gcd % mantissa);
+        }
+        if gcd == 1 {
+            break;
+        }
+    }
+    ScaledF64::from_f64(gcd.max(1) as f64)
+}
+
 /// Exceptional A4.2 path. Divide each weighted basis jet before multiplying
 /// by controls. The dominant value basis is recovered by partition of unity
 /// for derivatives, avoiding subtraction of two nearly equal quotient terms.
@@ -27,7 +67,8 @@ pub(crate) fn scaled_rational_rows(
 ) -> Vec<ScaledF64> {
     use ScaledF64 as S;
     if let Some(w) = weights.filter(|w| w.iter().any(|&v| v != w[0])) {
-        let weights: Vec<_> = w.iter().copied().map(S::from_f64).collect();
+        let factor = common_weight_factor(w);
+        let weights: Vec<_> = w.iter().map(|&x| S::from_f64(x).div(factor)).collect();
         scaled_quotient_rows(&mut rows, &weights, order);
     }
     debug_assert_eq!(rows.len() % n, 0);
@@ -44,38 +85,89 @@ pub(crate) fn scaled_quotient_rows(rows: &mut Vec<ScaledF64>, w: &[ScaledF64], o
         *total = scaled_sum(row.iter().zip(w).map(|(&v, &weight)| v.mul(weight)));
     }
     rows.resize((order + 1) * n, S::ZERO);
-    // Form the first quotient numerator before any division. Rounding
-    // B/W first can turn an exact stationary coefficient into a small
-    // nonzero multiplier of an arbitrarily large control.
-    if order > 0 && du > 0 {
-        for j in 0..n {
-            rows[n + j] = rows[n + j].mul(denom[0]).sub(rows[j].mul(denom[1]));
-        }
-    }
-    for (i, v) in rows.iter_mut().enumerate() {
-        *v = v.mul(w[i % n]);
-    }
-    let pivot = largest_scaled(&rows[..n]);
+    // Fraction-free Leibniz recurrence. Keep P_k = W^(k+1) (B_j/W)^(k)
+    // until all orders are formed. A rounded lower quotient can turn
+    // exact stationarity into a spurious multiplier of a large control.
+    let mut powers = Vec::with_capacity(order + 2);
+    powers.push(S::from_f64(1.0));
     for k in 0..=order {
+        powers.push(powers[k].mul(denom[0]));
+    }
+    for k in 1..=order {
         for j in 0..n {
-            if k > 0 && j == pivot {
-                rows[k * n + j] = S::ZERO;
-                continue;
-            }
-            let mut a = rows[k * n + j];
-            if k == 1 {
-                rows[n + j] = a.div(denom[0].mul(denom[0]));
-                continue;
-            }
-            for i in 1..=k.min(du) {
-                let term = denom[i].mul(rows[(k - i) * n + j]);
-                a = a.sub(term.mul(S::from_f64(binomial(k, i))));
-            }
-            rows[k * n + j] = a.div(denom[0]);
+            let pos = k * n + j;
+            let leading = rows[pos].mul(powers[k]);
+            let terms = (1..=k.min(du)).map(|i| {
+                let factor = denom[i].mul(powers[i - 1]).mul(S::from_f64(binomial(k, i)));
+                S::ZERO.sub(factor.mul(rows[(k - i) * n + j]))
+            });
+            rows[pos] = scaled_sum(std::iter::once(leading).chain(terms));
         }
-        if k > 0 {
-            rows[k * n + pivot] = S::ZERO.sub(scaled_sum(rows[k * n..(k + 1) * n].iter().copied()));
+    }
+    // Factor w_j out of every order so its rounding cannot perturb
+    // cancellation. Restore the dominant column via partition of unity.
+    let mut pivot = 0;
+    for (k, (row, &power)) in rows.chunks_exact_mut(n).zip(&powers[1..]).enumerate() {
+        for (v, &weight) in row.iter_mut().zip(w) {
+            *v = v.mul(weight);
         }
+        if k == 0 {
+            pivot = largest_scaled(row);
+        } else {
+            row[pivot] = S::ZERO;
+            row[pivot] = S::ZERO.sub(scaled_sum(row.iter().copied()));
+        }
+        for v in row {
+            *v = v.div(power);
+        }
+    }
+}
+
+/// Form the directional quotient numerator in each transverse column
+/// before summation. Independently rounded row masses can destroy an
+/// exact stationary coefficient even for one-ulp weight perturbations.
+#[cfg(feature = "diff")]
+pub(crate) fn tensor_quotient_derivative(
+    axis: &mut [ScaledF64],
+    transverse: &[ScaledF64],
+    mass: &[ScaledF64],
+    weight: impl Fn(usize, usize) -> ScaledF64,
+) {
+    let (b, db) = axis.split_at_mut(mass.len());
+    let columns: Vec<_> = (0..transverse.len())
+        .map(|j| {
+            // A row's own term cancels in B'_i W - B_i W'. Exclude
+            // the dominant contribution before summing its remainder.
+            let pivot = (1..b.len()).fold(0, |best, i| {
+                if b[i]
+                    .mul(weight(i, j))
+                    .larger_abs(b[best].mul(weight(best, j)))
+                {
+                    i
+                } else {
+                    best
+                }
+            });
+            let dot = |row: &[ScaledF64]| {
+                let rest = scaled_sum(
+                    row.iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != pivot)
+                        .map(|(i, &v)| v.mul(weight(i, j))),
+                );
+                (rest, rest.add(row[pivot].mul(weight(pivot, j))))
+            };
+            (pivot, dot(b), dot(db))
+        })
+        .collect();
+    let denom = scaled_sum(b.iter().zip(mass).map(|(&v, &w)| v.mul(w)));
+    let square = denom.mul(denom);
+    for (i, d) in db.iter_mut().enumerate() {
+        let numerator = scaled_sum(columns.iter().zip(transverse).map(|(&(pivot, w, dw), &v)| {
+            let (value, derivative) = if i == pivot { (w.0, dw.0) } else { (w.1, dw.1) };
+            v.mul(d.mul(value).sub(b[i].mul(derivative)))
+        }));
+        *d = mass[i].mul(numerator).div(square);
     }
 }
 

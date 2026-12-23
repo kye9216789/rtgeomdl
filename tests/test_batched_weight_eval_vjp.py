@@ -941,3 +941,96 @@ def test_tensor_transverse_cancellation_preserves_small_tangent():
     # Transverse averages are 1/2 and 3/2.
     for r in (surface_eval_vjp(s, u, v, g), surface_eval_grid_vjp(s, u, v, g[None])):
         np.testing.assert_equal(r.grad_u, [1.])
+
+
+@pytest.mark.parametrize("weights, order, expected", [
+    ([1., 2., 4.], 2, -64 / 27),
+    ([1., 2., 7.], 3, 32 / 3),
+])
+@pytest.mark.parametrize("peak", [1e33, 1e100])
+def test_higher_stationary_rational_derivative(weights, order, expected, peak):
+    # Differentiate the quadratic Bernstein quotient at 1/2. The last
+    # coefficient vanishes before multiplication by the large control.
+    k = np.repeat([0., 1.], 3)
+    w = np.array(weights)
+    cp = np.array([[1.], [2.], [peak]])
+    u = np.array([.5])
+    c = NurbsCurve(2, cp, k, weights=w)
+    g = np.zeros((1, order, 1))
+    g[0, -1, 0] = 1.
+    for got in (c.eval_ders(.5, order)[order, 0],
+                eval_ders_curves_batch(k, 2, cp[None], u, order, weights=w)[0, 0, order, 0],
+                curve_eval_ders_vjp(c, u, order - 1, g).grad_u.item(),
+                curve_eval_ders_vjp_batch(k, 2, cp[None], u, order - 1, g[None], weights=w).grad_u.item()):
+        np.testing.assert_allclose(got, expected, rtol=2e-14)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("v", [.37, np.nextafter(.37, 1.), 1e-200])
+def test_transverse_weight_factor_cancels(transpose, v):
+    k = np.repeat([0., 1.], 3)
+    cp = np.repeat(np.array([1., 1e100, 2.])[:, None, None], 3, axis=1)
+    w = np.outer([1., 4., 9.], [1.125, 2., .75])
+    u, t = np.array([.25]), np.array([v])
+    if transpose:
+        cp, w, u, t = cp.swapaxes(0, 1).copy(), w.T.copy(), t, u
+    s = NurbsSurface(2, 2, cp, k, k, weights=w)
+    g = np.ones((1, 1))
+    for r in (surface_eval_vjp(s, u, t, g), surface_eval_grid_vjp(s, u, t, g[None])):
+        dx, dy = (r.grad_v, r.grad_u) if transpose else (r.grad_u, r.grad_v)
+        np.testing.assert_allclose(dx, [8 / 7], rtol=2e-14)
+        np.testing.assert_equal(dy, [0.])
+
+
+def test_mixed_derivative_cotangent_cancellation():
+    k = np.repeat([0., 1.], 4)
+    cp = np.array([[0.], [2.], [5.], [10.]])
+    g = np.array([[[1e100], [1.], [-1e100]]])
+    c = NurbsCurve(3, cp, k, weights=np.ones(4))
+    # First, second and third derivatives at the left endpoint are all 6.
+    np.testing.assert_equal(curve_eval_ders_vjp(c, np.array([0.]), 2, g).grad_u, [6.])
+
+
+@pytest.mark.parametrize("scale", [.1, .7, 1., 1e-250, 1e250])
+@pytest.mark.parametrize("base", [0., 1.])
+def test_stationary_second_derivative_weight_scale(scale, base):
+    k = np.repeat([0., 1.], 3)
+    w = scale * np.array([1., 2., 4.])
+    cp = np.array([[base], [2 * base], [1e100]])
+    c = NurbsCurve(2, cp, k, weights=w)
+    u, g = np.array([.5]), np.array([[[0.], [1.]]])
+    expected = -64 * base / 27
+    for got in (c.eval_ders(.5, 2)[2, 0],
+                eval_ders_curves_batch(k, 2, cp[None], u, 2, weights=w)[0, 0, 2, 0]):
+        np.testing.assert_allclose(got, expected, rtol=2e-14)
+    if scale == 1e-250:
+        # The unit cotangent gives a weight gradient of order 1e350.
+        with pytest.raises(rtgeomdl.NurbsError, match="grad_weights"):
+            curve_eval_ders_vjp(c, u, 1, g)
+        g *= 1e-100
+    got = curve_eval_ders_vjp(c, u, 1, g).grad_u.item()
+    np.testing.assert_allclose(got, expected * g[0, 1, 0], rtol=2e-14)
+
+
+def test_almost_separable_weight_preserves_stationary_axis_only():
+    k = np.repeat([0., 1.], 3)
+    cp = np.repeat(np.array([1., 1e100, 2.])[:, None, None], 3, axis=1)
+    w = np.outer([1., 4., 9.], [1.125, 2., .75])
+    w[1, 0] = np.nextafter(w[1, 0], 0.)
+    s = NurbsSurface(2, 2, cp, k, k, weights=w)
+    u, v, g = np.array([.25]), np.array([.37]), np.ones((1, 1))
+    # Perturbing the middle row cannot move its U maximum. Exact
+    # binary-input Bernstein differentiation gives a nonzero V tangent.
+    for r in (surface_eval_vjp(s, u, v, g), surface_eval_grid_vjp(s, u, v, g[None])):
+        np.testing.assert_allclose(r.grad_u, [8 / 7], rtol=2e-14)
+        np.testing.assert_allclose(r.grad_v, [4.7990629927906756e83], rtol=2e-14)
+
+
+def test_sparse_coordinate_detection_tracks_unsorted_spans():
+    k = np.repeat([0., 1., 2.], 3)
+    cp = np.array([[1.], [2.], [3.], [0.], [0.], [1e100]])
+    w = np.array([1., 1., 1., 1., 2., 4.])
+    u = np.array([.25, 1.5, 1.5, .75, 1.5])
+    got = eval_ders_curves_batch(k, 2, cp[None], u, 2, weights=w)
+    np.testing.assert_equal(got[0, :, 2, 0], np.zeros(len(u)))
+    np.testing.assert_equal(got[0, [0, 3], 1, 0], [2., 2.])

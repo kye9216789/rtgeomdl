@@ -336,7 +336,7 @@ fn accumulate_curve_point_vjp_precomputed(
     let p1 = n0.len();
     let local = &ctrlpts[first * dim..(first + p1) * dim];
     if super::needs_scaled_axis(first + p1 - 1, u, knots, n0, n1)
-        || super::wide_controls(local.iter())
+        || super::wide_controls(local.iter(), dim)
         || weights.is_some_and(|w| {
             super::wide_weights(w[first..first + p1].iter())
                 || super::stationary_curve(n0, n1, &w[first..first + p1])
@@ -1170,7 +1170,7 @@ fn scaled_curve_ders_vjp(
     let rows = scaled_basis_jet(first + p, u, knots, p, p.min(order + 1));
     let mut rows = scaled_rational_rows(rows, n, ws, order + 1);
     rows.resize((order + 2) * n, S::ZERO);
-    let mut gu = S::ZERO;
+    let mut gu = Vec::with_capacity(g.len());
     let mut bar_w = vec![S::ZERO; n];
     let mut jet = vec![S::ZERO; order + 2];
     let anchors: Vec<_> = rows.chunks_exact(n).map(largest_scaled).collect();
@@ -1188,7 +1188,7 @@ fn scaled_curve_ders_vjp(
             if g[k * dim + d] == 0.0 {
                 continue;
             }
-            gu = gu.add(gd.mul(jet[k + 1]));
+            gu.push(gd.mul(jet[k + 1]));
             for j in 0..n {
                 let r = rows[k * n + j];
                 bar_p[j] = bar_p[j].add(gd.mul(r));
@@ -1215,7 +1215,7 @@ fn scaled_curve_ders_vjp(
             gw[first + j] += v.to_f64();
         }
     }
-    gu.to_f64()
+    crate::homog::scaled_sum(gu.into_iter()).to_f64()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1278,12 +1278,17 @@ fn accumulate_curve_ders_point_vjp_precomputed(
     }
 
     let deg = p1 - 1;
-    // Reverse the individual derivative orders before combining them.
-    // In particular, position has identically zero weight sensitivity
-    // at a clamped endpoint, even for an arbitrarily large cotangent.
-    let mixed = weights.is_some() && g_sample[..eff_order * dim].iter().any(|&g| g != 0.0);
-    if mixed
-        || super::wide_controls(ctrlpts[first * dim..(first + p1) * dim].iter())
+    // Keep order contributions separate at interpolation nodes and
+    // when their cotangents can lose half a significand on addition.
+    // Ordinary mixed samples can share the linear reverse recurrence.
+    let mixed_risk = weights.is_some()
+        && g_sample[..eff_order * dim].iter().any(|&g| g != 0.0)
+        && (nders[..p1].contains(&1.0)
+            || super::wide_range(g_sample[..(eff_order + 1) * dim].iter()));
+    if mixed_risk
+        || (weights.is_some()
+            && crate::homog::single_control_axis(&ctrlpts[first * dim..(first + p1) * dim], dim))
+        || super::wide_controls(ctrlpts[first * dim..(first + p1) * dim].iter(), dim)
         || super::needs_scaled_axis(
             first + deg,
             u,
