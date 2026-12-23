@@ -1811,6 +1811,107 @@ pub(crate) fn needs_scaled_basis(span: usize, u: f64, knots: &[f64], row: &[f64]
     })
 }
 
+/// Represent finite binary64 inputs as integer multiples of one binary unit.
+/// Removing trailing zeros keeps common engineering coordinates small.
+pub(crate) fn integer_grid(values: impl Iterator<Item = f64>) -> (Vec<num_bigint::BigInt>, i32) {
+    use num_bigint::BigInt;
+    let parts: Vec<_> = values
+        .map(|x| {
+            let bits = x.abs().to_bits();
+            let exponent = (bits >> 52) as i32;
+            let mut m = bits & ((1u64 << 52) - 1);
+            if exponent != 0 {
+                m |= 1u64 << 52;
+            }
+            if m == 0 {
+                return (0, 0);
+            }
+            let shift = m.trailing_zeros();
+            let signed = (m >> shift) as i64;
+            (
+                if x.is_sign_negative() {
+                    -signed
+                } else {
+                    signed
+                },
+                exponent.max(1) - 1075 + shift as i32,
+            )
+        })
+        .collect();
+    let unit = parts
+        .iter()
+        .filter(|(m, _)| *m != 0)
+        .map(|(_, e)| *e)
+        .min()
+        .unwrap_or(0);
+    let grid = parts
+        .into_iter()
+        .map(|(m, e)| BigInt::from(m) << (e - unit).max(0) as usize)
+        .collect();
+    (grid, unit)
+}
+
+/// A2.3 on an integer parameter grid. Each level has one common
+/// denominator (the lcm of its active widths times the previous one).
+/// It cancels in the rational quotient. Row k is in grid units.
+pub(crate) fn integer_basis_jet(
+    first: usize,
+    p: usize,
+    knots: &[f64],
+    t: f64,
+    du: usize,
+) -> (Vec<num_bigint::BigInt>, i32) {
+    use num_bigint::BigInt;
+    use num_integer::Integer;
+    let (grid, unit) =
+        integer_grid(std::iter::once(t).chain(knots[first + 1..=first + 2 * p].iter().copied()));
+    let n = p + 1;
+    let mut rows = vec![BigInt::ZERO; (du + 1) * n];
+    rows[p] = 1.into();
+    for q in 1..=p {
+        let start = p - q;
+        let widths: Vec<_> = (start + 1..=p).map(|j| &grid[j + q] - &grid[j]).collect();
+        let common = widths.iter().fold(BigInt::from(1), |x, d| x.lcm(d));
+        let factors: Vec<_> = widths.iter().map(|d| &common / d).collect();
+        for k in (0..=du.min(q)).rev() {
+            let mut left = BigInt::ZERO;
+            for j in start + 1..=p {
+                let v = &rows[k.saturating_sub(1) * n + j] * &factors[j - start - 1];
+                let (right, next) = if k == 0 {
+                    ((&grid[j + q] - &grid[0]) * &v, (&grid[0] - &grid[j]) * v)
+                } else {
+                    let d = v * q;
+                    (-&d, d)
+                };
+                rows[k * n + j - 1] = left + right;
+                left = next;
+            }
+            rows[k * n + p] = left;
+        }
+    }
+    (rows, unit)
+}
+
+impl ScaledF64 {
+    /// Keep two significands without first converting a large integer to f64.
+    pub(crate) fn from_integer(x: &num_bigint::BigInt, unit: i32) -> Self {
+        let shift = x.bits().saturating_sub(106) as usize;
+        let top = u128::try_from(x.magnitude() >> shift).expect("at most 106 bits");
+        let hi = (top >> 53) as f64;
+        let lo = (top & ((1u128 << 53) - 1)) as f64;
+        let sign = if x.sign() == num_bigint::Sign::Minus {
+            -1.0
+        } else {
+            1.0
+        };
+        Self::normalize(
+            sign * hi * 9007199254740992.0,
+            sign * lo,
+            unit + shift as i32,
+        )
+    }
+}
+
 /// Compute physical derivatives without rounding the intermediate basis
 /// to the exponent range of f64. Descending derivative order preserves
 /// the previous degree until both adjacent children have consumed it.

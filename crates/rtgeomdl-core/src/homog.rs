@@ -19,16 +19,11 @@ pub(crate) fn stationary_quotient(value: &[f64], deriv: &[f64], w: f64, dw: f64)
 // A coordinate supported by one control is itself a multiple of a
 // rational basis. Its zero neighbors do not enter nonzero range bounds.
 pub(crate) fn single_control_axis(local: &[f64], dim: usize) -> bool {
-    local.contains(&0.0)
-        && (0..dim).any(|d| {
-            local[d..]
-                .iter()
-                .step_by(dim)
-                .filter(|&&v| v != 0.0)
-                .take(2)
-                .count()
-                == 1
-        })
+    local.contains(&0.0) && (0..dim).any(|d| single_coordinate(&local[d..], dim))
+}
+
+pub(crate) fn single_coordinate(axis: &[f64], dim: usize) -> bool {
+    axis.iter().step_by(dim).filter(|&&v| v != 0.0).take(2).count() == 1
 }
 
 // Strip a common odd significand before taking denominator powers.
@@ -59,7 +54,7 @@ fn common_weight_factor(weights: &[f64]) -> ScaledF64 {
 /// Exceptional A4.2 path. Divide each weighted basis jet before multiplying
 /// by controls. The dominant value basis is recovered by partition of unity
 /// for derivatives, avoiding subtraction of two nearly equal quotient terms.
-pub(crate) fn scaled_rational_rows(
+fn scaled_rational_rows(
     mut rows: Vec<ScaledF64>,
     n: usize,
     weights: Option<&[f64]>,
@@ -75,8 +70,7 @@ pub(crate) fn scaled_rational_rows(
     rows
 }
 
-/// The tensor reduction supplies already scaled transverse weight sums.
-pub(crate) fn scaled_quotient_rows(rows: &mut Vec<ScaledF64>, w: &[ScaledF64], order: usize) {
+fn scaled_quotient_rows(rows: &mut Vec<ScaledF64>, w: &[ScaledF64], order: usize) {
     use ScaledF64 as S;
     let n = w.len();
     let du = rows.len() / n - 1;
@@ -123,52 +117,87 @@ pub(crate) fn scaled_quotient_rows(rows: &mut Vec<ScaledF64>, w: &[ScaledF64], o
     }
 }
 
-/// Form the directional quotient numerator in each transverse column
-/// before summation. Independently rounded row masses can destroy an
-/// exact stationary coefficient even for one-ulp weight perturbations.
-#[cfg(feature = "diff")]
-pub(crate) fn tensor_quotient_derivative(
-    axis: &mut [ScaledF64],
-    transverse: &[ScaledF64],
-    mass: &[ScaledF64],
-    weight: impl Fn(usize, usize) -> ScaledF64,
-) {
-    let (b, db) = axis.split_at_mut(mass.len());
-    let columns: Vec<_> = (0..transverse.len())
-        .map(|j| {
-            // A row's own term cancels in B'_i W - B_i W'. Exclude
-            // the dominant contribution before summing its remainder.
-            let pivot = (1..b.len()).fold(0, |best, i| {
-                if b[i]
-                    .mul(weight(i, j))
-                    .larger_abs(b[best].mul(weight(best, j)))
-                {
-                    i
-                } else {
-                    best
-                }
-            });
-            let dot = |row: &[ScaledF64]| {
-                let rest = scaled_sum(
-                    row.iter()
-                        .enumerate()
-                        .filter(|&(i, _)| i != pivot)
-                        .map(|(i, &v)| v.mul(weight(i, j))),
-                );
-                (rest, rest.add(row[pivot].mul(weight(pivot, j))))
-            };
-            (pivot, dot(b), dot(db))
-        })
-        .collect();
-    let denom = scaled_sum(b.iter().zip(mass).map(|(&v, &w)| v.mul(w)));
-    let square = denom.mul(denom);
-    for (i, d) in db.iter_mut().enumerate() {
-        let numerator = scaled_sum(columns.iter().zip(transverse).map(|(&(pivot, w, dw), &v)| {
-            let (value, derivative) = if i == pivot { (w.0, dw.0) } else { (w.1, dw.1) };
-            v.mul(d.mul(value).sub(b[i].mul(derivative)))
-        }));
-        *d = mass[i].mul(numerator).div(square);
+/// Keep the quotient on the exact input grid when an individually
+/// stationary coefficient can dominate the error of a contraction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn curve_shape_rows(
+    first: usize,
+    knots: &[f64],
+    t: f64,
+    n: usize,
+    order: usize,
+    weights: Option<&[f64]>,
+    controls: &[f64],
+    dim: usize,
+) -> Vec<ScaledF64> {
+    let p = n - 1;
+    let (max, min) = cp_scale_bounds(controls);
+    if let Some(w) = weights.filter(|w| {
+        p > 1
+            && order > 0
+            && w.iter().any(|&x| x != w[0])
+            && (min < f64::EPSILON.sqrt() * max || single_control_axis(controls, dim))
+    }) {
+        let (rows, unit) = crate::basis::integer_basis_jet(first, p, knots, t, p.min(order));
+        return integer_quotient_rows(rows, unit, w, order);
     }
+    let rows = crate::basis::scaled_basis_jet(first + p, t, knots, p, p.min(order));
+    scaled_rational_rows(rows, n, weights, order)
+}
+
+/// For weighted A_j and W=sum A_j, store W^(k+1) (A_j/W)^(k).
+/// The common denominator of the basis and the weight unit cancel.
+fn integer_quotient_rows(
+    mut rows: Vec<num_bigint::BigInt>,
+    unit: i32,
+    weights: &[f64],
+    order: usize,
+) -> Vec<ScaledF64> {
+    use num_bigint::BigInt;
+    use ScaledF64 as S;
+    let n = weights.len();
+    let (w, _) = crate::basis::integer_grid(weights.iter().copied());
+    for (j, a) in rows.iter_mut().enumerate() {
+        *a *= &w[j % n];
+    }
+    let denom: Vec<BigInt> = rows.chunks_exact(n).map(|r| r.iter().sum()).collect();
+    let du = denom.len() - 1;
+    let mut powers = vec![BigInt::from(1)];
+    for i in 0..du {
+        powers.push(&powers[i] * &denom[0]);
+    }
+    let mut power = BigInt::from(1);
+    let mut out = Vec::with_capacity(n * (order + 1));
+    // Only the last du numerator rows are needed by Leibniz's rule.
+    let mut history = vec![BigInt::ZERO; (du + 1) * n];
+    for k in 0..=order {
+        let pos = (k % (du + 1)) * n;
+        for j in 0..n {
+            history[pos + j] = if k <= du {
+                &rows[k * n + j] * &power
+            } else {
+                BigInt::ZERO
+            };
+        }
+        let mut choose = BigInt::from(1);
+        for i in 1..=du.min(k) {
+            choose = choose * (k + 1 - i) / i;
+            let coeff = &choose * &denom[i] * &powers[i - 1];
+            let prev = ((k - i) % (du + 1)) * n;
+            for j in 0..n {
+                let term = &coeff * &history[prev + j];
+                history[pos + j] -= term;
+            }
+        }
+        power *= &denom[0];
+        let scale = S::from_integer(&power, 0);
+        out.extend(
+            history[pos..pos + n]
+                .iter()
+                .map(|v| S::from_integer(v, -unit * k as i32).div(scale)),
+        );
+    }
+    out
 }
 
 /// Keep a lost low-order contribution when large terms cancel later.
@@ -204,7 +233,6 @@ pub(crate) fn scaled_component(
 
 pub(crate) fn scaled_curve_jet(
     rows: Vec<ScaledF64>,
-    weights: Option<&[f64]>,
     controls: &[f64],
     dim: usize,
     out: &mut [f64],
@@ -212,7 +240,7 @@ pub(crate) fn scaled_curve_jet(
 ) -> Result<(), NurbsError> {
     use ScaledF64 as S;
     let n = controls.len() / dim;
-    let rows = scaled_rational_rows(rows, n, weights, out.len() / dim - 1);
+
     out.fill(0.0);
     for (k, row) in rows.chunks_exact(n).enumerate() {
         let anchor = largest_scaled(row);

@@ -16,6 +16,8 @@ parallel = ["dep:rayon", "faer/rayon"]
 diff = []
 
 [dependencies]
+num-bigint = "0.4"
+num-integer = "0.1"
 faer.workspace = true
 pulp.workspace = true
 rayon = { workspace = true, optional = true }

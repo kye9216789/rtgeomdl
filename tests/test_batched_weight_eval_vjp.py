@@ -1034,3 +1034,53 @@ def test_sparse_coordinate_detection_tracks_unsorted_spans():
     got = eval_ders_curves_batch(k, 2, cp[None], u, 2, weights=w)
     np.testing.assert_equal(got[0, :, 2, 0], np.zeros(len(u)))
     np.testing.assert_equal(got[0, [0, 3], 1, 0], [2., 2.])
+
+
+@pytest.mark.parametrize("width", [3., 7., .7])
+@pytest.mark.parametrize("base", [0., 1.])
+def test_stationary_derivative_in_physical_units(width, base):
+    k = np.repeat([0., width], 3)
+    cp = np.array([[base], [2 * base], [1e100]])
+    w = np.array([1., 2., 4.])
+    u = np.array([width / 2])
+    g = np.array([[[0.], [1.]]])
+    c = NurbsCurve(2, cp, k, weights=w)
+    for got in (c.eval_ders(u[0], 2)[2, 0],
+                eval_ders_curves_batch(k, 2, cp[None], u, 2, weights=w)[0, 0, 2, 0],
+                curve_eval_ders_vjp(c, u, 1, g).grad_u.item(),
+                curve_eval_ders_vjp_batch(k, 2, cp[None], u, 1, g[None], weights=w).grad_u.item()):
+        np.testing.assert_allclose(got, -64 * base / (27 * width**2), rtol=2e-14)
+
+
+@pytest.mark.parametrize("separable", [True, False])
+def test_stationary_transverse_mass_in_physical_units(separable):
+    v = float.fromhex("0x1.236789abcdef0p-1")
+    hu, hv = (3., 7.) if separable else (1., 1.)
+    ku, kv = np.repeat([0., hu], 3), np.repeat([0., hv], 3)
+    cp = np.repeat(np.array([1., 1e100, 2.])[:, None, None], 3, axis=1)
+    if separable:
+        w = np.outer([1., 4., 9.], [1.125, 2., .75])
+        middle = 4.
+    else:
+        # Affine Bernstein rows have transverse means 1, 2.5+2v and 9.
+        w = np.array([[1., 1., 1.], [2.5, 3.5, 4.5], [9.-2*v, 10.-2*v, 11.-2*v]])
+        middle = 2.5 + 2*v
+    s = NurbsSurface(2, 2, cp, ku, kv, weights=w)
+    u, t, g = np.array([hu / 4]), np.array([hv * v]), np.ones((1, 1))
+    for r in (surface_eval_vjp(s, u, t, g), surface_eval_grid_vjp(s, u, t, g[None])):
+        np.testing.assert_allclose(r.grad_u, [8 / ((3 + middle) * hu)], rtol=2e-14)
+
+
+def test_offset_sparse_stationary_neighbor_is_not_clipped():
+    origin = 2.**40
+    u = np.nextafter(origin + 1.5, np.inf)
+    t = (u - origin) / 3.
+    cp = np.array([[0.], [0.], [1e100]])
+    k = np.repeat([origin, origin + 3.], 3)
+    w = np.array([1., 2., 4.])
+    # Compute the small difference in original units before dividing.
+    expected = 8e100 * (3 - 2 * (u - origin)) / (27 * (1 + t)**4)
+    c = NurbsCurve(2, cp, k, weights=w)
+    for got in (c.eval_ders(u, 2)[2, 0],
+                eval_ders_curves_batch(k, 2, cp[None], np.array([u]), 2, weights=w)[0, 0, 2, 0]):
+        np.testing.assert_allclose(got, expected, rtol=2e-14)

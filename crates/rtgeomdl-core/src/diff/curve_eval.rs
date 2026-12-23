@@ -1151,8 +1151,8 @@ fn scaled_curve_ders_vjp(
     gp: &mut [f64],
     gw: Option<&mut [f64]>,
 ) -> f64 {
-    use crate::basis::{scaled_basis_jet, ScaledF64 as S};
-    use crate::homog::{largest_scaled, scaled_component, scaled_rational_rows};
+    use crate::basis::ScaledF64 as S;
+    use crate::homog::{curve_shape_rows, largest_scaled, scaled_component};
     let order = g.len() / dim - 1;
     let p = n - 1;
     let ws = weights.map(|w| &w[first..first + n]);
@@ -1167,8 +1167,7 @@ fn scaled_curve_ders_vjp(
     {
         return 0.0;
     }
-    let rows = scaled_basis_jet(first + p, u, knots, p, p.min(order + 1));
-    let mut rows = scaled_rational_rows(rows, n, ws, order + 1);
+    let mut rows = curve_shape_rows(first, knots, u, n, order + 1, ws, local, dim);
     rows.resize((order + 2) * n, S::ZERO);
     let mut gu = Vec::with_capacity(g.len());
     let mut bar_w = vec![S::ZERO; n];

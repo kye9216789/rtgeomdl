@@ -218,85 +218,9 @@ fn needs_scaled_axis(span: usize, t: f64, knots: &[f64], value: &[f64], deriv: &
             .any(|&x| x != 0.0 && x.abs() < f64::MIN_POSITIVE.sqrt())
 }
 
-/// Collapse the transverse basis before contracting the directional
-/// rational derivative. A stationary rational coefficient must multiply
-/// its control only after quotient differentiation.
-fn tensor_tangent(
-    axis: &[crate::basis::ScaledF64],
-    transverse: &[crate::basis::ScaledF64],
-    index: impl Fn(usize, usize) -> usize,
-    cp: &[f64],
-    weights: Option<&[f64]>,
-    g: &[f64],
-) -> crate::basis::ScaledF64 {
-    use crate::basis::ScaledF64 as S;
-    use crate::homog::{largest_scaled, scaled_quotient_rows, scaled_sum};
-    let n = axis.len() / 2;
-    let dim = g.len();
-    let mut rows = axis.to_vec();
-    let mut line = vec![S::ZERO; transverse.len()];
-    let mut mass = Vec::with_capacity(n);
-    let mut points = vec![S::ZERO; n * dim];
-    // Rank-one weights factor as w(i,0) w(0,j) / w(0,0).
-    // Compare exact binary64 products in scaled double-double form so
-    // neither near-separable inputs nor extreme exponents cause snapping.
-    let weight = |i, j| S::from_f64(weights.map_or(1.0, |w| w[index(i, j)]));
-    let separable = weights.is_none()
-        || (1..n).all(|i| {
-            (1..transverse.len()).all(|j| {
-                let lhs = weight(i, j).mul(weight(0, 0));
-                let rhs = weight(i, 0).mul(weight(0, j));
-                !lhs.sub(rhs).larger_abs(S::ZERO)
-            })
-        });
-    for i in 0..n {
-        for (j, &v) in transverse.iter().enumerate() {
-            line[j] = v.mul(weight(if separable { 0 } else { i }, j));
-        }
-        let total = scaled_sum(line.iter().copied());
-        mass.push(if separable { weight(i, 0) } else { total });
-        let anchor = largest_scaled(&line);
-
-        for d in 0..dim {
-            let x = |j| S::from_f64(cp[index(i, j) * dim + d]);
-            // A translated sum can discard the middle term of [M,x,-M].
-            // For same-sign controls, translate to preserve constants exactly.
-            let base = cp[index(i, anchor) * dim + d];
-            let origin = if (0..line.len())
-                .any(|j| cp[index(i, j) * dim + d].is_sign_negative() != base.is_sign_negative())
-            {
-                S::ZERO
-            } else {
-                x(anchor)
-            };
-            let shift = scaled_sum(
-                line.iter()
-                    .enumerate()
-                    .map(|(j, &v)| v.mul(x(j).sub(origin))),
-            );
-            points[i * dim + d] = origin.add(shift.div(total));
-        }
-    }
-    if !separable {
-        crate::homog::tensor_quotient_derivative(&mut rows, transverse, &mass, weight);
-    } else if weights.is_some() {
-        scaled_quotient_rows(&mut rows, &mass, 1);
-    }
-    let derivative = &rows[n..];
-    let pivot = largest_scaled(derivative);
-    scaled_sum(g.iter().enumerate().map(|(d, &gd)| {
-        let origin = points[pivot * dim + d];
-        let tangent = scaled_sum(
-            derivative
-                .iter()
-                .enumerate()
-                .map(|(i, &r)| r.mul(points[i * dim + d].sub(origin))),
-        );
-        tangent.mul(S::from_f64(gd))
-    }))
-}
-
-/// Evaluate the surface adjoint before rounding tiny tensor products.
+/// Exceptional A4.4 contraction on common integer grids. The basis
+/// denominators cancel, including for genuinely nonseparable weights.
+/// Form the scalar objective g·S so no tensor Jacobian is materialized.
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn scaled_point_vjp(
@@ -307,63 +231,54 @@ fn scaled_point_vjp(
     weights: Option<&[f64]>,
     g: &[f64],
     gp: &mut [f64],
-    gw: Option<&mut [f64]>,
+    mut gw: Option<&mut [f64]>,
 ) -> (f64, f64) {
-    use crate::basis::{scaled_basis_jet, ScaledF64 as S};
-    let axis = |(knots, first, p, t)| scaled_basis_jet(first + p, t, knots, p, 1);
-    let a = axis(u);
-    let one = S::from_f64(1.0);
-    let b = axis(v);
-    let m = a.len() / 2;
-    let n = b.len() / 2;
-    let first = u.1 * nv + v.1;
-    let dim = g.len();
-    let mut terms = Vec::with_capacity(m * n);
-    let mut denom = S::ZERO;
-    let mut peak = S::ZERO;
-    let mut anchor = first;
-    for (i, &ai) in a[..m].iter().enumerate() {
-        for (j, &bj) in b[..n].iter().enumerate() {
-            let idx = first + i * nv + j;
-            let w = weights.map_or(one, |ws| S::from_f64(ws[idx]));
-            let basis = ai.mul(bj);
-            let r = basis.mul(w);
-            if r.larger_abs(peak) {
-                peak = r;
-                anchor = idx;
-            }
-            denom = denom.add(r);
-            terms.push((idx, basis, r));
+    use crate::basis::{integer_basis_jet, integer_grid, ScaledF64 as S};
+    use num_bigint::BigInt;
+    let (a, eu) = integer_basis_jet(u.1, u.2, u.0, u.3, 1);
+    let (b, ev) = integer_basis_jet(v.1, v.2, v.0, v.3, 1);
+    let (m, n, dim) = (u.2 + 1, v.2 + 1, g.len());
+    let index = |k: usize| (u.1 + k / n) * nv + v.1 + k % n;
+    let (w, ew) = integer_grid((0..m * n).map(|k| weights.map_or(1.0, |ws| ws[index(k)])));
+    let (points, ec) = integer_grid((0..m * n).flat_map(|k| {
+        let start = index(k) * dim;
+        cp[start..start + dim].iter().copied()
+    }));
+    let (bar, eg) = integer_grid(g.iter().copied());
+    let objective: Vec<BigInt> = points
+        .chunks_exact(dim)
+        .map(|x| x.iter().zip(&bar).map(|(z, h)| z * h).sum())
+        .collect();
+    let mut den = BigInt::ZERO;
+    let mut num = BigInt::ZERO;
+    for k in 0..m * n {
+        let r = &a[k / n] * &b[k % n] * &w[k];
+        den += &r;
+        num += r * &objective[k];
+    }
+    let denom = S::from_integer(&den, 0);
+    let square = S::from_integer(&(&den * &den), 0);
+    let mut du = BigInt::ZERO;
+    let mut dv = BigInt::ZERO;
+    for k in 0..m * n {
+        let (i, j, idx) = (k / n, k % n, index(k));
+        let basis = &a[i] * &b[j];
+        let residual = &objective[k] * &den - &num;
+        let weighted = &residual * &w[k];
+        du += &a[m + i] * &b[j] * &weighted;
+        dv += &a[i] * &b[n + j] * weighted;
+        let r = S::from_integer(&(&basis * &w[k]), 0).div(denom);
+        for (d, &gd) in g.iter().enumerate() {
+            gp[idx * dim + d] += r.mul(S::from_f64(gd)).to_f64();
+        }
+        if let Some(ref mut dst) = gw {
+            dst[idx] += S::from_integer(&(basis * residual), ec + eg - ew)
+                .div(square)
+                .to_f64();
         }
     }
-    let gu = tensor_tangent(&a, &b[..n], |i, j| first + i * nv + j, cp, weights, g);
-    let gv = tensor_tangent(&b, &a[..m], |j, i| first + i * nv + j, cp, weights, g);
-    let mut bar_w = gw.as_ref().map(|_| vec![S::ZERO; terms.len()]);
-    for (d, &gd) in g.iter().enumerate() {
-        let origin = S::from_f64(cp[anchor * dim + d]);
-        let x = |idx: usize| S::from_f64(cp[idx * dim + d]);
-        let average = |base| {
-            crate::homog::scaled_sum(terms.iter().map(|&(idx, _, r)| r.mul(x(idx).sub(base))))
-                .div(denom)
-        };
-        let mean = average(S::ZERO);
-        let shifted = average(origin);
-        let factor = S::from_f64(gd).div(denom);
-        for (pos, &(idx, basis, r)) in terms.iter().enumerate() {
-            gp[idx * dim + d] += factor.mul(r).to_f64();
-            if let Some(ref mut bar) = bar_w {
-                bar[pos] = bar[pos].add(
-                    factor
-                        .mul(point_residual(x(idx), origin, mean, shifted))
-                        .mul(basis),
-                );
-            }
-        }
-    }
-    if let (Some(dst), Some(bar)) = (gw, bar_w) {
-        for ((idx, _, _), w) in terms.into_iter().zip(bar) {
-            dst[idx] += w.to_f64();
-        }
-    }
-    (gu.to_f64(), gv.to_f64())
+    (
+        S::from_integer(&du, ec + eg - eu).div(square).to_f64(),
+        S::from_integer(&dv, ec + eg - ev).div(square).to_f64(),
+    )
 }

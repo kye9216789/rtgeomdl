@@ -577,12 +577,6 @@ impl NurbsCurve {
         let basis_stride = p + 1;
         let bounds = cp_scale_bounds(&self.ctrlpts[first_cp * dim..(span + 1) * dim]);
         if wide_control_range(bounds)
-            || (order >= 2
-                && self.weights.is_some()
-                && crate::homog::single_control_axis(
-                    &self.ctrlpts[first_cp * dim..(span + 1) * dim],
-                    dim,
-                ))
             || needs_extended_jet(span, u, &self.knots, basis_stride, ders_buf)
         {
             return extended_sample(
@@ -632,8 +626,13 @@ impl NurbsCurve {
             }
             Some(weights) => {
                 let force_w_norm = cp_needs_weight_norm(bounds.0, bounds.1);
+                let sparse = order >= 2
+                    && crate::homog::single_control_axis(
+                        &self.ctrlpts[first_cp * dim..(span + 1) * dim],
+                        dim,
+                    );
                 let scale_h = rational_sample(
-                    false,
+                    sparse, false,
                     &self.knots,
                     u, &self.ctrlpts, weights, first_cp, basis_stride, ders_buf, du, order, dim,
                     force_w_norm, scale_h, ad_buf, wd_buf, out, "eval_ders",
@@ -1187,23 +1186,58 @@ fn extended_sample(
     out: &mut [f64],
     context: &'static str,
 ) -> Result<f64, NurbsError> {
-    let p = n - 1;
-    let du = p.min(out.len() / dim - 1);
-    let rows = scaled_basis_jet(first + p, u, knots, p, du);
     let cp = &ctrlpts[first * dim..(first + n) * dim];
-    scaled_curve_jet(
-        rows,
+    let rows = crate::homog::curve_shape_rows(
+        first,
+        knots,
+        u,
+        n,
+        out.len() / dim - 1,
         weights.map(|w| &w[first..first + n]),
         cp,
         dim,
-        out,
-        context,
-    )?;
+    );
+    scaled_curve_jet(rows, cp, dim, out, context)?;
     Ok(1.0)
+}
+
+// Sparse support alone is harmless. Recompute only if cancellation
+// in W C^(k) = A^(k) - sum binom(k,i) W^(i) C^(k-i) can erase
+// more than 12 bits (4096 eps is about 9e-13 per rounded term).
+// Include the shifted position at order zero.
+#[inline(never)]
+fn sparse_cancellation(
+    local: &[f64],
+    dim: usize,
+    du: usize,
+    order: usize,
+    ad_buf: &[f64],
+    wd_buf: &[f64],
+    sample_out: &[f64],
+) -> bool {
+    for d in 0..dim {
+        if !crate::homog::single_coordinate(&local[d..], dim) {
+            continue;
+        }
+        for k in 2..=order {
+            let pos = k * dim + d;
+            let lhs = (sample_out[pos] * wd_buf[0]).abs();
+            let mut bound = ad_buf[pos].abs();
+            for i in 1..=k.min(du) {
+                bound +=
+                    (crate::bezier::binomial(k, i) * wd_buf[i] * sample_out[pos - i * dim]).abs();
+            }
+            if lhs * 4096.0 < bound {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rational_sample(
+    sparse: bool,
     refined: bool,
     knots: &[f64],
     u: f64,
@@ -1245,7 +1279,8 @@ fn rational_sample(
     };
     let offset = (first_cp + anchor) * dim;
     let cp0 = &ctrlpts[offset..offset + dim];
-    let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, cp0);
+    // The ordinary control bound already excludes overflow in a difference.
+    let shift_ok = !force_w_norm || span_shift_finite(ctrlpts, first_cp, basis_stride, cp0);
     let inv_scale = 1.0 / scale;
     let use_mul = inv_scale.is_finite();
     ad_buf.fill(0.0);
@@ -1300,9 +1335,14 @@ fn rational_sample(
         if lost_scale
             || !w_k.is_finite()
             || ad_row.iter().any(|v| !v.is_finite())
-            || (k == 1 && !span_weights_equal && crate::homog::stationary_quotient(
-                &ders_sample[..basis_stride], ders_row, wd_buf[0], w_k,
-            ))
+            || (k == 1
+                && !span_weights_equal
+                && crate::homog::stationary_quotient(
+                    &ders_sample[..basis_stride],
+                    ders_row,
+                    wd_buf[0],
+                    w_k,
+                ))
             || (k > 0 && ders_row[anchor] == 0.0 && w_k == 0.0)
             || (refined
                 && k > 0
@@ -1317,6 +1357,20 @@ fn rational_sample(
         return extended(sample_out);
     }
     rat_deriv_quotient_1d_unchecked(ad_buf, wd_buf, dim, order, u, sample_out)?;
+    if sparse
+        && !span_weights_equal
+        && sparse_cancellation(
+            &ctrlpts[first_cp * dim..(first_cp + basis_stride) * dim],
+            dim,
+            du,
+            order,
+            ad_buf,
+            wd_buf,
+            sample_out,
+        )
+    {
+        return extended(sample_out);
+    }
     if shift_ok {
         for d in 0..dim {
             sample_out[d] += cp0[d];
@@ -1370,7 +1424,7 @@ fn eval_curve_tile_rational(
                 dim,
             );
         }
-        if single_axis || sample_flags[i].extended {
+        if sample_flags[i].extended {
             extended_sample(
                 knots,
                 u,
@@ -1385,6 +1439,7 @@ fn eval_curve_tile_rational(
             continue;
         }
         let remaining_scale = rational_sample(
+            single_axis,
             sample_flags[i].refined,
             knots,
             u, ctrlpts, weights, first_cp, basis_stride, ders_sample, du, order, dim,
