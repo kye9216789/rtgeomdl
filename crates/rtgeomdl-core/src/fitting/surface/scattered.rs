@@ -1118,7 +1118,8 @@ const MIN_BASIS_SUPPORT: f64 = 1e-4;
 pub(crate) struct FairnessNullspace {
     basis: Vec<Vec<f64>>,
     anchors: Vec<usize>,
-    connected_lambda: Option<f64>,
+    physical_lambda: f64,
+    connected: bool,
 }
 
 type KnotBlock = (usize, usize, Vec<(f64, usize)>);
@@ -1331,7 +1332,8 @@ fn build_affine_nullspace(
     Some(FairnessNullspace {
         basis: cols,
         anchors,
-        connected_lambda: (blocks_u.len() == 1 && blocks_v.len() == 1).then_some(physical_lambda),
+        physical_lambda,
+        connected: blocks_u.len() == 1 && blocks_v.len() == 1,
     })
 }
 
@@ -2092,17 +2094,30 @@ fn solve_pdm_large_lambda_woodbury(
         rows, norm_pts, weights, &ns.basis, dim, degree_u, degree_v, nv,
     )?;
     let r_mat = thin_qr_mgs(&mut q_cols)?;
-    let data_norm = norm(&b0);
+    // Each spatial coordinate is an independent right-hand side. A large
+    // affine component must not hide curvature on a smaller axis.
+    let column_norms = |data: &[f64]| {
+        let mut norms = vec![0.0_f64; dim];
+        for row in data.chunks_exact(dim) {
+            for (n, &v) in norms.iter_mut().zip(row) {
+                *n = n.hypot(v);
+            }
+        }
+        norms
+    };
+    let data_norms = column_norms(&b0);
     let mut r0 = b0;
     let qt_b0 = project_out_orthonormal_rows(&q_cols, &mut r0, active_m, dim);
     let inv_lam = 1.0 / smoothing_lambda;
     // On a connected unit domain the large-penalty limit is the QR
     // projection onto the analytical nullspace. Never infer that limit
     // merely from a large diagonal on a single narrow panel.
-    let at_limit = ns
-        .connected_lambda
-        .is_some_and(|lambda| lambda * f64::EPSILON >= active_m as f64);
-    if n_free == 0 || at_limit || norm(&r0) <= 32.0 * f64::EPSILON * data_norm {
+    let at_limit = ns.connected && ns.physical_lambda * f64::EPSILON >= active_m as f64;
+    let affine = column_norms(&r0)
+        .iter()
+        .zip(data_norms)
+        .all(|(&residual, scale)| residual <= 32.0 * f64::EPSILON * scale);
+    if n_free == 0 || at_limit || affine {
         let c0 = solve_upper_triangular(&r_mat, k, &qt_b0, dim)?;
         return Ok(combine_nullspace_and_delta(
             &ns.basis,
@@ -2390,7 +2405,7 @@ fn solve_pdm_surface(
         short_bezier_edge(knots_v, degree_v, nv),
     ];
     if let Some(lambda) = nullspace
-        .and_then(|ns| ns.connected_lambda)
+        .map(|ns| ns.physical_lambda)
         .filter(|&x| x > 0.0 && edges != [None; 2])
     {
         for (edge, spans, vals, params, knots, p) in [

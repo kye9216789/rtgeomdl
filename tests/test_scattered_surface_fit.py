@@ -784,3 +784,39 @@ def test_scattered_bilinear_endpoint_differences(h):
     np.testing.assert_allclose(
         fit.surface.ctrlpts.reshape(-1, 3), ref, rtol=0, atol=1e-11
     )
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e16, 1e80])
+def test_scattered_curvature_is_independent_of_other_coordinates(scale):
+    t, w = np.polynomial.legendre.leggauss(5)
+    t, w = (t + 1) / 2, w / 2
+    h = 1e-8
+    u, v = [
+        a.ravel() for a in np.meshgrid(np.r_[h * t, h + (1 - h) * t], t, indexing="ij")
+    ]
+    z = np.r_[np.zeros(25), np.repeat(t * t, 5)]
+    result = rt.fit_scattered_surface(
+        np.c_[scale * u, scale * v, z],
+        2,
+        2,
+        6,
+        3,
+        knots_u=np.repeat([0.0, h, 1.0], 3),
+        knots_v=np.repeat([0.0, 1.0], 3),
+        params_u=u,
+        params_v=v,
+        point_weights=np.outer(np.r_[w, w], w).ravel(),
+        smoothing_lambda=1.0,
+        reparam="none",
+    )
+    basis = np.c_[(1 - t) ** 2, 2 * t * (1 - t), t * t]
+    design = np.vstack(
+        [np.sqrt(w[:, None]) * basis, np.array([2.0, -4.0, 2.0]) / (1 - h) ** 1.5]
+    )
+    ref = np.linalg.lstsq(design, np.r_[np.sqrt(w) * t * t, 0.0], rcond=None)[0]
+    np.testing.assert_allclose(
+        result.surface.ctrlpts[3:, :, 2],
+        np.tile(ref[:, None], (1, 3)),
+        rtol=0,
+        atol=1e-11,
+    )
