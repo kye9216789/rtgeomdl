@@ -1118,6 +1118,7 @@ const MIN_BASIS_SUPPORT: f64 = 1e-4;
 pub(crate) struct FairnessNullspace {
     basis: Vec<Vec<f64>>,
     anchors: Vec<usize>,
+    connected_lambda: Option<f64>,
 }
 
 type KnotBlock = (usize, usize, Vec<(f64, usize)>);
@@ -1156,7 +1157,8 @@ fn collect_knot_blocks(knots: &[f64], degree: usize, n_ctrl: usize) -> Option<Ve
     }
 }
 
-pub(crate) fn build_affine_nullspace(
+#[allow(clippy::too_many_arguments)]
+fn build_affine_nullspace(
     knots_u: &[f64],
     knots_v: &[f64],
     degree_u: usize,
@@ -1164,6 +1166,8 @@ pub(crate) fn build_affine_nullspace(
     nu: usize,
     nv: usize,
     fairness: &[(usize, usize, f64)],
+    physical_lambda: f64,
+    edges: [Option<usize>; 2],
 ) -> Option<FairnessNullspace> {
     const MAX_NULLSPACE_DIM: usize = 512;
     let n_total = nu.checked_mul(nv)?;
@@ -1189,17 +1193,6 @@ pub(crate) fn build_affine_nullspace(
     if k_est == 0 || k_est >= n_total || k_est > MAX_NULLSPACE_DIM {
         return None;
     }
-    let gu = if degree_u >= 2 {
-        Some(greville_abscissae(degree_u, knots_u).ok()?)
-    } else {
-        None
-    };
-    let gv = if degree_v >= 2 {
-        Some(greville_abscissae(degree_v, knots_v).ok()?)
-    } else {
-        None
-    };
-
     let mut cols: Vec<Vec<f64>> = Vec::with_capacity(k_est);
     for (u_lo, u_hi, u_creases) in &blocks_u {
         for (v_lo, v_hi, v_creases) in &blocks_v {
@@ -1213,20 +1206,27 @@ pub(crate) fn build_affine_nullspace(
             cols.push(c_const);
             // Unit ramps on successive crease intervals remain independent
             // even when a terminal interval is much shorter than its neighbor.
-            for (axis, start, end, knots, greville) in [
-                (true, *u_lo, *u_hi, u_creases, gu.as_ref()),
-                (false, *v_lo, *v_hi, v_creases, gv.as_ref()),
+            for (axis, start, end, creases, knots, degree) in [
+                (true, *u_lo, *u_hi, u_creases, knots_u, degree_u),
+                (false, *v_lo, *v_hi, v_creases, knots_v, degree_v),
             ] {
-                let Some(g) = greville else { continue };
-                if end - start < 2 {
+                if degree < 2 || end - start < 2 {
                     continue;
                 }
-                let mut lo = g[start];
-                for hi in knots.iter().map(|x| x.0).chain([g[end - 1]]) {
+                // Normalize before averaging to preserve sub-ulp offsets of
+                // interior Greville points. Include the exterior knots of
+                // unclamped patches so the endpoint ramps stay affine.
+                let mut lo = knots[start];
+                for hi in creases.iter().map(|x| x.0).chain([knots[end + degree]]) {
+                    let local = knots[start..=end + degree]
+                        .iter()
+                        .map(|&t| safe_norm_ratio(t, lo, hi))
+                        .collect::<Option<Vec<_>>>()?;
+                    let ramp = greville_abscissae(degree, &local).ok()?;
                     let mut col = vec![0.0; n_total];
                     for i in *u_lo..*u_hi {
                         for j in *v_lo..*v_hi {
-                            col[i * nv + j] = safe_norm_ratio(g[if axis { i } else { j }], lo, hi)?;
+                            col[i * nv + j] = ramp[if axis { i } else { j } - start];
                         }
                     }
                     cols.push(col);
@@ -1236,6 +1236,11 @@ pub(crate) fn build_affine_nullspace(
         }
     }
 
+    if edges != [None; 2] {
+        for col in &mut cols {
+            transform_edge_controls(col, 1, nv, degree_u, degree_v, edges, false);
+        }
+    }
     let k_null = cols.len();
     for j in 0..k_null {
         for _ in 0..2 {
@@ -1326,6 +1331,7 @@ pub(crate) fn build_affine_nullspace(
     Some(FairnessNullspace {
         basis: cols,
         anchors,
+        connected_lambda: (blocks_u.len() == 1 && blocks_v.len() == 1).then_some(physical_lambda),
     })
 }
 
@@ -2090,7 +2096,13 @@ fn solve_pdm_large_lambda_woodbury(
     let mut r0 = b0;
     let qt_b0 = project_out_orthonormal_rows(&q_cols, &mut r0, active_m, dim);
     let inv_lam = 1.0 / smoothing_lambda;
-    if n_free == 0 || inv_lam == 0.0 || norm(&r0) <= 32.0 * f64::EPSILON * data_norm {
+    // On a connected unit domain the large-penalty limit is the QR
+    // projection onto the analytical nullspace. Never infer that limit
+    // merely from a large diagonal on a single narrow panel.
+    let at_limit = ns
+        .connected_lambda
+        .is_some_and(|lambda| lambda * f64::EPSILON >= active_m as f64);
+    if n_free == 0 || at_limit || norm(&r0) <= 32.0 * f64::EPSILON * data_norm {
         let c0 = solve_upper_triangular(&r_mat, k, &qt_b0, dim)?;
         return Ok(combine_nullspace_and_delta(
             &ns.basis,
@@ -2297,6 +2309,64 @@ fn solve_pdm_large_lambda(
     )
 }
 
+// A terminal Bezier segment adjacent to a C0 crease has no shared
+// interior coefficients. Change coordinates before the derivative Gram
+// loses more than half the mantissa to h^(1-2d) scaling.
+fn short_bezier_edge(knots: &[f64], p: usize, n: usize) -> Option<usize> {
+    if n <= p + 1 || knots[0] != knots[p] || knots[n] != knots[n + p] {
+        return None;
+    }
+    let first = safe_norm_ratio(knots[p + 1], knots[p], knots[n])?;
+    let last = safe_norm_ratio(-knots[n - 1], -knots[n], -knots[p])?;
+    let power = if p == 1 { 1 } else { 3 };
+    if first <= last && first.powi(power) < f64::EPSILON.sqrt() && knots[p + 1] == knots[2 * p] {
+        Some(0)
+    } else if last.powi(power) < f64::EPSILON.sqrt() && knots[n - 1] == knots[n - p] {
+        Some(n - 1)
+    } else {
+        None
+    }
+}
+
+// The inner endpoint stores the common value, the outer endpoint the
+// difference, and interior coefficients the departures from the chord.
+// Analytical nullspace columns are exactly affine here.
+fn transform_edge_controls(
+    cp: &mut [f64],
+    dim: usize,
+    nv: usize,
+    p: usize,
+    q: usize,
+    edges: [Option<usize>; 2],
+    restore: bool,
+) {
+    for (edge, degree, stride, width) in
+        [(edges[0], p, nv * dim, nv * dim), (edges[1], q, dim, dim)]
+    {
+        let Some(i) = edge else { continue };
+        let row_len = if stride == dim { nv * dim } else { cp.len() };
+        for row in cp.chunks_mut(row_len) {
+            for d in 0..width {
+                let index = |j: usize| (if i == 0 { j } else { i - j }) * stride + d;
+                let common = row[index(degree)];
+                let delta = row[index(0)];
+                for j in 1..degree {
+                    if restore {
+                        row[index(j)] += common + (degree - j) as f64 / degree as f64 * delta;
+                    } else {
+                        row[index(j)] = 0.0;
+                    }
+                }
+                row[index(0)] = if restore {
+                    common + delta
+                } else {
+                    delta - common
+                };
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_pdm_surface(
     us: &[f64],
@@ -2314,15 +2384,115 @@ fn solve_pdm_surface(
     smoothing_lambda: f64,
     nullspace: Option<&FairnessNullspace>,
 ) -> Result<Vec<f64>, NurbsError> {
-    let rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
+    let mut rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
+    let edges = [
+        short_bezier_edge(knots_u, degree_u, nu),
+        short_bezier_edge(knots_v, degree_v, nv),
+    ];
+    if let Some(lambda) = nullspace
+        .and_then(|ns| ns.connected_lambda)
+        .filter(|&x| x > 0.0 && edges != [None; 2])
+    {
+        for (edge, spans, vals, params, knots, p) in [
+            (
+                edges[0],
+                &rows.spans_u,
+                &mut rows.vals_u,
+                us,
+                knots_u,
+                degree_u,
+            ),
+            (
+                edges[1],
+                &rows.spans_v,
+                &mut rows.vals_v,
+                vs,
+                knots_v,
+                degree_v,
+            ),
+        ] {
+            if let Some(i) = edge {
+                for ((&span, basis), &u) in
+                    spans.iter().zip(vals.chunks_exact_mut(p + 1)).zip(params)
+                {
+                    if span == i || span == i + p {
+                        let outer = i + p - span;
+                        let t = safe_norm_ratio(u, knots[span], knots[span + 1]).ok_or(
+                            NurbsError::InvalidRange {
+                                reason: "invalid terminal knot span",
+                            },
+                        )?;
+                        basis[outer] = if outer == 0 { 1.0 - t } else { t };
+                        basis[p - outer] = 1.0;
+                    }
+                }
+            }
+        }
+        let penalty = surface_fairness_lower_triplets(
+            knots_u, degree_u, nu, knots_v, degree_v, nv, lambda, edges,
+        )?;
+        let ns = build_affine_nullspace(
+            knots_u,
+            knots_v,
+            degree_u,
+            degree_v,
+            nu,
+            nv,
+            &penalty.entries,
+            lambda,
+            edges,
+        );
+        let mut cp = solve_pdm_rows(
+            &rows,
+            norm_pts,
+            weights,
+            dim,
+            degree_u,
+            degree_v,
+            nu,
+            nv,
+            &penalty.entries,
+            penalty.multiplier,
+            ns.as_ref(),
+        )?;
+        transform_edge_controls(&mut cp, dim, nv, degree_u, degree_v, edges, true);
+        return Ok(cp);
+    }
+    solve_pdm_rows(
+        &rows,
+        norm_pts,
+        weights,
+        dim,
+        degree_u,
+        degree_v,
+        nu,
+        nv,
+        fairness,
+        smoothing_lambda,
+        nullspace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_pdm_rows(
+    rows: &BasisRows2d,
+    norm_pts: &[f64],
+    weights: Option<&[f64]>,
+    dim: usize,
+    degree_u: usize,
+    degree_v: usize,
+    nu: usize,
+    nv: usize,
+    fairness: &[(usize, usize, f64)],
+    smoothing_lambda: f64,
+    nullspace: Option<&FairnessNullspace>,
+) -> Result<Vec<f64>, NurbsError> {
     let PdmNormalSystem {
         triplets: base_triplets,
         rhs,
         max_diag,
         has_unsupported_cp,
-    } = assemble_pdm_normal_triplets(
-        &rows, norm_pts, weights, dim, degree_u, degree_v, nu, nv,
-    )?;
+    } = assemble_pdm_normal_triplets(rows, norm_pts, weights, dim, degree_u, degree_v, nu, nv)?;
     let n_total = nu * nv;
     let fair_diag = fairness_max_diag(fairness);
     if smoothing_lambda > 0.0 {
@@ -2330,7 +2500,7 @@ fn solve_pdm_surface(
             fair_diag > 0.0 && max_diag > 0.0 && smoothing_lambda * fair_diag >= 1e10 * max_diag;
         if extreme_lambda_regime {
             if let Ok(sol) = solve_pdm_large_lambda(
-                &rows,
+                rows,
                 &base_triplets,
                 norm_pts,
                 weights,
@@ -2373,7 +2543,7 @@ fn solve_pdm_surface(
                     && smoothing_lambda * fair_diag >= 1e3 * max_diag
                 {
                     solve_pdm_large_lambda(
-                        &rows,
+                        rows,
                         &base_triplets,
                         norm_pts,
                         weights,
@@ -2398,9 +2568,9 @@ fn solve_pdm_surface(
         match solve_sparse_spd_multi_rhs(n_total, &base_triplets, &rhs, dim, LinalgPar::Seq) {
             Ok(sol) => return Ok(sol),
             Err(NurbsError::SingularSystem { .. }) => {
-                if let Ok(sol) = solve_pdm_dense_qr(
-                    &rows, norm_pts, weights, dim, degree_u, degree_v, nu, nv,
-                ) {
+                if let Ok(sol) =
+                    solve_pdm_dense_qr(rows, norm_pts, weights, dim, degree_u, degree_v, nu, nv)
+                {
                     return Ok(sol);
                 }
             }
@@ -2971,6 +3141,19 @@ fn assemble_metric_system_nd(
     }
 
     if smoothing_lambda > 0.0 {
+        // Use the same units on both sides of the LM system if restoring
+        // the physical penalty would overflow the matrix.
+        let smoothing_lambda = if !(smoothing_lambda * fairness_max_diag(fairness)).is_finite() {
+            for (_, _, v) in &mut triplets {
+                *v /= smoothing_lambda;
+            }
+            for v in diag.iter_mut().chain(grad.iter_mut()) {
+                *v /= smoothing_lambda;
+            }
+            1.0
+        } else {
+            smoothing_lambda
+        };
         let (_, ep) =
             deflated_fairness_energy_and_grad(surface.ctrlpts(), dim, fairness, nullspace);
         for (g_slot, &ep_val) in grad.iter_mut().zip(ep.iter()) {
@@ -3524,16 +3707,24 @@ pub fn fit_scattered_surface(
         knots_v,
         init_params,
     )?;
-    let fairness =
-        surface_fairness_lower_triplets(&ku, degree_u, num_ctrlpts_u, &kv, degree_v, num_ctrlpts_v, eff_lambda)?;
-    if eff_lambda > 0.0 {
-        let fair_max = fairness_max_abs(&fairness);
-        if !(eff_lambda * fair_max).is_finite() {
-            return Err(NurbsError::InvalidRange {
-                reason: "smoothing_lambda multiplied by fairness matrix overflows f64",
-            });
-        }
+    let penalty = surface_fairness_lower_triplets(
+        &ku,
+        degree_u,
+        num_ctrlpts_u,
+        &kv,
+        degree_v,
+        num_ctrlpts_v,
+        eff_lambda,
+        [None; 2],
+    )?;
+    let fairness = penalty.entries;
+    if eff_lambda > 1.0 && !(eff_lambda * fairness_max_abs(&fairness)).is_finite() {
+        return Err(NurbsError::InvalidRange {
+            reason: "smoothing_lambda multiplied by fairness matrix overflows f64",
+        });
     }
+    let physical_lambda = eff_lambda;
+    let eff_lambda = penalty.multiplier;
     let nullspace = build_affine_nullspace(
         &ku,
         &kv,
@@ -3542,6 +3733,8 @@ pub fn fit_scattered_surface(
         num_ctrlpts_u,
         num_ctrlpts_v,
         &fairness,
+        physical_lambda,
+        [None; 2],
     );
 
     let (mut cur_u, mut cur_v) = parameterize_scattered_surface(

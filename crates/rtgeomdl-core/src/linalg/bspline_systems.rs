@@ -411,6 +411,7 @@ pub(crate) fn bspline_gram_matrices_banded(
     degree: usize,
     num_ctrlpts: usize,
     lambda: f64,
+    edge: Option<usize>,
 ) -> Result<(SymBandedMatrix, SymBandedMatrix, SymBandedMatrix), NurbsError> {
     if num_ctrlpts == 0 {
         return Err(NurbsError::EmptyControlPoints);
@@ -462,12 +463,10 @@ pub(crate) fn bspline_gram_matrices_banded(
     let mut factor_buf = vec![0.0_f64; p1];
     let mut basis_scratch = DersBasisScratch::new(degree);
 
-    const M0_FACTOR_CAP: f64 = 1e6;
-    // Bound the weighted penalty, accounting for two first-derivative
-    // factors in the mixed term and one second derivative in a pure term.
-    let scale = if lambda > 0.0 { lambda.min(1.0).sqrt() } else { 1.0 };
-    let e1_cap = (10.0 / scale.sqrt()).clamp(1.5e2, 1e70);
-    let e2_cap = (100.0 / scale).clamp(1e5, 1e145);
+    // Distribute lambda across the tensor factors before forming outer products.
+    // E1 receives sqrt(lambda) on each axis, E2 receives lambda on one axis.
+    let root = lambda.sqrt();
+    let mixed_root = root.sqrt();
     let accumulate_outer = |col_start: usize,
                             raw: &[f64],
                             sqrt_w: f64,
@@ -476,27 +475,17 @@ pub(crate) fn bspline_gram_matrices_banded(
                             buf: &mut [f64],
                             out: &mut SymBandedMatrix|
      -> Result<(), NurbsError> {
-        let max_raw = raw.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        if max_raw == 0.0 || !max_raw.is_finite() {
-            return Ok(());
-        }
-        let (eff_scale, factor_cap) = match power {
-            0 => (sqrt_w, M0_FACTOR_CAP),
-            1 => (sqrt_w / scale_h, e1_cap),
-            _ => ((sqrt_w / scale_h) / scale_h, e2_cap),
-        };
-        let factor = if eff_scale.is_finite() && (eff_scale * max_raw).is_finite() {
-            let peak = eff_scale * max_raw;
-            if peak > factor_cap {
-                factor_cap / max_raw
-            } else {
-                eff_scale
-            }
-        } else {
-            factor_cap / max_raw
-        };
         for (dst, &src) in buf[..p1].iter_mut().zip(raw.iter()) {
-            *dst = src * factor;
+            *dst = match power {
+                0 => src * sqrt_w,
+                1 => (src * sqrt_w / scale_h) * mixed_root,
+                _ => (src * sqrt_w / scale_h) * (root / scale_h),
+            };
+            if !dst.is_finite() {
+                return Err(NurbsError::InvalidRange {
+                    reason: "non-finite weighted surface derivative",
+                });
+            }
         }
         for i in 0..p1 {
             let row = col_start + i;
@@ -534,6 +523,29 @@ pub(crate) fn bspline_gram_matrices_banded(
             ders_buf,
             scratch,
         );
+        if let Some(i) = edge {
+            if i == col_start || i == span {
+                // Endpoint difference and common value span the affine part.
+                // Differentiate those two functions analytically to avoid
+                // cancellation of second derivatives proportional to h^-2.
+                let outer = i - col_start;
+                let inner = degree - outer;
+                let h = norm_knots[span + 1] - norm_knots[span];
+                let t = (u - norm_knots[span]) / h;
+                ders_buf[outer] = if outer == 0 { 1.0 - t } else { t };
+                ders_buf[inner] = 1.0;
+                ders_buf[p1 + outer] = if outer == 0 {
+                    -scale_h / h
+                } else {
+                    scale_h / h
+                };
+                ders_buf[p1 + inner] = 0.0;
+                if max_order == 2 {
+                    ders_buf[2 * p1 + outer] = 0.0;
+                    ders_buf[2 * p1 + inner] = 0.0;
+                }
+            }
+        }
         let sqrt_w = w_quad.sqrt();
         accumulate_outer(col_start, &ders_buf[0..p1], sqrt_w, scale_h, 0, fbuf, out_m0)?;
         if max_order >= 1 {
@@ -622,6 +634,12 @@ pub(crate) fn bspline_gram_matrices_banded(
     Ok((m0, e1, e2))
 }
 
+pub(crate) struct SurfaceFairness {
+    pub(crate) entries: Vec<(usize, usize, f64)>,
+    pub(crate) multiplier: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn surface_fairness_lower_triplets(
     knots_u: &[f64],
     degree_u: usize,
@@ -630,7 +648,8 @@ pub(crate) fn surface_fairness_lower_triplets(
     degree_v: usize,
     nv: usize,
     lambda: f64,
-) -> Result<Vec<(usize, usize, f64)>, NurbsError> {
+    edges: [Option<usize>; 2],
+) -> Result<SurfaceFairness, NurbsError> {
     const MAX_FAIRNESS_TRIPLETS: usize = 64_000_000;
     let n_total = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
         reason: "surface fairness size overflows usize",
@@ -658,8 +677,40 @@ pub(crate) fn surface_fairness_lower_triplets(
         .map_err(|_| NurbsError::InvalidRange {
             reason: "surface fairness matrix exceeds available memory",
         })?;
-    let (m0_u, e1_u, e2_u) = bspline_gram_matrices_banded(knots_u, degree_u, nu, lambda)?;
-    let (m0_v, e1_v, e2_v) = bspline_gram_matrices_banded(knots_v, degree_v, nv, lambda)?;
+    // An order-d derivative Gram scales as h^(1-2d). Keep the entire
+    // tensor penalty in one common unit, including the mixed term.
+    let mut weight = if lambda > 0.0 { lambda.min(1.0) } else { 1.0 };
+    for (knots, p, n) in [(knots_u, degree_u, nu), (knots_v, degree_v, nv)] {
+        let (lo, hi) = validate_knots_for_assembly(knots, p, n)?;
+        let span = hi - lo;
+        let min_h = knots[p..=n]
+            .windows(2)
+            .filter(|ab| ab[1] > ab[0])
+            .map(|ab| {
+                if span.is_finite() {
+                    (ab[1] - ab[0]) / span
+                } else {
+                    (0.5 * ab[1] - 0.5 * ab[0]) / (0.5 * hi - 0.5 * lo)
+                }
+            })
+            .fold(1.0, f64::min);
+        // The squared second derivative contributes at most O(p^4/h^3).
+        // Reserve headroom for quadrature sums and tensor products.
+        let bound = f64::MAX / (256.0 * (p as f64).powi(4));
+        weight = weight.min(if p >= 2 {
+            bound * min_h * min_h * min_h
+        } else {
+            bound * min_h
+        });
+    }
+    if weight == 0.0 || !(lambda / weight).is_finite() {
+        return Err(NurbsError::InvalidRange {
+            reason: "surface penalty exceeds scaled range",
+        });
+    }
+    let root = weight.sqrt();
+    let (m0_u, e1_u, e2_u) = bspline_gram_matrices_banded(knots_u, degree_u, nu, weight, edges[0])?;
+    let (m0_v, e1_v, e2_v) = bspline_gram_matrices_banded(knots_v, degree_v, nv, weight, edges[1])?;
     for i1 in 0..nu {
         let i2_lo = i1.saturating_sub(degree_u);
         let i2_hi = (i1 + degree_u).min(nu - 1);
@@ -681,9 +732,9 @@ pub(crate) fn surface_fairness_lower_triplets(
                     let e2v = e2_v.get(j1, j2);
                     let val = match (degree_u >= 2, degree_v >= 2) {
                         (true, true) => e2u * m0v + 2.0 * e1u * e1v + m0u * e2v,
-                        (false, true) => e1u * m0v + 2.0 * e1u * e1v + m0u * e2v,
-                        (true, false) => e2u * m0v + 2.0 * e1u * e1v + m0u * e1v,
-                        (false, false) => e1u * m0v + m0u * e1v,
+                        (false, true) => root * e1u * m0v + 2.0 * e1u * e1v + m0u * e2v,
+                        (true, false) => e2u * m0v + 2.0 * e1u * e1v + m0u * (root * e1v),
+                        (false, false) => root * e1u * m0v + m0u * (root * e1v),
                     };
                     if !val.is_finite() {
                         return Err(NurbsError::InvalidRange {
@@ -697,7 +748,10 @@ pub(crate) fn surface_fairness_lower_triplets(
             }
         }
     }
-    Ok(triplets)
+    Ok(SurfaceFairness {
+        entries: triplets,
+        multiplier: lambda / weight,
+    })
 }
 
 pub(crate) fn surface_fairness_energy_and_grad(

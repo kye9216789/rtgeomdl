@@ -313,6 +313,9 @@ impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for StrictF64 {
         {
             return Err(PyTypeError::new_err("float parameter cannot be bool"));
         }
+        if obj.is_instance_of::<PyUntypedArray>() {
+            check_real_scalar_dtype(&obj.getattr("dtype")?, "float parameter")?;
+        }
         Ok(Self(obj.extract::<f64>()?))
     }
 }

@@ -568,36 +568,219 @@ def test_scattered_jump_metrics_match_returned_uv(mode):
     assert errors.max() < .3
 
 
-def test_scattered_numpy_bool_smoothing():
-    with pytest.raises(TypeError, match="bool"):
-        rt.fit_scattered_surface(np.zeros((20, 3)), 2, 2, 3, 3, smoothing_lambda=np.bool_(True))
+@pytest.mark.parametrize("value", [np.bool_(True), np.array(True), np.ma.array(False)])
+def test_scattered_numpy_bool_smoothing(value):
+    with pytest.raises(
+        TypeError, match="bool" if isinstance(value, np.bool_) else "real numbers"
+    ):
+        rt.fit_scattered_surface(np.zeros((20, 3)), 2, 2, 3, 3, smoothing_lambda=value)
 
 
-def test_scattered_short_panel_curvature():
+@pytest.mark.parametrize("eps,rho", [(1e-9, 1.0), (1e-9, 1e3), (1e-105, 1.0)])
+def test_scattered_short_panel_curvature(eps, rho):
     t, w = np.polynomial.legendre.leggauss(5)
     t, w = (t + 1) / 2, w / 2
-    eps = 1e-9
-    u, v = [x.ravel() for x in np.meshgrid(np.r_[eps*t, eps+(1-eps)*t], t, indexing="ij")]
-    points = np.c_[u, v, np.where(u < eps, (u/eps)**2, 0.)]
+    u, v = [
+        x.ravel()
+        for x in np.meshgrid(np.r_[eps * t, eps + (1 - eps) * t], t, indexing="ij")
+    ]
+    points = np.c_[u, v, np.where(u < eps, (u / eps) ** 2, 0.0)]
     result = rt.fit_scattered_surface(
-        points, 2, 2, 6, 3, params_u=u, params_v=v, knots_u=np.repeat([0., eps, 1.], 3),
-        knots_v=np.repeat([0., 1.], 3), point_weights=np.outer(np.r_[w, w], w).ravel(),
-        smoothing_lambda=eps**3, reparam="none",
+        points,
+        2,
+        2,
+        6,
+        3,
+        params_u=u,
+        params_v=v,
+        knots_u=np.repeat([0.0, eps, 1.0], 3),
+        knots_v=np.repeat([0.0, 1.0], 3),
+        point_weights=np.outer(np.r_[w, w], w).ravel(),
+        smoothing_lambda=rho * eps**3,
+        reparam="none",
     )
-    basis = np.c_[(1-t)**2, 2*t*(1-t), t*t]
-    curvature = np.array([2., -4., 2.])
-    expected = np.linalg.solve(basis.T @ (w[:, None]*basis) + np.outer(curvature, curvature), basis.T @ (w*t*t))
-    np.testing.assert_allclose(result.surface.ctrlpts[:3, :, 2], np.tile(expected[:, None], (1, 3)), atol=1e-10)
+    basis = np.c_[(1 - t) ** 2, 2 * t * (1 - t), t * t]
+    curvature = np.array([2.0, -4.0, 2.0])
+    design = np.vstack([np.sqrt(w[:, None]) * basis, np.sqrt(rho) * curvature])
+    expected = np.linalg.lstsq(design, np.r_[np.sqrt(w) * t * t, 0.0], rcond=None)[0]
+    np.testing.assert_allclose(
+        result.surface.ctrlpts[:3, :, 2],
+        np.tile(expected[:, None], (1, 3)),
+        atol=1e-10,
+        rtol=0,
+    )
 
 
 def test_scattered_short_crease_large_lambda():
     eps = 1e-11
-    ku = np.r_[[0.]*4, [eps]*3, np.linspace(.08, .94, 10), [1.]*4]
-    kv = np.r_[[0.]*4, np.linspace(.04, .96, 13), [1.]*4]
-    tu = np.r_[eps*np.linspace(.03, .98, 9), np.linspace(.04, .98, 32)]
-    u, v = [x.ravel() for x in np.meshgrid(tu, np.linspace(.006, .994, 33), indexing="ij")]
+    ku = np.r_[[0.0] * 4, [eps] * 3, np.linspace(0.08, 0.94, 10), [1.0] * 4]
+    kv = np.r_[[0.0] * 4, np.linspace(0.04, 0.96, 13), [1.0] * 4]
+    tu = np.r_[eps * np.linspace(0.03, 0.98, 9), np.linspace(0.04, 0.98, 32)]
+    u, v = [
+        x.ravel() for x in np.meshgrid(tu, np.linspace(0.006, 0.994, 33), indexing="ij")
+    ]
     result = rt.fit_scattered_surface(
-        np.c_[u, v, np.minimum(u/eps, 1.) + .25*v], 3, 3, 17, 17, knots_u=ku, knots_v=kv,
-        params_u=u, params_v=v, reparam="none", smoothing_lambda=1e12,
+        np.c_[u, v, np.minimum(u / eps, 1.0) + 0.25 * v],
+        3,
+        3,
+        17,
+        17,
+        knots_u=ku,
+        knots_v=kv,
+        params_u=u,
+        params_v=v,
+        reparam="none",
+        smoothing_lambda=1e12,
     )
     assert result.max_error < 1e-9
+
+    noisy = np.c_[u, v, np.sin(7 * u - 3 * v) + 0.5 * np.minimum(u / eps, 1.0)]
+    fields = np.c_[np.ones(len(u)), u, v, np.minimum(u / eps, 1.0)]
+    limit = fields @ np.linalg.lstsq(fields, noisy, rcond=None)[0]
+    r = rt.fit_scattered_surface(
+        noisy,
+        3,
+        3,
+        17,
+        17,
+        knots_u=ku,
+        knots_v=kv,
+        params_u=u,
+        params_v=v,
+        reparam="none",
+        smoothing_lambda=1e12,
+    )
+    np.testing.assert_allclose(r.surface.eval_batch(u, v), limit, rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("q", [1, 2, 3])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_scattered_linear_penalty_scale(q, transpose):
+    h = 1e-12
+    t, w = np.polynomial.legendre.leggauss(5)
+    t, w = (t + 1) / 2, w / 2
+    u, v = [
+        x.ravel() for x in np.meshgrid(np.r_[h * t, h + (1 - h) * t], t, indexing="ij")
+    ]
+    points = np.c_[u, v, np.where(u < h, u / h, 0.0)]
+    ku, kv = np.repeat([0.0, h, 1.0], 2), np.repeat([0.0, 1.0], q + 1)
+    if transpose:
+        u, v, ku, kv = v, u, kv, ku
+    result = rt.fit_scattered_surface(
+        points,
+        *((q, 1, q + 1, 4) if transpose else (1, q, 4, q + 1)),
+        params_u=u,
+        params_v=v,
+        knots_u=ku,
+        knots_v=kv,
+        point_weights=np.outer(np.r_[w, w], w).ravel(),
+        smoothing_lambda=h,
+        reparam="none",
+    )
+    # Minimizing (slope - 1)^2/12 + slope^2 gives slope 1/13 about t=1/2.
+    expected = np.repeat((6 + t) / 13, len(t))
+    np.testing.assert_allclose(
+        result.surface.eval_batch(u, v)[:25, 2], expected, rtol=0, atol=1e-11
+    )
+
+
+def test_scattered_offset_creases():
+    rng = np.random.default_rng(111)
+    lo, hi = 0.5, 0.5 + 2.0**-45
+    knots = np.r_[
+        [0.0] * 4,
+        np.linspace(0.06, 0.38, 3),
+        [lo] * 3,
+        [hi] * 3,
+        np.linspace(0.6, 0.94, 4),
+        [1.0] * 4,
+    ]
+    a, b, c = rng.random((3, 900))
+    u = np.r_[lo * a, lo + (hi - lo) * b, hi + (1 - hi) * c]
+    v = rng.permutation(u)
+
+    def ramp(t):
+        return np.clip((t - lo) / (hi - lo), 0.0, 1.0)
+
+    pts = np.c_[u, v, ramp(u) - 0.47 * ramp(v)]
+    r = rt.fit_scattered_surface(
+        pts,
+        3,
+        3,
+        17,
+        17,
+        params_u=u,
+        params_v=v,
+        knots_u=knots,
+        knots_v=knots,
+        reparam="none",
+        smoothing_lambda=1e25,
+    )
+    assert r.max_error < 1e-10
+
+    noisy = pts + 0.01 * rng.normal(size=pts.shape)
+    fields = np.c_[
+        np.ones(len(u)),
+        u,
+        v,
+        ramp(u),
+        ramp(v),
+        np.maximum(u - lo, 0.0),
+        np.maximum(v - lo, 0.0),
+    ]
+    expected = fields @ np.linalg.lstsq(fields, noisy, rcond=None)[0]
+    r = rt.fit_scattered_surface(
+        noisy,
+        3,
+        3,
+        17,
+        17,
+        params_u=u,
+        params_v=v,
+        knots_u=knots,
+        knots_v=knots,
+        reparam="none",
+        smoothing_lambda=1e25,
+    )
+    np.testing.assert_allclose(r.surface.eval_batch(u, v), expected, rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize("h", [1e-12, 1e-160])
+def test_scattered_bilinear_endpoint_differences(h):
+    # Local shape functions on two intervals, with a shared middle node.
+    t, w = np.polynomial.legendre.leggauss(3)
+    t, w = (t + 1) / 2, w / 2
+    uv = np.r_[h * t, h + (1 - h) * t]
+    u, v = [a.ravel() for a in np.meshgrid(uv, uv, indexing="ij")]
+    knots = np.array([0.0, 0.0, h, 1.0, 1.0])
+    basis = np.zeros((6, 3))
+    basis[:3, :2] = basis[3:, 1:] = np.c_[1 - t, t]
+    design = np.kron(basis, basis)
+    points = np.c_[u, v, design[:, 0] + design[:, 3]]
+    weights = np.tile(w, 2)
+    weights = np.kron(weights, weights)
+    fit = rt.fit_scattered_surface(
+        points,
+        1,
+        1,
+        3,
+        3,
+        params_u=u,
+        params_v=v,
+        knots_u=knots,
+        knots_v=knots,
+        point_weights=weights,
+        smoothing_lambda=h,
+        reparam="none",
+    )
+    mass = np.sqrt(np.r_[h * w, (1 - h) * w])[:, None] * basis
+    deriv = np.sqrt([1.0, h / (1 - h)])[:, None] * np.diff(np.eye(3), axis=0)
+    a = np.vstack(
+        [np.sqrt(weights[:, None]) * design, np.kron(mass, deriv), np.kron(deriv, mass)]
+    )
+    b = np.zeros((len(a), 3))
+    b[: len(points)] = np.sqrt(weights[:, None]) * points
+    ref = np.linalg.lstsq(a, b, rcond=None)[0]
+    np.testing.assert_allclose(
+        fit.surface.ctrlpts.reshape(-1, 3), ref, rtol=0, atol=1e-11
+    )
