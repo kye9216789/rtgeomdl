@@ -1772,6 +1772,16 @@ impl ScaledF64 {
         Self::normalize(q, err / rhs.m, self.e.saturating_sub(rhs.e))
     }
 
+    // The low part may contain only arithmetic noise when the high
+    // part is exactly halfway between two subnormal grid points.
+    pub(crate) fn subnormal_midpoint(self) -> bool {
+        (-1074..=-1022).contains(&self.e) && self.subnormal_units().fract().abs() == 0.5
+    }
+
+    fn subnormal_units(self) -> f64 {
+        self.m * f64::from_bits(((1023 + self.e + 1074) as u64) << 52)
+    }
+
     #[inline]
     pub(crate) fn to_f64(self) -> f64 {
         if self.m == 0.0 || !self.m.is_finite() {
@@ -1796,7 +1806,7 @@ impl ScaledF64 {
         // Express the normalized high part in exact multiples of 2^-1074.
         // Only at a half-integer can the nonoverlapping low part change
         // rounding. Scaling the high part directly would round twice.
-        let units = self.m * f64::from_bits(((1023 + self.e + 1074) as u64) << 52);
+        let units = self.subnormal_units();
         let nearest = if units.fract().abs() == 0.5 && self.lo != 0.0 {
             if self.lo > 0.0 {
                 units.ceil()

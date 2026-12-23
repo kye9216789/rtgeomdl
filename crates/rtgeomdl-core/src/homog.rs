@@ -139,7 +139,7 @@ pub(crate) fn curve_shape_rows(
             && (min < f64::EPSILON.sqrt() * max || single_control_axis(controls, dim))
     }) {
         let (rows, unit) = crate::basis::integer_basis_jet(first, p, knots, t, p.min(order));
-        return integer_quotient_rows(rows, unit, w, order);
+        return integer_quotient_rows(rows, unit, w, order, None);
     }
     let rows = crate::basis::scaled_basis_jet(first + p, t, knots, p, p.min(order));
     scaled_rational_rows(rows, n, weights, order)
@@ -197,6 +197,50 @@ fn retained_quotient_order(
     order.min((guard / decay) as usize)
 }
 
+/// At a binary64 midpoint a parameter perturbation can be smaller
+/// than both retained significands. Contract on the original grids
+/// and compare twice the exact remainder with the denominator.
+pub(crate) fn round_curve_midpoints(
+    rows: Vec<num_bigint::BigInt>,
+    unit: i32,
+    weights: &[f64],
+    controls: &[f64],
+    indices: &[usize],
+    out: &mut [f64],
+) {
+    use num_bigint::{BigInt, Sign};
+    use num_integer::Integer;
+    let dim = controls.len() / weights.len();
+    let (cp, cp_unit) = crate::basis::integer_grid(controls.iter().copied());
+    let last = indices[indices.len() - 1] / dim;
+    let mut pending = indices.iter().copied().peekable();
+    let mut round = |k: usize, row: &[BigInt], power: &BigInt| {
+        while let Some(index) = pending.next_if(|i| *i / dim == k) {
+            let d = index % dim;
+            let dot: BigInt = row
+                .iter()
+                .zip(cp[d..].iter().step_by(dim))
+                .map(|(a, b)| a * b)
+                .sum();
+            let shift = 1074 + cp_unit - unit * k as i32;
+            let num = dot.magnitude() << shift.max(0) as usize;
+            let den = power.magnitude() << (-shift).max(0) as usize;
+            let (q, rem) = num.div_rem(&den);
+            let twice = rem << 1usize;
+            let up = twice > den || (twice == den && q.is_odd());
+            let sign = if dot.sign() == Sign::Minus { -1.0 } else { 1.0 };
+            if let Ok(bits) = u64::try_from(q) {
+                if bits < 1 << 52 {
+                    out[index] = sign * f64::from_bits(bits + u64::from(up));
+                }
+            }
+        }
+    };
+    integer_quotient_rows(rows, unit, weights, last, Some(&mut round));
+}
+
+type ExactRowVisitor<'a> = dyn FnMut(usize, &[num_bigint::BigInt], &num_bigint::BigInt) + 'a;
+
 /// For weighted A_j and W=sum A_j, store W^(k+1) (A_j/W)^(k).
 /// The common denominator of the basis and the weight unit cancel.
 fn integer_quotient_rows(
@@ -204,6 +248,7 @@ fn integer_quotient_rows(
     unit: i32,
     weights: &[f64],
     order: usize,
+    mut visit: Option<&mut ExactRowVisitor<'_>>,
 ) -> Vec<ScaledF64> {
     use num_bigint::BigInt;
     use ScaledF64 as S;
@@ -220,12 +265,16 @@ fn integer_quotient_rows(
         powers.push(&powers[i] * &denom[0]);
     }
     let mut power = BigInt::from(1);
-    let mut out = Vec::with_capacity(n * (order + 1));
+    let mut out = if visit.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(n * (order + 1))
+    };
     // Only the last du numerator rows are needed by Leibniz's rule.
     let mut history = vec![BigInt::ZERO; (du + 1) * n];
     // Once the numerator is exhausted, an exactly affine denominator
     // leaves a single product, with no further subtractive cancellation.
-    let affine = order > du && denom.iter().skip(2).all(|d| d == &BigInt::ZERO);
+    let affine = visit.is_none() && order > du && denom.iter().skip(2).all(|d| d == &BigInt::ZERO);
     let exact_end = if affine { du } else { order };
     for k in 0..=exact_end {
         let pos = (k % (du + 1)) * n;
@@ -247,6 +296,10 @@ fn integer_quotient_rows(
             }
         }
         power *= &denom[0];
+        if let Some(f) = visit.as_mut() {
+            f(k, &history[pos..pos + n], &power);
+            continue;
+        }
         let scale = S::from_integer(&power, 0);
         out.extend(
             history[pos..pos + n]
@@ -303,10 +356,11 @@ pub(crate) fn scaled_curve_jet(
     dim: usize,
     out: &mut [f64],
     context: &'static str,
-) -> Result<(), NurbsError> {
+) -> Result<Vec<usize>, NurbsError> {
     use ScaledF64 as S;
     let n = controls.len() / dim;
 
+    let mut midpoints = Vec::new();
     out.fill(0.0);
     for (k, row) in rows.chunks_exact(n).enumerate() {
         let anchor = largest_scaled(row);
@@ -318,6 +372,9 @@ pub(crate) fn scaled_curve_jet(
             };
             let sum = scaled_component(row, controls, dim, d, origin);
             let index = k * dim + d;
+            if sum.subnormal_midpoint() {
+                midpoints.push(index);
+            }
             let value = sum.to_f64();
             if !value.is_finite() {
                 return Err(NurbsError::NonFiniteValue {
@@ -329,7 +386,7 @@ pub(crate) fn scaled_curve_jet(
             out[index] = value;
         }
     }
-    Ok(())
+    Ok(midpoints)
 }
 
 pub(crate) fn largest_scaled(row: &[ScaledF64]) -> usize {
@@ -1087,7 +1144,7 @@ mod tests {
         let jet = |width: f64, order| {
             let knots = [0., 0., 0., width, width, width];
             let (rows, unit) = crate::basis::integer_basis_jet(0, 2, &knots, width / 2., 2);
-            integer_quotient_rows(rows, unit, &w, order)
+            integer_quotient_rows(rows, unit, &w, order, None)
         };
         let wide = jet(2.0_f64.powi(700), 128);
         assert!(wide.len() <= 3 * 10);

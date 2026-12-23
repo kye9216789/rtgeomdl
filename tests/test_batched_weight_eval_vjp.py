@@ -1194,3 +1194,34 @@ def test_equal_weights_pullback_keeps_twice_the_degree():
     np.testing.assert_array_equal(out.grad_ctrlpts, 0.)
     np.testing.assert_array_equal(out.grad_u, 0.)
     np.testing.assert_array_equal(out.grad_weights.ravel(), 1e100 * np.array([-24., 48., -24.]))
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+@pytest.mark.parametrize("case", ["normal_boundary", "midpoint", "zero_midpoint"])
+def test_physical_derivative_rounding_is_prefix_stable(sign, case):
+    from fractions import Fraction as F
+    from math import factorial
+
+    if case == "normal_boundary":
+        h, amp, j = 2.**17, float.fromhex("0x1.b5219f320c184p-568"), 34
+        params = [h / 4]
+    else:
+        h = 2.**53
+        amp, j = (2.**-920, 3) if case == "midpoint" else (2.**-969, 2)
+        params = [0., np.nextafter(0., 1.), 2.**-80, 2.**-45]
+    w = np.array([1., .75, .5] if case == "zero_midpoint" else [1., 2., 4.])
+    cp = np.array([[0.], [0.], [sign * amp]])
+    k = np.repeat([0., h], 3)
+    curve = NurbsCurve(2, cp, k, weights=w)
+    for u in params:
+        t = F(float(u)) / F(h)
+        if case == "zero_midpoint":
+            exact = F(sign * amp) / (F(h)**2 * (1 - t / 2)**3)
+        else:
+            # t^2/(1+t)^2 = 1 - 2/(1+t) + 1/(1+t)^2.
+            exact = (4 * F(sign * amp) * (-1)**j * factorial(j)
+                     * (j - 1 - 2*t) / (F(h)**j * (1 + t)**(j + 2)))
+        for order in (j, j + 1, j + 4):
+            scalar = curve.eval_ders(u, order)[j, 0]
+            batch = eval_ders_curves_batch(k, 2, cp[None], np.array([u]), order, weights=w)
+            assert scalar.hex() == batch[0, 0, j, 0].hex() == float(exact).hex()

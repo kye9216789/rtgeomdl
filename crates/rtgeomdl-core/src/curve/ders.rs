@@ -1197,7 +1197,12 @@ fn extended_sample(
         cp,
         dim,
     );
-    scaled_curve_jet(rows, cp, dim, out, context)?;
+    let midpoints = scaled_curve_jet(rows, cp, dim, out, context)?;
+    if let Some(w) = weights.filter(|_| !midpoints.is_empty()) {
+        let last = midpoints[midpoints.len() - 1] / dim;
+        let (basis, unit) = crate::basis::integer_basis_jet(first, n - 1, knots, u, last.min(n - 1));
+        crate::homog::round_curve_midpoints(basis, unit, &w[first..first + n], cp, &midpoints, out);
+    }
     Ok(1.0)
 }
 
@@ -1367,8 +1372,10 @@ fn rational_sample(
     // A normal local derivative can also become subnormal on return
     // to physical units. Check the growing normal threshold before
     // rounding away the low part of the local quotient.
+    // Include the first normal binade so an upward rounding error
+    // at the boundary cannot suppress refinement of the last row.
     if scale_h > 1.0 {
-        let mut threshold = f64::MIN_POSITIVE;
+        let mut threshold = 2.0 * f64::MIN_POSITIVE;
         for row in sample_out.chunks_exact(dim).skip(1) {
             threshold *= scale_h;
             if row.iter().any(|&x| x != 0.0 && x.abs() <= threshold) {
@@ -1376,7 +1383,11 @@ fn rational_sample(
             }
         }
     }
-    if order > du && !span_weights_equal && sample_out.iter().any(|x| x.is_subnormal()) {
+    if !span_weights_equal
+        && sample_out
+            .iter()
+            .any(|&x| x != 0.0 && x.abs() < 2.0 * f64::MIN_POSITIVE)
+    {
         return extended(sample_out);
     }
     if sparse
