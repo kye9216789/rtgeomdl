@@ -27,6 +27,37 @@ All core classes, fitting/construction/modification functions, basis/knot primit
 | `interp_local_cubic`, `interp_local_parabolic`, `interp_local_rat_quadratic`, `approx_local_cubic`, `approx_local_rat_quadratic`, `estimate_tangents` | Local curve interpolation/approximation and tangent estimation. |
 | `fit_rational_curve`, `fit_rational_fixed_weights`, `rational_curve_jacobians`, `fit_conic_arc` | Joint nonlinear rational NURBS fitting (VarPro / banded LM + Schur ODR), fixed-weight rational LSQ, analytic Jacobians, and conic arc fitting. |
 | `interpolate_surface`, `approximate_surface`, `local_interpolate_surface` | Global tensor-product surface interpolation (A9.4), approximation (A9.7), and local surface interpolation. |
+| `fit_scattered_surface` | Weighted B-spline surface fitting with optional smoothing and parameter refinement. |
+
+#### Checking a fitted surface on very short spans
+
+Check positions in the model's length units against the application's geometric tolerance.
+For fixed parameters, also compare the weighted objective against an independent solution.
+A change to a disconnected patch must preserve the solution on unchanged patches.
+A rejected full-rank fit or lost smoothing warrants investigation even when the reported RMS is small.
+
+One precision limit applies when recovering a second derivative from returned binary64
+controls. For one coordinate of a quadratic Bézier segment of normalized width $h$,
+the second derivative is $2(P_0-2P_1+P_2)/h^2$. If the three control errors are
+bounded by $e_0,e_1,e_2$, the corresponding absolute uncertainty in the derivative
+is at most $2(e_0+2e_1+e_2)/h^2$. For the signed derivative multiplied by
+$\sqrt{\lambda h}$, the bound becomes
+
+$$
+B = 2(e_0+2e_1+e_2)\sqrt{\lambda}/h^{3/2}.
+$$
+
+Use half a local ULP per control **only for rounding an exact reference once**.
+For a computed fit, include independently measured solver error in each $e_i$.
+Evaluate the difference in higher precision to separate storage error from subtraction error.
+At $h=2^{-45}$ and $\lambda=1000$, a second-difference error of $5.55\times10^{-17}$
+before the factor of two contributes about $7.33\times10^5$ to this weighted derivative.
+
+For engineering acceptance, keep the requested derivative tolerance fixed. If $B$ exceeds
+that tolerance, the rounded controls alone cannot certify it. Verify the derivative with
+a higher-precision representation or report it as unresolved. A discrepancy above $B$
+cannot be explained by those control errors. This bound applies only to the specified
+quadratic segment and gives no allowance for position error, solver failure or objective loss.
 
 ### Conics, Surface Construction & Shape Modification
 

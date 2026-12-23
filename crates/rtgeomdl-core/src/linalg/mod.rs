@@ -14,7 +14,7 @@ pub use bspline_systems::{
 };
 pub(crate) use bspline_systems::{
     fairness_sqrt_rows, surface_fairness_energy_and_grad, surface_fairness_lower_triplets,
-    BezierPanel,
+    SpanTransform,
 };
 #[cfg(test)]
 pub use dense_faer::svd_dense;

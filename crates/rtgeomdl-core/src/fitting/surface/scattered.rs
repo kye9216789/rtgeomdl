@@ -5,7 +5,7 @@ use crate::knot::{generate_uniform, greville_abscissae, validate_knot_vector};
 use crate::linalg::{
     solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq, solve_sparse_spd_multi_rhs,
     surface_fairness_energy_and_grad, surface_fairness_lower_triplets, symmetric_eigen_dense,
-    BezierPanel, LinalgPar, SparseSymbolicPlan,
+    SpanTransform, LinalgPar, SparseSymbolicPlan,
 };
 use crate::param::{dist, dot, norm, safe_unit_vec};
 use crate::surface::{NurbsSurface, SurfaceProjectionOptions};
@@ -1168,7 +1168,7 @@ fn build_affine_nullspace(
     nv: usize,
     fairness: &[(usize, usize, f64)],
     physical_lambda: f64,
-    panels: [&[BezierPanel]; 2],
+    panels: [&[SpanTransform]; 2],
 ) -> Option<FairnessNullspace> {
     const MAX_NULLSPACE_DIM: usize = 512;
     let n_total = nu.checked_mul(nv)?;
@@ -2324,32 +2324,48 @@ fn solve_pdm_large_lambda(
     )
 }
 
-// At multiplicity >= p, only endpoints can be shared with other
-// spans. Change coordinates before h^(1-2d) costs half the mantissa.
-fn short_bezier_panels(knots: &[f64], p: usize, n: usize) -> Vec<BezierPanel> {
+// Change coordinates before h^(1-2d) costs half the mantissa.
+// At a clamped boundary and an opposite knot of multiplicity m<p,
+// exactly m controls have support confined to this span. Consecutive
+// Greville spacings are h/p for those controls and H/p between the
+// next two anchors, where H reaches the next distinct knot.
+fn short_span_transforms(knots: &[f64], p: usize, n: usize) -> Vec<SpanTransform> {
     let mut panels = Vec::new();
     let power = if p == 1 { 1 } else { 3 };
+    let length = knots[n] - knots[p];
     for span in p..n {
         let a = knots[span];
         let b = knots[span + 1];
-        if a >= b || knots[span - p + 1] != a || knots[span + p] != b {
+        if a >= b {
             continue;
         }
-        let length = knots[n] - knots[p];
         let h = if length.is_finite() {
             (b - a) / length
         } else {
             (0.5 * b - 0.5 * a) / (0.5 * knots[n] - 0.5 * knots[p])
         };
-        if h.powi(power) < f64::EPSILON.sqrt() {
-            let left_free = knots[span - p] == a;
-            let right_free = knots[span + p + 1] == b;
-            panels.push(BezierPanel {
-                span,
-                delta: if left_free { 0 } else { p },
-                shared: !left_free && !right_free,
-            });
+        if h.powi(power) >= f64::EPSILON.sqrt() {
+            continue;
         }
+        let left_free = knots[span - p] == a;
+        let right_free = knots[span + p + 1] == b;
+        let smooth = if knots[span - p + 1] == a && knots[span + p] == b {
+            None
+        } else if left_free {
+            let m = knots[span + 1..=span + p].partition_point(|&x| x == b);
+            safe_norm_ratio(b, a, knots[span + m + 1]).map(|ratio| (m, ratio))
+        } else if right_free {
+            let m = p - knots[span - p + 1..=span].partition_point(|&x| x < a);
+            safe_norm_ratio(-a, -b, -knots[span - m]).map(|ratio| (m, ratio))
+        } else {
+            continue;
+        };
+        panels.push(SpanTransform {
+            span,
+            delta: if left_free { 0 } else { p },
+            shared: !left_free && !right_free,
+            smooth,
+        });
     }
     panels
 }
@@ -2364,7 +2380,7 @@ fn transform_panel_controls(
     nv: usize,
     p: usize,
     q: usize,
-    panels: [&[BezierPanel]; 2],
+    panels: [&[SpanTransform]; 2],
     restore: bool,
 ) {
     for (axis, degree, stride, row_len) in [
@@ -2376,6 +2392,19 @@ fn transform_panel_controls(
             for row in cp.chunks_mut(row_len) {
                 for d in 0..stride {
                     let index = |j: usize| (panel.span - degree + j) * stride + d;
+                    if let Some((m, ratio)) = panel.smooth {
+                        let at = |j| index(panel.index(degree, j));
+                        let anchor = row[at(m)];
+                        let step = ratio * (anchor - row[at(m + 1)]);
+                        for j in 0..m {
+                            if restore {
+                                row[at(j)] += anchor + (m - j) as f64 * step;
+                            } else {
+                                row[at(j)] = 0.0;
+                            }
+                        }
+                        continue;
+                    }
                     {
                         let j = panel.delta;
                         let common = row[index(degree - j)];
@@ -2413,15 +2442,15 @@ fn solve_pdm_surface(
     nullspace: Option<&FairnessNullspace>,
 ) -> Result<Vec<f64>, NurbsError> {
     let mut rows = eval_basis_rows_2d(us, vs, knots_u, knots_v, degree_u, degree_v, nu, nv)?;
-    let u_panels = short_bezier_panels(knots_u, degree_u, nu);
-    let v_panels = short_bezier_panels(knots_v, degree_v, nv);
+    let u_panels = short_span_transforms(knots_u, degree_u, nu);
+    let v_panels = short_span_transforms(knots_v, degree_v, nv);
     let panels = [u_panels.as_slice(), v_panels.as_slice()];
     if let Some(lambda) = nullspace
         .map(|ns| ns.physical_lambda)
         .filter(|&x| x > 0.0 && panels.iter().any(|axis| !axis.is_empty()))
     {
-        let wu = BezierPanel::bandwidth(panels[0], degree_u, nu);
-        let wv = BezierPanel::bandwidth(panels[1], degree_v, nv);
+        let wu = SpanTransform::bandwidth(panels[0], degree_u, nu);
+        let wv = SpanTransform::bandwidth(panels[1], degree_v, nv);
         for (axis, spans, vals, params, knots, p, width) in [
             (
                 panels[0],
@@ -2443,13 +2472,13 @@ fn solve_pdm_surface(
             ),
         ] {
             for ((&span, basis), &u) in spans.iter().zip(vals.chunks_exact_mut(p + 1)).zip(params) {
-                if let Some(panel) = BezierPanel::find(axis, span) {
+                if let Some(panel) = SpanTransform::find(axis, span) {
                     let t = safe_norm_ratio(u, knots[span], knots[span + 1]).ok_or(
                         NurbsError::InvalidRange {
-                            reason: "invalid Bezier knot span",
+                            reason: "invalid local knot span",
                         },
                     )?;
-                    panel.set_basis(basis, t);
+                    panel.set_basis(basis, t, 0, 0.0);
                 }
             }
             if width > p {
@@ -2464,7 +2493,7 @@ fn solve_pdm_surface(
                     .zip(vals.chunks_exact(p + 1))
                     .zip(extended.chunks_exact_mut(width + 1))
                 {
-                    *span = BezierPanel::extend(axis, *span - p, raw, out) + width;
+                    *span = SpanTransform::extend(axis, *span - p, raw, out) + width;
                 }
                 *vals = extended;
             }

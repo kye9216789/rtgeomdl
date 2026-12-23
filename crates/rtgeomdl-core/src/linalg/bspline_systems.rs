@@ -406,16 +406,25 @@ pub(crate) fn fairness_sqrt_rows(
     Ok((rows, n_rows))
 }
 
-/// Local coordinates for a Bezier span sorted by its knot index.
-/// Store one endpoint as a difference from the other. If both are
-/// shared, the right-hand neighbor also needs the common value.
-pub(crate) struct BezierPanel {
+/// Local coordinates ordered by knot span. A smooth join retains the
+/// first two shared controls as anchors. At a crease we instead store
+/// an endpoint difference and propagate it to the adjacent span.
+pub(crate) struct SpanTransform {
     pub(crate) span: usize,
     pub(crate) delta: usize,
     pub(crate) shared: bool,
+    pub(crate) smooth: Option<(usize, f64)>,
 }
 
-impl BezierPanel {
+impl SpanTransform {
+    pub(crate) fn index(&self, p: usize, j: usize) -> usize {
+        if self.delta == 0 {
+            j
+        } else {
+            p - j
+        }
+    }
+
     pub(crate) fn find(panels: &[Self], span: usize) -> Option<&Self> {
         panels
             .binary_search_by_key(&span, |p| p.span)
@@ -423,11 +432,45 @@ impl BezierPanel {
             .map(|i| &panels[i])
     }
 
-    pub(crate) fn set_basis(&self, values: &mut [f64], t: f64) {
+    // The m exterior coefficients are departures from the line through
+    // the next two Greville sites. Apply the transpose to each basis row.
+    // Reconstruct the common coefficient from partition of unity to
+    // avoid cancelling derivatives of size h^-2.
+    pub(crate) fn set_basis(&self, values: &mut [f64], t: f64, order: usize, dt: f64) {
         let p = values.len() - 1;
-        values[0] = 1.0 - t;
-        values[p] = t;
-        values[p - self.delta] = 1.0;
+        let index = |j| self.index(p, j);
+        let sum = if order == 0 { 1.0 } else { 0.0 };
+        if let Some((m, ratio)) = self.smooth {
+            let next = index(m + 1);
+            if m + 1 == p && order == 2 {
+                // Only the two affine anchors remain.
+                values[next] = 0.0;
+            } else {
+                for j in 0..m {
+                    values[next] -= (m - j) as f64 * ratio * values[index(j)];
+                }
+            }
+            values[index(m)] = sum - (m + 1..=p).map(|j| values[index(j)]).sum::<f64>();
+        } else {
+            values[p - self.delta] = sum;
+            values[self.delta] = match order {
+                0 => {
+                    if self.delta == 0 {
+                        1.0 - t
+                    } else {
+                        t
+                    }
+                }
+                1 => {
+                    if self.delta == 0 {
+                        -dt
+                    } else {
+                        dt
+                    }
+                }
+                _ => 0.0,
+            };
+        }
     }
 
     // A run of shared differences extends support to its leftmost anchor.
@@ -475,7 +518,7 @@ pub(crate) fn bspline_gram_matrices_banded(
     degree: usize,
     num_ctrlpts: usize,
     lambda: f64,
-    panels: &[BezierPanel],
+    panels: &[SpanTransform],
 ) -> Result<(SymBandedMatrix, SymBandedMatrix, SymBandedMatrix), NurbsError> {
     if num_ctrlpts == 0 {
         return Err(NurbsError::EmptyControlPoints);
@@ -514,7 +557,7 @@ pub(crate) fn bspline_gram_matrices_banded(
         }
     };
 
-    let width = BezierPanel::bandwidth(panels, degree, num_ctrlpts);
+    let width = SpanTransform::bandwidth(panels, degree, num_ctrlpts);
     let mut m0 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
     let mut e1 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
     let mut e2 = SymBandedMatrix::try_new(num_ctrlpts, width)?;
@@ -540,7 +583,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                             buf: &mut [f64],
                             out: &mut SymBandedMatrix|
      -> Result<(), NurbsError> {
-        let col_start = BezierPanel::extend(panels, col_start, raw, buf);
+        let col_start = SpanTransform::extend(panels, col_start, raw, buf);
         for dst in buf.iter_mut() {
             let src = *dst;
             *dst = match power {
@@ -571,6 +614,7 @@ pub(crate) fn bspline_gram_matrices_banded(
 
     #[allow(clippy::too_many_arguments)]
     let accumulate_node = |span: usize,
+                           local: &[f64],
                            u: f64,
                            w_quad: f64,
                            ders_buf: &mut [f64],
@@ -582,29 +626,27 @@ pub(crate) fn bspline_gram_matrices_banded(
      -> Result<(), NurbsError> {
         let col_start = span - degree;
         let scale_h = ders_basis_funs_rescaled_with_scratch(
-            span,
-            u,
-            degree,
-            max_order,
-            &norm_knots,
-            ders_buf,
-            scratch,
+            degree, u, degree, max_order, local, ders_buf, scratch,
         );
-        if let Some(panel) = BezierPanel::find(panels, span) {
+        if let Some(panel) = SpanTransform::find(panels, span) {
             // Differentiate the chord exactly. Summing Bernstein second
             // derivatives here would leave a spurious O(eps/h²) residual.
-            let h = norm_knots[span + 1] - norm_knots[span];
-            panel.set_basis(&mut ders_buf[..p1], (u - norm_knots[span]) / h);
-            ders_buf[p1] = -scale_h / h;
-            ders_buf[p1 + degree] = scale_h / h;
-            ders_buf[p1 + degree - panel.delta] = 0.0;
-            if max_order == 2 {
-                ders_buf[2 * p1] = 0.0;
-                ders_buf[2 * p1 + degree] = 0.0;
+            let h = local[degree + 1];
+            let t = u / h;
+            for (order, row) in ders_buf.chunks_exact_mut(p1).enumerate() {
+                panel.set_basis(row, t, order, scale_h / h);
             }
         }
         let sqrt_w = w_quad.sqrt();
-        accumulate_outer(col_start, &ders_buf[0..p1], sqrt_w, scale_h, 0, fbuf, out_m0)?;
+        accumulate_outer(
+            col_start,
+            &ders_buf[0..p1],
+            sqrt_w,
+            scale_h,
+            0,
+            fbuf,
+            out_m0,
+        )?;
         if max_order >= 1 {
             accumulate_outer(
                 col_start,
@@ -630,17 +672,27 @@ pub(crate) fn bspline_gram_matrices_banded(
         Ok(())
     };
 
+    // Translate before generating Gauss nodes. Adding an offset near one
+    // first would quantize a narrow span's nodes by O(eps / h).
+    let mut local = vec![0.0; 2 * p1];
     for span in degree..num_ctrlpts {
         let a = norm_knots[span];
         let b = norm_knots[span + 1];
         if b <= a {
             continue;
         }
+        for (dst, &knot) in local
+            .iter_mut()
+            .zip(&norm_knots[span - degree..=span + degree + 1])
+        {
+            *dst = knot - a;
+        }
+        basis_scratch.invalidate_cache();
         let panel_len = (b - a) / sub_panels as f64;
         for panel in 0..sub_panels {
-            let pa = a + panel as f64 * panel_len;
+            let pa = panel as f64 * panel_len;
             let pb = if panel + 1 == sub_panels {
-                b
+                b - a
             } else {
                 pa + panel_len
             };
@@ -651,6 +703,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                 if xi == 0.0 {
                     accumulate_node(
                         span,
+                        &local,
                         mid,
                         w_quad,
                         &mut ders,
@@ -664,6 +717,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                     let dx = half * xi;
                     accumulate_node(
                         span,
+                        &local,
                         mid - dx,
                         w_quad,
                         &mut ders,
@@ -675,6 +729,7 @@ pub(crate) fn bspline_gram_matrices_banded(
                     )?;
                     accumulate_node(
                         span,
+                        &local,
                         mid + dx,
                         w_quad,
                         &mut ders,
@@ -705,14 +760,14 @@ pub(crate) fn surface_fairness_lower_triplets(
     degree_v: usize,
     nv: usize,
     lambda: f64,
-    panels: [&[BezierPanel]; 2],
+    panels: [&[SpanTransform]; 2],
 ) -> Result<SurfaceFairness, NurbsError> {
     const MAX_FAIRNESS_TRIPLETS: usize = 64_000_000;
     let n_total = nu.checked_mul(nv).ok_or(NurbsError::InvalidRange {
         reason: "surface fairness size overflows usize",
     })?;
-    let wu = BezierPanel::bandwidth(panels[0], degree_u, nu);
-    let wv = BezierPanel::bandwidth(panels[1], degree_v, nv);
+    let wu = SpanTransform::bandwidth(panels[0], degree_u, nu);
+    let wv = SpanTransform::bandwidth(panels[1], degree_v, nv);
     let max_entries = wu
         .checked_add(1)
         .and_then(|du1| {

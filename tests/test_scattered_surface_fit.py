@@ -824,8 +824,9 @@ def test_scattered_curvature_is_independent_of_other_coordinates(scale):
 
 @pytest.mark.parametrize("nv", [4, 29])
 @pytest.mark.parametrize("transpose", [False, True])
-def test_disconnected_panel_preserves_wide_panel_objective(nv, transpose):
-    # A full jump decouples the three panels. The left panel has a
+@pytest.mark.parametrize("multiplicity", [1, 3])
+def test_disconnected_panel_preserves_wide_panel_objective(nv, transpose, multiplicity):
+    # A full jump separates the left panel. The left panel has a
     # quadratic target independent of v, so its minimizer is a 3x3 solve.
     x, w = np.polynomial.legendre.leggauss(5)
     t, w = (x + 1) / 2, w / 2
@@ -835,8 +836,10 @@ def test_disconnected_panel_preserves_wide_panel_objective(nv, transpose):
     weights = np.outer(np.tile(w, 3), np.diff(cuts)[:, None] * w).ravel()
     z = np.repeat(np.r_[t**2, np.zeros(2 * len(t))], len(v))
     u, v = (a.ravel() for a in np.meshgrid(u, v, indexing="ij"))
-    ku, kv = np.repeat(grid, 3), np.r_[np.zeros(3), cuts, np.ones(3)]
-    args = (3, 2, nv, 9) if transpose else (2, 3, 9, nv)
+    ku = np.repeat(grid, [3, 3, multiplicity, 3])
+    kv = np.r_[np.zeros(3), cuts, np.ones(3)]
+    nu = len(ku) - 3
+    args = (3, 2, nv, nu) if transpose else (2, 3, nu, nv)
     if transpose:
         u, v, ku, kv = v, u, kv, ku
     lam = 0.001
@@ -933,3 +936,63 @@ def test_shared_narrow_panels_match_piecewise_quadratic_qr(adjacent):
     )
     got = fit.surface.eval_batch(u, v)[:, 2]
     np.testing.assert_allclose(got, np.repeat(ref, len(t)), atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("degree, multiplicity", [(2, 1), (3, 1), (4, 3)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_narrow_smooth_span_truncated_power_reference(degree, multiplicity, reverse):
+    # The spline space consists of global polynomials and m truncated
+    # powers supported on [0,h]. Check non-affine data on both spans.
+    h = 2.0**-40
+    x, w = np.polynomial.legendre.leggauss(9)
+    t, w = (1 + x) / 2, w / 2
+    nodes = np.r_[t * h, h + (1 - h) * t]
+    samples = 1 - nodes if reverse else nodes
+    # Data use the actual floating-point parameters. Integration nodes
+    # stay local so their spacing survives translation to the right end.
+    realized = 1 - samples if reverse else samples
+    target = np.r_[np.sin(5 * t), np.cos(3 * t)]
+    powers = np.arange(degree + 1)
+    local = powers[-multiplicity:]
+    design = np.column_stack(
+        (realized[:, None] ** powers, np.maximum(1 - realized[:, None] / h, 0) ** local)
+    )
+    deriv = np.zeros_like(design)
+    k = powers[2:]
+    deriv[:, 2 : degree + 1] = k * (k - 1) * nodes[:, None] ** (k - 2)
+    deriv[: len(t), degree + 1 :] = (
+        local * (local - 1) * (1 - t[:, None]) ** (local - 2) / h**2
+    )
+    lam = h**3
+    root = np.sqrt(np.tile(w, 2))
+    penalty = np.sqrt(lam * np.r_[h * w, (1 - h) * w])
+    matrix = np.vstack((root[:, None] * design, penalty[:, None] * deriv))
+    scale = np.linalg.norm(matrix, axis=0)
+    sol, _, rank, _ = np.linalg.lstsq(
+        matrix / scale, np.r_[root * target, np.zeros_like(target)], rcond=None
+    )
+    assert rank == len(scale)
+    expected = design @ (sol / scale)
+    u, v = (a.ravel() for a in np.meshgrid(samples, t, indexing="ij"))
+    knot = 1 - h if reverse else h
+    fit = rt.fit_scattered_surface(
+        np.c_[u, v, np.repeat(target, len(t))],
+        degree,
+        2,
+        len(scale),
+        3,
+        knots_u=np.repeat([0.0, knot, 1.0], [degree + 1, multiplicity, degree + 1]),
+        knots_v=np.repeat([0.0, 1.0], 3),
+        params_u=u,
+        params_v=v,
+        point_weights=np.outer(np.tile(w, 2), w).ravel(),
+        smoothing_lambda=lam,
+        reparam="none",
+    )
+    # Unit-scale data, equilibrated design condition below 330.
+    np.testing.assert_allclose(
+        fit.surface.eval_batch(u, v)[:, 2],
+        np.repeat(expected, len(t)),
+        atol=1e-11,
+        rtol=0,
+    )
