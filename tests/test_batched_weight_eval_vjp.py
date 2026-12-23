@@ -750,3 +750,84 @@ def test_underflowed_basis_vjp_preserves_tensor_and_weight_terms(transpose):
         index = (0, 1, 2) if transpose else (0, 2, 1)
         np.testing.assert_allclose(result.grad_ctrlpts[index], [2.5e-101], rtol=2e-14)
         np.testing.assert_allclose(result.grad_weights[index], 2.5e-201, rtol=2e-14)
+
+
+@pytest.mark.parametrize("mode", ["polynomial", "unit", "nonuniform"])
+def test_tensor_adjoint_keeps_normal_axis_products(mode):
+    k = np.repeat([0.0, 1.0], 3)
+    t = np.array([1e-100])
+    cp = np.zeros((3, 3, 1))
+    w = None if mode == "polynomial" else np.ones((3, 3))
+    if mode == "nonuniform":
+        w[0, 0], w[-1, -1] = 2, 1e200
+    g = np.array([[1e300]])
+    s = NurbsSurface(2, 2, cp, k, k, weights=w)
+    expected = 5e99 if mode == "nonuniform" else 1e-100
+    for result in (surface_eval_vjp(s, t, t, g), surface_eval_grid_vjp(s, t, t, g[None]),
+                   surface_eval_vjp_batch(k, k, 2, 2, cp[None], t, t, g[None], weights=w),
+                   surface_eval_grid_vjp_batch(k, k, 2, 2, cp[None], t, t, g[None, None], weights=w)):
+        np.testing.assert_allclose(result.grad_ctrlpts.ravel()[-1], expected, rtol=2e-14)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("other", [0.25, 1e-100, 1e-200])
+def test_stationary_surface_tangent_independent_of_other_axis(transpose, rational, other):
+    k = np.repeat([0.0, 1.0], 3)
+    cp = np.broadcast_to(np.array([1., 1e100, 2.])[:, None, None], (3, 3, 1)).copy()
+    u, v = np.array([0.5]), np.array([other])
+    if transpose:
+        u, v, cp = v, u, cp.swapaxes(0, 1).copy()
+    w = np.ones((3, 3)) if rational else None
+    s = NurbsSurface(2, 2, cp, k, k, weights=w)
+    g = np.ones((1, 1))
+    for result in (surface_eval_vjp(s, u, v, g), surface_eval_grid_vjp(s, u, v, g[None])):
+        np.testing.assert_allclose(result.grad_v if transpose else result.grad_u, [1.0], rtol=2e-14)
+        np.testing.assert_array_equal(result.grad_u if transpose else result.grad_v, [0.0])
+
+
+@pytest.mark.parametrize("p,order,weight,g,expected", [
+    (3, 1, None, 1e300, 3e-100), (4, 2, 1.0, 1e300, 1.2e-99), (3, 1, 1e300, 1e100, 3.0),
+])
+def test_curve_derivative_cotangent_before_rounding(p, order, weight, g, expected):
+    k = np.repeat([0.0, 1.0], p + 1)
+    cp = np.zeros((p + 1, 1))
+    w = None if weight is None else np.array([1.] * p + [weight])
+    u = np.array([1e-200])
+    bar = np.zeros((1, order + 1, 1))
+    bar[0, -1, 0] = g
+    c = NurbsCurve(p, cp, k, weights=w)
+    for result in (curve_eval_ders_vjp(c, u, order, bar),
+                   curve_eval_ders_vjp_batch(k, p, cp[None], u, order, bar[None], weights=w)):
+        np.testing.assert_allclose(result.grad_ctrlpts.ravel()[-1], expected, rtol=2e-14)
+
+
+def test_scaled_derivative_vjp_weight_and_parameter_units():
+    k = np.repeat([0., 1.], 4)
+    cp = np.array([[0.], [0.], [0.], [1.]])
+    w = np.array([1., 1., 1., 1e300])
+    u = np.array([1e-200])
+    bar = np.array([[[0.], [1e100]]])
+    # C = w3*u^3 / (1 + (w3-1)*u^3). The correction to the
+    # denominator is 1e-300, below one ulp of every reference here.
+    c = NurbsCurve(3, cp, k, weights=w)
+    for result in (curve_eval_ders_vjp(c, u, 1, bar),
+                   curve_eval_ders_vjp_batch(k, 3, cp[None], u, 1, bar[None], weights=w)):
+        np.testing.assert_allclose(result.grad_u, [6e200], rtol=2e-14)
+        np.testing.assert_allclose(result.grad_weights.ravel()[[0, 3]], [-3., 3e-300], rtol=2e-14)
+
+
+def test_dominant_weight_preserves_small_surface_residual():
+    k = np.repeat([0.0, 1.0], 2)
+    t = np.array([0.25])
+    cp = np.zeros((2, 2, 1))
+    cp[1, 1, 0] = 1.0
+    w = np.array([[1., 1.], [1., 1e100]])
+    s = NurbsSurface(1, 1, cp, k, k, weights=w)
+    g = np.ones((1, 1))
+    # S = w*u*v / (1 + (w-1)*u*v). Rounding S to 1 before
+    # differentiation would erase the dominant corner's gradient.
+    for r in (surface_eval_vjp(s, t, t, g), surface_eval_grid_vjp(s, t, t, g[None])):
+        np.testing.assert_allclose(r.grad_u, [64e-100], rtol=2e-14)
+        np.testing.assert_allclose(r.grad_v, [64e-100], rtol=2e-14)
+        np.testing.assert_allclose(r.grad_weights[-1, -1], 15e-200, rtol=2e-14)

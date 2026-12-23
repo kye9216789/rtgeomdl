@@ -5,18 +5,14 @@ use crate::error::NurbsError;
 /// Exceptional A4.2 path. Divide each weighted basis jet before multiplying
 /// by controls. The dominant value basis is recovered by partition of unity
 /// for derivatives, avoiding subtraction of two nearly equal quotient terms.
-pub(crate) fn scaled_curve_jet(
+pub(crate) fn scaled_rational_rows(
     mut rows: Vec<ScaledF64>,
+    n: usize,
     weights: Option<&[f64]>,
-    controls: &[f64],
-    dim: usize,
-    out: &mut [f64],
-    context: &'static str,
-) -> Result<(), NurbsError> {
+    order: usize,
+) -> Vec<ScaledF64> {
     use ScaledF64 as S;
-    let n = controls.len() / dim;
     let du = rows.len() / n - 1;
-    let order = out.len() / dim - 1;
     if let Some(w) = weights.filter(|w| w.iter().any(|&v| v != w[0])) {
         let mut denom = vec![S::ZERO; du + 1];
         for (row, total) in rows.chunks_exact_mut(n).zip(&mut denom) {
@@ -47,16 +43,46 @@ pub(crate) fn scaled_curve_jet(
             }
         }
     }
+    rows
+}
+
+/// Contract one component with an origin selected for this derivative.
+pub(crate) fn scaled_component(
+    row: &[ScaledF64],
+    controls: &[f64],
+    dim: usize,
+    d: usize,
+    origin: ScaledF64,
+) -> ScaledF64 {
+    row.iter()
+        .enumerate()
+        .fold(ScaledF64::ZERO, |sum, (j, &nd)| {
+            let x = ScaledF64::from_f64(controls[j * dim + d]);
+            sum.add(nd.mul(x.sub(origin)))
+        })
+}
+
+pub(crate) fn scaled_curve_jet(
+    rows: Vec<ScaledF64>,
+    weights: Option<&[f64]>,
+    controls: &[f64],
+    dim: usize,
+    out: &mut [f64],
+    context: &'static str,
+) -> Result<(), NurbsError> {
+    use ScaledF64 as S;
+    let n = controls.len() / dim;
+    let rows = scaled_rational_rows(rows, n, weights, out.len() / dim - 1);
     out.fill(0.0);
     for (k, row) in rows.chunks_exact(n).enumerate() {
         let anchor = largest_scaled(row);
         for d in 0..dim {
-            let origin = S::from_f64(controls[anchor * dim + d]);
-            let mut sum = S::ZERO;
-            for (j, &nd) in row.iter().enumerate() {
-                let x = S::from_f64(controls[j * dim + d]);
-                sum = sum.add(nd.mul(if k == 0 { x } else { x.sub(origin) }));
-            }
+            let origin = if k == 0 {
+                S::ZERO
+            } else {
+                S::from_f64(controls[anchor * dim + d])
+            };
+            let sum = scaled_component(row, controls, dim, d, origin);
             let index = k * dim + d;
             let value = sum.to_f64();
             if !value.is_finite() {
@@ -72,7 +98,7 @@ pub(crate) fn scaled_curve_jet(
     Ok(())
 }
 
-fn largest_scaled(row: &[ScaledF64]) -> usize {
+pub(crate) fn largest_scaled(row: &[ScaledF64]) -> usize {
     let mut best = 0;
     for j in 1..row.len() {
         if row[j].larger_abs(row[best]) {

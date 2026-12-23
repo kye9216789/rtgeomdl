@@ -133,6 +133,33 @@ pub(crate) fn checked_product_3(
         .ok_or(NurbsError::InvalidRange { reason })
 }
 
+// A dominant contribution can round the mean to its own control
+// before the small residual is multiplied by its weight. Switch
+// precision when weight contrast can consume half the significand.
+fn wide_weights<'a>(weights: impl Iterator<Item = &'a f64>) -> bool {
+    let (min, max) = weights.fold((f64::INFINITY, 0.0_f64), |(lo, hi), &w| {
+        (lo.min(w), hi.max(w))
+    });
+    min < f64::EPSILON.sqrt() * max
+}
+
+// If the product of two normal axis factors could be subnormal, at
+// least one is smaller than sqrt(MIN_POSITIVE). Screen each grid axis
+// once, including its derivative, without forming the tensor product.
+fn needs_scaled_axis(span: usize, t: f64, knots: &[f64], value: &[f64], deriv: &[f64]) -> bool {
+    use crate::simd::dominant_basis;
+    // A value-based shift is unreliable when that basis is stationary.
+    let stationary = !deriv.is_empty()
+        && deriv[dominant_basis(value)].abs()
+            < f64::EPSILON.sqrt() * deriv[dominant_basis(deriv)].abs();
+    stationary
+        || crate::basis::needs_scaled_basis(span, t, knots, value)
+        || value
+            .iter()
+            .chain(deriv)
+            .any(|&x| x != 0.0 && x.abs() < f64::MIN_POSITIVE.sqrt())
+}
+
 /// Evaluate the adjoint before rounding tiny tensor products. A curve is
 /// the one-column case with constant v basis. Retain the parameter units
 /// of the original knots throughout the contraction.
@@ -146,7 +173,7 @@ fn scaled_point_vjp(
     weights: Option<&[f64]>,
     g: &[f64],
     gp: &mut [f64],
-    mut gw: Option<&mut [f64]>,
+    gw: Option<&mut [f64]>,
 ) -> (f64, f64) {
     use crate::basis::{scaled_basis_jet, ScaledF64 as S};
     let axis = |(knots, first, p, t)| scaled_basis_jet(first + p, t, knots, p, 1);
@@ -161,26 +188,24 @@ fn scaled_point_vjp(
     let mut denom = S::ZERO;
     let mut peak = S::ZERO;
     let mut anchor = first;
-    for i in 0..m {
-        for j in 0..n {
+    for (i, &ai) in a[..m].iter().enumerate() {
+        for (j, &bj) in b[..n].iter().enumerate() {
             let idx = first + i * nv + j;
             let w = weights.map_or(one, |ws| S::from_f64(ws[idx]));
-            let basis = a[i].mul(b[j]);
+            let basis = ai.mul(bj);
             let r = basis.mul(w);
             if r.larger_abs(peak) {
                 peak = r;
                 anchor = idx;
             }
             denom = denom.add(r);
-            terms.push((
-                idx,
-                basis,
-                r,
-                a[i + m].mul(b[j]).mul(w),
-                a[i].mul(b[j + n]).mul(w),
-            ));
+            terms.push((idx, basis, r));
         }
     }
+    let pivot_u = crate::homog::largest_scaled(&a[m..]);
+    let pivot_v = crate::homog::largest_scaled(&b[n..]);
+    let weight = |idx: usize| weights.map_or(1.0, |w| w[idx]);
+    let mut bar_w = gw.as_ref().map(|_| vec![S::ZERO; terms.len()]);
     let mut gu = S::ZERO;
     let mut gv = S::ZERO;
     for (d, &gd) in g.iter().enumerate() {
@@ -188,19 +213,34 @@ fn scaled_point_vjp(
         let delta = |idx: usize| S::from_f64(cp[idx * dim + d]).sub(origin);
         let mean = terms
             .iter()
-            .fold(S::ZERO, |acc, &(idx, _, r, _, _)| {
-                acc.add(r.mul(delta(idx)))
-            })
+            .fold(S::ZERO, |acc, &(idx, _, r)| acc.add(r.mul(delta(idx))))
             .div(denom);
         let factor = S::from_f64(gd).div(denom);
-        for &(idx, basis, r, ru, rv) in &terms {
-            let adj = factor.mul(delta(idx).sub(mean));
+        // Subtract a constant along each derivative row, whose sum is
+        // zero. Expand w_i(P_i-C) - w_j(P_j-C) around the larger weight
+        // to avoid subtracting two values dominated by the same mean.
+        let difference = |idx: usize, pivot: usize| {
+            let (wi, wp) = (weight(idx), weight(pivot));
+            let dx = S::from_f64(cp[idx * dim + d]).sub(S::from_f64(cp[pivot * dim + d]));
+            let dw = S::from_f64(wi).sub(S::from_f64(wp));
+            let residual = delta(if wi > wp { idx } else { pivot }).sub(mean);
+            dx.mul(S::from_f64(wi.min(wp))).add(dw.mul(residual))
+        };
+        for (pos, &(idx, basis, r)) in terms.iter().enumerate() {
+            let (i, j) = (pos / n, pos % n);
             gp[idx * dim + d] += factor.mul(r).to_f64();
-            if let Some(ref mut bar) = gw {
-                bar[idx] += adj.mul(basis).to_f64();
+            if let Some(ref mut bar) = bar_w {
+                bar[pos] = bar[pos].add(factor.mul(delta(idx).sub(mean)).mul(basis));
             }
-            gu = gu.add(adj.mul(ru));
-            gv = gv.add(adj.mul(rv));
+            let du = difference(idx, first + pivot_u * nv + j);
+            let dv = difference(idx, first + i * nv + pivot_v);
+            gu = gu.add(factor.mul(a[m + i]).mul(b[j]).mul(du));
+            gv = gv.add(factor.mul(a[i]).mul(b[n + j]).mul(dv));
+        }
+    }
+    if let (Some(dst), Some(bar)) = (gw, bar_w) {
+        for ((idx, _, _), w) in terms.into_iter().zip(bar) {
+            dst[idx] += w.to_f64();
         }
     }
     (gu.to_f64(), gv.to_f64())

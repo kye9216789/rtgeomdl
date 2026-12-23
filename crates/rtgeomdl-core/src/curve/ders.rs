@@ -593,35 +593,26 @@ impl NurbsCurve {
         }
         match &self.weights {
             None => {
-                out.fill(0.0);
-                for k in 0..=du {
-                    let row_out = &mut out[k * dim..(k + 1) * dim];
-                    let ders_row = &ders_buf[k * basis_stride..(k + 1) * basis_stride];
-                    let offset = (first_cp + dominant_basis(ders_row)) * dim;
-                    let cp0 = &self.ctrlpts[offset..offset + dim];
-                    let shift_ok = scale_h != 1.0
-                        && span_shift_finite(&self.ctrlpts, first_cp, basis_stride, cp0);
-                    for (j, &nd) in ders_row.iter().enumerate() {
-                        if nd == 0.0 {
-                            continue;
-                        }
-                        let cp_off = (first_cp + j) * dim;
-                        let cp = &self.ctrlpts[cp_off..cp_off + dim];
-                        if shift_ok {
-                            for d in 0..dim {
-                                row_out[d] += nd * (cp[d] - cp0[d]);
-                            }
-                        } else {
-                            for (acc, &coord) in row_out.iter_mut().zip(cp.iter()) {
-                                *acc += nd * coord;
-                            }
-                        }
-                    }
-                    if shift_ok && k == 0 {
-                        for d in 0..dim {
-                            row_out[d] += cp0[d];
-                        }
-                    }
+                if !contract_polynomial_jet(
+                    &self.ctrlpts,
+                    first_cp,
+                    basis_stride,
+                    dim,
+                    ders_buf,
+                    scale_h != 1.0,
+                    out,
+                ) {
+                    return extended_sample(
+                        &self.knots,
+                        u,
+                        first_cp,
+                        basis_stride,
+                        &self.ctrlpts,
+                        None,
+                        dim,
+                        out,
+                        "eval_ders",
+                    );
                 }
                 let u_min = self.knots[p];
                 let u_max = self.knots[num_ctrlpts];
@@ -1054,6 +1045,52 @@ fn needs_extended_jet(span: usize, u: f64, knots: &[f64], n: usize, jet: &[f64])
         })
 }
 
+/// A non-normal product can recover after restoring physical units.
+/// Signal the caller before that information is lost in a rounded row.
+fn contract_polynomial_jet(
+    cp: &[f64],
+    first: usize,
+    n: usize,
+    dim: usize,
+    jet: &[f64],
+    shift: bool,
+    out: &mut [f64],
+) -> bool {
+    out.fill(0.0);
+    for (k, (row, dst)) in jet
+        .chunks_exact(n)
+        .zip(out.chunks_exact_mut(dim))
+        .enumerate()
+    {
+        let offset = (first + dominant_basis(row)) * dim;
+        let origin = &cp[offset..offset + dim];
+        let center = shift && span_shift_finite(cp, first, n, origin);
+        for (j, &nd) in row.iter().enumerate() {
+            if nd == 0.0 {
+                continue;
+            }
+            for d in 0..dim {
+                let x = cp[(first + j) * dim + d];
+                let v = if center { x - origin[d] } else { x };
+                let term = nd * v;
+                if v != 0.0 && !term.is_normal() {
+                    return false;
+                }
+                dst[d] += term;
+            }
+        }
+        if center && k == 0 {
+            for d in 0..dim {
+                dst[d] += origin[d];
+            }
+        }
+        if dst.iter().any(|x| !x.is_finite()) {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_curve_tile_nonrat_safe(
     knots: &[f64],
@@ -1083,7 +1120,17 @@ fn eval_curve_tile_nonrat_safe(
         sample_out.fill(0.0);
 
         let u = params_tile[i];
-        if sample_flags[i].extended {
+        if sample_flags[i].extended
+            || !contract_polynomial_jet(
+                ctrlpts,
+                first_cp,
+                basis_stride,
+                dim,
+                ders_sample,
+                true,
+                sample_out,
+            )
+        {
             extended_sample(
                 knots,
                 u,
@@ -1096,34 +1143,6 @@ fn eval_curve_tile_nonrat_safe(
                 "eval_ders_curves_batch",
             )?;
             continue;
-        }
-        for k in 0..=du {
-            let row_out = &mut sample_out[k * dim..(k + 1) * dim];
-            let ders_row = &ders_sample[k * basis_stride..(k + 1) * basis_stride];
-            let offset = (first_cp + dominant_basis(ders_row)) * dim;
-            let cp0 = &ctrlpts[offset..offset + dim];
-            let shift_ok = span_shift_finite(ctrlpts, first_cp, basis_stride, cp0);
-            for (j, &nd) in ders_row.iter().enumerate() {
-                if nd == 0.0 {
-                    continue;
-                }
-                let cp_off = (first_cp + j) * dim;
-                let cp = &ctrlpts[cp_off..cp_off + dim];
-                if shift_ok {
-                    for d in 0..dim {
-                        row_out[d] += nd * (cp[d] - cp0[d]);
-                    }
-                } else {
-                    for d in 0..dim {
-                        row_out[d] += nd * cp[d];
-                    }
-                }
-            }
-            if shift_ok && k == 0 {
-                for d in 0..dim {
-                    row_out[d] += cp0[d];
-                }
-            }
         }
         unscale_curve_ders(sample_out, dim, order, scale_h, "eval_ders_curves_batch")?;
         for (idx, slot) in sample_out.iter_mut().enumerate() {

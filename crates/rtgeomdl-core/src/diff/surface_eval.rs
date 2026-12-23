@@ -3,12 +3,12 @@ use super::curve_eval::{
     safe_rat_weighted_term_div, scale_w, scale_w_div, WeightDiv,
 };
 use super::{
-    checked_product_2, checked_product_3, validate_finite_slice, validate_tangent_inputs,
-    SurfaceEvalVjp,
+    checked_product_2, checked_product_3, needs_scaled_axis, validate_finite_slice,
+    validate_tangent_inputs, SurfaceEvalVjp,
 };
 use crate::basis::{
     ders_basis_funs_rescaled_with_scratch, div_pow_k, find_span_from_hint, find_span_side,
-    needs_scaled_basis, DersBasisScratch, Side,
+    DersBasisScratch, Side,
 };
 use crate::error::NurbsError;
 use crate::homog::{
@@ -213,7 +213,7 @@ fn strip_weight_divisor_if_safe(
             }
         }
     }
-    if !w_max.is_finite() || w_max <= 0.0 {
+    if !w_max.is_finite() || w_max <= 0.0 || w_min < f64::EPSILON.sqrt() * w_max {
         return None;
     }
     let force = cp_needs_weight_norm(max_shifted_cp, min_nz_shifted_cp);
@@ -288,8 +288,14 @@ fn accumulate_surface_point_vjp_precomputed(
 ) -> Result<(f64, f64), NurbsError> {
     let pu1 = nu0.len();
     let pv1 = nv0.len();
-    if needs_scaled_basis(first_u + pu1 - 1, u, knots_u, nu0)
-        || needs_scaled_basis(first_v + pv1 - 1, v, knots_v, nv0)
+    if needs_scaled_axis(first_u + pu1 - 1, u, knots_u, nu0, nu1)
+        || needs_scaled_axis(first_v + pv1 - 1, v, knots_v, nv0, nv1)
+        || weights.is_some_and(|w| {
+            super::wide_weights((first_u..first_u + pu1).flat_map(|i| {
+                let start = i * nv + first_v;
+                &w[start..start + pv1]
+            }))
+        })
     {
         return Ok(super::scaled_point_vjp(
             (knots_u, first_u, pu1 - 1, u),
@@ -1559,7 +1565,13 @@ pub fn surface_eval_grid_vjp(
             );
             v_scales[c] = scale_hv;
             if scale_hv != 1.0
-                || needs_scaled_basis(span, v, knots_v, &v_ders[c * 2 * pv1..c * 2 * pv1 + pv1])
+                || needs_scaled_axis(
+                    span,
+                    v,
+                    knots_v,
+                    &v_ders[c * 2 * pv1..c * 2 * pv1 + pv1],
+                    &v_ders[c * 2 * pv1 + pv1..(c + 1) * 2 * pv1],
+                )
             {
                 has_extreme_v_scale = true;
             }
@@ -2194,7 +2206,7 @@ fn surface_grid_row_vjp_precomputed(
 
     if scale_hu != 1.0
         || has_extreme_v_scale
-        || needs_scaled_basis(span_u, u_val, knots_u, nu0)
+        || needs_scaled_axis(span_u, u_val, knots_u, nu0, nu1)
         || !strip_shift_ok
         || nonrat_overflow_risk
         || (is_rat && strip_w_div.is_none())
@@ -2839,7 +2851,13 @@ pub fn surface_eval_grid_vjp_batch(
             );
             v_scales[c] = scale_hv;
             if scale_hv != 1.0
-                || needs_scaled_basis(span, v, knots_v, &v_ders[c * 2 * pv1..c * 2 * pv1 + pv1])
+                || needs_scaled_axis(
+                    span,
+                    v,
+                    knots_v,
+                    &v_ders[c * 2 * pv1..c * 2 * pv1 + pv1],
+                    &v_ders[c * 2 * pv1 + pv1..(c + 1) * 2 * pv1],
+                )
             {
                 has_extreme_v_scale = true;
             }

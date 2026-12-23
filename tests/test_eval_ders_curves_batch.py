@@ -434,3 +434,10 @@ def test_nearly_stationary_basis_with_zero_outer_controls():
     for w in (None, [1, 1, 1]):
         _check_bezier_jet([0, 1, 0], w, 1.0, u, [0.5, 2 * (1 - 2 * u)])
     _check_bezier_jet([0, 1, 0], [1, 2, 1], 1.0, u, [2 / 3, 16 * (1 - 2 * u) / 9])
+
+
+@pytest.mark.parametrize("weights", [None, [1.0] * 6])
+def test_polynomial_products_restore_physical_units(weights):
+    # C(u) = 1e-270 (u / 1e-100)^5. C and C' round to zero.
+    _check_bezier_jet([0] * 5 + [1e-270], weights, 1e-100, 1e-160,
+                      [0, 0, 2e-249, 6e-89, 1.2e72])

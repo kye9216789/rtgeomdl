@@ -334,7 +334,9 @@ fn accumulate_curve_point_vjp_precomputed(
     grad_weights: Option<&mut [f64]>,
 ) -> Result<f64, NurbsError> {
     let p1 = n0.len();
-    if crate::basis::needs_scaled_basis(first + p1 - 1, u, knots, n0) {
+    if super::needs_scaled_axis(first + p1 - 1, u, knots, n0, n1)
+        || weights.is_some_and(|w| super::wide_weights(w[first..first + p1].iter()))
+    {
         return Ok(super::scaled_point_vjp(
             (knots, first, p1 - 1, u),
             None,
@@ -1121,6 +1123,87 @@ pub fn curve_eval_jvp(
     Ok(out)
 }
 
+/// Physical-unit adjoint of the scaled rational basis. Differentiate
+/// R_j(P_j-C)/w_j by Leibniz for the weight contribution. Keep the
+/// control and parameter contractions scaled until all orders are summed.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn scaled_curve_ders_vjp(
+    knots: &[f64],
+    first: usize,
+    n: usize,
+    u: f64,
+    cp: &[f64],
+    weights: Option<&[f64]>,
+    dim: usize,
+    g: &[f64],
+    gp: &mut [f64],
+    gw: Option<&mut [f64]>,
+) -> f64 {
+    use crate::basis::{scaled_basis_jet, ScaledF64 as S};
+    use crate::homog::{largest_scaled, scaled_component, scaled_rational_rows};
+    let order = g.len() / dim - 1;
+    let p = n - 1;
+    let ws = weights.map(|w| &w[first..first + n]);
+    let local = &cp[first * dim..(first + n) * dim];
+    // Above the polynomial degree only weight perturbations can
+    // contribute at equal weights. These also vanish on constant data.
+    if order > p
+        && g[..n * dim].iter().all(|&v| v == 0.0)
+        && ws.is_none_or(|w| {
+            w.iter().all(|&v| v == w[0]) && local.chunks_exact(dim).all(|pt| pt == &local[..dim])
+        })
+    {
+        return 0.0;
+    }
+    let rows = scaled_basis_jet(first + p, u, knots, p, p.min(order + 1));
+    let mut rows = scaled_rational_rows(rows, n, ws, order + 1);
+    rows.resize((order + 2) * n, S::ZERO);
+    let mut gu = S::ZERO;
+    let mut bar_w = vec![S::ZERO; n];
+    let mut jet = vec![S::ZERO; order + 2];
+    let anchors: Vec<_> = rows.chunks_exact(n).map(largest_scaled).collect();
+    for d in 0..dim {
+        let x = |j: usize| S::from_f64(local[j * dim + d]);
+        for (k, row) in rows.chunks_exact(n).enumerate() {
+            jet[k] = scaled_component(row, local, dim, d, x(anchors[k]));
+        }
+        let mut bar_p = vec![S::ZERO; n];
+        for k in 0..=order {
+            let gd = S::from_f64(g[k * dim + d]);
+            if g[k * dim + d] == 0.0 {
+                continue;
+            }
+            gu = gu.add(gd.mul(jet[k + 1]));
+            for j in 0..n {
+                let r = rows[k * n + j];
+                bar_p[j] = bar_p[j].add(gd.mul(r));
+                if let Some(w) = ws {
+                    let delta = x(j).sub(x(anchors[0])).sub(jet[0]);
+                    let mut dw = r.mul(delta);
+                    for i in 1..=k {
+                        dw = dw.sub(
+                            rows[(k - i) * n + j]
+                                .mul(jet[i])
+                                .mul(S::from_f64(binomial(k, i))),
+                        );
+                    }
+                    bar_w[j] = bar_w[j].add(gd.mul(dw).div(S::from_f64(w[j])));
+                }
+            }
+        }
+        for (j, v) in bar_p.into_iter().enumerate() {
+            gp[(first + j) * dim + d] += v.to_f64();
+        }
+    }
+    if let Some(gw) = gw {
+        for (j, v) in bar_w.into_iter().enumerate() {
+            gw[first + j] += v.to_f64();
+        }
+    }
+    gu.to_f64()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accumulate_curve_ders_point_vjp_precomputed(
     knots: &[f64],
@@ -1181,6 +1264,29 @@ fn accumulate_curve_ders_point_vjp_precomputed(
     }
 
     let deg = p1 - 1;
+    if super::needs_scaled_axis(
+        first + deg,
+        u,
+        knots,
+        &nders[..p1],
+        &nders[p1..(2 * p1).min(nders.len())],
+    ) || h_scale != 1.0
+        || weights.is_some_and(|w| super::wide_weights(w[first..first + p1].iter()))
+        || nders.iter().any(|x| x.is_subnormal() || !x.is_finite())
+    {
+        return Ok(scaled_curve_ders_vjp(
+            knots,
+            first,
+            p1,
+            u,
+            ctrlpts,
+            weights,
+            dim,
+            &g_sample[..(eff_order + 1) * dim],
+            grad_p,
+            grad_w,
+        ));
+    }
     let eff_du_vjp = eff_order.min(deg);
     let eff_du_eval = (eff_order + 1).min(deg);
     let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
