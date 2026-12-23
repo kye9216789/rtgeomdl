@@ -865,6 +865,10 @@ fn extract_surface_batch_weights<'py>(
     }
 }
 
+/// Evaluate paired us and vs of equal length M.
+/// Pass C-contiguous float64 controls (B,Nu,Nv,D), shared knot vectors
+/// and optional weights (Nu,Nv) or (B,Nu,Nv). Returns a new float64
+/// array (B,M,D) with coordinates last. Invalid weight shapes raise an error.
 #[pyfunction]
 #[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, weights = None))]
 #[allow(clippy::too_many_arguments)]
@@ -904,6 +908,10 @@ fn eval_surfaces_batch<'py>(
     vec_to_pyarray3(py, (batch_size, n_samples, dim), flat)
 }
 
+/// Evaluate the Cartesian product of us (U,) and vs (V,).
+/// Pass C-contiguous float64 controls (B,Nu,Nv,D), shared knot vectors
+/// and optional weights (Nu,Nv) or (B,Nu,Nv). Returns a new float64
+/// array (B,U,V,D) with coordinates last. Invalid weight shapes raise an error.
 #[pyfunction]
 #[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, weights = None))]
 #[allow(clippy::too_many_arguments)]

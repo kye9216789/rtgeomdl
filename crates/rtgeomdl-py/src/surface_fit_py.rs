@@ -139,6 +139,11 @@ pub(crate) fn approximate_surface(
     PySurfaceFitResult::from_core(py, res)
 }
 
+/// Fitted surface and read-only float64 params_u and params_v (M,) in input order.
+/// Inspect iterations and converged before using the fit. For Euclidean
+/// distances d at the returned parameter pairs and point weights w (default 1),
+/// max_error is the largest d with w > 0 and rms_error is
+/// sqrt(sum(w * d**2) / sum(w)). Both exclude zero-weight points.
 #[pyclass(name = "ScatteredSurfaceFitResult", module = "rtgeomdl._core", frozen)]
 pub struct PyScatteredSurfaceFitResult {
     surface: Py<PyNurbsSurface>,
@@ -215,7 +220,14 @@ impl PyScatteredSurfaceFitResult {
     }
 }
 
-#[pyfunction]
+/// Fit a B-spline surface to C-contiguous float64 points (M,D).
+/// Supply both parameter vectors (M,) or neither. Use reparam='none' for
+/// fixed UVs. Optional point_weights (M,) must be nonnegative with positive
+/// total weight. Negative smoothing is invalid. Check converged on the
+/// returned ScatteredSurfaceFitResult before accepting an iterative fit.
+#[pyfunction(
+    text_signature = "(points, degree_u, degree_v, num_ctrlpts_u, num_ctrlpts_v, init_mode='auto', smoothing_lambda=0.0, reparam='sdm', max_iter=20, tol=1e-10, point_weights=None, params_u=None, params_v=None, initial_surface=None, knots_u=None, knots_v=None)"
+)]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
     points,

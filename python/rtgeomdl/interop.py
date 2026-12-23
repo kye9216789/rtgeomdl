@@ -216,6 +216,18 @@ def hodograph_matrix(
     sparse: bool = False,
     as_csr_tuple: bool = False,
 ) -> Any:
+    """Map B-spline controls to derivative controls of the requested order.
+
+    For a real one-dimensional array-like knot vector and N = len(knots) -
+    degree - 1, the matrix has shape (N - order, N). Orders from zero
+    (identity) through degree are supported. For rational curves apply the
+    matrix to homogeneous controls and use the quotient rule for derivatives
+    in Euclidean coordinates.
+
+    The default is a dense float64 array. Set sparse=True for a SciPy CSR
+    matrix or as_csr_tuple=True for (data, indices, indptr, shape) without
+    SciPy. Requesting both formats raises ValueError.
+    """
     if sparse and as_csr_tuple:
         raise ValueError("cannot pass both sparse=True and as_csr_tuple=True")
     kv = _as_real_f64_1d(knots, "knots")

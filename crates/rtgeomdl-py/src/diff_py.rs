@@ -1247,6 +1247,9 @@ enum BatchCurveGradWeights {
     PerItem(Py<PyArray2<f64>>),
 }
 
+/// Read-only float64 gradients of a curve batch, retained by the result.
+/// grad_u (M,) sums across curves. grad_ctrlpts (B,N,D) preserves the batch.
+/// grad_weights is None, shared (N,) summed across curves, or per curve (B,N).
 #[pyclass(name = "CurveEvalBatchVjp", module = "rtgeomdl._core", frozen)]
 pub struct PyCurveEvalBatchVjp {
     grad_u: Py<PyArray1<f64>>,
@@ -1318,6 +1321,10 @@ enum BatchSurfaceGradWeights {
     PerItem(Py<PyArray3<f64>>),
 }
 
+/// Read-only float64 gradients of a surface batch, retained by the result.
+/// grad_u and grad_v match the parameter vectors and sum over shared uses.
+/// grad_ctrlpts has shape (B,Nu,Nv,D). grad_weights matches the supplied
+/// weight shape (shared or per surface), or is None for polynomial surfaces.
 #[pyclass(name = "SurfaceEvalBatchVjp", module = "rtgeomdl._core", frozen)]
 pub struct PySurfaceEvalBatchVjp {
     grad_u: Py<PyArray1<f64>>,
@@ -1490,6 +1497,10 @@ fn extract_surf_vjp_weights<'py>(
     }
 }
 
+/// Backpropagate through curve positions at shared params (M,).
+/// Use C-contiguous float64 controls (B,N,D), optional weights (N,) or (B,N)
+/// and grad_out exactly (B,M,D). Returns CurveEvalBatchVjp with fixed knots.
+/// At interior kinks the selected right span gives a one-sided derivative.
 #[pyfunction]
 #[pyo3(signature = (knots, degree, ctrlpts_batch, params, grad_out, weights = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1533,6 +1544,10 @@ fn curve_eval_vjp_batch<'py>(
     PyCurveEvalBatchVjp::from_core(py, res, batch_size, num_ctrlpts, dim, shared_w)
 }
 
+/// Backpropagate through curve derivatives through order k at shared params (M,).
+/// Use C-contiguous float64 controls (B,N,D), optional weights (N,) or (B,N)
+/// and grad_out exactly (B,M,k+1,D). Returns CurveEvalBatchVjp with fixed knots.
+/// At interior kinks the selected right span gives a one-sided derivative.
 #[pyfunction]
 #[pyo3(signature = (knots, degree, ctrlpts_batch, params, order, grad_out, weights = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1588,6 +1603,10 @@ fn curve_eval_ders_vjp_batch<'py>(
     PyCurveEvalBatchVjp::from_core(py, res, batch_size, num_ctrlpts, dim, shared_w)
 }
 
+/// Backpropagate through paired us and vs of equal length M.
+/// Use C-contiguous float64 controls (B,Nu,Nv,D) and grad_out exactly
+/// (B,M,D). Returns SurfaceEvalBatchVjp with shared parameter gradients
+/// summed over all uses. Knots are fixed. Weight shapes are (Nu,Nv) or (B,Nu,Nv).
 #[pyfunction]
 #[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, grad_out, weights = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1629,6 +1648,10 @@ fn surface_eval_vjp_batch<'py>(
     PySurfaceEvalBatchVjp::from_core(py, res, batch_size, nu, nv, dim, shared_w)
 }
 
+/// Backpropagate through the Cartesian product of us (U,) and vs (V,).
+/// Use C-contiguous float64 controls (B,Nu,Nv,D) and grad_out exactly
+/// (B,U,V,D). Returns SurfaceEvalBatchVjp with shared parameter gradients
+/// summed over all uses. Knots are fixed. Weight shapes are (Nu,Nv) or (B,Nu,Nv).
 #[pyfunction]
 #[pyo3(signature = (knots_u, knots_v, degree_u, degree_v, ctrlpts_batch, us, vs, grad_out, weights = None))]
 #[allow(clippy::too_many_arguments)]

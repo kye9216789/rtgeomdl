@@ -712,6 +712,11 @@ pub(crate) fn make_compatible(
     Ok(compat.into_iter().map(PyNurbsCurve::from_core).collect())
 }
 
+/// Evaluate positions and derivatives through order k at shared params (M,).
+/// Use C-contiguous float64 controls (B,N,D), a shared knot vector and optional
+/// weights (N,) or (B,N). Result (B,M,k+1,D) has positions at index zero
+/// on axis 2. Choose left or right at interior knots. A writable, disjoint
+/// C-contiguous float64 out of this exact shape is filled and returned.
 #[pyfunction]
 #[pyo3(signature = (knots, degree, ctrlpts_batch, params, order, weights = None, side = "right", out = None))]
 #[allow(clippy::too_many_arguments)]

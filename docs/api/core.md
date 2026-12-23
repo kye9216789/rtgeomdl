@@ -102,6 +102,159 @@ quadratic segment and gives no allowance for position error, solver failure or o
 
 ---
 
+## Batch evaluation and fitting
+
+These CPU kernels take C-contiguous NumPy `float64` arrays. Convert strided
+slices with `np.ascontiguousarray(x, dtype=np.float64)`. Inputs are borrowed
+during the call. Keep them unchanged until it returns, including from other
+threads. Evaluators allocate fresh arrays unless you pass `out`.
+
+Each batch shares degrees, knot vectors and sample parameters. For each
+axis with N controls and degree p, pass N+p+1 knots in nondecreasing order
+and sample in the active interval `[knots[p], knots[N]]`. B counts batch
+items and D counts Euclidean coordinates. Omit weights for polynomial
+splines. For rational splines supply a weight per control, optionally
+with a leading batch axis. Invalid shapes and out-of-domain samples raise
+exceptions. There is no implicit broadcasting of upstream gradients.
+
+### Curve derivatives and reverse mode
+
+`eval_ders_curves_batch` takes controls (B,N,D), parameters (M,) and
+optional weights (N,) or (B,N). The result (B,M,k+1,D) stores position
+at derivative index 0 and the r-th derivative with respect to the original
+parameter at index r. For reuse, supply a writable, C-contiguous `float64`
+`out` of exactly this shape, disjoint from the inputs. The call returns
+that same array.
+
+A vector-Jacobian product (VJP) differentiates the sum of the forward
+values multiplied elementwise by `grad_out`. Knots and degrees stay fixed.
+Use `curve_eval_vjp_batch` for positions (B,M,D) and
+`curve_eval_ders_vjp_batch` for the full derivative array. Each returns
+a `CurveEvalBatchVjp` with read-only `float64` arrays. `grad_ctrlpts`
+matches the controls and `grad_u` sums contributions across curves into
+(M,). `grad_weights` matches the input weights, summing over curves for
+shared weights, or is `None` when omitted.
+
+At interior knots the default span is on the right. The forward curve
+derivative call also accepts `side="left"`. Batch VJPs use the default
+span. At a kink, interpret the result as a one-sided calculation.
+A two-sided parameter derivative may not exist. Differentiating the
+k-th derivative with respect to the parameter uses order k+1.
+
+```python
+import numpy as np
+import rtgeomdl as rt
+
+knots = np.array([0., 0., 1., 1.])
+u = np.array([0.25, 0.75])
+controls = np.array([[[0., 0.], [2., 1.]], [[0., 0.], [3., 1.]]])
+args = (knots, 1, controls, u)
+out = np.empty((2, 2, 2, 2))
+assert rt.eval_ders_curves_batch(*args, 1, out=out) is out
+np.testing.assert_allclose(out[:, 0, 1], [[2., 1.], [3., 1.]])
+pos = rt.curve_eval_vjp_batch(*args, np.ones((2, 2, 2)))
+full = rt.curve_eval_ders_vjp_batch(*args, 1, np.ones_like(out))
+np.testing.assert_allclose(pos.grad_u, [7., 7.])
+np.testing.assert_allclose(full.grad_u, pos.grad_u)  # constant first derivatives
+```
+
+### Surface pairs and grids
+
+Pass controls (B,Nu,Nv,D) with v varying fastest among control indices.
+Weights have shape (Nu,Nv) or (B,Nu,Nv).
+
+| Forward call | Samples | Output and matching `grad_out` | Reverse call |
+| --- | --- | --- | --- |
+| `eval_surfaces_batch` | M pairs (us[i], vs[i]) of equal-length vectors | (B,M,D) | `surface_eval_vjp_batch` |
+| `eval_surfaces_grid_batch` | All U × V combinations of us and vs | (B,U,V,D) | `surface_eval_grid_vjp_batch` |
+
+Both reverse calls return a `SurfaceEvalBatchVjp` with read-only `float64`
+arrays. Control and weight gradients follow the curve ownership and
+reduction rules. `grad_u` and `grad_v` match their input vectors. Each
+grid parameter accumulates across the opposite axis and all surfaces.
+
+```python
+import numpy as np
+import rtgeomdl as rt
+
+k = np.array([0., 0., 1., 1.])
+net = np.array([[[[0., 0.], [0., 1.]], [[1., 0.], [1., 1.]]]])
+args = (k, k, 1, 1, net)
+u, v = np.array([0.2, 0.6]), np.array([0.1, 0.4, 0.8])
+pairs = rt.eval_surfaces_batch(*args, u, v[:2])
+grid = rt.eval_surfaces_grid_batch(*args, u, v)
+np.testing.assert_allclose(pairs, grid[:, [0, 1], [0, 1]])
+a = rt.surface_eval_vjp_batch(*args, u, v[:2], np.ones_like(pairs))
+b = rt.surface_eval_grid_vjp_batch(*args, u, v, np.ones_like(grid))
+np.testing.assert_allclose(a.grad_u, [1., 1.])
+np.testing.assert_allclose(b.grad_u, [3., 3.])
+```
+
+### Derivative control points
+
+`hodograph_matrix_csr` returns fresh CSR buffers
+`(data, indices, indptr, shape)` with dtypes `float64`, `int64`, `int64`
+and matrix shape (N−k,N) for order 0 ≤ k ≤ degree. Order zero gives the
+identity. `hodograph_matrix` accepts real array-like knots and returns a
+dense matrix by default. Choose either `sparse=True` for SciPy CSR or
+`as_csr_tuple=True` for the raw tuple. Setting both raises `ValueError`.
+For rational curves apply the operator to homogeneous controls. Obtaining
+Euclidean derivatives also requires the quotient rule.
+
+```python
+import numpy as np
+import rtgeomdl as rt
+
+k = np.array([0., 0., 1., 1.])
+matrix = rt.hodograph_matrix(k, 1)
+np.testing.assert_allclose(matrix @ np.array([[1., 2.], [4., 6.]]), [[3., 4.]])
+data, indices, indptr, shape = rt.hodograph_matrix_csr(k, 1)
+assert shape == matrix.shape == (1, 2)
+```
+
+### Scattered surface fitting
+
+`fit_scattered_surface` takes points (M,D) and optionally nonnegative
+`point_weights` (M,) with at least one positive entry. Supply both
+`params_u` and `params_v` (M,) together or let the fitter initialize them.
+Explicit parameters and `initial_surface` are mutually exclusive.
+Use `reparam="none"` for fixed parameters. The default `"sdm"` and
+`"tdm"` require D ≥ 3. A negative smoothing penalty is invalid.
+
+The `ScatteredSurfaceFitResult` retains the fitted `surface` and read-only
+`float64` parameter vectors in point order. Evaluate residuals at these
+returned pairs after refinement. Check `iterations`, `converged`,
+`max_error` and `rms_error` before accepting an iterative fit. These
+diagnostics do not certify derivative accuracy.
+
+Let $d_i$ be the Euclidean distance from point $i$ to the surface at its
+returned parameter pair and $w_i$ its point weight (default 1).
+`max_error` is the largest $d_i$ among points with $w_i > 0$.
+`rms_error` is $\sqrt{\sum_i w_i d_i^2 / \sum_i w_i}$.
+Both exclude zero-weight points. To check every point, recompute the
+distances as in this 4 × 4 plane with one outlier.
+
+```python
+import numpy as np
+import rtgeomdl as rt
+
+t = np.linspace(0., 1., 4)
+u, v = np.repeat(t, 4), np.tile(t, 4)
+points = np.column_stack((u, v, np.zeros_like(u)))
+points[5, 2] = 100.
+weights = np.ones_like(u)
+weights[5] = 0.
+fit = rt.fit_scattered_surface(points, 1, 1, 2, 2, reparam="none",
+                               params_u=u, params_v=v, point_weights=weights)
+predicted = fit.surface.eval_batch(fit.params_u, fit.params_v)
+distances = np.linalg.norm(predicted - points, axis=1)
+assert fit.max_error < 1e-12
+assert fit.rms_error < 1e-12
+np.testing.assert_allclose(distances.max(), 100.)
+np.testing.assert_allclose(np.sqrt(np.mean(distances**2)), 25.)
+assert not fit.params_u.flags.writeable
+```
+
 ## Geometry & Result Types
 
 ### `NurbsCurve`

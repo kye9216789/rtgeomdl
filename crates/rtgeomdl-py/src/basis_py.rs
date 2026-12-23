@@ -392,7 +392,11 @@ pub(crate) fn basis_matrix_csr<'py>(
     Ok(csr_to_py_tuple(py, csr))
 }
 
-#[pyfunction]
+/// Map N B-spline controls to derivative controls of order k (0 <= k <= degree).
+/// Pass a C-contiguous float64 knot vector of length N + degree + 1.
+/// Returns fresh CSR arrays (float64 data, int64 indices, int64 indptr)
+/// and shape (N-k, N). Apply to homogeneous controls for rational curves.
+#[pyfunction(text_signature = "(knots, degree, order=1)")]
 #[pyo3(signature = (knots, degree, order = StrictUsize(1)))]
 pub(crate) fn hodograph_matrix_csr<'py>(
     py: Python<'py>,
