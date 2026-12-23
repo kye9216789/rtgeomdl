@@ -617,6 +617,48 @@ def test_optim_inference_mode_autocast_and_buffer_lifecycle() -> None:
         assert x_ac.dtype == torch.float32
 
 
+@pytest.mark.parametrize(
+    "dtype, time_exp, span_exp, jerk_exp, cot_exp",
+    [
+        (torch.float32, -48, 0, -100, -40),
+        (torch.float32, 52, 0, 100, 40),
+        (torch.float64, -1070, -1070, -100, 0),
+    ],
+)
+def test_scale_derivatives_finite_extreme_products(dtype, time_exp, span_exp, jerk_exp, cot_exp) -> None:
+    x = torch.tensor([[[1.0], [0.0], [0.0], [2.0**jerk_exp]]], dtype=dtype, requires_grad=True)
+    t = torch.tensor(2.0**time_exp, dtype=dtype, requires_grad=True)
+    y = ropt.ConvexHullBounds.scale_derivatives(x, t, param_span=2.0**span_exp)
+    cot = torch.zeros_like(y)
+    cot[0, 3, 0] = 2.0**cot_exp
+    dx, dt = torch.autograd.grad(y, (x, t), cot)
+    power = 3 * (span_exp - time_exp)
+    expected = x.detach().clone()
+    expected[0, 3, 0] = 2.0 ** (jerk_exp + power)
+    expected_dx = torch.zeros_like(x)
+    expected_dx[0, 3, 0] = 2.0 ** (cot_exp + power)
+    expected_dt = -3.0 * 2.0 ** (jerk_exp + power + cot_exp - time_exp)
+    torch.testing.assert_close(y, expected, atol=0, rtol=0)
+    torch.testing.assert_close(dx, expected_dx, atol=0, rtol=0)
+    torch.testing.assert_close(dt, t.new_tensor(expected_dt), atol=0, rtol=0)
+    if power > 127:
+        with pytest.raises(ValueError, match="overflows"):
+            ropt.ConvexHullBounds.scale_derivatives(x, 2.0**time_exp, param_span=2.0**span_exp)
+    else:
+        scalar = ropt.ConvexHullBounds.scale_derivatives(x, 2.0**time_exp, param_span=2.0**span_exp)
+        torch.testing.assert_close(scalar, expected, atol=0, rtol=0)
+        torch.testing.assert_close(torch.autograd.grad(scalar, x, cot)[0], expected_dx, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("exponent", [-80, 80])
+def test_scale_derivatives_duration_vjp_avoids_squared_reciprocal(exponent: int) -> None:
+    t = torch.tensor(2.0**exponent, dtype=torch.float32, requires_grad=True)
+    x = torch.tensor([[[1.0], [2.0**exponent]]], dtype=torch.float32)
+    y = ropt.ConvexHullBounds.scale_derivatives(x, t)
+    dt = torch.autograd.grad(y.sum(), t)[0]
+    torch.testing.assert_close(dt, t.new_tensor(-(2.0**-exponent)), atol=0, rtol=0)
+
+
 def test_optim_extreme_weights_durations_and_scale_derivatives_broadcast() -> None:
     knots = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
     b16 = ropt.ConvexHullBounds(knots, 3, [-2.0], [2.0], [10.0], [20.0], j_max=[50.0], dtype=torch.float16)

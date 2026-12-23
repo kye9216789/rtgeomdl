@@ -555,13 +555,20 @@ class ConvexHullBounds(nn.Module):
                     else:
                         out = ders_c.clone()
                     return out if calc_dtype == work_dtype else out.to(dtype=work_dtype)
-                inv_t = span * torch.reciprocal(t) if span != 1.0 else torch.reciprocal(t)
-                scales = [torch.ones_like(inv_t)]
-                cur = inv_t
-                for _ in range(1, k1):
-                    scales.append(cur)
-                    cur = cur * inv_t
-                out = ders_c * torch.cat(scales, dim=-2)
+                # Divide directly even for subnormal equal spans. Applying one
+                # factor at a time keeps both rows and cotangents in range
+                # when the standalone power would overflow or underflow.
+                # Normalize by a fixed local unit so division backward applies
+                # the cotangent before dividing by t again (no explicit 1/t²).
+                unit = torch.where(torch.isfinite(t) & (t != 0), t.detach(), 1.0)
+                ratio = (torch.full_like(t, span) / unit) / (t / unit)
+                position, tail = ders_c.split((1, k1 - 1), dim=-2)
+                chunks = [position.expand(*out_batch, *position.shape[-3:])]
+                for remaining in range(k1 - 2, 0, -1):
+                    row, tail = (tail * ratio).split((1, remaining), dim=-2)
+                    chunks.append(row)
+                chunks.append(tail * ratio)
+                out = torch.cat(chunks, dim=-2)
                 return out if calc_dtype == work_dtype else out.to(dtype=work_dtype)
             t_val = _require_pos_finite_real(duration, "duration")
             if k1 == 1:
@@ -576,7 +583,14 @@ class ConvexHullBounds(nn.Module):
                     raise ValueError(
                         f"(param_span/duration)^{k} overflows {work_dtype} for duration={t_val}"
                     )
-                chunks.append(ders_c[..., k : k + 1, :] * cur_f)
+                row = ders_c[..., k : k + 1, :]
+                if cur_f < torch.finfo(calc_dtype).tiny:
+                    # A scalar power can round to zero before scaling the row.
+                    for _ in range(k):
+                        row = row * inv_t_val
+                    chunks.append(row)
+                else:
+                    chunks.append(row * cur_f)
                 cur_f *= inv_t_val
             out = torch.cat(chunks, dim=-2)
             return out if calc_dtype == work_dtype else out.to(dtype=work_dtype)
