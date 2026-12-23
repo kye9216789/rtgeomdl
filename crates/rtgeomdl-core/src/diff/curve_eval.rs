@@ -334,20 +334,26 @@ fn accumulate_curve_point_vjp_precomputed(
     grad_weights: Option<&mut [f64]>,
 ) -> Result<f64, NurbsError> {
     let p1 = n0.len();
+    let local = &ctrlpts[first * dim..(first + p1) * dim];
     if super::needs_scaled_axis(first + p1 - 1, u, knots, n0, n1)
-        || weights.is_some_and(|w| super::wide_weights(w[first..first + p1].iter()))
+        || super::wide_controls(local.iter())
+        || weights.is_some_and(|w| {
+            super::wide_weights(w[first..first + p1].iter())
+                || super::stationary_curve(n0, n1, &w[first..first + p1])
+        })
     {
-        return Ok(super::scaled_point_vjp(
-            (knots, first, p1 - 1, u),
-            None,
-            1,
+        return Ok(scaled_curve_ders_vjp(
+            knots,
+            first,
+            p1,
+            u,
             ctrlpts,
             weights,
+            dim,
             grad_c,
             grad_ctrlpts,
             grad_weights,
-        )
-        .0);
+        ));
     }
     let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
 
@@ -604,7 +610,12 @@ fn accumulate_curve_point_vjp_precomputed(
                     }
                     let g_exp_d = binary_exp(gd.abs()) as i64;
                     let gd_norm = scale_pow2_i64(gd, -g_exp_d);
-                    add_scaled_f64(&mut dot_m, &mut dot_e, gd_norm * diff_norm, g_exp_d + cp_exp_d);
+                    add_scaled_f64(
+                        &mut dot_m,
+                        &mut dot_e,
+                        gd_norm * diff_norm,
+                        g_exp_d + cp_exp_d,
+                    );
                 }
                 if dot_m == 0.0 {
                     continue;
@@ -1168,6 +1179,9 @@ fn scaled_curve_ders_vjp(
         for (k, row) in rows.chunks_exact(n).enumerate() {
             jet[k] = scaled_component(row, local, dim, d, x(anchors[k]));
         }
+        // A shifted mean retains small differences near a dominant control.
+        // A direct sum retains a small value between cancelling large controls.
+        let value = scaled_component(&rows[..n], local, dim, d, S::ZERO);
         let mut bar_p = vec![S::ZERO; n];
         for k in 0..=order {
             let gd = S::from_f64(g[k * dim + d]);
@@ -1179,7 +1193,7 @@ fn scaled_curve_ders_vjp(
                 let r = rows[k * n + j];
                 bar_p[j] = bar_p[j].add(gd.mul(r));
                 if let Some(w) = ws {
-                    let delta = x(j).sub(x(anchors[0])).sub(jet[0]);
+                    let delta = super::point_residual(x(j), x(anchors[0]), value, jet[0]);
                     let mut dw = r.mul(delta);
                     for i in 1..=k {
                         dw = dw.sub(
@@ -1264,13 +1278,20 @@ fn accumulate_curve_ders_point_vjp_precomputed(
     }
 
     let deg = p1 - 1;
-    if super::needs_scaled_axis(
-        first + deg,
-        u,
-        knots,
-        &nders[..p1],
-        &nders[p1..(2 * p1).min(nders.len())],
-    ) || h_scale != 1.0
+    // Reverse the individual derivative orders before combining them.
+    // In particular, position has identically zero weight sensitivity
+    // at a clamped endpoint, even for an arbitrarily large cotangent.
+    let mixed = weights.is_some() && g_sample[..eff_order * dim].iter().any(|&g| g != 0.0);
+    if mixed
+        || super::wide_controls(ctrlpts[first * dim..(first + p1) * dim].iter())
+        || super::needs_scaled_axis(
+            first + deg,
+            u,
+            knots,
+            &nders[..p1],
+            &nders[p1..(2 * p1).min(nders.len())],
+        )
+        || h_scale != 1.0
         || weights.is_some_and(|w| super::wide_weights(w[first..first + p1].iter()))
         || nders.iter().any(|x| x.is_subnormal() || !x.is_finite())
     {
@@ -1499,7 +1520,11 @@ fn accumulate_curve_ders_point_vjp_precomputed(
                     let c_kd = cd[k * dim + d];
                     if c_kd != 0.0 {
                         let dot_k = bc_val * c_kd;
-                        bw_buf[0] -= if use_inv { dot_k * inv_w0 } else { dot_k / wd[0] };
+                        bw_buf[0] -= if use_inv {
+                            dot_k * inv_w0
+                        } else {
+                            dot_k / wd[0]
+                        };
                     }
                     let i_max = k.min(du_v);
                     for i in 1..=i_max {
@@ -1581,15 +1606,12 @@ fn accumulate_curve_ders_point_vjp_precomputed(
                     continue;
                 }
                 if e_max - e_min <= 500 {
-                    let e_adj_d = if h_scale == 1.0
-                        && cp_exps[d] == 0
-                        && e_min >= -400
-                        && e_max <= 400
-                    {
-                        0
-                    } else {
-                        -e_max
-                    };
+                    let e_adj_d =
+                        if h_scale == 1.0 && cp_exps[d] == 0 && e_min >= -400 && e_max <= 400 {
+                            0
+                        } else {
+                            -e_max
+                        };
                     for k in 0..=top_k {
                         bc_d[k] = div_pow_k_pow2(g_sample[k * dim + d], h_scale, k, e_adj_d);
                     }

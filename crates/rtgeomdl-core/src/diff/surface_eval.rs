@@ -213,7 +213,7 @@ fn strip_weight_divisor_if_safe(
             }
         }
     }
-    if !w_max.is_finite() || w_max <= 0.0 || w_min < f64::EPSILON.sqrt() * w_max {
+    if !w_max.is_finite() || w_max <= 0.0 || w_min < f64::EPSILON.cbrt() * w_max {
         return None;
     }
     let force = cp_needs_weight_norm(max_shifted_cp, min_nz_shifted_cp);
@@ -290,16 +290,21 @@ fn accumulate_surface_point_vjp_precomputed(
     let pv1 = nv0.len();
     if needs_scaled_axis(first_u + pu1 - 1, u, knots_u, nu0, nu1)
         || needs_scaled_axis(first_v + pv1 - 1, v, knots_v, nv0, nv1)
+        || super::wide_controls((first_u..first_u + pu1).flat_map(|i| {
+            let start = (i * nv + first_v) * dim;
+            &ctrlpts[start..start + pv1 * dim]
+        }))
         || weights.is_some_and(|w| {
-            super::wide_weights((first_u..first_u + pu1).flat_map(|i| {
-                let start = i * nv + first_v;
-                &w[start..start + pv1]
-            }))
+            super::stationary_patch((nu0, nu1), (nv0, nv1), &w[first_u * nv + first_v..], nv)
+                || super::wide_weights((first_u..first_u + pu1).flat_map(|i| {
+                    let start = i * nv + first_v;
+                    &w[start..start + pv1]
+                }))
         })
     {
         return Ok(super::scaled_point_vjp(
             (knots_u, first_u, pu1 - 1, u),
-            Some((knots_v, first_v, pv1 - 1, v)),
+            (knots_v, first_v, pv1 - 1, v),
             nv,
             ctrlpts,
             weights,
@@ -2207,6 +2212,10 @@ fn surface_grid_row_vjp_precomputed(
     if scale_hu != 1.0
         || has_extreme_v_scale
         || needs_scaled_axis(span_u, u_val, knots_u, nu0, nu1)
+        || super::wide_controls(
+            (first_u..first_u + pu1)
+                .flat_map(|i| &ctrlpts[(i * nv + j_min) * dim..(i * nv + j_max + 1) * dim]),
+        )
         || !strip_shift_ok
         || nonrat_overflow_risk
         || (is_rat && strip_w_div.is_none())
@@ -2345,12 +2354,34 @@ fn surface_grid_row_vjp_precomputed(
             if !w0.is_finite() || w0 == 0.0 {
                 return Err(NurbsError::ZeroRationalDenominator { u: u_val });
             }
+            // Reuse the strip contraction and promote only this sample.
+            if super::stationary_quotient(nu0, nu1, w0, wu)
+                || super::stationary_quotient(nv0, nv1, w0, wv)
+            {
+                let (du, dv) = super::scaled_point_vjp(
+                    (knots_u, first_u, pu, u_val),
+                    (knots_v, first_v, pv, vs[c]),
+                    nv,
+                    ctrlpts,
+                    weights,
+                    gs,
+                    grad_p,
+                    grad_w.as_deref_mut(),
+                );
+                gu_r += du;
+                grad_v[c] += dv;
+                continue;
+            }
             let inv_w0 = 1.0 / w0;
             let use_inv = inv_w0.is_finite();
             let mut gv_c = 0.0_f64;
             let mut alpha = 0.0_f64;
             for d in 0..dim {
-                let s_d = if use_inv { s_buf[d] * inv_w0 } else { s_buf[d] / w0 };
+                let s_d = if use_inv {
+                    s_buf[d] * inv_w0
+                } else {
+                    s_buf[d] / w0
+                };
                 let su_d = if use_inv {
                     (su_buf[d] - wu * s_d) * inv_w0
                 } else {
@@ -2399,7 +2430,11 @@ fn surface_grid_row_vjp_precomputed(
             let gw = grad_w.expect("rational surface grid VJP requires grad_w");
             for (a, &n0_a) in nu0.iter().enumerate() {
                 let row = first_u + a;
-                for (j, &tw_j) in tw[j_min..=j_max].iter().enumerate().map(|(o, t)| (j_min + o, t)) {
+                for (j, &tw_j) in tw[j_min..=j_max]
+                    .iter()
+                    .enumerate()
+                    .map(|(o, t)| (j_min + o, t))
+                {
                     let cidx = row * nv + j;
                     let base = cidx * dim;
                     let ta_off = j * dim;

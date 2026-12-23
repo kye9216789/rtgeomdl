@@ -1294,6 +1294,9 @@ fn rational_sample(
         if lost_scale
             || !w_k.is_finite()
             || ad_row.iter().any(|v| !v.is_finite())
+            || (k == 1 && !span_weights_equal && crate::homog::stationary_quotient(
+                &ders_sample[..basis_stride], ders_row, wd_buf[0], w_k,
+            ))
             || (k > 0 && ders_row[anchor] == 0.0 && w_k == 0.0)
             || (refined
                 && k > 0

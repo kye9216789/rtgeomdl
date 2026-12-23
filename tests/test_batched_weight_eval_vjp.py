@@ -831,3 +831,113 @@ def test_dominant_weight_preserves_small_surface_residual():
         np.testing.assert_allclose(r.grad_u, [64e-100], rtol=2e-14)
         np.testing.assert_allclose(r.grad_v, [64e-100], rtol=2e-14)
         np.testing.assert_allclose(r.grad_weights[-1, -1], 15e-200, rtol=2e-14)
+
+
+@pytest.mark.parametrize("peak", [1e17, 1e100])
+def test_stationary_rational_curve_adjoints(peak):
+    k = np.repeat([0., 1.], 3)
+    u = np.array([0.25])
+    cp = np.array([[1., .3], [peak, -.4], [2., 1.8]])
+    w = np.array([1., 4., 9.])
+    c = NurbsCurve(2, cp, k, weights=w)
+    g = np.array([[1., 0.]])
+    # R'(1/4) = [-8/7, 0, 8/7] independently of the controls.
+    for r in (curve_eval_vjp(c, u, g),
+              curve_eval_vjp_batch(k, 2, cp[None], u, g[None], weights=w)):
+        np.testing.assert_allclose(r.grad_u, [8 / 7], rtol=2e-14)
+    jet = np.array([[[1., 0.], [0., .125]]])
+    for r in (curve_eval_ders_vjp(c, u, 1, jet),
+              curve_eval_ders_vjp_batch(k, 2, cp[None], u, 1, jet[None], weights=w)):
+        np.testing.assert_allclose(r.grad_u, [1.834013605442177], rtol=2e-14)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("v", [0., .25, 1e-200])
+def test_stationary_rational_tensor_adjoints(transpose, v):
+    k = np.repeat([0., 1.], 3)
+    cp = np.empty((3, 3, 2))
+    cp[:, :, 0] = np.array([1., 1e100, 2.])[:, None]
+    cp[:, :, 1] = [-1., 1., 4.]
+    w = np.broadcast_to(np.array([1., 4., 9.])[:, None], (3, 3)).copy()
+    u, t, g = np.array([.25]), np.array([v]), np.array([[1., 2.]])
+    if transpose:
+        cp, w, u, t = cp.swapaxes(0, 1).copy(), w.T.copy(), t, u
+    s = NurbsSurface(2, 2, cp, k, k, weights=w)
+    args = (k, k, 2, 2, cp[None], u, t)
+    for r in (surface_eval_vjp(s, u, t, g), surface_eval_grid_vjp(s, u, t, g[None]),
+              surface_eval_vjp_batch(*args, g[None], weights=w),
+              surface_eval_grid_vjp_batch(*args, g[None, None], weights=w)):
+        dx, dy = (r.grad_v, r.grad_u) if transpose else (r.grad_u, r.grad_v)
+        np.testing.assert_allclose(dx, [8 / 7], rtol=2e-14)
+        np.testing.assert_allclose(dy, [8 + 4 * v], rtol=2e-14)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("last", [1., 2.**25, 2.**26, 2.**27])
+def test_endpoint_weight_adjoint_independent_of_position_cotangent(reverse, last):
+    k = np.repeat([0., 1.], 3)
+    u = np.array([0. if reverse else 1.])
+    cp = np.array([[0.], [0.], [1.]])
+    w = np.array([1., 1., last])
+    expected = np.array([0., 2 / last, -2 / last**2])
+    if reverse:
+        cp, w, expected = cp[::-1].copy(), w[::-1].copy(), -expected[::-1]
+    c = NurbsCurve(2, cp, k, weights=w)
+    for position in (0., 1e18, 1e100):
+        jet = np.array([[[position], [1.]]])
+        for r in (curve_eval_ders_vjp(c, u, 1, jet),
+                  curve_eval_ders_vjp_batch(k, 2, cp[None], u, 1, jet[None], weights=w)):
+            np.testing.assert_allclose(r.grad_weights.ravel(), expected, rtol=2e-14)
+
+
+def test_cancelling_end_controls_keep_middle_value_and_weight_adjoint():
+    k = np.repeat([0., 1.], 3)
+    cp = np.array([[1e100], [1.], [-1e100]])
+    w = np.ones(3)
+    curve = NurbsCurve(2, cp, k, weights=w)
+    u = np.array([0.5])
+    np.testing.assert_equal(curve.eval_ders(.5, 0)[0, 0], .5)
+    np.testing.assert_equal(eval_ders_curves_batch(k, 2, cp[None], u, 0, weights=w).item(), .5)
+    np.testing.assert_equal(curve_eval_vjp(curve, u, np.ones((1, 1))).grad_weights[1], .25)
+
+
+@pytest.mark.parametrize("middle", [.1, 1., 2., 4., 10.])
+def test_stationary_rational_peak_with_zero_neighbors(middle):
+    k = np.repeat([0., 1.], 3)
+    cp = np.array([[0.], [1e100], [0.]])
+    w = np.array([1., middle, 9.])
+    u, g = np.array([.25]), np.ones((1, 1))
+    curve = NurbsCurve(2, cp, k, weights=w)
+    surf = NurbsSurface(2, 2, np.repeat(cp[:, None], 3, axis=1), k, k,
+                        weights=np.repeat(w[:, None], 3, axis=1))
+    np.testing.assert_equal(curve.eval_ders(.25, 1)[1, 0], 0.)
+    np.testing.assert_equal(eval_ders_curves_batch(k, 2, cp[None], u, 1, weights=w)[0, 0, 1, 0], 0.)
+    np.testing.assert_equal(surface_eval_vjp(surf, u, np.array([.37]), g).grad_u, [0.])
+    # The middle coefficient has its maximum at sqrt(w0)/(sqrt(w0)+sqrt(w2)).
+    for result in (curve_eval_vjp(curve, u, g), surface_eval_vjp(surf, u, u, g),
+                   surface_eval_grid_vjp(surf, u, u, g[None])):
+        np.testing.assert_equal(result.grad_u, [0.])
+
+
+@pytest.mark.parametrize("middle", [.1, .3, .7])
+def test_non_dominant_stationary_coefficient_before_division(middle):
+    k = np.repeat([0., 1.], 3)
+    cp = np.array([[1.], [1e100], [2.]])
+    w = np.array([1., middle, 9.])
+    curve = NurbsCurve(2, cp, k, weights=w)
+    u, g = np.array([.25]), np.ones((1, 1))
+    expected = 8 / (3 + middle)
+    for got in (curve.eval_ders(.25, 1)[1, 0],
+                eval_ders_curves_batch(k, 2, cp[None], u, 1, weights=w)[0, 0, 1, 0],
+                curve_eval_vjp(curve, u, g).grad_u[0]):
+        np.testing.assert_allclose(got, expected, rtol=2e-14)
+
+
+def test_tensor_transverse_cancellation_preserves_small_tangent():
+    ku, kv = np.repeat([0., 1.], 2), np.repeat([0., 1.], 3)
+    cp = np.array([[1e100, 1., -1e100], [1e100, 3., -1e100]])[:, :, None]
+    s = NurbsSurface(1, 2, cp, ku, kv, weights=np.ones((2, 3)))
+    u, v, g = np.array([.25]), np.array([.5]), np.ones((1, 1))
+    # Transverse averages are 1/2 and 3/2.
+    for r in (surface_eval_vjp(s, u, v, g), surface_eval_grid_vjp(s, u, v, g[None])):
+        np.testing.assert_equal(r.grad_u, [1.])
