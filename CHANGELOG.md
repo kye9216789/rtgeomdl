@@ -2,7 +2,11 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
-## [0.4.1] - Unreleased
+## [0.4.1] - 2026-12-24
+
+- Improve curve fitting gradients for subnormal coordinates and numerical stability in parameterization, quadrature and rational derivatives.
+- Preserve distinct patches at discontinuous knots and refine adaptive meshes on saddle surfaces.
+- Improve constraint handling and parameter scaling in curve and surface fitting.
 
 - Diagnose collision, speed and acceleration failures and retry selected paths in `examples/trajectory_retry.py`. The example checks the continuous quadratic path independently of the optimizer.
 - Measure recovery across a missing region of a noisy freeform scan in `examples/freeform_recovery.py`. Compare held-out errors with training residuals and inspect convergence.
