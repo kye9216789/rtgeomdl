@@ -1294,6 +1294,26 @@ class ScatteredSurfaceFitResult:
     @property
     def converged(self) -> bool: ...
 
+def fit_rational_surface(
+    points: npt.NDArray[np.float64],
+    degree_u: int,
+    degree_v: int,
+    num_ctrlpts_u: int,
+    num_ctrlpts_v: int,
+    *,
+    init_mode: _SurfaceInitModeLiteral = "auto",
+    smoothing_lambda: float = 0.0,
+    reparameterize: bool = False,
+    max_iter: int = 60,
+    tol: float = 1e-11,
+    point_weights: Optional[npt.NDArray[np.float64]] = None,
+    params_u: Optional[npt.NDArray[np.float64]] = None,
+    params_v: Optional[npt.NDArray[np.float64]] = None,
+    initial_surface: Optional[NurbsSurface] = None,
+    knots_u: Optional[npt.NDArray[np.float64]] = None,
+    knots_v: Optional[npt.NDArray[np.float64]] = None,
+) -> ScatteredSurfaceFitResult: ...
+
 def fit_scattered_surface(
     points: npt.NDArray[np.float64],
     degree_u: int,

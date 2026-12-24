@@ -27,6 +27,7 @@ All core classes, fitting/construction/modification functions, basis/knot primit
 | `interp_local_cubic`, `interp_local_parabolic`, `interp_local_rat_quadratic`, `approx_local_cubic`, `approx_local_rat_quadratic`, `estimate_tangents` | Local curve interpolation/approximation and tangent estimation. |
 | `fit_rational_curve`, `fit_rational_fixed_weights`, `rational_curve_jacobians`, `fit_conic_arc` | Joint nonlinear rational NURBS fitting (VarPro / banded LM + Schur ODR), fixed-weight rational LSQ, analytic Jacobians, and conic arc fitting. |
 | `interpolate_surface`, `approximate_surface`, `local_interpolate_surface` | Global tensor-product surface interpolation (A9.4), approximation (A9.7), and local surface interpolation. |
+| `fit_rational_surface` | Jointly fit control points and positive NURBS weights to a 3D grid or point cloud. |
 | `fit_scattered_surface` | Weighted B-spline surface fitting with optional smoothing and parameter refinement. |
 
 #### Checking a fitted surface on very short spans
@@ -210,6 +211,66 @@ matrix = rt.hodograph_matrix(k, 1)
 np.testing.assert_allclose(matrix @ np.array([[1., 2.], [4., 6.]]), [[3., 4.]])
 data, indices, indptr, shape = rt.hodograph_matrix_csr(k, 1)
 assert shape == matrix.shape == (1, 2)
+```
+
+### Rational surface fitting
+
+`fit_rational_surface(points, degree_u, degree_v, num_ctrlpts_u, num_ctrlpts_v, *, init_mode="auto", smoothing_lambda=0.0, reparameterize=False, max_iter=60, tol=1e-11, point_weights=None, params_u=None, params_v=None, initial_surface=None, knots_u=None, knots_v=None)`
+jointly fits control points and positive control weights. Use C-contiguous
+`float64` NumPy arrays for all array arguments.
+
+| Input | `params_u`, `params_v` | Optional `point_weights` |
+| --- | --- | --- |
+| Grid `(Nu, Nv, 3)` | Axis vectors `(Nu,)`, `(Nv,)` | Flat `(Nu*Nv,)`, v varying fastest |
+| Cloud `(M, 3)` | Paired vectors `(M,)`, `(M,)` | Flat `(M,)` |
+
+Supply both parameter vectors or omit both for automatic initialization.
+An `initial_surface` may accompany explicit UVs. Supplied UVs stay fixed
+unless you set `reparameterize=True`. For exact recovery experiments,
+supply the original knots and UVs. The nonlinear solve can still fail to
+converge. Sample weights must be nonnegative with at least one positive
+entry. They determine each observation's influence on the fit.
+
+With no UVs, grids use chord lengths along each axis. Clouds use the
+scattered initializer selected by `init_mode`, or projection onto the
+supplied initial surface. For grids, chord lengths include all grid
+coordinates, even if an observation has zero weight. Supply axes explicitly
+to keep masked outliers from changing the parameterization. An initial
+surface must match the requested degrees, control counts and any supplied
+knots. Missing knots default to those of the initial surface, or to uniform
+knots on the supplied parameter range (otherwise the unit interval).
+
+The solver starts with a conditional linear control fit, then applies
+sparse Levenberg–Marquardt steps to XYZ and centered log weights.
+The weight scale is arbitrary. A positive `smoothing_lambda` penalizes the
+integral of squared Euclidean second derivatives on the normalized parameter
+domain, counting the mixed derivative twice. Span-wise Gauss quadrature
+approximates this term and does not penalize jumps between spans. Check
+accuracy separately for extreme weight ratios and tightly clustered knots.
+The iteration budget must be positive. With `reparameterize=True`, the solver
+alternates fixed-UV steps with projection and retains only closer pairs.
+Convergence is local and does not establish uniqueness.
+
+The returned `ScatteredSurfaceFitResult` has flat, read-only UV vectors
+in input order. Check `converged`, `iterations` and the error diagnostics
+described below. This example fits a grid, then uses the result to
+initialize a cloud fit at the same parameter pairs.
+
+```python
+import numpy as np
+import rtgeomdl as rt
+
+u, v = np.linspace(0., 1., 7), np.linspace(0., 1., 9)
+x, y = np.meshgrid(u, v, indexing="ij")
+grid = np.stack((x, y, x * y), axis=-1)
+knots = np.array([0., 0., 1., 1.])
+fit = rt.fit_rational_surface(grid, 1, 1, 2, 2, params_u=u, params_v=v,
+                              knots_u=knots, knots_v=knots)
+points = grid.reshape(-1, 3)
+cloud = rt.fit_rational_surface(points, 1, 1, 2, 2, initial_surface=fit.surface,
+                                params_u=fit.params_u, params_v=fit.params_v)
+predicted = cloud.surface.eval_batch(cloud.params_u, cloud.params_v)
+assert np.linalg.norm(predicted - points, axis=1).max() < 1e-9
 ```
 
 ### Scattered surface fitting

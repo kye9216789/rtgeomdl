@@ -17,6 +17,7 @@ NEW_EXPORTS = (
     "eval_ders_curves_batch",
     "eval_surfaces_batch",
     "eval_surfaces_grid_batch",
+    "fit_rational_surface",
     "fit_scattered_surface",
     "hodograph_matrix",
     "hodograph_matrix_csr",
