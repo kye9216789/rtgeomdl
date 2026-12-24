@@ -2,7 +2,7 @@
 
 `rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
 
-This guide covers the unpublished 0.4.0 source tree. For fixed grids, Tier 1 supports
+This guide covers rtgeomdl 0.4.0. For fixed grids, Tier 1 supports
 higher-order differentiation. For variable sample locations, projection and
 linear least squares, Tier 2 provides first-order derivatives on the host.
 At a projection tie or a change of active constraints, the selected branch
@@ -19,8 +19,7 @@ in eager mode.
 
 For the source APIs below, run `python -m pip install ".[torch]"` or
 `python -m pip install ".[jax]"` from the repository root with Python 3.12
-and Rust installed. The following commands select published packages and
-may install an earlier API.
+and Rust installed. The following commands install the latest compatible release.
 
 ```bash
 pip install "rtgeomdl[torch]"        # PyTorch >= 2.2 (CPU, CUDA, Apple MPS)

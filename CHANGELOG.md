@@ -2,7 +2,7 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-24
 
 ### Added
 

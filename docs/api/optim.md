@@ -1,6 +1,6 @@
 # Batched constrained optimization (`rtgeomdl.optim`)
 
-This API is part of the unpublished 0.4.0 source tree. From the repository
+This API is part of rtgeomdl 0.4.0. From the repository
 root, run `python -m pip install ".[torch]"`.
 
 The solver runs batched L-BFGS

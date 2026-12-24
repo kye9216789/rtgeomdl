@@ -51,17 +51,17 @@
 
 ## Installation
 
-**0.4.0 is the unpublished source version.** For this checkout, use Python 3.12
+**Install 0.4.0 with `python -m pip install rtgeomdl==0.4.0`.** For this checkout, use Python 3.12
 and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
 
 The [0.4.0 changes](CHANGELOG.md) include [surface fitting and batched evaluation](docs/api/core.md),
 [broadcast projection](docs/differentiable.md) and [constrained optimization](docs/api/optim.md).
-The registry commands below install published packages and may lack these APIs.
+The unpinned registry commands below select the latest compatible release.
 
 > [!IMPORTANT]
-> **Supported Python & Platforms (`v0.3.x`):** `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels are published for **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
+> **Supported Python & Platforms (`v0.4.0`):** `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels are published for **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
 
 ### Python
 

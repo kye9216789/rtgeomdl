@@ -9,7 +9,7 @@ For the pure-Rust crate API, see [docs.rs/rtgeomdl-core](https://docs.rs/rtgeomd
 ## Modules
 
 Run these commands from the 0.4.0 checkout with Python 3.12 and Rust.
-Registry installations may expose an earlier API.
+For the published package, replace `.` with `rtgeomdl` and retain the selected extras.
 
 | Module | Summary | Install Command |
 | :--- | :--- | :--- |

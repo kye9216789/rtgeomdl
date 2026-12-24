@@ -1,6 +1,6 @@
-# rtgeomdl 0.4.0 (unpublished source)
+# rtgeomdl 0.4.0
 
-Use Python 3.12 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. Registry packages may lack the development APIs below.
+Use Python 3.12 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. For the published version use `python -m pip install rtgeomdl==0.4.0`.
 
 > Pure-Rust NURBS curve and tensor-product surface math kernel (`rtgeomdl-core`, `#![forbid(unsafe_code)]`, zero external BLAS/LAPACK) with Python/NumPy (`PyO3` + `rust-numpy`, `gil_used = false`) bindings and optional PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) differentiation bridges.
 
@@ -25,7 +25,7 @@ Non-goals (not in `rtgeomdl`):
 - `rtgeomdl.optim` requires Torch. It exports `hodograph_matrix`, `ConvexHullBounds`, `BatchedLBFGS`, `LBFGSConfig`, `AugmentedLagrangianState`, `ALMConfig` and `solve_batched_alm`. Constraints use `g <= 0`. Request `feasibility_tol` and inspect each row of `info["diagnostics"]["feasible"]`. The fixed schedule cannot establish convergence.
 - `NurbsCurveLayer(...)` accepts `on_backward=` at eager call time to report backend selection. CUDA fusion is optional. Consult `api/torch.md` for fallback conditions.
 
-## Registry installation and extras (v0.3.5 examples)
+## Registry installation and extras
 
 - **Python / Wheel Target (`RTGEOMDL-142`)**: `requires-python = ">=3.12,<3.13"` (`pyproject.toml`); pre-built `cp312` wheels for Linux (`x86_64`/`aarch64`, `manylinux_2_28`/`musllinux_1_2`) and macOS (`arm64`/`x86_64`) only (no `abi3`).
 - Core: `pip install rtgeomdl` (`numpy>=1.26`)

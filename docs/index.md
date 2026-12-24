@@ -8,13 +8,13 @@ Pure-Rust NURBS curve and tensor-product surface engine with Python/NumPy bindin
 
 ## Installation
 
-**This guide covers the unpublished 0.4.0 source tree.** From the repository
+**This guide covers rtgeomdl 0.4.0.** From the repository
 root with Python 3.12 and Rust installed, run `python -m pip install .` or
 `python -m pip install ".[torch]"` for optimization. For Rust, point a local
 path dependency at `crates/rtgeomdl-core`. The registry commands below
-install published versions, which may have a different API.
+install the latest compatible release.
 
-### New in the source tree
+### New in 0.4.0
 
 - [Fit a surface](api/core.md) to scattered samples or jointly estimate NURBS controls and weights. Inspect the fitted parameters and residuals.
 - [Evaluate and project batches](differentiable.md) with shared or per-item weights. Dynamic projection supports first-order differentiation.
@@ -24,7 +24,7 @@ install published versions, which may have a different API.
 
 === "Python"
 
-    !!! note "Supported Python Version and Platforms (`v0.3.x`)"
+    !!! note "Supported Python Version and Platforms (`v0.4.0`)"
         `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels are published for **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
 
     ```bash
