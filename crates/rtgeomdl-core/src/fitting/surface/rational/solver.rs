@@ -1,4 +1,4 @@
-//! Fixed-UV refinement in the caller's centered, normalized XYZ frame.
+//! Fixed or jointly optimized UV refinement in the caller's centered, normalized XYZ frame.
 use super::assembly::{assemble, System};
 use crate::error::NurbsError;
 use crate::linalg::{solve_sparse_spd_multi_rhs, LinalgPar, SparseSymbolicPlan};
@@ -86,12 +86,14 @@ fn trial(s: &NurbsSurface, delta: &[f64]) -> Result<Option<NurbsSurface>, NurbsE
 pub(super) fn optimize(
     initial: &NurbsSurface,
     points: &[f64],
-    u: &[f64],
-    v: &[f64],
+    u: &mut [f64],
+    v: &mut [f64],
     weights: &[f64],
     lambda: f64,
     max_iter: usize,
     tol: f64,
+    joint: bool,
+    grid: Option<(usize, usize)>,
 ) -> Result<(NurbsSurface, usize, bool), NurbsError> {
     if initial.dim() != 3 {
         return Err(NurbsError::InvalidDimension { dim: initial.dim() });
@@ -101,7 +103,7 @@ pub(super) fn optimize(
         .weights()
         .map_or_else(|| vec![0.; n], |w| w.iter().map(|x| x.ln()).collect());
     let mut s = rebuild(initial, initial.ctrlpts().to_vec(), centered(logs)?)?;
-    let evaluate = |surface: &NurbsSurface, linearize| {
+    let evaluate = |surface: &NurbsSurface, u: &[f64], v: &[f64], linearize| {
         let sys = assemble(surface, points, u, v, weights, lambda, linearize)?;
         if !sys.cost.is_finite() {
             return Err(NurbsError::NonFiniteValue {
@@ -114,14 +116,18 @@ pub(super) fn optimize(
     };
     let mut mu = 1e-4_f64;
     for iter in 0..max_iter {
-        let mut sys = evaluate(&s, true)?;
+        let mut sys = evaluate(&s, u, v, true)?;
         if iter == 0 && sys.cost > 0.0 {
             if let Some(p) = project_controls(&s, &sys)? {
-                if evaluate(&p, false)?.cost < sys.cost {
+                if evaluate(&p, u, v, false)?.cost < sys.cost {
                     s = p;
-                    sys = evaluate(&s, true)?;
+                    sys = evaluate(&s, u, v, true)?;
                 }
             }
+        }
+        let controls = sys.gradient.len();
+        if joint {
+            super::uv::augment(&mut sys, &s, points, u, v, weights, grid)?;
         }
         let m = sys.gradient.len();
         let mut diag = vec![0.; m];
@@ -165,7 +171,7 @@ pub(super) fn optimize(
             }
             let used = mu;
             mu *= 10.;
-            let delta = match plan
+            let mut delta = match plan
                 .factor_numeric(&sys.lower, LinalgPar::Seq)
                 .and_then(|f| f.solve_multi(&rhs, 1, LinalgPar::Seq))
             {
@@ -174,23 +180,60 @@ pub(super) fn optimize(
                 Err(e) => return Err(e),
             };
             solved = true;
-            let Some(candidate) = trial(&s, &delta)? else {
+            let Some(candidate) = trial(&s, &delta[..controls])? else {
                 continue;
             };
-            let reduction = sys.cost - evaluate(&candidate, false)?.cost;
+            let (next, clipped) = if joint {
+                let (params, clipped) = super::uv::trial(
+                    &candidate,
+                    points,
+                    weights,
+                    u,
+                    v,
+                    &mut delta[controls..],
+                    grid.is_none(),
+                )?;
+                (Some(params), clipped)
+            } else {
+                (None, false)
+            };
+            let (tu, tv) = next
+                .as_ref()
+                .map_or((&u[..], &v[..]), |(a, b)| (&a[..], &b[..]));
+            let reduction = sys.cost - evaluate(&candidate, tu, tv, false)?.cost;
             if reduction <= 0. {
                 continue;
             }
-            // Predicted decrease of the *undamped* quadratic model, using
-            // (J'J + mu D) delta = -g.
-            let predicted = 0.5
-                * delta
+            // Compare the nonlinear (conditionally projected) cost with
+            // the joint linear model at the feasible predictor. A clipped
+            // predictor no longer satisfies the damped normal equations.
+            let predicted = if clipped {
+                let linear = delta.iter().zip(&rhs).map(|(x, b)| x * b).sum::<f64>();
+                linear
+                    - sys.lower[..offset]
+                        .iter()
+                        .map(|&(i, j, h)| {
+                            let term = h * delta[i] * delta[j];
+                            if i == j {
+                                0.5 * term
+                            } else {
+                                term
+                            }
+                        })
+                        .sum::<f64>()
+            } else {
+                0.5 * delta
                     .iter()
                     .zip(&rhs)
                     .zip(&diag)
                     .map(|((&x, &b), &d)| x * (b + used * d * x))
-                    .sum::<f64>();
-            let ratio = reduction / predicted;
+                    .sum::<f64>()
+            };
+            let ratio = if predicted > 0. {
+                reduction / predicted
+            } else {
+                0.
+            };
             mu = (used
                 * if ratio > 0.75 {
                     0.2
@@ -199,7 +242,11 @@ pub(super) fn optimize(
                 } else {
                     1.
                 })
-            .max(1e-12);
+            .max(if joint { 64. * f64::EPSILON } else { 1e-12 });
+            if let Some((us, vs)) = next {
+                u.copy_from_slice(&us);
+                v.copy_from_slice(&vs);
+            }
             s = candidate;
             accepted = true;
             // Heavy damping alone can make both the step and decrease tiny.
@@ -266,12 +313,14 @@ mod tests {
             let (s, it, converged) = optimize(
                 &cylinder_start(start),
                 &points,
-                &u,
-                &v,
-                &vec![1.; u.len()],
+                &mut u,
+                &mut v,
+                &vec![1.; points.len() / 3],
                 0.,
                 30,
                 1e-11,
+                false,
+                None,
             )
             .unwrap();
             assert!(converged && it > 0, "iterations={it}");
@@ -293,6 +342,48 @@ mod tests {
     }
 
     #[test]
+    fn joint_grid_keeps_explicit_edge_coordinates_and_masked_pair() {
+        let mut points = Vec::new();
+        let mut u = Vec::new();
+        let mut v = Vec::new();
+        for i in 0..9 {
+            for j in 0..5 {
+                let x = i as f64 / 8.;
+                let y = j as f64 / 4.;
+                points.extend(cylinder(x, y));
+                u.push(0.1 + 0.8 * x * x);
+                v.push(0.2 + 0.6 * y);
+            }
+        }
+        let mut weights = vec![1.; 45];
+        weights[12] = 0.;
+        let initial = (u.clone(), v.clone());
+        let (_, used, _) = optimize(
+            &cylinder_start(None),
+            &points,
+            &mut u,
+            &mut v,
+            &weights,
+            0.,
+            5,
+            1e-11,
+            true,
+            Some((9, 5)),
+        )
+        .unwrap();
+        assert!(used > 0);
+        for i in 0..45 {
+            if i / 5 == 0 || i / 5 == 8 || i == 12 {
+                assert_eq!(u[i], initial.0[i]);
+            }
+            if i % 5 == 0 || i % 5 == 4 || i == 12 {
+                assert_eq!(v[i], initial.1[i]);
+            }
+        }
+        assert!((u[20] - initial.0[20]).abs() > 1e-6);
+    }
+
+    #[test]
     fn fair_fit_reduces_full_cost_even_when_data_are_exact() {
         let start = cylinder_start(Some(vec![1., 1., FRAC_1_SQRT_2, FRAC_1_SQRT_2, 1., 1.]));
         let u = [0., 0., 0.5, 0.5, 1., 1.];
@@ -307,15 +398,40 @@ mod tests {
                 .unwrap()
                 .cost
         };
-        let (fit, _, _) = optimize(&start, &points, &u, &v, &[1.; 6], 0.01, 5, 1e-10).unwrap();
+        let (fit, _, _) = optimize(
+            &start,
+            &points,
+            &mut { u },
+            &mut { v },
+            &[1.; 6],
+            0.01,
+            5,
+            1e-10,
+            false,
+            None,
+        )
+        .unwrap();
         assert!(cost(&fit) < cost(&start));
     }
 
     #[test]
     fn deficient_sampling_damps_unobserved_controls_and_respects_budget() {
         let start = cylinder_start(None);
-        let run =
-            |limit| optimize(&start, &[1., 0., 0.], &[0.], &[0.], &[1.], 0., limit, 1e-12).unwrap();
+        let run = |limit| {
+            optimize(
+                &start,
+                &[1., 0., 0.],
+                &mut [0.],
+                &mut [0.],
+                &[1.],
+                0.,
+                limit,
+                1e-12,
+                false,
+                None,
+            )
+            .unwrap()
+        };
         let (unchanged, it, ok) = run(0);
         assert_eq!((it, ok), (0, false));
         assert_eq!(unchanged.ctrlpts(), start.ctrlpts());

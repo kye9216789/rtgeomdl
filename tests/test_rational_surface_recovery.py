@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from scipy.spatial import cKDTree
 
 import rtgeomdl as rt
 
@@ -156,13 +157,77 @@ def test_known_uv_noise(scattered):
     assert np.mean((fit.eval_grid(hu, hv) - target) ** 2) < np.mean(noise**2)
 
 
-def test_automatic_grid_init():
-    # Uniform angle makes chord lengths constant. The inferred UV need not
-    # coincide with rational arc parameters, so check only geometric quality.
-    a = np.linspace(0, np.pi / 2, 21)[:, None]
-    z = np.linspace(0, 2, 13)
-    points = np.stack(np.broadcast_arrays(np.cos(a), np.sin(a), z), axis=-1)
-    fit = rt.fit_rational_surface(points, 2, 1, 3, 2, reparameterize=True)
-    held = _held("cylinder")[2][:12].reshape(-1, 3)
-    # Require sub-percent radial-scale error on this open quarter cylinder.
-    assert fit.surface.project_points_batch(held).distances.max() < 0.01
+def _quarter_cylinder(u, v):
+    # Preserve the witness arithmetic since initialization is sensitive to rounding.
+    mid = 2 * np.sqrt(0.5) * u * (1 - u)
+    den = (1 - u) ** 2 + mid + u**2
+    x = ((1 - u) ** 2 + mid) / den
+    y = (u**2 + mid) / den
+    return np.stack(np.broadcast_arrays(x, y, 2 * v), axis=-1)
+
+
+def _cylinder_errors(surface, targets):
+    # Independent rational Bernstein evaluation in normalized patch coordinates.
+    # Closest samples seed local solves without assuming either axis orientation.
+    w = surface.weights.reshape(3, 2)
+    net = surface.ctrlpts.reshape(3, 2, 3)
+    hom = np.concatenate((net * w[..., None], w[..., None]), axis=-1)
+
+    def at(uv):
+        u, v = uv.T
+        bu = np.column_stack(((1 - u) ** 2, 2 * u * (1 - u), u**2))
+        bv = np.column_stack((1 - v, v))
+        h = np.einsum("ni,nj,ijc->nc", bu, bv, hom)
+        return h[:, :3] / h[:, 3:]
+
+    grid = np.stack(
+        np.meshgrid(np.linspace(0, 1, 43), np.linspace(0, 1, 41)), axis=-1
+    ).reshape(-1, 2)
+    fitted = at(grid)
+    # Distance to the infinite cylinder lower-bounds distance to the true patch.
+    radial = np.abs(np.hypot(fitted[:, 0], fitted[:, 1]) - 1)
+    _, indices = cKDTree(fitted).query(targets)
+    uv = grid[indices]
+    # Complex-step derivatives of the rational map. Clipping keeps even boundary
+    # candidates feasible, so forward distances are sampled upper bounds.
+    for _ in range(8):
+        residual = at(uv) - targets
+        jac = np.stack(
+            [at(uv + step).imag / 1e-20 for step in 1e-20j * np.eye(2)], axis=-1
+        )
+        delta = np.linalg.pinv(jac) @ residual[..., None]
+        uv = np.clip(uv - delta[..., 0], 0, 1)
+    return np.linalg.norm(at(uv) - targets, axis=1).max(), radial.max()
+
+
+@pytest.mark.parametrize("sample", ["grid", "cloud_with_hole"])
+def test_automatic_quarter_cylinder(sample):
+    # Sol R1 witness. The interior includes the missing disk. Only the grid
+    # observes the actual patch boundaries, so only it must cover all four.
+    targets = _quarter_cylinder(
+        np.linspace(0.025, 0.975, 33)[:, None], np.linspace(0.03, 0.97, 29)
+    ).reshape(-1, 3)
+    if sample == "grid":
+        a = np.linspace(0, np.pi / 2, 21)[:, None]
+        z = np.linspace(0, 2, 13)
+        points = np.stack(np.broadcast_arrays(np.cos(a), np.sin(a), z), axis=-1)
+        t = np.linspace(0, 1, 41)
+        targets = np.concatenate(
+            [
+                targets,
+                _quarter_cylinder(t, 0),
+                _quarter_cylinder(t, 1),
+                _quarter_cylinder(0, t),
+                _quarter_cylinder(1, t),
+            ]
+        )
+    else:
+        u, v, draw = np.random.default_rng(260159).random((3, 1000))
+        keep = ((u - 0.52) ** 2 + (v - 0.48) ** 2 > 0.16**2) & (draw < 0.2 + 0.8 * u)
+        points = _quarter_cylinder(u[keep], v[keep])
+
+    result = rt.fit_rational_surface(
+        points, 2, 1, 3, 2, reparameterize=True, max_iter=60, tol=1e-13
+    )
+    forward, radial = _cylinder_errors(result.surface, targets)
+    assert forward < 1e-9 and radial < 1e-9, (forward, radial)

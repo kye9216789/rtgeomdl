@@ -251,9 +251,21 @@ It integrates within spans and does not penalize jumps across knots.
 Subdivision is bounded and can raise an error when the denominator varies
 too sharply. Check accuracy separately for extreme weight ratios and tightly
 clustered knots. With zero smoothing the solver skips quadrature entirely.
-The iteration budget must be positive. With `reparameterize=True`, the solver
-alternates fixed-UV steps with projection and retains only closer pairs.
-Convergence is local and does not establish uniqueness.
+
+The iteration budget must be positive. With `reparameterize=True`, the
+sparse solve adds two parameter variables per observation and bounds trial
+UVs to the knot domain. On the first and last grid rows, the initial u
+coordinate stays fixed. The first and last columns similarly retain v.
+This also applies to explicit grid axes. Interior pairs can move independently.
+
+For a cloud without supplied UVs or a starting surface, refinement starts
+with a margin at each end of each parameter axis. The margin is the domain
+length divided by the square root of the positive-weight sample count,
+capped at one quarter of the narrower boundary span. A projection corrects
+each trial cloud pair only if it reduces that point's distance. The full
+objective must decrease before the solver accepts the step. Unobserved
+cloud boundaries can extrapolate beyond the data. Convergence is local
+and does not establish uniqueness or recover an unobserved boundary.
 
 The returned `ScatteredSurfaceFitResult` has flat, read-only UV vectors
 in input order. Check `converged`, `iterations` and the error diagnostics

@@ -1,6 +1,7 @@
 //! Joint fitting in a centered, isotropically scaled Euclidean frame.
 mod assembly;
 mod solver;
+mod uv;
 
 use super::{scattered, ScatteredSurfaceFitOptions, ScatteredSurfaceFitResult, SurfaceInitMode};
 use crate::param::{dist, parameterize_grid, ParamMethod};
@@ -67,35 +68,12 @@ fn grid_params(
     ))
 }
 
-// Never replace a known parameter pair with a more distant projection, even
-// when several equally plausible seeds meet on a collapsed edge.
-fn refine_uv(
-    s: &NurbsSurface,
-    points: &[f64],
-    weights: &[f64],
-    u: &mut [f64],
-    v: &mut [f64],
-) -> Result<f64, NurbsError> {
-    let proj = s.project_points_batch_with_inits(points, u, v, None)?;
-    let prev = s.eval_batch(u, v)?;
-    let mut gain = 0.0_f64;
-    for (i, (old, point)) in prev.chunks_exact(3).zip(points.chunks_exact(3)).enumerate() {
-        if weights[i] == 0. {
-            continue;
-        }
-        let d = dist(old, point);
-        if proj.distances[i] < d {
-            gain = gain.max(d - proj.distances[i]);
-            u[i] = proj.params_u[i];
-            v[i] = proj.params_v[i];
-        }
-    }
-    Ok(gain)
-}
-
 /// Jointly fit a rational 3D surface. Grid parameters are axis vectors and
 /// cloud parameters are paired. Returned pairs always follow the input order.
 /// The optional initial surface must have the requested degrees and control net.
+/// With reparameterization each grid edge retains its initial normal
+/// coordinate. Cloud extrema do not identify true patch boundaries, and
+/// fitting can extend the patch beyond the observed points.
 /// A stationary solution need not be unique.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_rational_surface(
@@ -192,6 +170,29 @@ pub fn fit_rational_surface(
         points,
         false,
     )?;
+    // Scatter extrema are observed samples, not prescribed patch edges.
+    // Leave one nominal sample spacing for correcting the initial map, capped
+    // at a quarter of the first/last knot cell to retain boundary support.
+    if opt.reparameterize
+        && grid_shape.is_none()
+        && init_params.is_none()
+        && initial_surface.is_none()
+    {
+        let spacing = 1.
+            / (ws
+                .as_ref()
+                .map_or(m, |w| w.iter().filter(|&&x| x > 0.).count()) as f64)
+                .sqrt();
+        for (axis, knots, p, n) in [(&mut u, &ku, degree_u, nu), (&mut v, &kv, degree_v, nv)] {
+            let (lo, hi) = (knots[p], knots[n]);
+            let margin =
+                spacing.min(0.25 * ((knots[p + 1] - lo).min(hi - knots[n - 1]) / (hi - lo)));
+            let mid = scattered::interp_domain(lo, hi, 0.5);
+            for t in axis {
+                *t += (mid - *t) * (2. * margin);
+            }
+        }
+    }
     let weights = ws.unwrap_or_else(|| vec![1.; m]);
     // A cold start obtains XYZ from the solver's conditional linear fit.
     let mut xyz = vec![0.; 3 * count];
@@ -205,7 +206,7 @@ pub fn fit_rational_surface(
             );
         }
     }
-    let mut surface = NurbsSurface::new(
+    let surface = NurbsSurface::new(
         degree_u,
         degree_v,
         nu,
@@ -216,41 +217,18 @@ pub fn fit_rational_surface(
         kv,
         initial_surface.and_then(|s| s.weights().map(<[f64]>::to_vec)),
     )?;
-    let mut iterations = 0;
-    let mut converged = false;
-    while iterations < opt.max_iter {
-        let remaining = opt.max_iter - iterations;
-        // Alternate bounded fixed-UV solves with safeguarded projection.
-        let budget = if opt.reparameterize {
-            remaining.min(6)
-        } else {
-            remaining
-        };
-        let (next, used, stationary) = solver::optimize(
-            &surface,
-            &norm.points,
-            &u,
-            &v,
-            &weights,
-            lambda,
-            budget,
-            opt.tol,
-        )?;
-        surface = next;
-        iterations += used;
-        if !opt.reparameterize {
-            converged = stationary;
-            break;
-        }
-        let gain = refine_uv(&surface, &norm.points, &weights, &mut u, &mut v)?;
-        if stationary && gain <= opt.tol {
-            converged = true;
-            break;
-        }
-        if used == 0 {
-            iterations += 1;
-        }
-    }
+    let (surface, iterations, converged) = solver::optimize(
+        &surface,
+        &norm.points,
+        &mut u,
+        &mut v,
+        &weights,
+        lambda,
+        opt.max_iter,
+        opt.tol,
+        opt.reparameterize,
+        grid_shape,
+    )?;
     let mut cp = surface.ctrlpts().to_vec();
     norm.unscale_ctrlpts(&mut cp, 3);
     let surface = NurbsSurface::new(
