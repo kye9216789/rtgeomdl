@@ -543,6 +543,19 @@ Construct an immutable tensor-product B-spline or rational NURBS surface.
 - `ValueError` — If any array input is not C-contiguous `float64`.
 - `NurbsError` / `DomainError` — On invalid knot dimensions, non-positive weights, or out-of-domain parameters.
 
+**Checking absolute projection error**
+
+For surface projection, the default `point_tol=None` normally sets a
+distance tolerance of `1e-12` times the control hull bounding-box diagonal.
+Scaling a model also scales this stopping distance. For a fixed error
+budget in model units, set a smaller explicit `point_tol` and reevaluate
+the surface at the returned parameters. For example, when checking
+a `1e-9` budget, compare the default result and `point_tol=1e-13` with
+the same grid and `top_k`. Report both distances separately. An explicit
+tolerance controls local termination and cannot guarantee that the search
+finds the closest point. A known parameter pair supplies an independent
+upper bound on the minimum distance.
+
 **Projection near poles**
 
 For `project_point` and `project_points_batch`, `top_k` (default 4)

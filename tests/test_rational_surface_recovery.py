@@ -240,3 +240,28 @@ def test_joint_quarter_cylinder(sample):
     )
     forward, radial = _cylinder_errors(result.surface, targets)
     assert forward < 1e-9 and radial < 1e-9, (forward, radial)
+
+
+def test_absolute_projection_budget_on_large_exact_torus():
+    # Isolate local termination from fitting and the choice of ranked starts.
+    torus = _constructed("torus")
+
+    def transform(points):
+        return np.ascontiguousarray(1e5 * points[..., [1, 2, 0]] + [3e5, -2e5, 5e5])
+
+    surface = rt.NurbsSurface(
+        torus.degree_u,
+        torus.degree_v,
+        transform(torus.ctrlpts),
+        torus.knots_u,
+        torus.knots_v,
+        torus.weights,
+    )
+    u, v = 3.5 / 48, 10.5 / 40
+    target = transform(_xyz("torus", u, v))
+    assert np.linalg.norm(surface.eval(u, v) - target) < 1e-9
+    scalar = surface.project_point(target, point_tol=1e-13)
+    batch = surface.project_points_batch(target[None, :], point_tol=1e-13)
+    assert np.linalg.norm(surface.eval(scalar.u, scalar.v) - target) < 1e-9
+    projected = surface.eval_batch(batch.params_u, batch.params_v)
+    assert np.linalg.norm(projected[0] - target) < 1e-9

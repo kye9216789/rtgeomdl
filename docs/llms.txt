@@ -38,7 +38,7 @@ Non-goals (not in `rtgeomdl`):
 ## Development API contracts
 
 ### Core Python / NumPy FFI (`import rtgeomdl as rg`)
-- `NurbsCurve` and `NurbsSurface` constructors accept real ArrayLike inputs including lists and own their control and knot storage. For APIs borrowing NumPy buffers, follow the individual signature. Use `np.ascontiguousarray(x, dtype=np.float64)` where C-contiguous float64 is required.
+- `NurbsCurve` and `NurbsSurface` constructors accept real ArrayLike inputs including lists and own their control and knot storage. NumPy arrays passed to these constructors must be C-contiguous float64 even though the constructors copy their values. For APIs borrowing NumPy buffers, follow the individual signature. Use `np.ascontiguousarray(x, dtype=np.float64)` where C-contiguous float64 is required.
 - `NurbsCurve(degree, ctrlpts, knots, weights=None)`: `ctrlpts` `(M, D)`, `knots` `(M + degree + 1,)`, `weights` `(M,)` strictly positive finite.
 - `NurbsSurface(degree_u, degree_v, ctrlpts, knots_u, knots_v, weights=None)`: `ctrlpts` `(Nu, Nv, D)`, `weights` `(Nu, Nv)`.
 - `out=` preallocated buffer supported on `NurbsCurve.eval_batch`, `NurbsCurve.eval_ders_batch`, `NurbsSurface.eval_batch`, `NurbsSurface.eval_grid` (writeable, C-contiguous `float64`, exact shape).
