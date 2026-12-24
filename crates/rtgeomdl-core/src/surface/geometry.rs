@@ -637,6 +637,7 @@ struct ProjectionScratch {
 impl ProjectionScratch {
     fn new(cache: &SurfaceProjectionCache<'_>) -> Result<Self, NurbsError> {
         let dim = cache.surface.dim();
+        let ranked = cache.options.top_k.min(cache.max_grid_len);
         Ok(Self {
             ders_scratch: cache.surface.new_ders_scratch(2)?,
             point_buf: vec![0.0_f64; dim],
@@ -644,8 +645,8 @@ impl ProjectionScratch {
             u_su: vec![0.0_f64; dim],
             u_sv: vec![0.0_f64; dim],
             grid_dists: vec![0.0_f64; cache.max_grid_len],
-            candidates: Vec::with_capacity(cache.options.top_k),
-            global_top: Vec::with_capacity(cache.options.top_k),
+            candidates: Vec::with_capacity(ranked.saturating_add(3)),
+            global_top: Vec::with_capacity(ranked.max(3)),
         })
     }
 }
@@ -1352,10 +1353,10 @@ fn select_grid_candidates(
             }
         }
     }
-    // At a collapsed edge, tied samples can occupy every Newton start.
-    // Keep a pole start and recover the missing tangent direction one
-    // grid line inward. Retain two starts there when possible because
-    // coincident seam endpoints have different feasible Newton steps.
+    // Coincident edge points can have different transverse derivatives.
+    // Preserve every ranked start in order. When the entire multi-start
+    // set lies on one collapsed edge, append the two closest samples one
+    // grid line inward so both sides of a seam can compete.
     if ws.candidates.len() >= 2 && cell_grid.collapsed_edges.contains(&true) {
         for (edge, &collapsed) in cell_grid.collapsed_edges.iter().enumerate() {
             if !collapsed {
@@ -1373,13 +1374,20 @@ fn select_grid_candidates(
                 2 => i % nv_s == 0,
                 _ => i % nv_s == nv_s - 1,
             }) {
-                let slots = (ws.candidates.len() - 1).min(2);
                 ws.global_top.clear();
                 for k in 0..count {
                     let i = inward + k * stride;
-                    insert_top_k(&mut ws.global_top, slots, (dists[i], i));
+                    insert_top_k(&mut ws.global_top, 3, (dists[i], i));
                 }
-                ws.candidates.truncate(ws.candidates.len() - slots);
+                // Both endpoints can step onto the same boundary minimum
+                // on a sparse grid. Also try the closest interior start then.
+                let last = inward + (count - 1) * stride;
+                let both_ends = ws.global_top[..2]
+                    .iter()
+                    .all(|&(_, i)| i == inward || i == last);
+                if !both_ends {
+                    ws.global_top.truncate(2);
+                }
                 ws.candidates.extend_from_slice(&ws.global_top);
                 break;
             }
@@ -1904,6 +1912,7 @@ impl NurbsSurface {
         let work_per_item = (cache.total_grid_len * dim * 2).saturating_add(
             opts_val
                 .top_k
+                .min(cache.max_grid_len)
                 .saturating_mul(8)
                 .saturating_mul(self.eval_ders_work_per_item(2)),
         );

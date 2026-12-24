@@ -545,13 +545,17 @@ Construct an immutable tensor-product B-spline or rational NURBS surface.
 
 **Projection near poles**
 
-For `project_point` and `project_points_batch`, keep the default
-`top_k=4` near collapsed edges such as a sphere pole or cone apex.
-If all starting samples lie on the same collapsed edge, the search
-keeps a pole candidate and uses up to two other slots for nearby
-interior samples. With `top_k=1` or `2`, the search can miss the
-closest point near a seam. A converged local solve does not guarantee
-a global minimum.
+For `project_point` and `project_points_batch`, `top_k` (default 4)
+sets the number of ranked grid starts per parameter cell, up to the
+available samples. If two or more starts all lie on one collapsed edge,
+the search keeps them in order and tries up to two additional starts
+on the adjacent grid line. If these are opposite endpoints, it also
+tries the nearest interior sample on that line when available.
+Coincident points can have different
+transverse derivatives, and the two sides of a seam can allow different
+steps. This costs up to three extra local solves per affected cell without
+increasing grid density. With `top_k=1` there is no such fallback.
+A converged local solve does not guarantee a global minimum.
 
 **Examples**
 

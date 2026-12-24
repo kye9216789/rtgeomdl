@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from rtgeomdl import NurbsSurface
-from test_rational_surface_recovery import _constructed, _held
+from test_rational_surface_recovery import _constructed, _held, _xyz
 
 
 @pytest.mark.parametrize("shape", ["sphere", "cone"])
@@ -18,7 +18,10 @@ def test_default_projection_near_poles(shape):
     for i in (0, 39, 479, 959, 1439, 1919):
         scalar = surface.project_point(targets[i])
         assert (scalar.u, scalar.v, scalar.distance, scalar.converged) == (
-            batch.params_u[i], batch.params_v[i], batch.distances[i], batch.converged[i]
+            batch.params_u[i],
+            batch.params_v[i],
+            batch.distances[i],
+            batch.converged[i],
         )
         np.testing.assert_allclose(
             surface.eval(scalar.u, scalar.v), targets[i], atol=1e-9, rtol=0
@@ -46,3 +49,69 @@ def test_constant_patch():
     result = patch.project_point(np.array([0.0, 0.0, 3.0]))
     assert result.distance == 3.0
     np.testing.assert_array_equal(result.point, np.zeros(3))
+
+
+def test_coincident_starts_can_have_different_transverse_derivatives():
+    # The v=0 edge collapses, but u=.5 and .75 reach a basin missed by
+    # the two nearest inward samples. Contract Bernstein bases independently.
+    ctrl = np.array(
+        [
+            [
+                [0, 0, 0],
+                [0.23821630447741896, -0.1589437284658731, 0.35],
+                [0.6770636817854152, 0.06757161119187483, 1],
+            ],
+            [
+                [0, 0, 0],
+                [-0.4694980831985111, 1.109416662353938, 0.35],
+                [0.5955750067622222, -1.3784831544638763, 1],
+            ],
+            [
+                [0, 0, 0],
+                [1.2951438824128196, -0.8699851804170005, 0.35],
+                [2.4304891260229264, -1.5287901316451606, 1],
+            ],
+        ]
+    )
+    knots = [0, 0, 0, 1, 1, 1]
+    surface = NurbsSurface(2, 2, ctrl, knots, knots)
+
+    def basis(t):
+        return [(1 - t) ** 2, 2 * t * (1 - t), t**2]
+
+    u, v = 0.9550391676446001, 0.022312849834722166
+    target = np.einsum("i,j,ijc->c", basis(u), basis(v), ctrl)
+    result = surface.project_point(target)
+    batch = surface.project_points_batch(target[None, :])
+    assert (result.u, result.v, result.distance) == (
+        batch.params_u[0],
+        batch.params_v[0],
+        batch.distances[0],
+    )
+    assert np.linalg.norm(surface.eval(result.u, result.v) - target) < 1e-9
+
+
+@pytest.mark.parametrize("samples_u", [1, 0])
+def test_sparse_sphere_preserves_south_pole_starts(samples_u):
+    surface = _constructed("sphere")
+    targets = _xyz(
+        "sphere", np.array([0.977, 0.993, 0.9999]), np.array([0.04, 0.09, 0.04])
+    )
+    result = surface.project_points_batch(
+        targets, samples_per_span_u=samples_u, samples_per_span_v=1
+    )
+    points = surface.eval_batch(result.params_u, result.params_v)
+    assert np.max(np.linalg.norm(points - targets, axis=1)) < 1e-9
+
+
+def test_ranked_start_storage_is_bounded_by_available_samples():
+    surface = _constructed("sphere")
+    target = _xyz("sphere", np.array([0.22]), np.array([0.04]))[0]
+    options = dict(samples_per_span_u=1, samples_per_span_v=1)
+    expected = surface.project_point(target, top_k=100, **options)
+    actual = surface.project_point(target, top_k=np.iinfo(np.intp).max, **options)
+    assert (actual.u, actual.v, actual.distance) == (
+        expected.u,
+        expected.v,
+        expected.distance,
+    )
