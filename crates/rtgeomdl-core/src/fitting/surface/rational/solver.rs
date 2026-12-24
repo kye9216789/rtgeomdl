@@ -82,6 +82,12 @@ fn trial(s: &NurbsSurface, delta: &[f64]) -> Result<Option<NurbsSurface>, NurbsE
     rebuild(s, xyz, centered(logs)?).map(Some)
 }
 
+pub(super) enum Phase {
+    Fixed,
+    WarmStart,
+    Joint,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn optimize(
     initial: &NurbsSurface,
@@ -92,7 +98,7 @@ pub(super) fn optimize(
     lambda: f64,
     max_iter: usize,
     tol: f64,
-    joint: bool,
+    phase: Phase,
     grid: Option<(usize, usize)>,
     resolution_cost: f64,
 ) -> Result<(NurbsSurface, usize, bool), NurbsError> {
@@ -115,6 +121,8 @@ pub(super) fn optimize(
         }
         Ok(sys)
     };
+    let joint = matches!(phase, Phase::Joint);
+    let mut can_refine = matches!(phase, Phase::Fixed) && lambda == 0.;
     let mut mu = 1e-4_f64;
     for iter in 0..max_iter {
         let mut sys = evaluate(&s, u, v, true)?;
@@ -157,8 +165,24 @@ pub(super) fn optimize(
         }
         // Maximum residual/Jacobian-column cosine, with a roundoff floor
         // for exact data in normalized coordinates.
-        if grad <= tol * sys.cost.sqrt() || grad <= 8. * f64::EPSILON * peak.sqrt() {
+        if grad <= tol * sys.cost.sqrt() {
             return Ok((s, iter, true));
+        }
+        let roundoff = 8. * f64::EPSILON;
+        let at_floor = grad <= roundoff * peak.sqrt();
+        if at_floor {
+            // A small column gradient can hide a resolvable residual in a
+            // weakly sampled region. Try one more damped step only when the
+            // weighted RMS exceeds roundoff and a single-column decrease
+            // (grad² / 2) exceeds the rounding error in the objective.
+            if !can_refine
+                || iter + 1 == max_iter
+                || sys.cost <= 0.5 * roundoff * roundoff * weights.iter().sum::<f64>()
+                || grad <= (2. * f64::EPSILON).sqrt() * sys.cost.sqrt()
+            {
+                return Ok((s, iter, true));
+            }
+            can_refine = false;
         }
         // Unobserved seam motion can reduce the residual of quantized
         // inputs while opening a gap. A resolution stop is not stationarity.
@@ -171,7 +195,8 @@ pub(super) fn optimize(
         let plan = SparseSymbolicPlan::analyze_lower(m, &sys.lower)?;
         let mut accepted = false;
         let mut solved = false;
-        for _ in 0..20 {
+        let attempts = if at_floor { 1 } else { 20 };
+        for _ in 0..attempts {
             for (entry, d) in sys.lower[offset..].iter_mut().zip(&diag) {
                 entry.2 = mu * d;
             }
@@ -261,6 +286,10 @@ pub(super) fn optimize(
             }
             break;
         }
+        if at_floor && !accepted {
+            // Keep the original stationary iterate if refinement failed.
+            return Ok((s, iter + 1, true));
+        }
         if !solved {
             return Err(NurbsError::SingularSystem { rcond: 0. });
         }
@@ -325,7 +354,7 @@ mod tests {
                 0.,
                 30,
                 1e-11,
-                false,
+                Phase::Fixed,
                 None,
                 0.,
             )
@@ -374,7 +403,7 @@ mod tests {
             0.,
             5,
             1e-11,
-            true,
+            Phase::Joint,
             Some((9, 5)),
             0.,
         )
@@ -415,7 +444,7 @@ mod tests {
             0.01,
             5,
             1e-10,
-            false,
+            Phase::Fixed,
             None,
             0.,
         )
@@ -436,7 +465,7 @@ mod tests {
                 0.,
                 limit,
                 1e-12,
-                false,
+                Phase::Fixed,
                 None,
                 0.,
             )

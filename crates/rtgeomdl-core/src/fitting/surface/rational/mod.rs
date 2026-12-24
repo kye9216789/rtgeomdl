@@ -263,7 +263,13 @@ pub fn fit_rational_surface(
             lambda,
             budget,
             opt.tol,
-            joint,
+            if joint {
+                solver::Phase::Joint
+            } else if opt.reparameterize {
+                solver::Phase::WarmStart
+            } else {
+                solver::Phase::Fixed
+            },
             grid_shape,
             if joint { resolution_cost } else { 0. },
         )
