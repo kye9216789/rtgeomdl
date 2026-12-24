@@ -1,12 +1,26 @@
-# rtgeomdl (`v0.3.5`)
+# rtgeomdl
 
-Pure-Rust NURBS curve and tensor-product surface engine with zero-copy Python/NumPy bindings and optional PyTorch and JAX differentiation bridges.
+Pure-Rust NURBS curve and tensor-product surface engine with Python/NumPy bindings and optional PyTorch and JAX differentiation bridges.
 
 > Independent clean-room Rust implementation inspired by `geomdl` and *The NURBS Book* (Piegl & Tiller, 2nd Ed.). Not affiliated with or endorsed by the `geomdl` authors.
 
 ---
 
 ## Installation
+
+**This guide covers the unpublished 0.4.0 source tree.** From the repository
+root with Python 3.12 and Rust installed, run `python -m pip install .` or
+`python -m pip install ".[torch]"` for optimization. For Rust, point a local
+path dependency at `crates/rtgeomdl-core`. The registry commands below
+install published versions, which may have a different API.
+
+### New in the source tree
+
+- [Fit a surface](api/core.md) to scattered samples or jointly estimate NURBS controls and weights. Inspect the fitted parameters and residuals.
+- [Evaluate and project batches](differentiable.md) with shared or per-item weights. Dynamic projection supports first-order differentiation.
+- [Solve constrained batches](api/optim.md) in Torch and check feasibility per row before using the result.
+
+### Published packages
 
 === "Python"
 
@@ -169,4 +183,4 @@ Pure-Rust NURBS curve and tensor-product surface engine with zero-copy Python/Nu
 | **User Guide** | [Troubleshooting & FAQ](troubleshooting.md) | Direct fixes for installation, FFI layout, checkpoints, `fp16`/`autocast`, `validate_weights`, MPS, JAX, and `arc_length` |
 | **API Reference** | [API Overview](api/index.md) | NumPy-style parameter/return/raises documentation paired with live `mkdocstrings` signatures |
 | **Benchmarks** | [Benchmarks](benchmarks.md) | Measured RTX 4090 CUDA + macOS Apple M1 Pro CPU/MPS/JAX results and 4 robotics path-planning workloads |
-| **AI Reference** | [`llms.txt`](llms.txt) | Compact `v0.3.5` signatures, shape/dtype contracts, gotchas, and runnable recipes |
+| **AI Reference** | [`llms.txt`](llms.txt) | Compact API signatures, shape/dtype contracts, gotchas, and runnable recipes |

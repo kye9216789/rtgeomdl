@@ -1,4 +1,6 @@
-# rtgeomdl (development documentation)
+# rtgeomdl 0.4.0 (unpublished source)
+
+Use Python 3.12 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. Registry packages may lack the development APIs below.
 
 > Pure-Rust NURBS curve and tensor-product surface math kernel (`rtgeomdl-core`, `#![forbid(unsafe_code)]`, zero external BLAS/LAPACK) with Python/NumPy (`PyO3` + `rust-numpy`, `gil_used = false`) bindings and optional PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) differentiation bridges.
 
@@ -15,7 +17,7 @@ Non-goals (not in `rtgeomdl`):
 - Surface-surface intersection (SSI), trimmed multi-patch stitching, or 3D self-intersection-trimmed offsets.
 - STEP/IGES parsers, FEA/IGA assemblers, or GUI viewers.
 
-## Development APIs beyond the v0.3.5 examples
+## Additions since v0.3.5
 
 - `eval_ders_curves_batch(knots, degree, ctrlpts_batch, params, order)` takes C-contiguous float64 controls `(B,M,D)` and shared samples `(N,)`, returning `(B,N,order+1,D)`. Optional weights have shape `(M,)` or `(B,M)`. Use disjoint writable C-contiguous float64 storage for `out=`.
 - `eval_surfaces_batch` evaluates paired samples and `eval_surfaces_grid_batch` evaluates the Cartesian product. Batched pullbacks include `curve_eval_vjp_batch`, `curve_eval_ders_vjp_batch`, `surface_eval_vjp_batch` and `surface_eval_grid_vjp_batch`.
@@ -23,7 +25,7 @@ Non-goals (not in `rtgeomdl`):
 - `rtgeomdl.optim` requires Torch. It exports `hodograph_matrix`, `ConvexHullBounds`, `BatchedLBFGS`, `LBFGSConfig`, `AugmentedLagrangianState`, `ALMConfig` and `solve_batched_alm`. Constraints use `g <= 0`. Request `feasibility_tol` and inspect each row of `info["diagnostics"]["feasible"]`. The fixed schedule cannot establish convergence.
 - `NurbsCurveLayer(...)` accepts `on_backward=` at eager call time to report backend selection. CUDA fusion is optional. Consult `api/torch.md` for fallback conditions.
 
-## Install and Extras (`v0.3.5`)
+## Registry installation and extras (v0.3.5 examples)
 
 - **Python / Wheel Target (`RTGEOMDL-142`)**: `requires-python = ">=3.12,<3.13"` (`pyproject.toml`); pre-built `cp312` wheels for Linux (`x86_64`/`aarch64`, `manylinux_2_28`/`musllinux_1_2`) and macOS (`arm64`/`x86_64`) only (no `abi3`).
 - Core: `pip install rtgeomdl` (`numpy>=1.26`)

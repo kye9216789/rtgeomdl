@@ -2,6 +2,22 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- Fit B-spline surfaces to scattered samples with `fit_scattered_surface`, or fit control points and positive weights together with `fit_rational_surface` on grids or point clouds. Check residuals at the returned parameters, especially when refining UVs.
+- Evaluate many curves at shared parameters with `eval_ders_curves_batch`, including per-curve weights and reusable `out=` storage. Evaluate surface batches at paired samples or on a grid.
+- Broadcast targets, controls and weights in Torch and JAX projection and distance functions. Tier 2 evaluation and backward passes now use batched Rust kernels for distinct weights.
+- Build derivative control points with dense or CSR hodograph matrices. The optional Torch module `rtgeomdl.optim` adds trajectory bounds, batched L-BFGS and an augmented Lagrangian solver. Pass `feasibility_tol` to check each result. A fixed iteration budget does not guarantee feasibility or convergence.
+- Inspect `NurbsCurveLayer` backend selection with the eager `on_backward` callback. Eligible CUDA workloads can use optional Triton kernels. Other workloads retain Torch implementations.
+
+### Changed
+
+- Curve and surface constructors accept array-like inputs. Low-level NumPy batch functions retain their layout and dtype requirements.
+- Improved derivative and curvature calculations at extreme scales, surface projection near collapsed edges and poles, and fitting on narrow knot spans. Surface projection remains a local numerical search.
+- Reduced gradient packing on eligible CPU curve workloads. Performance depends on shape, dtype and layout. See the [benchmark conditions](docs/benchmarks.md).
+
 ## [0.3.5] - 2026-12-21
 
 ### Added

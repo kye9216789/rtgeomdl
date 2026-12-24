@@ -45,11 +45,20 @@
 > [!NOTE]
 > Independent clean-room Rust implementation inspired by `geomdl` and *The NURBS Book* (Piegl & Tiller, 2nd Ed.). Not affiliated with or endorsed by the `geomdl` authors.
 
-`rtgeomdl` (`v0.3.5`) is a pure-Rust NURBS curve and tensor-product surface library with zero-copy NumPy (`PyO3` + `rust-numpy`) bindings and optional differentiable bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`). It implements four core operations — **Evaluate**, **Project**, **Fit**, and **Differentiate** — with `#![forbid(unsafe_code)]` in `rtgeomdl-core` and zero external BLAS or LAPACK dependencies.
+`rtgeomdl` is a pure-Rust NURBS curve and tensor-product surface library with NumPy (`PyO3` + `rust-numpy`) bindings and optional differentiable bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`). It implements four core operations — **Evaluate**, **Project**, **Fit**, and **Differentiate** — with `#![forbid(unsafe_code)]` in `rtgeomdl-core` and zero external BLAS or LAPACK dependencies.
 
 ---
 
 ## Installation
+
+**0.4.0 is the unpublished source version.** For this checkout, use Python 3.12
+and a Rust toolchain, then run `python -m pip install .` from the repository
+root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
+Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
+
+The [0.4.0 changes](CHANGELOG.md) include [surface fitting and batched evaluation](docs/api/core.md),
+[broadcast projection](docs/differentiable.md) and [constrained optimization](docs/api/optim.md).
+The registry commands below install published packages and may lack these APIs.
 
 > [!IMPORTANT]
 > **Supported Python & Platforms (`v0.3.x`):** `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels are published for **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
@@ -92,7 +101,7 @@ cargo add rtgeomdl-core --no-default-features --features diff  # single-threaded
 | [API Reference](https://kye9216789.github.io/rtgeomdl/api/) | NumPy-style parameter/return/raises reference with auto-extracted signatures (`mkdocstrings`) |
 | [Benchmarks](https://kye9216789.github.io/rtgeomdl/benchmarks/) | Cross-platform RTX 4090 CUDA + macOS M1 Pro CPU/MPS/JAX results and 4 robotics path-planning workloads |
 | [Migration & Showcases](https://kye9216789.github.io/rtgeomdl/migration-geomdl/) | [`geomdl` Migration](https://kye9216789.github.io/rtgeomdl/migration-geomdl/) · [SciPy Upgrade](https://kye9216789.github.io/rtgeomdl/migration-scipy/) · [Showcases](https://kye9216789.github.io/rtgeomdl/showcases/) · [Troubleshooting](https://kye9216789.github.io/rtgeomdl/troubleshooting/) |
-| [AI Reference (`llms.txt`)](https://kye9216789.github.io/rtgeomdl/llms.txt) | Compact `v0.3.5` signatures, shape/dtype rules, gotchas, and runnable recipes |
+| [AI Reference (`llms.txt`)](https://kye9216789.github.io/rtgeomdl/llms.txt) | Compact API signatures, shape/dtype rules, gotchas, and runnable recipes |
 | [Governance & Releases](https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md) | [`SCOPE.md`](https://github.com/kye9216789/rtgeomdl/blob/main/SCOPE.md) · [`CHANGELOG.md`](https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md) · [`CONTRIBUTING.md`](https://github.com/kye9216789/rtgeomdl/blob/main/CONTRIBUTING.md) |
 
 ---
@@ -108,11 +117,11 @@ cargo add rtgeomdl-core --no-default-features --features diff  # single-threaded
 | Sparse CSR basis & SciPy bridge | Yes (rational & derivative CSR, `BSpline`/`NdBSpline`) | No | Non-rational `design_matrix` only |
 | Surface construction & Ch. 11 modification | Yes (Revolved, Loft, Sweep, Gordon, Coons) | Partial | No |
 | Untrimmed tessellation & mesh adapters | Yes (`TriangleMesh`, `trimesh`/`PyVista`/`meshio`) | Built-in | No |
-| Zero-copy NumPy (`float64`, C-contiguous) | Yes (`PyO3` + `rust-numpy`) | No (`list[tuple]`) | Yes |
+| NumPy input buffers (`float64`, C-contiguous) | Borrowed where supported, with owned geometry storage | No (`list[tuple]`) | Yes |
 | Multi-threaded batch evaluation | Yes (`rayon`) | No | No |
 | External BLAS / LAPACK required | No (`faer` + banded solvers) | No | Yes |
 | Core safety (`#![forbid(unsafe_code)]`) | Enforced | N/A | No |
-| Numerical parity verified | `atol=1e-9` vs `geomdl` & `scipy` | Reference | Reference |
+| Numerical comparisons | Selected tests use `atol=1e-9` vs `geomdl` & `scipy` | Reference | Reference |
 
 ---
 
@@ -255,6 +264,8 @@ fn main() -> Result<(), rtgeomdl_core::NurbsError> {
 ---
 
 ## Differentiable and Robotics Benchmarks
+
+For the current source, see [development measurements and limitations](docs/benchmarks.md). The following historical results cover earlier releases.
 
 Cross-platform measurements on **WSL2 + NVIDIA RTX 4090 (CUDA 13.2, Ryzen 7 7800X3D, PyTorch `2.16.0+cu132`, JAX `0.12.1`)** and **macOS 27.3 Apple M1 Pro (10c, 16 GB, PyTorch `2.16.0` Accelerate/MPS, JAX `0.12.1` CPU)** comparing `rtgeomdl v0.3.3`–`v0.3.5` against upstream recursive Cox-de Boor (`mpd-splines`) and Fair SciPy Dense (`scipy.interpolate.BSpline.design_matrix` + packed 2D `torch.mm`). See [Benchmarks](https://kye9216789.github.io/rtgeomdl/benchmarks/) for complete tables and domain guidance.
 

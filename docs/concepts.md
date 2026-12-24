@@ -49,7 +49,7 @@ $$
 | **Preallocated `out=` buffers** | `NurbsCurve.eval_batch`, `NurbsCurve.eval_ders_batch`, `NurbsSurface.eval_batch`, and `NurbsSurface.eval_grid` accept `out=`. | `out` must be writeable, C-contiguous `np.float64`, and match the exact output shape. |
 | **Read-only result arrays** | Array attributes on `ProjectionResult`, `BatchProjection`, `BatchSurfaceProjection`, `TriangleMesh`, and VJP result objects have `flags.writeable == False`. | Call `.copy()` before in-place mutation. |
 | **Immutability** | `NurbsCurve` and `NurbsSurface` are immutable. Methods such as `insert_knot`, `elevate_degree`, and `reverse` return new instances. | Safe to share across threads; enables lazy `OnceLock` caching of span-local Bernstein `PreparedCurve` tables. |
-| **Thread safety & Python target** | `rtgeomdl._core` declares `#[pymodule(gil_used = false)]` and releases the GIL (`py.detach`) during kernel execution. Active `v0.3.x` packaging targets Python 3.12 on Linux and macOS (`requires-python = ">=3.12,<3.13"`). | Safe for concurrent multi-threaded Python execution. |
+| **Thread safety & Python target** | `rtgeomdl._core` declares `#[pymodule(gil_used = false)]` and releases the GIL (`py.detach`) during kernel execution. The 0.4.0 source distribution targets Python 3.12 on Linux and macOS (`requires-python = ">=3.12,<3.13"`). | Safe for concurrent multi-threaded Python execution. |
 | **Serialization** | `NurbsCurve` and `NurbsSurface` implement `pickle` (all protocols), `copy.copy`, and `copy.deepcopy`. | Safe for multiprocessing workers and caching. |
 
 ### Preallocated `out=` Buffer Example

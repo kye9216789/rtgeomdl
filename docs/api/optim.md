@@ -1,6 +1,9 @@
 # Batched constrained optimization (`rtgeomdl.optim`)
 
-This development API requires the Torch extra. From a source checkout, run `pip install ".[torch]"`. The solver runs batched L-BFGS
+This API is part of the unpublished 0.4.0 source tree. From the repository
+root, run `python -m pip install ".[torch]"`.
+
+The solver runs batched L-BFGS
 with an augmented Lagrangian for inequalities expressed as `g(x) <= 0`.
 It takes an initial tensor of shape `(B, D)`. Write row-independent callbacks
 that accept `(N, D)` and return objective values `(N,)` and constraints

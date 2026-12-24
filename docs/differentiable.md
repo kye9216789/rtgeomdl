@@ -2,7 +2,7 @@
 
 `rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
 
-This guide covers the development tree. For fixed grids, Tier 1 supports
+This guide covers the unpublished 0.4.0 source tree. For fixed grids, Tier 1 supports
 higher-order differentiation. For variable sample locations, projection and
 linear least squares, Tier 2 provides first-order derivatives on the host.
 At a projection tie or a change of active constraints, the selected branch
@@ -17,6 +17,11 @@ in eager mode.
 
 ## Installation
 
+For the source APIs below, run `python -m pip install ".[torch]"` or
+`python -m pip install ".[jax]"` from the repository root with Python 3.12
+and Rust installed. The following commands select published packages and
+may install an earlier API.
+
 ```bash
 pip install "rtgeomdl[torch]"        # PyTorch >= 2.2 (CPU, CUDA, Apple MPS)
 pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU; installs CPU-only jaxlib on Linux)
@@ -24,13 +29,13 @@ pip install "rtgeomdl[jax-cuda12]"   # JAX on Linux NVIDIA CUDA 12
 pip install "rtgeomdl[jax-cuda13]"   # JAX on Linux NVIDIA CUDA 13
 ```
 
-Neither `torch` nor `jax` is a required dependency. Framework-free analytic VJP/JVP functions are always available in `rtgeomdl` (NumPy) and `rtgeomdl-core` (Rust).
+Neither `torch` nor `jax` is a required dependency. The NumPy bindings include analytic VJP/JVP functions. Rust users need the `diff` feature, which is enabled by default.
 
 ---
 
 ## API Selection Matrix
 
-| Use Case | API | Differentiable Inputs | Execution & Compilers | AD Order | Key Contracts (`v0.3.5`) |
+| Use Case | API | Differentiable Inputs | Execution & Compilers | AD Order | Key Contracts |
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | Fixed evaluation grid `(u, v)`; neural decoders, PINNs, batched GPU/MPS training, HVP/Hessians | **Tier 1:**<br>Torch: `NurbsCurveLayer`, `NurbsSurfaceLayer`<br>JAX: `make_curve_eval_fn`, `make_surface_eval_fn` | `ctrlpts`, `weights` | Native CPU, CUDA, Apple MPS; `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`; `jax.jit`, `jax.vmap`, `jax.lax.scan` | 1st & 2nd | Dtype-aware `block_basis="auto" | True | False` (Torch); `persistent=False` (`state_dict() == {}`); autocast-safe forward & backward (`v0.3.4`) |
 | Sparse B-spline linear operators (non-rational) | **Sparse Basis:**<br>SciPy: `basis_matrix`<br>Torch: `basis_matrix_torch_csr`<br>JAX: `basis_matrix_jax_bcoo` | `ctrlpts` (via sparse matmul) | Torch CPU/CUDA eager only; JAX BCOO; SciPy CSR | Framework native | `basis_matrix_torch_csr` raises `NotImplementedError` on MPS and `RuntimeError` during CUDA Graph capture |
