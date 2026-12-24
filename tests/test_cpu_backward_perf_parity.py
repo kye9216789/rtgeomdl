@@ -55,3 +55,20 @@ def test_cpu_block_loss_and_second_derivative(dtype, order, layout):
             rtol=16 * eps,
             atol=16 * eps * reference.abs().max().item(),
         )
+
+
+def test_cpu_block_batched_vjp():
+    from scipy.interpolate import BSpline
+
+    knots = np.r_[np.zeros(5), np.linspace(0, 1, 14), np.ones(5)]
+    params = np.linspace(0, 1, 32)
+    layer = NurbsCurveLayer(knots, 5, params, dtype=torch.float64, block_basis=True)
+    generator = torch.Generator().manual_seed(170)
+    x = torch.randn(
+        4, 18, 5, dtype=torch.float64, generator=generator, requires_grad=True
+    )
+    vectors = torch.randn(2, 4, 32, 5, dtype=x.dtype, generator=generator)
+    basis = torch.from_numpy(BSpline.design_matrix(params, knots, 5).toarray())
+    expected = torch.einsum("nm,rbnd->rbmd", basis, vectors)
+    (actual,) = torch.autograd.grad(layer(x), x, vectors, is_grads_batched=True)
+    torch.testing.assert_close(actual, expected, rtol=1e-13, atol=1e-13)

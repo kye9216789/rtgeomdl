@@ -542,7 +542,10 @@ class _CpuBlockBmm(_BlockBandedBmmFwd):
         # Small FP64 products favor a single BMM. Use the aspect ratio of
         # the packed control matrix to keep narrow products on that path.
         if (
-            not grad_out.is_contiguous()
+            # is_grads_batched uses legacy vmap, which cannot slice the
+            # cotangent into windows. The original BMM supports this layout.
+            torch._C._functorch.is_legacy_batchedtensor(grad_out)
+            or not grad_out.is_contiguous()
             or grad_out.numel() == 0
             or (
                 grad_out.dtype == torch.float64
