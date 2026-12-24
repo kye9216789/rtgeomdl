@@ -543,18 +543,26 @@ impl<'a> SurfaceProjectionCache<'a> {
                 let grid_len = nu_s * nv_s;
                 max_grid_len = max_grid_len.max(grid_len);
                 total_grid_len = total_grid_len.saturating_add(grid_len);
-                // A pole can differ by roundoff across rational evaluations.
-                // This only classifies seeds, never snaps geometry or parameters.
+                // A fitted pole may retain a small ring. Compare its sampled
+                // spread with the next grid line: below sqrt(epsilon) in
+                // length, its squared spread is below relative FP64 resolution
+                // at that scale. This only adds starts, never snaps geometry.
                 let pole_tol = 32.0 * f64::EPSILON * geom_scale;
                 let point = |i: usize| &sample_points[i * dim..(i + 1) * dim];
-                let collapsed = |start, stride, count| {
-                    (1..count).all(|k| dist(point(start), point(start + k * stride)) <= pole_tol)
+                let collapsed = |start, inward, stride, count| {
+                    let spread = |base| {
+                        (1..count)
+                            .map(|k| dist(point(base), point(base + k * stride)))
+                            .fold(0.0_f64, f64::max)
+                    };
+                    let edge = spread(start);
+                    edge <= pole_tol || edge <= f64::EPSILON.sqrt() * spread(inward)
                 };
                 let collapsed_edges = [
-                    collapsed(0, 1, nv_s),
-                    collapsed(grid_len - nv_s, 1, nv_s),
-                    collapsed(0, nv_s, nu_s),
-                    collapsed(nv_s - 1, nv_s, nu_s),
+                    collapsed(0, nv_s, 1, nv_s),
+                    collapsed(grid_len - nv_s, grid_len - 2 * nv_s, 1, nv_s),
+                    collapsed(0, 1, nv_s, nu_s),
+                    collapsed(nv_s - 1, nv_s - 2, nv_s, nu_s),
                 ];
                 cells.push(CellGrid {
                     collapsed_edges,

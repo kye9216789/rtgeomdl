@@ -547,8 +547,12 @@ Construct an immutable tensor-product B-spline or rational NURBS surface.
 
 For `project_point` and `project_points_batch`, `top_k` (default 4)
 sets the number of ranked grid starts per parameter cell, up to the
-available samples. If two or more starts all lie on one collapsed edge,
-the search keeps them in order and tries up to two additional starts
+available samples. A fitted pole can have a small residual spread.
+The search treats an edge as collapsed for choosing starts if its
+sampled spread is within roundoff of the surface scale or at most
+`sqrt(float64 epsilon)` times the spread on the adjacent grid line.
+If two or more starts all lie on one such edge, the search keeps
+them in order and tries up to two additional starts
 on the adjacent grid line. If these are opposite endpoints, it also
 tries the nearest interior sample on that line when available.
 Coincident points can have different

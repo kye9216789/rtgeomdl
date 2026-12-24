@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from rtgeomdl import NurbsSurface
-from test_rational_surface_recovery import _constructed, _held, _xyz
+from test_rational_surface_recovery import _constructed, _fixed_fit, _held, _samples, _xyz
 
 
 @pytest.mark.parametrize("shape", ["sphere", "cone"])
@@ -115,3 +115,36 @@ def test_ranked_start_storage_is_bounded_by_available_samples():
         expected.v,
         expected.distance,
     )
+
+
+def test_scattered_sphere_near_fitted_pole():
+    # RTGEOMDL-176. Preserve the coordinate order of the independent fit.
+    def transform(points):
+        return points[..., [1, 2, 0]] + np.array([3.0, -2.0, 5.0])
+
+    u, v, points = _samples("sphere", True)
+    fitted = _fixed_fit("sphere", u, v, transform(points))
+    a, b, held = _held("sphere")
+    indices = [919, 959, 997, 998, 999, 1037, 1038, 1039]
+    rows, cols = np.unravel_index(indices, held.shape[:2])
+    targets = np.ascontiguousarray(transform(held[rows, cols]))
+    feasible = fitted.eval_batch(a[rows], b[cols])
+    assert np.max(np.linalg.norm(feasible - targets, axis=1)) < 1e-9
+    batch = fitted.project_points_batch(targets)
+    projected = fitted.eval_batch(batch.params_u, batch.params_v)
+    assert np.max(np.linalg.norm(projected - targets, axis=1)) < 1e-9
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e3])
+def test_nearly_collapsed_edge_in_either_direction(scale):
+    # A deterministic perturbation avoids dependence on fit roundoff.
+    sphere = _constructed("sphere")
+    ctrl = sphere.ctrlpts.copy()
+    ctrl[:, -1, 0] = np.linspace(0, 1e-11, len(ctrl))
+    surface = NurbsSurface(
+        2, 2, scale * ctrl, sphere.knots_u, sphere.knots_v, sphere.weights
+    )
+    target = scale * _xyz("sphere", np.array([0.51]), np.array([0.9625]))[0]
+    for patch in (surface, surface.swap_uv()):
+        result = patch.project_point(target)
+        assert np.linalg.norm(patch.eval(result.u, result.v) - target) < 1e-9 * scale
