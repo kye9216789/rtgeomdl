@@ -251,6 +251,14 @@ exceeds one part per million of the radius. This is a recognition threshold,
 not an error bound on the fit. The heuristic can fill a small missing cap
 even when the intended surface is trimmed. Supply UVs and knots to specify a partial patch.
 
+For a recognized spherical cloud without smoothing, the fitter estimates
+the normalized input resolution as binary64 epsilon times the length of
+the centering offset divided by the normalization scale. If that estimate
+exceeds the square root of epsilon, joint refinement stops when the
+weighted RMS residual reaches that resolution. Further UV updates can
+open an unobserved seam while fitting coordinate rounding. This stop
+returns `converged=False` unless the stationarity test also passes.
+
 With joint refinement and no initial surface, a recognized map or explicit
 UVs allow up to eight iterations of the supplied budget to fit controls and
 weights at fixed UVs. At least one iteration is reserved for joint

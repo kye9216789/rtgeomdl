@@ -144,6 +144,7 @@ pub fn fit_rational_surface(
     }
     let weights = ws.unwrap_or_else(|| vec![1.; m]);
     let cold = opt.reparameterize && init_params.is_none() && initial_surface.is_none();
+    let mut resolution_cost = 0.;
     let revolution = if cold
         && opt.init_mode == SurfaceInitMode::Auto
         && degree_u == 2
@@ -152,7 +153,13 @@ pub fn fit_rational_surface(
         let sphere = if grid_shape.is_none() && degree_v == 2 {
             let offset = norm.center.iter().fold(0_f64, |r, &x| r.hypot(x));
             let roundoff = (f64::EPSILON * offset) / norm.scale;
-            chart::sphere_cloud_params(&norm.points, roundoff, &weights, &ku, &kv)
+            let map = chart::sphere_cloud_params(&norm.points, roundoff, &weights, &ku, &kv);
+            // Below half precision in the translated input, resolving UV
+            // motion from residuals at the coordinate spacing is unreliable.
+            if map.is_some() && lambda == 0. && roundoff > f64::EPSILON.sqrt() {
+                resolution_cost = 0.5 * weights.iter().sum::<f64>() * roundoff.powi(2);
+            }
+            map
         } else {
             None
         };
@@ -258,6 +265,7 @@ pub fn fit_rational_surface(
             opt.tol,
             joint,
             grid_shape,
+            if joint { resolution_cost } else { 0. },
         )
     };
     // Keep supplied or inferred UVs while the initially polynomial net acquires

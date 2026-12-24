@@ -171,7 +171,9 @@ def _sphere_errors(surface, rotation, center):
     return _forward(evaluate, targets), radial.max()
 
 
-@pytest.mark.parametrize("case", ["exact", "masked_cloud", "translated_tiny"])
+@pytest.mark.parametrize(
+    "case", ["exact", "masked_cloud", "translated_tiny", "translated_seam"]
+)
 def test_unknown_uv_sphere_coverage(case):
     # RTGEOMDL-168. A converged spherical locus can still miss an interior cap.
     ref = _constructed("sphere")
@@ -187,13 +189,15 @@ def test_unknown_uv_sphere_coverage(case):
             ref.weights.reshape(ref.ctrlpts.shape[:2]),
         )
     else:
-        u, v, draw = np.random.default_rng(2531).uniform(size=(3, 1900))
+        u, v, draw = np.random.default_rng(
+            168 if case == "translated_seam" else 2531
+        ).uniform(size=(3, 1900))
         keep = ((u - 0.35) ** 2 + (v - 0.65) ** 2 > 0.13**2) & (draw < 0.35 + 0.65 * v)
         points = _xyz("sphere", u[keep], v[keep]) @ rotation.T + center
-        if case == "translated_tiny":
+        if case.startswith("translated_"):
             points = (points - center) * 1e-5 + 1e4
         masked = np.vstack((points, [[1e308] * 3, [-1e308] * 3]))
-        surface = rt.fit_rational_surface(
+        result = rt.fit_rational_surface(
             masked,
             ref.degree_u,
             ref.degree_v,
@@ -204,8 +208,11 @@ def test_unknown_uv_sphere_coverage(case):
             reparameterize=True,
             max_iter=60,
             tol=1e-13,
-        ).surface
-    if case == "translated_tiny":
+        )
+        surface = result.surface
+        if case.startswith("translated_"):
+            assert not result.converged and result.iterations < 60
+    if case.startswith("translated_"):
         # Compare the represented net in radius units. Allow for input and
         # control quantization at the translation, including near the poles.
         surface = rt.NurbsSurface(

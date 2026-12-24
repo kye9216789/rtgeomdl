@@ -94,6 +94,7 @@ pub(super) fn optimize(
     tol: f64,
     joint: bool,
     grid: Option<(usize, usize)>,
+    resolution_cost: f64,
 ) -> Result<(NurbsSurface, usize, bool), NurbsError> {
     if initial.dim() != 3 {
         return Err(NurbsError::InvalidDimension { dim: initial.dim() });
@@ -158,6 +159,11 @@ pub(super) fn optimize(
         // for exact data in normalized coordinates.
         if grad <= tol * sys.cost.sqrt() || grad <= 8. * f64::EPSILON * peak.sqrt() {
             return Ok((s, iter, true));
+        }
+        // Unobserved seam motion can reduce the residual of quantized
+        // inputs while opening a gap. A resolution stop is not stationarity.
+        if sys.cost <= resolution_cost {
+            return Ok((s, iter, false));
         }
         let rhs: Vec<_> = sys.gradient.iter().map(|g| -g).collect();
         let offset = sys.lower.len();
@@ -321,6 +327,7 @@ mod tests {
                 1e-11,
                 false,
                 None,
+                0.,
             )
             .unwrap();
             assert!(converged && it > 0, "iterations={it}");
@@ -369,6 +376,7 @@ mod tests {
             1e-11,
             true,
             Some((9, 5)),
+            0.,
         )
         .unwrap();
         assert!(used > 0);
@@ -409,6 +417,7 @@ mod tests {
             1e-10,
             false,
             None,
+            0.,
         )
         .unwrap();
         assert!(cost(&fit) < cost(&start));
@@ -429,6 +438,7 @@ mod tests {
                 1e-12,
                 false,
                 None,
+                0.,
             )
             .unwrap()
         };
