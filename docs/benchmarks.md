@@ -153,3 +153,27 @@ Measured on **macOS Apple M1 Pro** for 2D trajectory optimization (`B=16` and `B
 2. **Tier 2 batched weights:** Shared and distinct weights use Rust kernels in the development tree. See the measurements above for the tested shapes.
 3. **Apple MPS `LBFGS(..., line_search_fn="strong_wolfe")`:** PyTorch's Strong Wolfe line search triggers repeated CPU–GPU scalar syncs on MPS. Use Adam/AdamW on MPS or run L-BFGS on CPU/CUDA.
 4. **Core Geometry Suite:** For the 35-algorithm non-differentiable NumPy/Rust benchmark suite against `geomdl` and `scipy.interpolate`, see [`benchmarks/README.md`](https://github.com/kye9216789/rtgeomdl/blob/main/benchmarks/README.md).
+
+## Comparing weighted derivative losses
+
+For a Torch curve layer with `deriv_order=2`, split the derivative axis
+once when all three orders feed the same training step.
+
+```python
+position, velocity, acceleration = layer(controls).unbind(dim=-2)
+loss = (position.square().mean() + 0.1 * velocity.square().mean()
+        + 0.01 * acceleration.square().mean())
+loss.backward()
+```
+
+This keeps each order's reduction and weight. On a CPU sample of shape
+`(4, 57, 3, 7)`, Torch 2.16 attributed 57,456 bytes to three FP32
+`select_backward` calls with indexing and 19,152 bytes to one stack with
+`unbind`. These are operator allocation totals, not peak memory or
+end-to-end speedups. The outputs of `unbind` are views. Avoid in-place edits.
+
+Run `OMP_NUM_THREADS=1 python benchmarks/bench_backward_cpu.py --gate --compare-unbind`
+with the Torch and SciPy extras to compare both formulations on the same
+inputs. The JSON includes raw samples, median, p95 and absolute differences
+from the indexed dense reference. Omit `--compare-unbind` for the original
+indexed and contiguous workloads.

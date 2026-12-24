@@ -30,6 +30,61 @@ For these development APIs, install from the source checkout with `pip install "
 
 ## Tier 1: Accelerator-Native Layers
 
+### Precision and device checks
+
+For an installed release, use `python -m pip install "rtgeomdl[torch]"`.
+If imports or APIs differ from this page, [check the interpreter and loaded
+extension](../troubleshooting.md#1-installation-fails-or-python-imports-a-different-build).
+The Torch extra requires Torch 2.2 or later. Accelerator availability also
+depends on the installed Torch build and host.
+
+| Device | First check | If it fails |
+| --- | --- | --- |
+| CPU | Run the example below with FP32 inputs and buffers. | Retry with FP64 inputs, buffers and output to distinguish precision loss from invalid geometry. Check finite inputs and positive weights. |
+| CUDA | Inspect `torch.__version__`, `torch.version.cuda` and `torch.cuda.is_available()`. | If CUDA is unavailable, check the Torch build and driver before moving tensors. If only mixed precision fails, disable outer autocast for the reproduction and keep trainable tensors in FP32. |
+| Apple MPS | Check `torch.backends.mps.is_built()` and `torch.backends.mps.is_available()`. | If built but unavailable, check the host and OS. For FP64 errors, explicitly construct the layer with `device="mps", dtype=torch.float32`. Use dense layers instead of sparse CSR on MPS. |
+
+Keep control points and weights on the same device. Inspect their
+`.device` and `.dtype` alongside the output. The layer's `dtype` sets its
+initial buffer precision. Without `out_dtype`, floating-point inputs
+determine the result dtype by promotion. Setting `out_dtype` does not
+change the dtype of a leaf tensor's gradient.
+
+This quadratic has control values `[0, 0, 1]` over a span of length
+`h = 1/256`. Its second derivative is `2 / h**2 = 131072`, above the
+FP16 maximum of 65,504. Each line prints the derivative and whether
+all control-point gradients are finite.
+
+```python
+import torch
+from rtgeomdl.torch import NurbsCurveLayer
+
+def check(dtype, out_dtype=None):
+    h = 1 / 256
+    layer = NurbsCurveLayer(
+        [0., 0., 0., h, h, h], degree=2, params=[h / 2],
+        deriv_order=2, dtype=dtype, out_dtype=out_dtype, device="cpu",
+    )
+    ctrl = torch.tensor([[0.], [0.], [1.]], dtype=dtype, device="cpu", requires_grad=True)
+    d2 = layer(ctrl)[0, 2, 0]
+    d2.backward()
+    return d2.item(), torch.isfinite(ctrl.grad).all().item()
+
+print(check(torch.float16))
+print(check(torch.float16, torch.float32))
+print(check(torch.float32))
+```
+
+```text
+(inf, False)
+(131072.0, False)
+(131072.0, True)
+```
+
+The middle run recovers the forward value, but backward still stores
+gradients in FP16. The last run keeps the trainable tensor in FP32.
+This CPU example uses no autocast or loss scaling.
+
 ### `NurbsCurveLayer`
 
 ::: rtgeomdl.torch.NurbsCurveLayer

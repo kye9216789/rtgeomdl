@@ -4,11 +4,50 @@ Direct causes and fixes for installation, NumPy FFI, PyTorch, JAX, Apple MPS, CU
 
 ---
 
-## 1. Installation Fails on Python 3.10 / 3.11 / 3.13 or Windows (`RTGEOMDL-142`)
+## 1. Installation fails or Python imports a different build
 
-**Cause:** `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`, and `.github/workflows/release.yml` builds `cp312` wheels for Linux (`x86_64`/`aarch64`, `manylinux_2_28`/`musllinux_1_2`) and macOS (`arm64`/`x86_64`) only (no `abi3` wheel).
+Run this with the interpreter that launches your application or notebook.
+It prints the distribution metadata before trying to load the native module,
+so you can distinguish a missing package from an extension import failure.
 
-**Fix:** Create a Python 3.12 environment on Linux or macOS (`uv venv --python 3.12` or `conda create -n nurbs python=3.12`).
+```python
+import platform
+import sys
+from importlib.metadata import PackageNotFoundError, distribution
+from importlib.util import find_spec
+
+print(sys.executable, sys.version, platform.system(), platform.machine())
+for name in ("rtgeomdl", "torch"):
+    try:
+        dist = distribution(name)
+    except PackageNotFoundError:
+        print(name, "no distribution metadata")
+    else:
+        print(name, dist.version, dist.metadata.get("Requires-Python"))
+    spec = find_spec(name)
+    print(name, spec.origin if spec else "not on sys.path")
+
+import rtgeomdl
+import rtgeomdl._core
+print(rtgeomdl.__version__, rtgeomdl._core.__file__)
+```
+
+- **No matching distribution.** This release requires Python `>=3.12,<3.13`.
+  Its workflow targets CPython 3.12 (`cp312`) on Linux x86_64/aarch64
+  (`manylinux_2_28` or `musllinux_1_2`) and macOS arm64/x86_64.
+  It does not build Windows or `abi3` wheels. Run `python -m pip debug --verbose`
+  and compare the compatible tags with the wheel filename. A source build
+  still has the same Python version requirement.
+- **Missing package or Torch extra.** On a supported platform, create an
+  isolated environment with `python3.12 -m venv .venv`, activate it with
+  `source .venv/bin/activate`, then run `python -m pip install "rtgeomdl[torch]"`.
+  For core-only use, install `rtgeomdl` without the extra. Select the same
+  interpreter in your IDE or notebook.
+- **Unexpected version or failed `_core` import.** Compare the reported
+  distribution version, package path and loaded extension. A checkout on
+  `PYTHONPATH` can shadow an installed wheel. Retry outside the checkout
+  with `PYTHONPATH` unset, then restart the Python process. If the extension
+  still fails, save the full loader error and the output above.
 
 ---
 
@@ -26,16 +65,21 @@ missing, unexpected = model.load_state_dict(old_ckpt, strict=False)
 
 ---
 
-## 3. `float16` Overflow (`inf` / `NaN`) on High-Order Derivatives or `autocast` (`RTGEOMDL-143`)
+## 3. Nonfinite PyTorch outputs or gradients
 
-**Cause:**
-- Rational `deriv_order >= 2` and high-degree non-rational derivatives (`deg=7, deriv_order=4`) can exceed `float16`'s maximum finite value (`65,504`).
-- `out_dtype=torch.float32` protects the forward output tensor only. If trainable `weights` or `ctrlpts` themselves have `dtype=torch.float16`, PyTorch/JAX cast backward parameter gradients back to `float16`, which can overflow to `inf`.
-- On `v0.3.3`, calling `.backward()` inside `torch.amp.autocast("mps", dtype=torch.float16)` produced `w.grad = NaN` in 3/5 seeds.
+First check `torch.isfinite(tensor).all()` on control points and weights,
+then on each derivative order, the loss and the leaf gradients after
+backward. Check that rational weights are strictly positive. If a leaf's
+`.grad` is `None`, first verify that it requires gradients and contributes
+to the loss. A missing gradient and a nonfinite gradient have different causes.
 
-**Fix:**
-- Upgrade to **`v0.3.4`**, which disables ambient `torch.amp.autocast` inside all Tier 1 forward and backward contractions across CPU, CUDA, and MPS.
-- For `deriv_order >= 2`, use `bfloat16`, keep trainable `ctrlpts`/`weights` in `float32` master parameters under `torch.amp.autocast`, or apply `torch.amp.GradScaler`.
+FP16 can represent finite magnitudes only up to 65,504. A short knot span
+can push even a second derivative beyond that range. Tier 1 uses FP32
+accumulation for half inputs, but the result can overflow when cast back.
+Try `out_dtype=torch.float32` for the forward pass. If gradients still
+overflow, recreate the trainable control points and weights in FP32 and
+rerun from finite inputs. Casting an existing infinity to FP32 cannot
+recover its value. See the [CPU reproduction and device checks](api/torch.md#precision-and-device-checks).
 
 ---
 
@@ -91,7 +135,7 @@ ctrlpts, knots, params = fit_curve_lsq(points, degree=3, num_ctrlpts=8)
 
 ## 9. Apple MPS Errors (`float64` `TypeError`, CSR `NotImplementedError`, Slow `LBFGS`)
 
-- **`float64` `TypeError`:** Apple Metal does not support `torch.float64`. Use `dtype=torch.float32` or `torch.bfloat16` on `device="mps"`.
+- **`float64` `TypeError`:** Apple Metal does not support `torch.float64`. Pass `dtype=torch.float32` when constructing the layer on `device="mps"` and use FP32 inputs and outputs. Use CPU for an FP64 reference.
 - **Sparse CSR `NotImplementedError`:** `basis_matrix_torch_csr` does not run on MPS. Use `NurbsCurveLayer` or `NurbsSurfaceLayer`.
 - **Slow `LBFGS(..., line_search_fn="strong_wolfe")`:** PyTorch's Strong Wolfe line search triggers repeated CPU–GPU scalar syncs on MPS. Use Adam/AdamW on MPS or run L-BFGS on CPU/CUDA.
 

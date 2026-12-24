@@ -45,14 +45,16 @@ def plans(m, device, dtype, layers, samples=1024):
     }
 
 
-def step(fn, x, separated):
+def step(fn, x, separated, *, unbind=False):
     x.grad = None
     y = fn(x)
     if separated:
+        if unbind:
+            pos, vel, acc = y.unbind(dim=-2)
+        else:
+            pos, vel, acc = y[..., 0, :], y[..., 1, :], y[..., 2, :]
         loss = (
-            y[..., 0, :].square().mean()
-            + 0.1 * y[..., 1, :].square().mean()
-            + 0.01 * y[..., 2, :].square().mean()
+            pos.square().mean() + 0.1 * vel.square().mean() + 0.01 * acc.square().mean()
         )
     else:
         loss = y.contiguous().square().mean()
@@ -62,11 +64,16 @@ def step(fn, x, separated):
     return y.detach(), loss.detach(), x.grad
 
 
-def measure(fns, x, separated, warmup, repeats):
+def measure(fns, x, separated, warmup, repeats, *, compare_unbind=False):
     ref = step(fns["dense"], x, separated)
+    unbound = set()
+    if compare_unbind:
+        variants = {f"{name}_unbind": fn for name, fn in fns.items()}
+        unbound = set(variants)
+        fns = {**fns, **variants}
     errors = {}
     for name, fn in fns.items():
-        actual = step(fn, x, separated)
+        actual = step(fn, x, separated, unbind=name in unbound)
         errors[name] = []
         for a, b in zip(actual, ref, strict=True):
             assert a.shape == b.shape
@@ -77,7 +84,7 @@ def measure(fns, x, separated, warmup, repeats):
     for i in range(warmup + repeats):
         for name in list(fns) if i % 2 == 0 else reversed(fns):
             start = time.perf_counter_ns()
-            step(fns[name], x, separated)
+            step(fns[name], x, separated, unbind=name in unbound)
             elapsed = (time.perf_counter_ns() - start) / 1e6
             if i >= warmup:
                 raw[name].append(elapsed)
@@ -112,6 +119,11 @@ def main(extra=None):
     parser.add_argument(
         "--block", action="store_true", help="Also measure forced block"
     )
+    parser.add_argument(
+        "--compare-unbind",
+        action="store_true",
+        help="Pair indexed and unbind variants of the same weighted loss",
+    )
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
         parser.error("warmup must be nonnegative and repeats must be positive")
@@ -144,8 +156,15 @@ def main(extra=None):
                     .to(args.device)
                     .requires_grad_()
                 )
-                for separated in (True, False):
-                    measure(fns, x, separated, args.warmup, args.repeats)
+                for separated in (True,) if args.compare_unbind else (True, False):
+                    measure(
+                        fns,
+                        x,
+                        separated,
+                        args.warmup,
+                        args.repeats,
+                        compare_unbind=args.compare_unbind,
+                    )
 
 
 if __name__ == "__main__":

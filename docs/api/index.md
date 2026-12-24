@@ -8,7 +8,7 @@ For the pure-Rust crate API, see [docs.rs/rtgeomdl-core](https://docs.rs/rtgeomd
 
 ## Modules
 
-Run these commands from the 0.4.0 checkout with Python 3.12 and Rust.
+Run these commands from the 0.4.1 checkout with Python 3.12 and Rust.
 For the published package, replace `.` with `rtgeomdl` and retain the selected extras.
 
 | Module | Summary | Install Command |
@@ -24,7 +24,7 @@ For the published package, replace `.` with `rtgeomdl` and retain the selected e
 
 ## Global Contracts
 
-- **Python & Platforms (`v0.4.0` source):** `requires-python = ">=3.12,<3.13"`; pre-built `cp312` wheels target Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
+- **Python & Platforms (`v0.4.1` source):** `requires-python = ">=3.12,<3.13"`; pre-built `cp312` wheels target Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
 - **NumPy FFI (`rtgeomdl`):** For native floating-point buffers, use C-contiguous `np.float64` (`np.ascontiguousarray(arr, dtype=np.float64)`). Preallocated `out=` buffers must be writeable, C-contiguous `np.float64`, with exact output shape.
 - **Tolerances:** Optional tolerance parameters (`tol=None`, `point_tol=None`, `corner_tol=None`) compute geometry-relative tolerances from the convex-hull AABB.
 - **Exceptions:** All domain errors inherit from `rtgeomdl.NurbsError`, which subclasses `ValueError` (`DomainError`, `SingularSystemError`, `ConvergenceError`, `UnsupportedRationalError`).

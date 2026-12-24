@@ -72,3 +72,21 @@ def test_cpu_block_batched_vjp():
     expected = torch.einsum("nm,rbnd->rbmd", basis, vectors)
     (actual,) = torch.autograd.grad(layer(x), x, vectors, is_grads_batched=True)
     torch.testing.assert_close(actual, expected, rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_unbind_benchmark_preserves_weighted_loss_and_control_gradient(dtype):
+    from pathlib import Path
+    import runpy
+
+    bench = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "benchmarks/bench_backward_cpu.py")
+    )
+    fns = bench["plans"](18, "cpu", dtype, {"auto": (NurbsCurveLayer, "auto")}, samples=37)
+    x = torch.randn(3, 18, 4, dtype=dtype, generator=torch.Generator().manual_seed(183))
+    x.requires_grad_()
+    for fn in fns.values():
+        indexed = bench["step"](fn, x, True)
+        unbound = bench["step"](fn, x, True, unbind=True)
+        for actual, expected in zip(unbound, indexed, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -1,6 +1,6 @@
 # Batched constrained optimization (`rtgeomdl.optim`)
 
-This API is part of rtgeomdl 0.4.0. From the repository
+This API was introduced in 0.4.0. The retry example requires the 0.4.1 checkout. From the repository
 root, run `python -m pip install ".[torch]"`.
 
 The solver runs batched L-BFGS
@@ -94,3 +94,37 @@ Diagnostics evaluate the objective and any constraints once more under
 Use deterministic callbacks. Empty batches skip callbacks. These checks
 cover the final point only. They cannot detect all intermediate failures or
 certify optimality.
+
+## Retry failed trajectories on CPU
+
+With the Torch extra installed, run `python examples/trajectory_retry.py`
+from the repository root. Each row specifies the midpoint height and travel
+time of a quadratic Bézier path from (−1, 0) to (1, 0) metres. The point
+must clear a disk of radius 0.30 m at the origin, stay below 1.5 m/s and
+limit acceleration to 1 m/s². Equality is allowed.
+
+The solver checks 17 samples. Before accepting a row, the example also
+checks the entire path independently. With midpoint height `h`, the path
+satisfies `y = h(1 - x²)`. Minimizing `z + h²(1 - z)²` for `z = x²` in
+[0, 1] gives the squared distance to the origin. Speed peaks at the
+endpoints and acceleration is constant. These formulas assume this path
+family and uniform parameter speed.
+
+After one step per row, row 2 crosses the disk and row 3 violates all
+three limits. A straight path has zero lateral gradient by symmetry.
+The selective retry offsets colliding paths to one side and increases
+travel time for speed or acceleration failures. It replaces a row only
+when both solver diagnostics and the independent checks pass.
+
+| Strategy | Accepted | Total row-steps | Worst penetration (m) | Worst speed excess (m/s) | Worst acceleration excess (m/s²) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First solve | 2/4 | 4 | 0.30 | 0.34719 | 0.17659 |
+| Restart all rows | 2/4 | 12 | 0.30 | 0.27934 | 0.01468 |
+| Retry failed rows | 4/4 | 12 | 0 | 0 | 0 |
+
+Both restarts use fresh solver state. The uniform restart gives four rows
+two more inner steps each. The selective restart gives two rows four each.
+This counts row-steps only. Setup, diagnostics and batching costs vary, so
+equal work here does not establish equal runtime. The selective strategy
+also changes the starting points. These four CPU float64 cases illustrate
+a recovery policy, with no guarantee for other paths or obstacles.

@@ -1,6 +1,6 @@
-# rtgeomdl 0.4.0
+# rtgeomdl 0.4.1 (development)
 
-Use Python 3.12 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. For the published version use `python -m pip install rtgeomdl==0.4.0`.
+Use Python 3.12 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. Check the installed version before using development examples.
 
 > Pure-Rust NURBS curve and tensor-product surface math kernel (`rtgeomdl-core`, `#![forbid(unsafe_code)]`, zero external BLAS/LAPACK) with Python/NumPy (`PyO3` + `rust-numpy`, `gil_used = false`) bindings and optional PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) differentiation bridges.
 

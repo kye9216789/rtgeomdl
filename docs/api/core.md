@@ -322,6 +322,38 @@ predicted = cloud.surface.eval_batch(cloud.params_u, cloud.params_v)
 assert np.linalg.norm(predicted - points, axis=1).max() < 1e-9
 ```
 
+#### Recovering a freeform patch with a missing region
+
+Run `python examples/freeform_recovery.py` from the repository root with
+`rtgeomdl` installed. The example simulates a 120 × 80 mm patch with
+nonuniform knots and positive, unequal weights. It withholds a disk of
+27 points before adding independent noise (0.02 mm standard deviation per
+coordinate) to the other 293 observations. All four fits use the same
+spline space and a 30-step budget.
+
+- **Known UVs.** Keep measured pairs fixed and check the clean holdout at
+  its original UVs. This measures correspondence error. If the clean fit
+  fails, check the order of the paired vectors and the knot domains before
+  changing the iteration limit. Compare noisy residuals in millimetres
+  with the measurement uncertainty.
+- **Unknown UVs.** Compare plane initialization with one manually supplied
+  flat patch aligned to the workpiece. The example scores both against
+  the same clean XYZ targets. A smaller training RMS can accompany a larger
+  median distance in the hole. If a fit stops without convergence, inspect
+  coverage around the gap and the orientation of the starting patch.
+- **Local projection.** Each row reports the median, maximum and number
+  of unconverged projections with both the default tolerance and
+  `point_tol=1e-13` mm. The distances include every returned candidate
+  and are upper bounds on the shortest distances. A closer known UV
+  exposes a missed candidate even when the projection reports convergence.
+  Retry that target with `surface.project_point(target, init_uv=(u, v))`
+  or increase `top_k`. Tightening the stopping tolerance alone cannot
+  select the correct local minimum.
+
+For a real scan, reserve an independently measured strip or a second pass
+for validation. Without reference points inside a gap, training residuals
+cannot establish the accuracy of the missing geometry.
+
 ### Scattered surface fitting
 
 `fit_scattered_surface` takes points (M,D) and optionally nonnegative
