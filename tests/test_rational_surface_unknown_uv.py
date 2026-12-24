@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from scipy.interpolate import BSpline
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 import rtgeomdl as rt
 from test_rational_surface_recovery import _constructed, _samples, _xyz
@@ -155,3 +156,52 @@ def test_revolution_initialization_shares_joint_iteration_budget(budget):
         assert not result.converged
     if budget == 9:
         assert result.max_error < 1e-9
+
+
+def _sphere_errors(surface, rotation, center):
+    evaluate = _evaluator(surface)
+    # Phase-shifted interior holdouts include the gap in the missing disk.
+    u = (np.arange(41) + 0.33) / 41
+    v = (np.arange(37) + 0.71) / 37
+    targets = _xyz("sphere", u[:, None], v).reshape(-1, 3) @ rotation.T + center
+    grid = np.stack(
+        np.meshgrid(np.linspace(0, 1, 101), np.linspace(0, 1, 99)), axis=-1
+    ).reshape(-1, 2)
+    radial = np.abs(np.linalg.norm(evaluate(grid) - center, axis=1) - 1)
+    return _forward(evaluate, targets), radial.max()
+
+
+@pytest.mark.parametrize("exact", [True, False], ids=["exact", "masked_cloud"])
+def test_unknown_uv_sphere_coverage(exact):
+    # RTGEOMDL-168. A converged spherical locus can still miss an interior cap.
+    ref = _constructed("sphere")
+    rotation = Rotation.from_rotvec([1.7, 0.1, -2.3]).as_matrix()
+    center = np.array([-11.0, -3.0, 7.0])
+    if exact:
+        surface = rt.NurbsSurface(
+            ref.degree_u,
+            ref.degree_v,
+            ref.ctrlpts @ rotation.T + center,
+            ref.knots_u,
+            ref.knots_v,
+            ref.weights.reshape(ref.ctrlpts.shape[:2]),
+        )
+    else:
+        u, v, draw = np.random.default_rng(2531).uniform(size=(3, 1900))
+        keep = ((u - 0.35) ** 2 + (v - 0.65) ** 2 > 0.13**2) & (draw < 0.35 + 0.65 * v)
+        points = _xyz("sphere", u[keep], v[keep]) @ rotation.T + center
+        masked = np.vstack((points, [[1e308] * 3, [-1e308] * 3]))
+        surface = rt.fit_rational_surface(
+            masked,
+            ref.degree_u,
+            ref.degree_v,
+            *ref.ctrlpts.shape[:2],
+            knots_u=ref.knots_u,
+            knots_v=ref.knots_v,
+            point_weights=np.r_[np.ones(len(points)), 0.0, 0.0],
+            reparameterize=True,
+            max_iter=60,
+            tol=1e-13,
+        ).surface
+    forward, radial = _sphere_errors(surface, rotation, center)
+    assert forward < 1e-9 and radial < 1e-9, (forward, radial)

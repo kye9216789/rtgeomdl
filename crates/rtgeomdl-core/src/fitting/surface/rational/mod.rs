@@ -149,17 +149,24 @@ pub fn fit_rational_surface(
         && degree_u == 2
         && (1..=2).contains(&degree_v)
     {
-        axis::revolution_axis(&norm.points, &weights).and_then(|axis| {
-            chart::revolution_params(
-                &norm.points,
-                &weights,
-                axis,
-                grid_shape,
-                degree_u,
-                degree_v,
-                &ku,
-                &kv,
-            )
+        let sphere = if grid_shape.is_none() && degree_v == 2 {
+            chart::sphere_cloud_params(&norm.points, &weights, &ku, &kv)
+        } else {
+            None
+        };
+        sphere.or_else(|| {
+            axis::revolution_axis(&norm.points, &weights).and_then(|axis| {
+                chart::revolution_params(
+                    &norm.points,
+                    &weights,
+                    axis,
+                    grid_shape,
+                    degree_u,
+                    degree_v,
+                    &ku,
+                    &kv,
+                )
+            })
         })
     } else {
         None
@@ -251,11 +258,13 @@ pub fn fit_rational_surface(
             grid_shape,
         )
     };
-    // Keep the inferred angles while the initially polynomial net acquires
+    // Keep supplied or inferred UVs while the initially polynomial net acquires
     // rational weights. Otherwise UV motion absorbs the arc error. The
     // exact-profile checks take five steps. Allow eight, reserving at least
     // one joint iteration to assess stationarity in the full space.
-    let (surface, used) = if revolution.is_some() && opt.max_iter > 1 {
+    let warm_start = revolution.is_some()
+        || (opt.reparameterize && init_params.is_some() && initial_surface.is_none());
+    let (surface, used) = if warm_start && opt.max_iter > 1 {
         let (seed, used, _) = optimize(&surface, (opt.max_iter - 1).min(8), false)?;
         (seed, used)
     } else {

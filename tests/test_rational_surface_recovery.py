@@ -200,8 +200,9 @@ def _cylinder_errors(surface, targets):
     return np.linalg.norm(at(uv) - targets, axis=1).max(), radial.max()
 
 
-@pytest.mark.parametrize("sample", ["grid", "cloud_with_hole"])
-def test_automatic_quarter_cylinder(sample):
+@pytest.mark.parametrize("sample", ["grid", "cloud_with_hole", "explicit_uv_cloud"])
+def test_joint_quarter_cylinder(sample):
+    params = {}
     # Sol R1 witness. The interior includes the missing disk. Only the grid
     # observes the actual patch boundaries, so only it must cover all four.
     targets = _quarter_cylinder(
@@ -225,9 +226,17 @@ def test_automatic_quarter_cylinder(sample):
         u, v, draw = np.random.default_rng(260159).random((3, 1000))
         keep = ((u - 0.52) ** 2 + (v - 0.48) ** 2 > 0.16**2) & (draw < 0.2 + 0.8 * u)
         points = _quarter_cylinder(u[keep], v[keep])
+        if sample == "explicit_uv_cloud":
+            # The sample extrema do not identify the full knot domain.
+            params = dict(
+                params_u=u[keep],
+                params_v=v[keep],
+                knots_u=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+                knots_v=np.array([0.0, 0.0, 1.0, 1.0]),
+            )
 
     result = rt.fit_rational_surface(
-        points, 2, 1, 3, 2, reparameterize=True, max_iter=60, tol=1e-13
+        points, 2, 1, 3, 2, reparameterize=True, max_iter=60, tol=1e-13, **params
     )
     forward, radial = _cylinder_errors(result.surface, targets)
     assert forward < 1e-9 and radial < 1e-9, (forward, radial)

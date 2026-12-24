@@ -239,14 +239,22 @@ angular direction and a supported linear, parabolic or circular profile,
 it can infer UVs from angles and meridian coordinates. This heuristic
 works best on exact, densely sampled surfaces with separate Bézier spans.
 Missing sectors can make an open sweep indistinguishable from a closed
-one. A sphere has no unique axis, so it uses the general initializer.
-When a revolution map is recognized, up to eight iterations of the supplied
-budget fit controls and weights at fixed UVs. At least one iteration is
-reserved for joint refinement and the full convergence check.
+one.
+
+For spherical clouds with compatible quadratic spans, the fitter can use
+the world z axis and initialize the entire sphere. It estimates the center
+and radius from directional extrema and checks every positive-weight point.
+The coverage test requires a sample within 30 degrees of each of 26 probe
+directions. This heuristic can fill a small missing cap even when the
+intended surface is trimmed. Supply UVs and knots to specify a partial patch.
+
+With joint refinement and no initial surface, a recognized map or explicit
+UVs allow up to eight iterations of the supplied budget to fit controls and
+weights at fixed UVs. At least one iteration is reserved for joint
+refinement and the full convergence check.
 
 When no such map is found and UVs are absent, grids use chord lengths
-along each axis. Clouds use the
-scattered initializer selected by `init_mode`, or projection onto the
+along each axis. Clouds use the scattered initializer selected by `init_mode`, or projection onto the
 supplied initial surface. For grids, chord lengths include all grid
 coordinates, even if an observation has zero weight. Supply axes explicitly
 to keep masked outliers from changing the parameterization. An initial

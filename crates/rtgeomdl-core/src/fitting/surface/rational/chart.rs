@@ -32,6 +32,14 @@ fn wrapped(x: f64) -> f64 {
     x.sin().atan2(x.cos())
 }
 
+/// Invert the half-angle chord of a rational quadratic Bézier arc.
+fn arc_parameter(angle: f64, span: f64, edges: &[f64]) -> f64 {
+    let i = ((angle / span) as usize).min(edges.len() - 2);
+    let half = 0.5 * (angle - i as f64 * span).clamp(0., span);
+    let s = half.sin();
+    interp_domain(edges[i], edges[i + 1], s / (s + (0.5 * span - half).sin()))
+}
+
 fn circular(
     mut angles: Vec<f64>,
     edges: &[f64],
@@ -94,12 +102,8 @@ fn circular(
     if !(TOL..PI - TOL).contains(&span) || sweep > TAU || (require_closed && sweep != TAU) {
         return None;
     }
-    // Invert the half-angle chord of a rational quadratic Bézier arc.
     for a in &mut angles {
-        let i = ((*a / span) as usize).min(n - 1);
-        let half = 0.5 * (*a - i as f64 * span).clamp(0., span);
-        let s = half.sin();
-        *a = interp_domain(edges[i], edges[i + 1], s / (s + (0.5 * span - half).sin()));
+        *a = arc_parameter(*a, span, edges);
     }
     if grid {
         angles[0] = edges[0];
@@ -297,9 +301,128 @@ pub(super) fn revolution_params(
     Some((out_u, out_v))
 }
 
+/// A sphere has no distinguished axis. Use the world z axis and the entire
+/// angular domain, even when neither pole nor the seam has been sampled.
+/// Positive weights define support, independent of their relative magnitudes.
+pub(super) fn sphere_cloud_params(
+    points: &[f64],
+    weights: &[f64],
+    ku: &[f64],
+    kv: &[f64],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let eu = breaks(ku, 2)?;
+    let ev = breaks(kv, 2)?;
+    // Positive arc weights require each sweep to be strictly below pi.
+    if eu.len() < 4 || ev.len() < 3 {
+        return None;
+    }
+    let active = || {
+        points
+            .chunks_exact(3)
+            .zip(weights)
+            .enumerate()
+            .filter_map(|(i, (p, &w))| (w > 0.).then_some((i, p)))
+    };
+    if active().count() < (ku.len() - 3).checked_mul(kv.len() - 3)? {
+        return None;
+    }
+
+    // Extremes along cube face, edge and corner directions give a bounded
+    // 26-row QR system. The same support points test for empty spherical caps.
+    let mut design = Vec::with_capacity(26 * 4);
+    let mut rhs = Vec::with_capacity(26);
+    let mut supports = Vec::with_capacity(26);
+    for x in -1..=1 {
+        for y in -1..=1 {
+            for z in -1..=1 {
+                if [x, y, z] == [0; 3] {
+                    continue;
+                }
+                let d = [x as f64, y as f64, z as f64];
+                let (h, p) = active()
+                    .map(|(_, p)| (dot(p, &d), p))
+                    .max_by(|a, b| a.0.total_cmp(&b.0))?;
+                design.extend([2. * p[0], 2. * p[1], 2. * p[2], 1.]);
+                rhs.push(dot(p, p));
+                supports.push((d, h));
+            }
+        }
+    }
+    let c = solve_dense_qr_lstsq(&design, rhs.len(), 4, &rhs, 1, LinalgPar::Seq).ok()?;
+    let center = &c[..3];
+    let radius = (c[3] + dot(center, center)).sqrt();
+    if !radius.is_finite() || radius <= TOL {
+        return None;
+    }
+    // Heuristic: require a sample within 30 degrees of every probe.
+    // This rejects hemispheres and broad missing sectors, but a small
+    // unobserved cap cannot be distinguished from a sampling hole.
+    for (d, h) in supports {
+        if h - dot(center, &d) < radius * (0.75 * dot(&d, &d)).sqrt() {
+            return None;
+        }
+    }
+    let mut u = vec![eu[0]; weights.len()];
+    let mut v = vec![ev[0]; weights.len()];
+    let du = TAU / (eu.len() - 1) as f64;
+    let dv = PI / (ev.len() - 1) as f64;
+    for (i, p) in active() {
+        let (x, y, z) = (p[0] - c[0], p[1] - c[1], p[2] - c[2]);
+        let rho = x.hypot(y);
+        let r = rho.hypot(z);
+        if !r.is_finite() || (r - radius).abs() > TOL * radius {
+            return None;
+        }
+        u[i] = arc_parameter(y.atan2(x).rem_euclid(TAU), du, &eu);
+        v[i] = arc_parameter(rho.atan2(-z), dv, &ev);
+    }
+    Some((u, v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sphere_uses_full_latitude_and_rejects_partial_or_off_locus_data() {
+        let ku = [-2., -2., -2., 0., 0., 1., 1., 4., 4., 5., 5., 5.];
+        let kv = [3., 3., 3., 4., 4., 7., 7., 7.];
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for i in 0..24 {
+            let a = (i as f64 + 0.25) * TAU / 24.;
+            for j in 1..12 {
+                let b = j as f64 * PI / 12.;
+                points.extend([
+                    0.1 + b.sin() * a.cos(),
+                    0.2 + b.sin() * a.sin(),
+                    0.3 - b.cos(),
+                ]);
+                weights.push(1.);
+            }
+        }
+        points.extend([1e308; 3]);
+        weights.push(0.);
+        let (u, v) = sphere_cloud_params(&points, &weights, &ku, &kv).unwrap();
+        let angle = |t: f64| 2. * t.atan2(2_f64.sqrt() * (1. - t) + t);
+        let decode = |t: f64, edges: &[f64]| {
+            let k = edges.windows(2).position(|w| t <= w[1]).unwrap();
+            k as f64 * PI / 2. + angle((t - edges[k]) / (edges[k + 1] - edges[k]))
+        };
+        for i in 0..264 {
+            let a = decode(u[i], &[-2., 0., 1., 4., 5.]);
+            let b = decode(v[i], &[3., 4., 7.]);
+            assert!((a - ((i / 11) as f64 + 0.25) * TAU / 24.).abs() < 1e-13);
+            assert!((b - (i % 11 + 1) as f64 * PI / 12.).abs() < 1e-13);
+        }
+        assert_eq!((u[264], v[264]), (-2., 3.));
+        assert!(sphere_cloud_params(&points, &weights, &ku, &[0., 0., 0., 1., 1., 1.]).is_none());
+        points[0] += 1e-4;
+        assert!(sphere_cloud_params(&points, &weights, &ku, &kv).is_none());
+        points[0] -= 1e-4;
+        weights[..132].fill(0.);
+        assert!(sphere_cloud_params(&points, &weights, &ku, &kv).is_none());
+    }
 
     #[test]
     fn grid_preserves_seam_nonuniform_spans_and_collapsed_edge() {
