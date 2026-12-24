@@ -14,12 +14,15 @@ use lm_common::free_weight_indices;
 use sk_init::sk_algebraic_init;
 use varpro::optimize_varpro;
 
-use crate::basis::{basis_funs_cached, find_span_from_hint, span_recip_len};
+use crate::basis::{
+    basis_funs_cached, find_span_from_hint, needs_scaled_basis, scaled_basis_jet, span_recip_len,
+    ScaledF64,
+};
 use crate::conics::ConicType;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::fitting::{normalize_data, scaled_max_rms, FitResult};
-use crate::homog::geometric_weight_scale;
+use crate::homog::{geometric_weight_scale, scaled_sum};
 use crate::knot::{approx_knots, is_clamped, validate_knot_vector};
 use crate::linalg::{
     check_schoenberg_whitney, fairness_matrix_banded, fairness_sqrt_rows, BandedCholesky,
@@ -624,15 +627,46 @@ pub fn rational_curve_jacobians(
     for k in 0..m {
         let (col_start, basis) = cache.row(k);
         let inv_w = 1.0 / w_vals[k];
-        let ck = &evals[k * dim..(k + 1) * dim];
+        let active_weights = &weights[col_start..col_start + basis.len()];
+        // A normal total can hide an active product that rounded to zero.
+        let risky = !w_vals[k].is_normal()
+            || needs_scaled_basis(cache.spans[k], params[k], curve.knots(), basis)
+            || basis.iter().zip(active_weights).any(|(&nb, &weight)| {
+                let mass = nb * weight;
+                nb != 0.0 && (!mass.is_normal() || !(mass * inv_w).is_normal())
+            });
+        let scaled = if risky {
+            let mut weighted =
+                scaled_basis_jet(cache.spans[k], params[k], curve.knots(), degree, 0);
+            for (term, &weight) in weighted.iter_mut().zip(active_weights) {
+                *term = term.mul(ScaledF64::from_f64(weight));
+            }
+            let mass = scaled_sum(weighted.iter().copied());
+            Some((weighted, mass, curve.eval(params[k])?))
+        } else {
+            None
+        };
+        let ck = scaled
+            .as_ref()
+            .map_or(&evals[k * dim..(k + 1) * dim], |row| row.2.as_slice());
         for (j, &nb) in basis.iter().enumerate() {
             let i = col_start + j;
-            let r_i = nb * weights[i] * inv_w;
+            let wide_influence = scaled
+                .as_ref()
+                .map(|(weighted, mass, _)| weighted[j].div(*mass));
+            let r_i = wide_influence.map_or_else(|| nb * weights[i] * inv_w, ScaledF64::to_f64);
             for d in 0..dim {
                 let row = k * dim + d;
                 jac_p[row * n_p_cols + i * dim + d] = r_i;
                 if let Some(ec) = eta_col_of[i] {
-                    jac_eta[row * n_eta_cols + ec] = r_i * (curve.ctrlpts()[i * dim + d] - ck[d]);
+                    let control = curve.ctrlpts()[i * dim + d];
+                    // Round the log influence after multiplying by the control offset.
+                    jac_eta[row * n_eta_cols + ec] = if let Some(influence) = wide_influence {
+                        let offset = ScaledF64::from_f64(control).sub(ScaledF64::from_f64(ck[d]));
+                        influence.mul(offset).to_f64()
+                    } else {
+                        r_i * (control - ck[d])
+                    };
                 }
             }
         }

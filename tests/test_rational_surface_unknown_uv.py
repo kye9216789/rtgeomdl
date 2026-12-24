@@ -82,6 +82,13 @@ def _interior(shape):
     return _xyz(shape, u[:, None], v).reshape(-1, 3)
 
 
+def _unit_samples(nu, nv):
+    return np.stack(
+        np.meshgrid(np.linspace(0, 1, nu), np.linspace(0, 1, nv), indexing="ij"),
+        axis=-1,
+    ).reshape(-1, 2)
+
+
 @pytest.mark.parametrize("shape", ["cone", "torus", "revolved"])
 def test_unknown_uv_distance_controls(shape):
     evaluate = _evaluator(_constructed(shape))
@@ -131,9 +138,22 @@ def test_unknown_uv_recovery(shape, sample):
     )
     evaluate = _evaluator(result.surface)
     observed = evaluate(np.column_stack((result.params_u, result.params_v)))
-    reverse = _reverse_lower(shape, (observed - offset) @ rotation).max()
+    reverse_points = (evaluate(_unit_samples(41, 37)) - offset) @ rotation
+    assert np.isfinite(observed).all()
+    assert np.isfinite(reverse_points).all()
+    observed_residuals = _reverse_lower(shape, (observed - offset) @ rotation)
+    reverse_residuals = _reverse_lower(shape, reverse_points)
+    for residuals in (observed_residuals, reverse_residuals):
+        assert np.isfinite(residuals).all()
+        assert residuals.max() < 1e-9
+    # Include finite-patch bounds that the radial-height residual omits.
+    if shape in ("cone", "revolved"):
+        z = reverse_points[:, 2]
+        assert np.max(np.abs(z - np.clip(z, 0, 2))) < 1e-9
+    if shape == "revolved":
+        assert reverse_points[:, :2].min() > -1e-9
     forward = _forward(evaluate, targets)
-    assert reverse < 1e-9 and forward < 1e-9, (reverse, forward)
+    assert np.isfinite(forward) and forward < 1e-9, forward
 
 
 @pytest.mark.parametrize("budget", [1, 2, 5, 9])
@@ -164,9 +184,7 @@ def _sphere_errors(surface, rotation, center):
     u = (np.arange(41) + 0.33) / 41
     v = (np.arange(37) + 0.71) / 37
     targets = _xyz("sphere", u[:, None], v).reshape(-1, 3) @ rotation.T + center
-    grid = np.stack(
-        np.meshgrid(np.linspace(0, 1, 101), np.linspace(0, 1, 99)), axis=-1
-    ).reshape(-1, 2)
+    grid = _unit_samples(101, 99)
     radial = np.abs(np.linalg.norm(evaluate(grid) - center, axis=1) - 1)
     return _forward(evaluate, targets), radial.max()
 

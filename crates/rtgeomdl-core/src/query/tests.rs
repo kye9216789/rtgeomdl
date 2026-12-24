@@ -620,3 +620,84 @@ fn test_f13_subnormal_geometry_point_tol_not_clamped() {
         );
     }
 }
+
+#[test]
+fn projection_independent_limits_contact_and_equal_distance() {
+    // Two horizontal pieces, C_left=(2u,0) and C_right=(9+2u,0).
+    let broken = NurbsCurve::new(
+        1,
+        2,
+        vec![0., 0., 1., 0., 10., 0., 11., 0.],
+        vec![0., 0., 0.5, 0.5, 1., 1.],
+        None,
+    )
+    .unwrap();
+    let targets = [[2., 1.], [9., 1.], [5.5, 0.], [0.625, 1.], [10.375, 1.]];
+    let flat: Vec<_> = targets.into_iter().flatten().collect();
+    let batch = broken.project_points_batch(&flat, None, None).unwrap();
+    for (i, target) in targets.iter().enumerate() {
+        let l = target[0].clamp(0., 1.);
+        let r = target[0].clamp(10., 11.);
+        let distance = |x: f64| (x - target[0]).hypot(target[1]);
+        let expected = distance(l).min(distance(r));
+        let scalar = broken.project_point(target, None, None).unwrap();
+        for (u, point, d, converged) in [
+            (
+                scalar.u,
+                scalar.point.as_slice(),
+                scalar.distance,
+                scalar.converged,
+            ),
+            (
+                batch.params[i],
+                &batch.points[2 * i..2 * i + 2],
+                batch.distances[i],
+                batch.converged[i],
+            ),
+        ] {
+            assert!(converged, "target: {target:?}");
+            assert!((d - expected).abs() < 1e-13);
+            assert!((distance(point[0]) - d).abs() < 1e-13);
+            assert!(point[1].abs() < 1e-13);
+            assert!([(l, l / 2.), (r, (r - 9.) / 2.)]
+                .iter()
+                .any(|&(x, param)| { (point[0] - x).abs() < 1e-13 && (u - param).abs() < 1e-13 }));
+        }
+    }
+
+    // Quadratic Bernstein points for (t,(t-3/8)^2), tangent to y=0 at t=3/8.
+    let tangent = NurbsCurve::new(
+        2,
+        2,
+        vec![0., 9. / 64., 0.5, -15. / 64., 1., 25. / 64.],
+        vec![0., 0., 0., 1., 1., 1.],
+        None,
+    )
+    .unwrap();
+    for (target, expected_distance) in [([0.375, 0.], 0.), ([0.375, -0.25], 0.25)] {
+        let result = tangent.project_point(&target, None, None).unwrap();
+        assert!(result.converged, "{result:?}");
+        assert!((result.u - 0.375).abs() < 1e-12, "{result:?}");
+        assert!((result.point[0] - 0.375).abs() < 1e-12 && result.point[1].abs() < 1e-13);
+        assert!((result.distance - expected_distance).abs() < 1e-13);
+    }
+
+    // Two interior stationary minima on parallel horizontal pieces.
+    let parallel = NurbsCurve::new(
+        1,
+        2,
+        vec![0., -1., 1., -1., 0., 1., 1., 1.],
+        vec![0., 0., 0.5, 0.5, 1., 1.],
+        None,
+    )
+    .unwrap();
+    let result = parallel.project_point(&[0.375, 0.], None, None).unwrap();
+    assert!(
+        result.converged && (result.distance - 1.).abs() < 1e-13,
+        "{result:?}"
+    );
+    assert!((result.point[0] - 0.375).abs() < 1e-13);
+    let expected_u = if result.point[1] < 0. { 0.1875 } else { 0.6875 };
+    assert!((result.u - expected_u).abs() < 1e-13);
+    assert!((result.point[1].abs() - 1.).abs() < 1e-13);
+}

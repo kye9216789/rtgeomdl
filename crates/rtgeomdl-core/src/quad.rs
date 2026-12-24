@@ -216,24 +216,89 @@ where
 }
 
 #[inline]
-fn gauss_kronrod_15_with_abs<F>(mut f: F, a: f64, b: f64) -> (f64, f64, f64)
-where
-    F: FnMut(f64) -> f64,
-{
-    if a == b {
+fn kronrod_nodes(a: f64, b: f64, mid: f64, half: f64, nodes: &mut [f64; 15]) {
+    nodes[0] = mid;
+    if half.abs() < f64::MIN_POSITIVE {
+        // Use the full width so offsets round only once, even if
+        // the half width lies between successive subnormal floats.
+        let width = b - a;
+        for (j, &x) in GK15_X[..7].iter().enumerate() {
+            let offset = width * (0.5 * (1.0 - x));
+            nodes[1 + 2 * j] = a + offset;
+            nodes[2 + 2 * j] = b - offset;
+        }
+    } else {
+        for (j, &x) in GK15_X[..7].iter().enumerate() {
+            let dx = half * x;
+            nodes[1 + 2 * j] = mid - dx;
+            nodes[2 + 2 * j] = mid + dx;
+        }
+    }
+}
+
+#[inline]
+fn integrate_kronrod_samples(vals: &[f64; 15], a: f64, b: f64, half: f64) -> (f64, f64, f64) {
+    let (k, g, abs) = sum_kronrod_samples(vals);
+    if abs.is_finite() && half.abs() >= f64::MIN_POSITIVE {
+        return (half * k, half * g, half.abs() * abs);
+    }
+
+    integrate_kronrod_rescaled(vals, a, b, half)
+}
+
+#[cold]
+fn integrate_kronrod_rescaled(vals: &[f64; 15], a: f64, b: f64, half: f64) -> (f64, f64, f64) {
+    let mut scale: f64 = 0.0;
+    for &value in vals {
+        if !value.is_finite() {
+            return (f64::NAN, f64::NAN, f64::NAN);
+        }
+        scale = scale.max(value.abs());
+    }
+    if scale == 0.0 {
         return (0.0, 0.0, 0.0);
     }
-    let (mid, half) = interval_mid_half(a, b);
 
-    let f_center = f(mid);
-    let mut res_k = GK15_WK[7] * f_center;
-    let mut res_g = GK15_WG[3] * f_center;
-    let mut res_abs = GK15_WK[7] * f_center.abs();
+    // Reduce bounded sample values before applying the physical scale.
+    // This keeps both unweighted pairs and weighted sums in range.
+    let (k, g, abs) = sum_kronrod_samples(&vals.map(|value| value / scale));
+    if half.abs() < f64::MIN_POSITIVE {
+        let width = b - a;
+        let full_factor = width * scale;
+        if full_factor.is_normal() {
+            return (
+                0.5 * k * full_factor,
+                0.5 * g * full_factor,
+                0.5 * abs * full_factor.abs(),
+            );
+        }
+        return (
+            (0.5 * k * scale) * width,
+            (0.5 * g * scale) * width,
+            (0.5 * abs * scale) * width.abs(),
+        );
+    }
 
+    let factor = half * scale;
+    if factor.is_normal() {
+        (k * factor, g * factor, abs * factor.abs())
+    } else {
+        (
+            (k * half) * scale,
+            (g * half) * scale,
+            (abs * half.abs()) * scale,
+        )
+    }
+}
+
+fn sum_kronrod_samples(vals: &[f64; 15]) -> (f64, f64, f64) {
+    let center = vals[0];
+    let mut res_k = GK15_WK[7] * center;
+    let mut res_g = GK15_WG[3] * center;
+    let mut res_abs = GK15_WK[7] * center.abs();
     for j in 0..7 {
-        let dx = half * GK15_X[j];
-        let fl = f(mid - dx);
-        let fr = f(mid + dx);
+        let fl = vals[1 + 2 * j];
+        let fr = vals[2 + 2 * j];
         let f_sum = fl + fr;
         res_k += GK15_WK[j] * f_sum;
         res_abs += GK15_WK[j] * (fl.abs() + fr.abs());
@@ -241,8 +306,7 @@ where
             res_g += GK15_WG[j / 2] * f_sum;
         }
     }
-
-    (half * res_k, half * res_g, half.abs() * res_abs)
+    (res_k, res_g, res_abs)
 }
 
 #[cfg(test)]
@@ -251,7 +315,10 @@ fn gauss_kronrod_15_pair<F>(f: F, a: f64, b: f64) -> (f64, f64)
 where
     F: FnMut(f64) -> f64,
 {
-    let (k15, g7, _) = gauss_kronrod_15_with_abs(f, a, b);
+    let (mid, half) = interval_mid_half(a, b);
+    let mut nodes = [0.0; 15];
+    kronrod_nodes(a, b, mid, half, &mut nodes);
+    let (k15, g7, _) = integrate_kronrod_samples(&nodes.map(f), a, b, half);
     (k15, g7)
 }
 
@@ -289,99 +356,16 @@ pub fn adaptive_gauss_kronrod<F>(
 where
     F: FnMut(f64) -> f64,
 {
-    if !a.is_finite() || !b.is_finite() {
-        return Err(NurbsError::InvalidQuadrature {
-            reason: "integration bounds must be finite",
-        });
-    }
-    if !tol.is_finite() || tol <= 0.0 {
-        return Err(NurbsError::InvalidQuadrature {
-            reason: "tolerance must be finite and strictly positive",
-        });
-    }
-    if a == b {
-        return Ok(QuadResult {
-            value: 0.0,
-            error_estimate: 0.0,
-            evaluations: 0,
-            converged: true,
-        });
-    }
-
-    let total_half = interval_mid_half(a, b).1.abs();
-    let mut total_val = 0.0;
-    let mut total_err = 0.0;
-    let mut evals = 0usize;
-    let mut converged = true;
-
-    if max_depth + 2 <= 32 {
-        let mut stack = [(0.0_f64, 0.0_f64, 0usize, f64::INFINITY); 32];
-        let mut sp = 1usize;
-        stack[0] = (a, b, 0, f64::INFINITY);
-        while sp > 0 {
-            sp -= 1;
-            let (lo, hi, depth, parent_err) = stack[sp];
-            let (k15, g7, res_abs) = gauss_kronrod_15_with_abs(&mut f, lo, hi);
-            evals += 15;
-            let err = (k15 - g7).abs();
-            let (mid, local_half_signed) = interval_mid_half(lo, hi);
-            let local_half = local_half_signed.abs();
-            let local_tol = tol * (local_half / total_half);
-            let stalled = depth >= 1 && err >= 0.25 * parent_err;
-            let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
-
-            if err <= local_tol
-                || err <= floor
-                || interval_at_ulp_limit(lo, hi, mid, local_half)
-            {
-                total_val += k15;
-                total_err += err;
-            } else if depth >= max_depth {
-                total_val += k15;
-                total_err += err;
-                converged = false;
-            } else {
-                stack[sp] = (mid, hi, depth + 1, err);
-                stack[sp + 1] = (lo, mid, depth + 1, err);
-                sp += 2;
-            }
-        }
-    } else {
-        let mut stack: Vec<(f64, f64, usize, f64)> = Vec::with_capacity(max_depth + 2);
-        stack.push((a, b, 0, f64::INFINITY));
-        while let Some((lo, hi, depth, parent_err)) = stack.pop() {
-            let (k15, g7, res_abs) = gauss_kronrod_15_with_abs(&mut f, lo, hi);
-            evals += 15;
-            let err = (k15 - g7).abs();
-            let (mid, local_half_signed) = interval_mid_half(lo, hi);
-            let local_half = local_half_signed.abs();
-            let local_tol = tol * (local_half / total_half);
-            let stalled = depth >= 1 && err >= 0.25 * parent_err;
-            let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
-
-            if err <= local_tol
-                || err <= floor
-                || interval_at_ulp_limit(lo, hi, mid, local_half)
-            {
-                total_val += k15;
-                total_err += err;
-            } else if depth >= max_depth {
-                total_val += k15;
-                total_err += err;
-                converged = false;
-            } else {
-                stack.push((mid, hi, depth + 1, err));
-                stack.push((lo, mid, depth + 1, err));
-            }
-        }
-    }
-
-    Ok(QuadResult {
-        value: total_val,
-        error_estimate: total_err,
-        evaluations: evals,
-        converged,
-    })
+    adaptive_gauss_kronrod_batch15(
+        |nodes, values| {
+            *values = nodes.map(&mut f);
+            Ok(())
+        },
+        a,
+        b,
+        tol,
+        max_depth,
+    )
 }
 
 #[inline]
@@ -422,54 +406,40 @@ where
     let mut nodes = [0.0_f64; 15];
     let mut vals = [0.0_f64; 15];
 
-    let mut eval_interval = |lo: f64, hi: f64| -> Result<(f64, f64, f64), NurbsError> {
-        let (mid, half) = interval_mid_half(lo, hi);
-        nodes[0] = mid;
-        for j in 0..7 {
-            let dx = half * GK15_X[j];
-            nodes[1 + 2 * j] = mid - dx;
-            nodes[2 + 2 * j] = mid + dx;
-        }
+    let mut eval_interval = |lo: f64, hi: f64, mid: f64, half: f64| {
+        kronrod_nodes(lo, hi, mid, half, &mut nodes);
         eval15(&nodes, &mut vals)?;
-        let mut res_k = GK15_WK[7] * vals[0];
-        let mut res_g = GK15_WG[3] * vals[0];
-        let mut res_abs = GK15_WK[7] * vals[0].abs();
-        for j in 0..7 {
-            let fl = vals[1 + 2 * j];
-            let fr = vals[2 + 2 * j];
-            let f_sum = fl + fr;
-            res_k += GK15_WK[j] * f_sum;
-            res_abs += GK15_WK[j] * (fl.abs() + fr.abs());
-            if j % 2 == 1 {
-                res_g += GK15_WG[j / 2] * f_sum;
-            }
-        }
-        Ok((half * res_k, half * res_g, half.abs() * res_abs))
+        Ok(integrate_kronrod_samples(&vals, lo, hi, half))
     };
 
-    if max_depth + 2 <= 32 {
+    if max_depth <= 30 {
         let mut stack = [(0.0_f64, 0.0_f64, 0usize, f64::INFINITY); 32];
         let mut sp = 1usize;
         stack[0] = (a, b, 0, f64::INFINITY);
         while sp > 0 {
             sp -= 1;
             let (lo, hi, depth, parent_err) = stack[sp];
-            let (k15, g7, res_abs) = eval_interval(lo, hi)?;
+            let (mid, half) = interval_mid_half(lo, hi);
+            let (k15, g7, res_abs) = eval_interval(lo, hi, mid, half)?;
             evals += 15;
             let err = (k15 - g7).abs();
-            let (mid, local_half_signed) = interval_mid_half(lo, hi);
-            let local_half = local_half_signed.abs();
-            let local_tol = tol * (local_half / total_half);
+            let local_half = half.abs();
+            let fraction = if total_half < f64::MIN_POSITIVE {
+                (hi - lo) / (b - a)
+            } else {
+                local_half / total_half
+            };
+            let local_tol = tol * fraction;
             let stalled = depth >= 1 && err >= 0.25 * parent_err;
             let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
 
-            if err <= local_tol
-                || err <= floor
-                || interval_at_ulp_limit(lo, hi, mid, local_half)
+            let at_limit = interval_at_ulp_limit(lo, hi, mid, local_half);
+            if err.is_finite()
+                && (err <= local_tol || (floor.is_finite() && err <= floor) || at_limit)
             {
                 total_val += k15;
                 total_err += err;
-            } else if depth >= max_depth {
+            } else if depth >= max_depth || at_limit || k15.is_nan() {
                 total_val += k15;
                 total_err += err;
                 converged = false;
@@ -480,25 +450,30 @@ where
             }
         }
     } else {
-        let mut stack: Vec<(f64, f64, usize, f64)> = Vec::with_capacity(max_depth + 2);
+        let mut stack = Vec::with_capacity(32);
         stack.push((a, b, 0, f64::INFINITY));
         while let Some((lo, hi, depth, parent_err)) = stack.pop() {
-            let (k15, g7, res_abs) = eval_interval(lo, hi)?;
+            let (mid, half) = interval_mid_half(lo, hi);
+            let (k15, g7, res_abs) = eval_interval(lo, hi, mid, half)?;
             evals += 15;
             let err = (k15 - g7).abs();
-            let (mid, local_half_signed) = interval_mid_half(lo, hi);
-            let local_half = local_half_signed.abs();
-            let local_tol = tol * (local_half / total_half);
+            let local_half = half.abs();
+            let fraction = if total_half < f64::MIN_POSITIVE {
+                (hi - lo) / (b - a)
+            } else {
+                local_half / total_half
+            };
+            let local_tol = tol * fraction;
             let stalled = depth >= 1 && err >= 0.25 * parent_err;
             let floor = quad_noise_floor(lo, hi, total_half, res_abs, stalled);
 
-            if err <= local_tol
-                || err <= floor
-                || interval_at_ulp_limit(lo, hi, mid, local_half)
+            let at_limit = interval_at_ulp_limit(lo, hi, mid, local_half);
+            if err.is_finite()
+                && (err <= local_tol || (floor.is_finite() && err <= floor) || at_limit)
             {
                 total_val += k15;
                 total_err += err;
-            } else if depth >= max_depth {
+            } else if depth >= max_depth || at_limit || k15.is_nan() {
                 total_val += k15;
                 total_err += err;
                 converged = false;
@@ -513,13 +488,119 @@ where
         value: total_val,
         error_estimate: total_err,
         evaluations: evals,
-        converged,
+        converged: converged && total_val.is_finite() && total_err.is_finite(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validation_195_quad_pair(
+        f: impl Fn(f64) -> f64,
+        a: f64,
+        b: f64,
+        tol: f64,
+        depth: usize,
+    ) -> [QuadResult; 2] {
+        [
+            adaptive_gauss_kronrod(&f, a, b, tol, depth).unwrap(),
+            adaptive_gauss_kronrod_batch15(
+                |nodes, values| {
+                    for (value, &node) in values.iter_mut().zip(nodes) {
+                        *value = f(node);
+                    }
+                    Ok(())
+                },
+                a,
+                b,
+                tol,
+                depth,
+            )
+            .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn validation_195_odd_subnormal_widths() {
+        let height = 1e308;
+        for units in [1, 3, 5] {
+            let width = f64::from_bits(units);
+            for (a, b) in [(0.0, width), (width, 0.0)] {
+                let expected = (b - a) * height;
+                for result in validation_195_quad_pair(|_| height, a, b, 1e-28, 0) {
+                    assert!(result.converged, "{result:?}");
+                    assert_eq!(result.evaluations, 15);
+                    assert!(
+                        (result.value / expected - 1.0).abs() <= 8.0 * f64::EPSILON,
+                        "{result:?}"
+                    );
+                    assert!(result.error_estimate <= expected.abs() * 8.0 * f64::EPSILON);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validation_195_large_degree_32_integral() {
+        let h = f64::MAX;
+        let expected = h * (1.5 / 33.0);
+        for (a, b) in [(-0.75, 0.75), (0.75, -0.75)] {
+            for depth in [8, 32] {
+                for result in
+                    validation_195_quad_pair(|x| h * (x / 0.75).powi(32), a, b, 1e300, depth)
+                {
+                    assert!(result.converged, "{result:?}");
+                    assert!(result.evaluations > 15);
+                    assert!(result.error_estimate.is_finite() && result.error_estimate <= 1e300);
+                    let expected = expected.copysign(b - a);
+                    assert!((result.value - expected).abs() <= 1e300, "{result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validation_195_nonfinite_quadrature_cannot_converge() {
+        for result in validation_195_quad_pair(|_| f64::MAX, 0.0, 2.0, 1e-10, 2) {
+            assert!(!result.converged, "{result:?}");
+        }
+        for result in validation_195_quad_pair(|_| f64::INFINITY, 0.0, f64::from_bits(1), 1e-10, 2)
+        {
+            assert!(!result.converged, "{result:?}");
+            assert_eq!(result.evaluations, 15);
+        }
+    }
+
+    #[test]
+    fn validation_195_large_integrand_on_subnormal_interval() {
+        let width = 1e-308;
+        let height = 1e308;
+        for (a, b) in [(0.0, width), (width, 0.0)] {
+            let expected = (b - a) * height;
+            let scalar = adaptive_gauss_kronrod(|_| height, a, b, 1e-12, 0).unwrap();
+            let batch = adaptive_gauss_kronrod_batch15(
+                |_, values| {
+                    values.fill(height);
+                    Ok(())
+                },
+                a,
+                b,
+                1e-12,
+                0,
+            )
+            .unwrap();
+            for result in [scalar, batch] {
+                assert!(result.converged, "{result:?}");
+                assert_eq!(result.evaluations, 15);
+                assert!(
+                    (result.value - expected).abs() <= 8.0 * f64::EPSILON,
+                    "{result:?}"
+                );
+                assert!(result.error_estimate <= 8.0 * f64::EPSILON);
+            }
+        }
+    }
 
     #[test]
     fn test_gauss_legendre_exactness_for_orders_1_to_16() {

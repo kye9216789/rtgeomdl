@@ -44,12 +44,25 @@ pub(crate) fn norm(a: &[f64]) -> f64 {
 
 #[inline]
 pub(crate) fn dist(a: &[f64], b: &[f64]) -> f64 {
+    let (scale, scaled_norm, delta_factor) = chord_components(a, b);
+    let length = scale * scaled_norm;
+    if delta_factor == 1.0 {
+        length
+    } else {
+        2.0 * length
+    }
+}
+
+// The chord is scale * scaled_norm / delta_factor. Keep these factors
+// separate for powers of the length and for unit directions.
+#[inline]
+pub(crate) fn chord_components(a: &[f64], b: &[f64]) -> (f64, f64, f64) {
     let mut max_abs = 0.0_f64;
     let mut overflow = false;
     for (&x, &y) in a.iter().zip(b.iter()) {
         let d = (x - y).abs();
         if d.is_nan() {
-            return f64::NAN;
+            return (f64::NAN, 1.0, 1.0);
         }
         if d.is_infinite() {
             overflow = true;
@@ -61,57 +74,46 @@ pub(crate) fn dist(a: &[f64], b: &[f64]) -> f64 {
     }
     if !overflow {
         if max_abs == 0.0 {
-            return 0.0;
+            return (0.0, 1.0, 1.0);
         }
         let mut sum = 0.0_f64;
         for (&x, &y) in a.iter().zip(b.iter()) {
             let s = (x - y) / max_abs;
             sum += s * s;
         }
-        return max_abs * sum.sqrt();
+        return (max_abs, sum.sqrt(), 1.0);
     }
-    let mut half_max = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let dh = (0.5 * x - 0.5 * y).abs();
-        if !dh.is_finite() {
-            return dh;
-        }
-        if dh > half_max {
-            half_max = dh;
-        }
-    }
-    if half_max == 0.0 {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let s = (0.5 * x - 0.5 * y) / half_max;
-        sum += s * s;
-    }
-    2.0 * (half_max * sum.sqrt())
+    let (scale, scaled_norm) = half_dist_components(a, b);
+    (scale, scaled_norm, 0.5)
 }
 
 #[inline]
 pub(crate) fn half_dist(a: &[f64], b: &[f64]) -> f64 {
+    let (scale, scaled_norm) = half_dist_components(a, b);
+    scale * scaled_norm
+}
+
+#[inline]
+fn half_dist_components(a: &[f64], b: &[f64]) -> (f64, f64) {
     let mut half_max = 0.0_f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
         let dh = (0.5 * x - 0.5 * y).abs();
         if !dh.is_finite() {
-            return dh;
+            return (dh, 1.0);
         }
         if dh > half_max {
             half_max = dh;
         }
     }
     if half_max == 0.0 {
-        return 0.0;
+        return (0.0, 1.0);
     }
     let mut sum = 0.0_f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
         let s = (0.5 * x - 0.5 * y) / half_max;
         sum += s * s;
     }
-    half_max * sum.sqrt()
+    (half_max, sum.sqrt())
 }
 
 #[inline]
@@ -170,6 +172,28 @@ pub(crate) fn dist_sq(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 fn segment_distance(a: &[f64], b: &[f64]) -> f64 {
     dist(a, b)
+}
+
+fn parameterization_step(a: &[f64], b: &[f64], method: ParamMethod) -> f64 {
+    match method {
+        ParamMethod::ChordLength => segment_distance(a, b),
+        ParamMethod::Centripetal => {
+            let (scale, scaled_norm, delta_factor) = chord_components(a, b);
+            centripetal_step(scale, scaled_norm, delta_factor)
+        }
+        ParamMethod::Uniform => unreachable!(),
+    }
+}
+
+#[inline]
+pub(crate) fn centripetal_step(scale: f64, scaled_norm: f64, delta_factor: f64) -> f64 {
+    let length = scale * scaled_norm;
+    if delta_factor == 1.0 && length.is_normal() {
+        length.sqrt()
+    } else {
+        // Take the square roots before rounding the full chord length.
+        scale.sqrt() * (scaled_norm / delta_factor).sqrt()
+    }
 }
 
 fn normalize_chords_and_total(chords: &mut [f64]) -> f64 {
@@ -331,19 +355,14 @@ pub fn parameterize_points(
     for k in 1..n_pts {
         let a = &points[(k - 1) * dim..k * dim];
         let b = &points[k * dim..(k + 1) * dim];
-        let d = segment_distance(a, b);
-        if d == 0.0 {
+        let step = parameterization_step(a, b, method);
+        if step == 0.0 {
             return Err(NurbsError::DuplicatePoints { index: k });
         }
-        if !d.is_finite() {
+        if !step.is_finite() {
             use_half = true;
             break;
         }
-        let step = match method {
-            ParamMethod::ChordLength => d,
-            ParamMethod::Centripetal => d.sqrt(),
-            ParamMethod::Uniform => unreachable!(),
-        };
         chords.push(step);
     }
     if use_half {
@@ -355,12 +374,7 @@ pub fn parameterize_points(
             if d == 0.0 {
                 return Err(NurbsError::DuplicatePoints { index: k });
             }
-            let step = match method {
-                ParamMethod::ChordLength => d,
-                ParamMethod::Centripetal => d.sqrt(),
-                ParamMethod::Uniform => unreachable!(),
-            };
-            chords.push(step);
+            chords.push(d);
         }
     }
 
@@ -403,21 +417,16 @@ pub fn parameterize_closed_points(
         let next = (k + 1) % n_pts;
         let a = &points[k * dim..(k + 1) * dim];
         let b = &points[next * dim..(next + 1) * dim];
-        let d = segment_distance(a, b);
-        if d == 0.0 {
+        let step = parameterization_step(a, b, method);
+        if step == 0.0 {
             return Err(NurbsError::DuplicatePoints {
                 index: if next == 0 { n_pts - 1 } else { next },
             });
         }
-        if !d.is_finite() {
+        if !step.is_finite() {
             use_half = true;
             break;
         }
-        let step = match method {
-            ParamMethod::ChordLength => d,
-            ParamMethod::Centripetal => d.sqrt(),
-            ParamMethod::Uniform => unreachable!(),
-        };
         chords.push(step);
     }
     if use_half {
@@ -432,12 +441,7 @@ pub fn parameterize_closed_points(
                     index: if next == 0 { n_pts - 1 } else { next },
                 });
             }
-            let step = match method {
-                ParamMethod::ChordLength => d,
-                ParamMethod::Centripetal => d.sqrt(),
-                ParamMethod::Uniform => unreachable!(),
-            };
-            chords.push(step);
+            chords.push(d);
         }
     }
 
@@ -516,27 +520,22 @@ pub fn parameterize_grid(
         for (k, cd) in cds_u.iter_mut().enumerate() {
             let a_off = (k * nv + l) * dim;
             let b_off = ((k + 1) * nv + l) * dim;
-            let d = segment_distance(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
-            if !d.is_finite() {
+            let step = parameterization_step(
+                &points[a_off..a_off + dim],
+                &points[b_off..b_off + dim],
+                method,
+            );
+            if !step.is_finite() {
                 use_half = true;
                 break;
             }
-            *cd = match method {
-                ParamMethod::ChordLength => d,
-                ParamMethod::Centripetal => d.sqrt(),
-                ParamMethod::Uniform => unreachable!(),
-            };
+            *cd = step;
         }
         if use_half {
             for (k, cd) in cds_u.iter_mut().enumerate() {
                 let a_off = (k * nv + l) * dim;
                 let b_off = ((k + 1) * nv + l) * dim;
-                let d = half_dist(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
-                *cd = match method {
-                    ParamMethod::ChordLength => d,
-                    ParamMethod::Centripetal => d.sqrt(),
-                    ParamMethod::Uniform => unreachable!(),
-                };
+                *cd = half_dist(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
             }
         }
         let total = normalize_chords_and_total(&mut cds_u);
@@ -578,27 +577,22 @@ pub fn parameterize_grid(
         for (l, cd) in cds_v.iter_mut().enumerate() {
             let a_off = (k * nv + l) * dim;
             let b_off = (k * nv + l + 1) * dim;
-            let d = segment_distance(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
-            if !d.is_finite() {
+            let step = parameterization_step(
+                &points[a_off..a_off + dim],
+                &points[b_off..b_off + dim],
+                method,
+            );
+            if !step.is_finite() {
                 use_half = true;
                 break;
             }
-            *cd = match method {
-                ParamMethod::ChordLength => d,
-                ParamMethod::Centripetal => d.sqrt(),
-                ParamMethod::Uniform => unreachable!(),
-            };
+            *cd = step;
         }
         if use_half {
             for (l, cd) in cds_v.iter_mut().enumerate() {
                 let a_off = (k * nv + l) * dim;
                 let b_off = (k * nv + l + 1) * dim;
-                let d = half_dist(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
-                *cd = match method {
-                    ParamMethod::ChordLength => d,
-                    ParamMethod::Centripetal => d.sqrt(),
-                    ParamMethod::Uniform => unreachable!(),
-                };
+                *cd = half_dist(&points[a_off..a_off + dim], &points[b_off..b_off + dim]);
             }
         }
         let total = normalize_chords_and_total(&mut cds_v);
@@ -637,6 +631,92 @@ pub fn parameterize_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_195_multiaxis_subnormal_chords() {
+        let delta = f64::from_bits(1);
+        let h = 1e308_f64;
+        let method = ParamMethod::Centripetal;
+        let root_two = 2.0_f64.sqrt();
+        let mixed = [0.0, 0.0, delta, delta, -h, -h, h, h];
+        let params = parameterize_points(&mixed, 2, method).unwrap();
+        assert_eq!(params.len(), 4);
+        assert_eq!((params[0], params[3]), (0.0, 1.0));
+        // Each nonzero change is parallel to (1,1), so the common
+        // factor 2^(1/4) cancels from the normalized centripetal steps.
+        let first = (delta.sqrt() / h.sqrt()) / (1.0 + root_two);
+        assert!(params[1] > 0.0);
+        assert!((params[1] - first).abs() <= 2.0 * delta, "{params:?}");
+        assert!((params[2] - 1.0 / (1.0 + root_two)).abs() <= 4.0 * f64::EPSILON);
+
+        let tiny = [0.0, 0.0, delta, delta, 2.0 * delta, delta];
+        let params = parameterize_points(&tiny, 2, method).unwrap();
+        let fourth_root_two = root_two.sqrt();
+        let first = fourth_root_two / (1.0 + fourth_root_two);
+        assert_eq!(params.len(), 3);
+        assert_eq!((params[0], params[2]), (0.0, 1.0));
+        assert!(
+            (params[1] - first).abs() <= 4.0 * f64::EPSILON,
+            "{params:?}"
+        );
+    }
+
+    #[test]
+    fn validation_195_centripetal_chord_with_overflowing_half_norm() {
+        let h = 1.0e308;
+        let points = [-h, -h, -h, -h, h, h, h, h, 0.0, 0.0, 0.0, 0.0];
+        let params = parameterize_points(&points, 4, ParamMethod::Centripetal).unwrap();
+        // The chords are 4h and 2h, so the first step is sqrt(2) times the second.
+        let expected = 2.0_f64.sqrt() / (1.0 + 2.0_f64.sqrt());
+        assert_eq!(params.len(), 3);
+        assert_eq!((params[0], params[2]), (0.0, 1.0));
+        assert!((params[1] - expected).abs() <= 4.0 * f64::EPSILON);
+    }
+
+    #[test]
+    fn validation_195_centripetal_mixed_chords() {
+        let tiny = f64::from_bits(1);
+        let large = 1e308_f64;
+        let points = [0.0, tiny, -large, large];
+        let params = parameterize_points(&points, 1, ParamMethod::Centripetal).unwrap();
+        let root_two = 2.0_f64.sqrt();
+        // Chord square roots are sqrt(tiny), 1e154 and sqrt(2)*1e154.
+        // The tiny correction to the two large chords rounds away.
+        let expected = (tiny.sqrt() / 1e154) / (1.0 + root_two);
+        assert_eq!(params.len(), 4);
+        assert_eq!(params[0], 0.0);
+        assert_eq!(params[3], 1.0);
+        assert!(expected > 0.0 && params[1] > 0.0);
+        assert!((params[1] - expected).abs() <= 2.0 * tiny, "{params:?}");
+        assert!((params[2] - 1.0 / (1.0 + root_two)).abs() <= 4.0 * f64::EPSILON);
+
+        let closed = parameterize_closed_points(&points, 1, ParamMethod::Centripetal).unwrap();
+        assert_eq!(closed.len(), 4);
+        assert_eq!(closed[0], 0.0);
+        let closed_expected = (tiny.sqrt() / 1e154) / (2.0 + root_two);
+        assert!(closed[1] > 0.0);
+        assert!(
+            (closed[1] - closed_expected).abs() <= 2.0 * tiny,
+            "{closed:?}"
+        );
+        assert!((closed[2] - 1.0 / (2.0 + root_two)).abs() <= 4.0 * f64::EPSILON);
+        assert!((closed[3] - (1.0 + root_two) / (2.0 + root_two)).abs() <= 4.0 * f64::EPSILON);
+
+        let grid = points.map(|x| [x, 0.0, x, 1.0]).concat();
+        let (u, v) = parameterize_grid(&grid, 4, 2, 2, ParamMethod::Centripetal).unwrap();
+        assert_eq!(u.len(), 4);
+        assert_eq!((u[0], u[3]), (0.0, 1.0));
+        assert!(u[1] > 0.0);
+        assert!((u[1] - expected).abs() <= 2.0 * tiny, "{u:?}");
+        assert!((u[2] - 1.0 / (1.0 + root_two)).abs() <= 4.0 * f64::EPSILON);
+        assert_eq!(v, [0.0, 1.0]);
+
+        // For chord-length weighting the first normalized gap rounds to zero.
+        assert!(matches!(
+            parameterize_points(&points, 1, ParamMethod::ChordLength),
+            Err(NurbsError::DuplicatePoints { index: 1 })
+        ));
+    }
 
     #[test]
     fn test_parameterize_points_example_9_1_and_collinear() {

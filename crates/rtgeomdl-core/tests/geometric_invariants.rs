@@ -123,9 +123,22 @@ fn max_curve_diff(a: &NurbsCurve, b: &NurbsCurve, n_samples: usize) -> f64 {
     let us = sample_domain(u0, u1, n_samples);
     let pa = a.eval_batch(&us).expect("eval a");
     let pb = b.eval_batch(&us).expect("eval b");
-    pa.iter()
-        .zip(pb.iter())
-        .map(|(x, y)| (x - y).abs())
+    max_checked_diff(&pa, &pb, us.len() * a.dim())
+}
+
+fn max_checked_diff(a: &[f64], b: &[f64], expected_len: usize) -> f64 {
+    assert!(expected_len > 0);
+    assert_eq!(a.len(), expected_len);
+    assert_eq!(b.len(), expected_len);
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "non-finite comparison: {x}, {y}"
+            );
+            (x - y).abs()
+        })
         .fold(0.0_f64, f64::max)
 }
 
@@ -160,6 +173,7 @@ fn test_proptest_curve_affine_partition_and_convex_hull_invariants() {
         }
 
         let pts = c.eval_batch(&us).expect("eval");
+        assert_eq!(pts.len(), us.len() * dim);
         let mut mins = vec![f64::INFINITY; dim];
         let mut maxs = vec![f64::NEG_INFINITY; dim];
         for cp in c.ctrlpts().chunks_exact(dim) {
@@ -190,6 +204,7 @@ fn test_proptest_curve_affine_partition_and_convex_hull_invariants() {
         let trans: Vec<f64> = (0..dim).map(|_| rng.f64_range(-3.0, 3.0)).collect();
         let c_aff = c.transform_affine(&mat, &trans).expect("transform_affine");
         let pts_aff = c_aff.eval_batch(&us).expect("eval aff");
+        assert_eq!(pts_aff.len(), us.len() * dim);
         for (p_orig, p_aff) in pts.chunks_exact(dim).zip(pts_aff.chunks_exact(dim)) {
             for i in 0..dim {
                 let mut expected = trans[i];
@@ -218,6 +233,7 @@ fn test_proptest_curve_manipulation_and_mobius_invariants() {
 
         let u_ins = rng.f64_range(u0 + 0.15 * (u1 - u0), u1 - 0.15 * (u1 - u0));
         let inserted = c.insert_knot(u_ins, 1).expect("insert_knot");
+        assert_eq!(inserted.knots().len(), c.knots().len() + 1);
         assert!(
             max_curve_diff(&c, &inserted, 21) < 1e-10 * scale,
             "case {case} insert_knot changed geometry"
@@ -226,7 +242,12 @@ fn test_proptest_curve_manipulation_and_mobius_invariants() {
         let (removed, num_rem) = inserted
             .remove_knot(u_ins, 1, 1e-8 * scale)
             .expect("remove_knot");
-        assert!(num_rem >= 1, "case {case} failed to remove inserted knot");
+        assert_eq!(num_rem, 1, "case {case} failed to remove exactly one knot");
+        assert_eq!(
+            removed.knots(),
+            c.knots(),
+            "case {case} removal knot vector"
+        );
         assert!(
             max_curve_diff(&c, &removed, 21) < 1e-7 * scale,
             "case {case} remove_knot drift"
@@ -238,6 +259,7 @@ fn test_proptest_curve_manipulation_and_mobius_invariants() {
             u0 + 0.77 * (u1 - u0),
         ];
         let refined = c.refine_knots(&extra_knots).expect("refine_knots");
+        assert_eq!(refined.knots().len(), c.knots().len() + extra_knots.len());
         assert!(
             max_curve_diff(&c, &refined, 21) < 1e-10 * scale,
             "case {case} refine_knots changed geometry"
@@ -266,7 +288,19 @@ fn test_proptest_curve_manipulation_and_mobius_invariants() {
             assert!((pr_orig[d] - pr_split[d]).abs() < 1e-10 * scale);
         }
 
-        let rev2 = c.reverse().expect("rev1").reverse().expect("rev2");
+        let rev = c.reverse().expect("rev1");
+        let us = sample_domain(u0, u1, 21);
+        let reflected: Vec<f64> = us.iter().map(|&u| u0 + (u1 - u)).collect();
+        assert_eq!(rev.knots().len(), c.knots().len());
+        assert!(
+            max_checked_diff(
+                &c.eval_batch(&us).unwrap(),
+                &rev.eval_batch(&reflected).unwrap(),
+                us.len() * dim,
+            ) < 1e-11 * scale,
+            "case {case} single curve reversal"
+        );
+        let rev2 = rev.reverse().expect("rev2");
         assert!(max_curve_diff(&c, &rev2, 21) < 1e-11 * scale);
 
         if rational {
@@ -309,6 +343,7 @@ fn test_proptest_surface_invariants() {
         let us = sample_domain(u0, u1, 7);
         let vs = sample_domain(v0, v1, 7);
 
+        let grid_len = us.len() * vs.len() * s.dim();
         let g_orig = s.eval_grid(&us, &vs).expect("eval_grid");
 
         let u_mid = 0.5 * (u0 + u1);
@@ -318,10 +353,13 @@ fn test_proptest_surface_invariants() {
             .expect("ins_u")
             .insert_knot_v(v_mid, 1)
             .expect("ins_v");
+        assert_eq!(s_ins.knots_u().len(), s.knots_u().len() + 1);
+        assert_eq!(s_ins.knots_v().len(), s.knots_v().len() + 1);
         let g_ins = s_ins.eval_grid(&us, &vs).expect("eval_grid ins");
-        for (a, b) in g_orig.iter().zip(g_ins.iter()) {
-            assert!((a - b).abs() < 1e-10, "case {case} surface insert_knot drift");
-        }
+        assert!(
+            max_checked_diff(&g_orig, &g_ins, grid_len) < 1e-10,
+            "case {case} surface insert_knot drift"
+        );
 
         let s_elev = s
             .elevate_degree_u(1)
@@ -329,13 +367,25 @@ fn test_proptest_surface_invariants() {
             .elevate_degree_v(1)
             .expect("elev_v");
         let g_elev = s_elev.eval_grid(&us, &vs).expect("eval_grid elev");
-        for (a, b) in g_orig.iter().zip(g_elev.iter()) {
-            assert!((a - b).abs() < 1e-10, "case {case} surface elevate drift");
-        }
+        assert!(
+            max_checked_diff(&g_orig, &g_elev, grid_len) < 1e-10,
+            "case {case} surface elevate drift"
+        );
 
-        let s_rev2 = s
-            .reverse_u()
-            .expect("ru1")
+        let rev_u = s.reverse_u().expect("ru1");
+        let rev_v = s.reverse_v().expect("rv1");
+        let reflected_u: Vec<f64> = us.iter().map(|&u| u0 + (u1 - u)).collect();
+        let reflected_v: Vec<f64> = vs.iter().map(|&v| v0 + (v1 - v)).collect();
+        for (axis, grid) in [
+            ("u", rev_u.eval_grid(&reflected_u, &vs).unwrap()),
+            ("v", rev_v.eval_grid(&us, &reflected_v).unwrap()),
+        ] {
+            assert!(
+                max_checked_diff(&g_orig, &grid, grid_len) < 1e-11,
+                "case {case} surface single {axis} reversal"
+            );
+        }
+        let s_rev2 = rev_u
             .reverse_u()
             .expect("ru2")
             .reverse_v()
@@ -343,9 +393,10 @@ fn test_proptest_surface_invariants() {
             .reverse_v()
             .expect("rv2");
         let g_rev2 = s_rev2.eval_grid(&us, &vs).expect("eval_grid rev2");
-        for (a, b) in g_orig.iter().zip(g_rev2.iter()) {
-            assert!((a - b).abs() < 1e-11, "case {case} surface reverse2 drift");
-        }
+        assert!(
+            max_checked_diff(&g_orig, &g_rev2, grid_len) < 1e-11,
+            "case {case} surface reverse2 drift"
+        );
 
         let q_pt = s.eval(u_mid, v_mid).expect("eval mid");
         let proj = s
@@ -561,6 +612,8 @@ fn test_adversarial_diff_zero_panic() {
                     if let Ok(v) =
                         project_curve_distance_vjp(&curve, &targets, &[u_mid, u_rand], &[1.0, g_rand], sq)
                     {
+                        assert_eq!(v.grad_targets.len(), targets.len());
+                        assert_eq!(v.grad_ctrlpts.len(), curve.ctrlpts().len());
                         assert!(v.grad_targets.iter().all(|x| x.is_finite()));
                         assert!(v.grad_ctrlpts.iter().all(|x| x.is_finite()));
                     }
@@ -574,6 +627,8 @@ fn test_adversarial_diff_zero_panic() {
                     Some(&[0.5, -0.5]),
                     false,
                 ) {
+                    assert_eq!(v.grad_targets.len(), targets.len());
+                    assert_eq!(v.grad_ctrlpts.len(), curve.ctrlpts().len());
                     assert!(v.grad_targets.iter().all(|x| x.is_finite()));
                     assert!(v.grad_ctrlpts.iter().all(|x| x.is_finite()));
                 }
@@ -667,9 +722,11 @@ fn test_adversarial_diff_zero_panic() {
                 None,
             ) {
                 if let Ok(s) = plan.solve(&pts, dim) {
+                    assert_eq!(s.len(), g_ctrl.len());
                     assert!(s.iter().all(|x| x.is_finite()));
                 }
                 if let Ok(v) = plan.vjp(&g_ctrl, dim) {
+                    assert_eq!(v.len(), pts.len());
                     assert!(v.iter().all(|x| x.is_finite()));
                 }
             }
@@ -696,9 +753,11 @@ fn test_adversarial_diff_zero_panic() {
                 None,
             ) {
                 if let Ok(s) = plan.solve(&grid, dim) {
+                    assert_eq!(s.len(), n_cp * n_cp * dim);
                     assert!(s.iter().all(|x| x.is_finite()));
                 }
                 if let Ok(v) = plan.vjp(&vec![1.0; n_cp * n_cp * dim], dim) {
+                    assert_eq!(v.len(), grid.len());
                     assert!(v.iter().all(|x| x.is_finite()));
                 }
             }
@@ -723,10 +782,13 @@ fn test_extreme_numerical_stability_core_regressions() {
     let kv32 = generate_uniform(p, n).expect("uniform p32 knots");
     let c32 = NurbsCurve::new(p, 3, cp32, kv32, Some(w32)).expect("p32 curve");
     let c32_el = c32.elevate_degree(1).expect("p32 elevate_degree");
+    assert_eq!(c32_el.ctrlpts().len(), c32_el.num_ctrlpts() * c32.dim());
     assert!(c32_el.ctrlpts().iter().all(|v| v.is_finite()));
     let us32 = sample_domain(0.0, 1.0, 33);
     let p_orig = c32.eval_batch(&us32).expect("eval p32");
     let p_elev = c32_el.eval_batch(&us32).expect("eval p32 elevated");
+    assert_eq!(p_orig.len(), us32.len() * c32.dim());
+    assert_eq!(p_elev.len(), p_orig.len());
     for (&a, &b) in p_orig.iter().zip(p_elev.iter()) {
         assert!((a - b).abs() < 1e-10, "p32 elevate mismatch: {a} vs {b}");
     }
@@ -756,6 +818,7 @@ fn test_extreme_numerical_stability_core_regressions() {
         )
         .expect("scaled curve");
         let mid = crv.eval(0.5).expect("eval");
+        assert_eq!(mid.len(), crv.dim());
         assert!(mid.iter().all(|v| v.is_finite()));
         #[cfg(feature = "diff")]
         {
@@ -770,6 +833,7 @@ fn test_extreme_numerical_stability_core_regressions() {
                 false,
             )
             .expect("project_curve_vjp");
+            assert_eq!(pv.grad_targets.len(), tgt.len());
             assert!(!pv.singular[0] && pv.grad_targets.iter().all(|v| v.is_finite()));
         }
 
@@ -803,6 +867,7 @@ fn test_extreme_numerical_stability_core_regressions() {
                 false,
             )
             .expect("project_surface_vjp");
+            assert_eq!(sv.grad_targets.len(), srf.dim());
             assert!(!sv.singular[0] && sv.grad_targets.iter().all(|v| v.is_finite()));
         }
     }
@@ -820,6 +885,8 @@ fn test_extreme_numerical_stability_core_regressions() {
         let gg: Vec<f64> = (0..5 * 4 * 3).map(|_| rng.f64_range(-1.0, 1.0)).collect();
         let sol = splan.solve(&dg, 3).expect("solve");
         let adj = splan.vjp(&gg, 3).expect("vjp");
+        assert_eq!(sol.len(), gg.len());
+        assert_eq!(adj.len(), dg.len());
         let lhs: f64 = sol.iter().zip(gg.iter()).map(|(&a, &b)| a * b).sum();
         let rhs: f64 = dg.iter().zip(adj.iter()).map(|(&a, &b)| a * b).sum();
         assert!(

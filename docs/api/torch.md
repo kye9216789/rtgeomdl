@@ -45,10 +45,16 @@ depends on the installed Torch build and host.
 | Apple MPS | Check `torch.backends.mps.is_built()` and `torch.backends.mps.is_available()`. | If built but unavailable, check the host and OS. For FP64 errors, explicitly construct the layer with `device="mps", dtype=torch.float32`. Use dense layers instead of sparse CSR on MPS. |
 
 Keep control points and weights on the same device. Inspect their
-`.device` and `.dtype` alongside the output. The layer's `dtype` sets its
-initial buffer precision. Without `out_dtype`, floating-point inputs
-determine the result dtype by promotion. Setting `out_dtype` does not
-change the dtype of a leaf tensor's gradient.
+`.device` and `.dtype` alongside the output. Both curve and surface layers
+promote FP16 and BF16 to FP32 when choosing the initial floating-point
+basis buffer dtype. They apply this rule to both `dtype` and `out_dtype`
+(if supplied), then use the wider type. For example, `dtype=torch.float16`
+alone creates FP32 buffers, while `dtype=torch.float32` with
+`out_dtype=torch.float64` creates FP64 buffers.
+
+The result uses `out_dtype` when supplied. Otherwise it uses the promoted
+dtype of the control points and optional weights. A leaf tensor's gradient
+uses the leaf's own dtype even when the output has higher precision.
 
 This quadratic has control values `[0, 0, 1]` over a span of length
 `h = 1/256`. Its second derivative is `2 / h**2 = 131072`, above the

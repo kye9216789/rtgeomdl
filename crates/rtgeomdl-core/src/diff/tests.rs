@@ -2704,3 +2704,154 @@ fn test_batched_eval_and_vjp_parity_shared_per_item_and_edges() {
     )
     .is_err());
 }
+
+#[test]
+fn validation_199_projection_at_parabola_focus_and_neighboring_minima() {
+    // C(u)=(t,t²), t=2u-1. For x=(0,y), the objective derivative
+    // in t is t(1+2t²-2y), with a quartic minimum at y=1/2.
+    let curve = NurbsCurve::new(
+        2,
+        2,
+        vec![-1.0, 1.0, 0.0, -1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let delta = 2.0_f64.powi(-20);
+    for (y, t, hess_t) in [
+        (0.5 - delta, 0.0, 2.0 * delta),
+        (0.5, 0.0, 0.0),
+        (0.5 + delta, -delta.sqrt(), 4.0 * delta),
+        (0.5 + delta, delta.sqrt(), 4.0 * delta),
+    ] {
+        let u = (1.0 + t) / 2.0;
+        let tangent = [1.0, 2.0 * t];
+        let radial = [-t, y - t * t];
+        let basis = [(1.0 - u).powi(2), 2.0 * u * (1.0 - u), u * u];
+        let db_dt = [u - 1.0, 1.0 - 2.0 * u, u];
+
+        for (seed_u, seed_point, seed_d) in [
+            (1.0, [0.0, 0.0], 0.0),
+            (0.0, [0.25, -0.75], 0.0),
+            (0.0, [0.0, 0.0], 1.0),
+        ] {
+            let actual = project_curve_vjp(
+                &curve,
+                &[0.0, y],
+                &[u],
+                Some(&[seed_u]),
+                Some(&seed_point),
+                Some(&[seed_d]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(actual.clamped, [false]);
+            assert_eq!(actual.singular, [hess_t == 0.0]);
+            let correction = if hess_t == 0.0 {
+                0.0
+            } else {
+                (0.5 * seed_u + dot(&seed_point, &tangent)) / hess_t
+            };
+            for d in 0..2 {
+                let expected_target = correction * tangent[d] + 2.0 * seed_d * radial[d];
+                let actual_target = actual.grad_targets[d];
+                assert!(
+                    (actual_target - expected_target).abs() <= 2e-10 * expected_target.abs(),
+                    "y={y}, t={t}, target axis {d}: {actual_target:e} vs {expected_target:e}"
+                );
+                for i in 0..3 {
+                    let direct = basis[i] * (seed_point[d] - 2.0 * seed_d * radial[d]);
+                    let implicit = correction * (radial[d] * db_dt[i] - tangent[d] * basis[i]);
+                    let expected = direct + implicit;
+                    let actual = actual.grad_ctrlpts[2 * i + d];
+                    assert!(
+                        (actual - expected).abs() <= 2e-10 * (direct.abs() + implicit.abs()),
+                        "y={y}, t={t}, control {i} axis {d}: {actual:e} vs {expected:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn validation_199_native_vjp_rayon_threshold() {
+    use crate::parallel::{LAST_RANGE_CHUNK_COUNT, MIN_PARALLEL_WORK};
+
+    let line = NurbsCurve::new(1, 1, vec![1.0, 3.0], vec![0.0, 0.0, 1.0, 1.0], None).unwrap();
+    let knots = vec![0.0, 0.0, 1.0, 1.0];
+    let patch = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 8.0],
+        knots.clone(),
+        knots,
+        None,
+    )
+    .unwrap();
+
+    // A two-worker scoped pool enables the actual parallel branch even when
+    // the global pool and test runner are configured for a single thread.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| {
+            // The linear scalar curve costs 80 units/item, the scalar bilinear
+            // patch 144. The counts straddle the 240000-unit planner threshold.
+            for work in [80, 144] {
+                let at_or_above = MIN_PARALLEL_WORK.div_ceil(work);
+                for (count, expected_chunks) in [(at_or_above - 1, 1), (at_or_above, 2)] {
+                    let us: Vec<f64> = (0..count)
+                        .map(|i| if i % 2 == 0 { 0.25 } else { 0.75 })
+                        .collect();
+                    let seed: Vec<f64> = (0..count)
+                        .map(|i| if i % 3 == 0 { -1.0 } else { 2.0 })
+                        .collect();
+                    LAST_RANGE_CHUNK_COUNT.set(0);
+                    if work == 80 {
+                        let actual = curve_eval_vjp(&line, &us, &seed).unwrap();
+                        let expected_u: Vec<_> = seed.iter().map(|&g| 2.0 * g).collect();
+                        assert_eq!(actual.grad_u, expected_u);
+                        let expected_p = [
+                            us.iter().zip(&seed).map(|(&u, &g)| (1.0 - u) * g).sum(),
+                            dot(&us, &seed),
+                        ];
+                        assert_eq!(actual.grad_ctrlpts, expected_p);
+                    } else {
+                        let vs: Vec<f64> = (0..count)
+                            .map(|i| if i % 5 == 0 { 0.125 } else { 0.5 })
+                            .collect();
+                        let actual = surface_eval_vjp(&patch, &us, &vs, &seed).unwrap();
+                        let mut expected_p = [0.0; 4];
+                        let mut expected_u = Vec::with_capacity(count);
+                        let mut expected_v = Vec::with_capacity(count);
+                        for ((&u, &v), &g) in us.iter().zip(&vs).zip(&seed) {
+                            expected_u.push(8.0 * v * g);
+                            expected_v.push(8.0 * u * g);
+                            for (dst, b) in expected_p.iter_mut().zip([
+                                (1.0 - u) * (1.0 - v),
+                                (1.0 - u) * v,
+                                u * (1.0 - v),
+                                u * v,
+                            ]) {
+                                *dst += b * g;
+                            }
+                        }
+                        assert_eq!(actual.grad_u, expected_u);
+                        assert_eq!(actual.grad_v, expected_v);
+                        assert_eq!(actual.grad_ctrlpts, expected_p);
+                    }
+                    assert_eq!(
+                        LAST_RANGE_CHUNK_COUNT.get(),
+                        expected_chunks,
+                        "work={work}, count={count}"
+                    );
+                }
+            }
+        });
+}

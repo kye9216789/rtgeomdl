@@ -108,12 +108,15 @@ checks the entire path independently. With midpoint height `h`, the path
 satisfies `y = h(1 - x²)`. Minimizing `z + h²(1 - z)²` for `z = x²` in
 [0, 1] gives the squared distance to the origin. Speed peaks at the
 endpoints and acceleration is constant. These formulas assume this path
-family and uniform parameter speed.
+family and uniform parameter speed. The example evaluates these analytic
+formulas in FP64. Rounding can hide tiny violations at a limit, so passing
+the checks does not certify safety.
 
 After one step per row, row 2 crosses the disk and row 3 violates all
 three limits. A straight path has zero lateral gradient by symmetry.
-The selective retry offsets colliding paths to one side and increases
-travel time for speed or acceleration failures. It replaces a row only
+The selective retry sets the midpoint height of colliding paths to 0.33 m
+and multiplies travel time by 1.5 for speed or acceleration failures.
+It replaces a row only
 when both solver diagnostics and the independent checks pass.
 
 | Strategy | Accepted | Total row-steps | Worst penetration (m) | Worst speed excess (m/s) | Worst acceleration excess (m/s²) |
@@ -125,6 +128,11 @@ when both solver diagnostics and the independent checks pass.
 Both restarts use fresh solver state. The uniform restart gives four rows
 two more inner steps each. The selective restart gives two rows four each.
 This counts row-steps only. Setup, diagnostics and batching costs vary, so
-equal work here does not establish equal runtime. The selective strategy
-also changes the starting points. These four CPU float64 cases illustrate
-a recovery policy, with no guarantee for other paths or obstacles.
+equal row-step counts do not establish equal runtime.
+
+For these two failed CPU rows, repairing the starting points alone was
+enough. In a separate check, `solve(repaired, 0)` accepted both rows (2/2).
+Giving each unmodified failed row four more steps with
+`solve(first.rows[~first.accepted], 4)` recovered neither (0/2).
+The example therefore gives no evidence that reallocating steps alone
+improves feasibility.

@@ -16,7 +16,9 @@ pub(crate) use bspline_systems::{
     fairness_sqrt_rows, surface_fairness_energy_and_grad, surface_fairness_lower_triplets,
     relative_gap, SmoothRun, SpanTransform,
 };
-pub(crate) use dense_faer::{solve_dense_constrained_qr, svd_dense, DenseQrNormal};
+pub(crate) use dense_faer::{
+    solve_dense_constrained_qr, solve_dense_minimum_norm, svd_dense, DenseQrNormal,
+};
 #[cfg(feature = "diff")]
 pub(crate) use dense_faer::ThinQrPlan;
 pub use dense_faer::{solve_dense_llt, solve_dense_lu, solve_dense_qr_lstsq, symmetric_eigen_dense};

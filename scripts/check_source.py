@@ -1,4 +1,11 @@
-"""Check distribution and Rust safety invariants from a clean source checkout."""
+"""Check the source invariants available in a public checkout.
+
+Checks release stripping, the core's unsafe-code lint, the error enum's
+attribute and ordinary qualified faer references outside the linalg module.
+CI also runs type-resolved Clippy checks separately. The workspace-only
+check_design_compliance.py uses DESIGN.md for DAG ranks and additionally
+checks kernel reuse, GIL boundaries and broken geomdl oracles.
+"""
 
 from pathlib import Path
 import re
@@ -6,6 +13,48 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "crates/rtgeomdl-core/src"
+RUST_TOKEN = re.compile(
+    r"""
+    (?P<line_comment>//[^\n]*)
+    | (?P<block_comment>/\*)
+    | (?P<raw_string>(?:br|cr|r)(?P<hashes>\#*)")
+    | "(?:\\[\s\S]|[^"\\])*"
+    | '(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'
+    | (?:r\#)?[^\W\d]\w*
+    | ::
+    | \S
+    """,
+    re.VERBOSE,
+)
+BLOCK_COMMENT_MARKER = re.compile(r"/\*|\*/")
+
+
+def qualified_faer_offset(source: str) -> int | None:
+    """Locate a faer identifier followed by ::, ignoring Rust trivia."""
+    pos = 0
+    faer_offset = None
+    while match := RUST_TOKEN.search(source, pos):
+        token = match.group()
+        pos = match.end()
+        if match.group("line_comment"):
+            continue
+        if match.group("block_comment"):
+            depth = 1
+            pos = len(source)
+            for marker in BLOCK_COMMENT_MARKER.finditer(source, match.end()):
+                depth += 1 if marker.group() == "/*" else -1
+                if depth == 0:
+                    pos = marker.end()
+                    break
+            continue
+        if match.group("raw_string"):
+            closing = '"' + match.group("hashes")
+            end = source.find(closing, pos)
+            pos = len(source) if end == -1 else end + len(closing)
+        if token == "::" and faer_offset is not None:
+            return faer_offset
+        faer_offset = match.start() if token in ("faer", "r#faer") else None
+    return None
 
 
 def check_source():
@@ -20,7 +69,7 @@ def check_source():
     ):
         raise ValueError("The core must forbid unsafe code")
     if not re.search(
-        r"^#\[non_exhaustive\]\s+pub enum NurbsError\b",
+        r"^#\[non_exhaustive\]\s+(?:#\[[^\]]*\]\s+)*pub enum NurbsError\b",
         (CORE / "error.rs").read_text(),
         re.M,
     ):
@@ -28,12 +77,19 @@ def check_source():
     for path in CORE.rglob("*.rs"):
         if path.relative_to(CORE).parts[0] == "linalg":
             continue
-        for number, line in enumerate(path.read_text().splitlines(), 1):
-            if re.search(r"\bfaer::", line.partition("//")[0]):
-                raise ValueError(
-                    f"{path}:{number}: use the linalg module for faer calls"
-                )
+        source = path.read_text()
+        offset = qualified_faer_offset(source)
+        if offset is not None:
+            number = source.count("\n", 0, offset) + 1
+            raise ValueError(f"{path}:{number}: use the linalg module for faer calls")
 
 
 if __name__ == "__main__":
     check_source()
+    print("Public source checks passed.")
+    if (ROOT / "DESIGN.md").is_file() and (
+        ROOT / "scripts/check_design_compliance.py"
+    ).is_file():
+        print("Run python3 scripts/check_design_compliance.py for the workspace design checks.")
+    else:
+        print("Workspace design checks require the local DESIGN.md and its checker.")

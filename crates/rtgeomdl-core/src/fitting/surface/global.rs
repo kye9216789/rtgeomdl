@@ -260,10 +260,15 @@ fn solve_lsq_axis_multi_rhs(
     smoothing_lambda: f64,
 ) -> Result<Vec<f64>, NurbsError> {
     let m = params.len();
+    // Piecewise-linear basis functions have no spanwise second-derivative penalty.
+    let smoothing_lambda = if degree <= 1 { 0.0 } else { smoothing_lambda };
     if num_ctrlpts == m && smoothing_lambda == 0.0 {
         return solve_collocation_multi_rhs(params, knots, degree, rhs, n_rhs);
     }
-    if smoothing_lambda >= 1e12 {
+    // The normal equations lose data precision as the fairness penalty
+    // grows on the normalized parameter domain. Switch while the data
+    // still resolves the affine nullspace of the penalty.
+    if smoothing_lambda >= 1e6 {
         return solve_lsq_axis_qr_multi_rhs(
             params,
             knots,
@@ -549,4 +554,126 @@ pub fn approximate_surface(
         max_error,
         rms_error,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn validation_197_smoothing_transition() {
+    let params = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let rhs: Vec<_> = params
+        .iter()
+        .flat_map(|&u| {
+            let x = u - 0.5;
+            [1.0 + 3.0 * x + 4.0 * x * x, -2.0 + 2.0 * x - 3.0 * x * x]
+        })
+        .collect();
+    for lambda in [
+        1e6_f64.next_down(),
+        1e6,
+        1e6_f64.next_up(),
+        1e12_f64.next_down(),
+        1e12,
+        1e12_f64.next_up(),
+    ] {
+        for pin in [false, true] {
+            let result =
+                solve_lsq_axis_multi_rhs(&params, &knots, 2, 3, &rhs, 2, pin, lambda).unwrap();
+            for (d, (offset, slope, curvature)) in
+                [(1.0, 3.0, 4.0), (-2.0, 2.0, -3.0)].into_iter().enumerate()
+            {
+                // In x=u-1/2, the unpinned modes 1, x and x²-E[x²]
+                // are orthogonal on this sample grid. For pinned endpoints
+                // the sole free mode is x²-1/4. Both have penalty 4*lambda.
+                let center = if pin { 0.25 } else { 0.125 };
+                let ss: f64 = params
+                    .iter()
+                    .map(|&u| ((u - 0.5_f64).powi(2) - center).powi(2))
+                    .sum();
+                let quad = curvature * ss / (ss + 4.0 * lambda);
+                for (j, x) in [-0.5, 0.0, 0.5].into_iter().enumerate() {
+                    let square = if j == 1 { -0.25 } else { 0.25 };
+                    let expected =
+                        offset + slope * x + curvature * center + quad * (square - center);
+                    let err = (result[j * 2 + d] - expected).abs();
+                    assert!(
+                        err < 1e-8,
+                        "lambda={lambda:?}, pin={pin}, d={d}, j={j}: {err:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn validation_197_linear_axis_ignores_zero_fairness() {
+    let params = [0.0, 0.125, 0.375, 0.625, 0.875, 1.0];
+    let knots = [0.0, 0.0, 0.375, 0.75, 1.0, 1.0];
+    let rhs = [
+        1.0, -3.0, 2.0, 7.0, -1.0, 5.0, 4.0, -2.0, 0.0, -5.0, 3.0, 0.0,
+    ];
+    for pin in [false, true] {
+        let unsmoothed =
+            solve_lsq_axis_multi_rhs(&params, &knots, 1, 4, &rhs, 2, pin, 0.0).unwrap();
+        for lambda in [1e6, 1e12, f64::MAX] {
+            let fit =
+                solve_lsq_axis_multi_rhs(&params, &knots, 1, 4, &rhs, 2, pin, lambda).unwrap();
+            assert_eq!(fit, unsmoothed, "pin={pin} lambda={lambda}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn validation_197_multispan_smoothing_transition() {
+    let params = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0];
+    let knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+    let xs: Vec<_> = params.iter().map(|&u| u - 0.5_f64).collect();
+    let mean_x2 = xs.iter().map(|x| x * x).sum::<f64>() / xs.len() as f64;
+    let odd_projection =
+        xs.iter().map(|x| x * x * x.abs()).sum::<f64>() / (mean_x2 * xs.len() as f64);
+    // Four orthogonal data modes. Both nonaffine modes have integral
+    // squared second derivative 4, and their cross integral vanishes.
+    let even = |x: f64| x * x - mean_x2;
+    let odd = |x: f64| x * x.abs() - odd_projection * x;
+    let even_ss: f64 = xs.iter().map(|&x| even(x).powi(2)).sum();
+    let odd_ss: f64 = xs.iter().map(|&x| odd(x).powi(2)).sum();
+    let rhs: Vec<_> = xs
+        .iter()
+        .flat_map(|&x| {
+            [
+                1.0 + 3.0 * x + 4.0 * even(x) + 6.0 * odd(x),
+                -2.0 + 2.0 * x - 3.0 * even(x) - 2.0 * odd(x),
+            ]
+        })
+        .collect();
+    for lambda in [1e6_f64.next_down(), 1e6, 1e6_f64.next_up()] {
+        let result =
+            solve_lsq_axis_multi_rhs(&params, &knots, 2, 4, &rhs, 2, false, lambda).unwrap();
+        for (d, (a, b, c, e)) in [(1.0, 3.0, 4.0, 6.0), (-2.0, 2.0, -3.0, -2.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let c = c * even_ss / (even_ss + 4.0 * lambda);
+            let e = e * odd_ss / (odd_ss + 4.0 * lambda);
+            let value = |x| a + b * x + c * even(x) + e * odd(x);
+            let derivative = |x: f64| b + 2.0 * c * x + e * (2.0 * x.abs() - odd_projection);
+            // Endpoints and endpoint derivatives specify this C1 quadratic spline.
+            let expected = [
+                value(-0.5),
+                value(-0.5) + derivative(-0.5) / 4.0,
+                value(0.5) - derivative(0.5) / 4.0,
+                value(0.5),
+            ];
+            for (i, want) in expected.into_iter().enumerate() {
+                let err = (result[i * 2 + d] - want).abs();
+                assert!(
+                    err < 2e-8,
+                    "lambda={lambda:?}, control={i}, channel={d}: {err:e}"
+                );
+            }
+        }
+    }
 }

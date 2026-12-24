@@ -3,16 +3,16 @@
 use libfuzzer_sys::fuzz_target;
 use rtgeomdl_core::NurbsCurve;
 
-fn read_f64_vec(bytes: &[u8], count: usize) -> (Vec<f64>, &[u8]) {
-    let take = (count * 8).min(bytes.len() - (bytes.len() % 8));
-    let mut out = Vec::with_capacity(take / 8);
-    for chunk in bytes[..take].chunks_exact(8) {
-        out.push(f64::from_le_bytes(chunk.try_into().unwrap()));
-    }
-    (out, &bytes[take..])
-}
+use rtgeomdl_fuzz::read_f64_vec;
 
 fuzz_target!(|data: &[u8]| {
+    let Some((&mode, data)) = data.split_first() else {
+        return;
+    };
+    if mode & 1 != 0 {
+        rtgeomdl_fuzz::curve::check(data);
+        return;
+    }
     if data.len() < 4 {
         return;
     }

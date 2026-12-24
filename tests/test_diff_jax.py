@@ -70,13 +70,13 @@ def test_jax_tier1_curve_jit_vmap_check_grads_and_bcoo(rational: bool, deriv_ord
         p_batch = jnp.stack([ctrlpts, ctrlpts * 1.4 + 0.2], axis=0)
         w_batch = jnp.stack([weights, weights * 0.8 + 0.1], axis=0)
         vout = jax.jit(jax.vmap(eval_fn))(p_batch, w_batch)
-        np.testing.assert_allclose(np.asarray(vout[0]), np.asarray(jitted(ctrlpts, weights)), atol=1e-13)
+        np.testing.assert_allclose(np.asarray(vout[0]), np.asarray(jitted(ctrlpts, weights)), atol=1e-13, rtol=0)
     else:
         check_grads(jitted, (ctrlpts,), order=2 if deriv_order <= 1 else 1, modes=["rev"], eps=1e-6)
         if deriv_order == 0:
             bcoo = rtj.basis_matrix_jax_bcoo(knots, deg, params_np)
             np.testing.assert_allclose(
-                np.asarray(bcoo @ ctrlpts), np.asarray(jitted(ctrlpts)), atol=1e-13
+                np.asarray(bcoo @ ctrlpts), np.asarray(jitted(ctrlpts)), atol=1e-13, rtol=0
             )
 
 
@@ -428,7 +428,7 @@ def test_jax_edge_cases_float32_empty_batch_singular_and_auto_lsq() -> None:
     assert bool(jnp.all(jnp.isfinite(gx_d)))
     assert bool(jnp.all(jnp.isfinite(gp_d)))
     assert bool(jnp.all(jnp.isfinite(gw_d)))
-    np.testing.assert_allclose(np.asarray(gx_d[1]), np.zeros(2), atol=1e-14)
+    np.testing.assert_allclose(np.asarray(gx_d[1]), np.zeros(2), atol=1e-14, rtol=0)
 
     gx_p, gp_p, gw_p = jax.grad(
         lambda x_, p_, w_: jnp.sum(rtj.project_curve(x_, p_, k_arc, 2, w_)[0]),
@@ -437,7 +437,7 @@ def test_jax_edge_cases_float32_empty_batch_singular_and_auto_lsq() -> None:
     assert bool(jnp.all(jnp.isfinite(gx_p)))
     assert bool(jnp.all(jnp.isfinite(gp_p)))
     assert bool(jnp.all(jnp.isfinite(gw_p)))
-    np.testing.assert_allclose(np.asarray(gx_p[0]), np.zeros(2), atol=1e-14)
+    np.testing.assert_allclose(np.asarray(gx_p[0]), np.zeros(2), atol=1e-14, rtol=0)
 
     t = np.linspace(0.0, 1.0, 12, dtype=np.float64)
     pts_auto = jnp.array(np.column_stack([t, np.sin(2.0 * t)]), dtype=jnp.float64)
@@ -484,7 +484,7 @@ def test_jax_edge_cases_float32_empty_batch_singular_and_auto_lsq() -> None:
     s_out = jax.jit(jax.vmap(surf_fn))(
         jnp.stack([s_ctrl, s_ctrl * 1.2]), jnp.stack([s_w, s_w * 0.9])
     )
-    np.testing.assert_allclose(np.asarray(s_out[0]), np.asarray(surf_fn(s_ctrl, s_w)), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(s_out[0]), np.asarray(surf_fn(s_ctrl, s_w)), atol=1e-13, rtol=0)
 
     u_batch = jnp.array([[0.15, 0.72], [0.25, 0.81]], dtype=jnp.float64)
     p_batch = jnp.stack([p_f64, p_f64 * 1.15 + 0.1], axis=0)
@@ -502,9 +502,9 @@ def test_jax_edge_cases_float32_empty_batch_singular_and_auto_lsq() -> None:
         lambda u_, p_, w_: jnp.sum(rtj.eval_curve(u_, p_, knots, deg, w_) ** 2),
         argnums=(0, 1, 2),
     )(u_batch[0], p_batch[0], w_batch[0])
-    np.testing.assert_allclose(np.asarray(gu_v[0]), np.asarray(gu_0), atol=1e-12)
-    np.testing.assert_allclose(np.asarray(gp_v[0]), np.asarray(gp_0), atol=1e-12)
-    np.testing.assert_allclose(np.asarray(gw_v[0]), np.asarray(gw_0), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(gu_v[0]), np.asarray(gu_0), atol=1e-12, rtol=0)
+    np.testing.assert_allclose(np.asarray(gp_v[0]), np.asarray(gp_0), atol=1e-12, rtol=0)
+    np.testing.assert_allclose(np.asarray(gw_v[0]), np.asarray(gw_0), atol=1e-12, rtol=0)
 
     x_mix32 = jnp.array([[0.75, 0.95, 0.4]], dtype=jnp.float32)
     d_mix = rtj.project_curve_distance(x_mix32, p_f64, knots, deg, w_f64, squared=True)
@@ -525,7 +525,7 @@ def test_jax_extreme_stability_int_promotion_f16_and_extreme_scales() -> None:
         2,
     )
     assert jnp.issubdtype(y_int.dtype, jnp.floating)
-    np.testing.assert_allclose(np.asarray(y_int), np.array([[1.0, 1.75]]), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(y_int), np.array([[1.0, 1.75]]), atol=1e-6, rtol=0)
 
     fit_int, _, _ = rtj.fit_curve_lsq(
         jnp.array([[0, 0], [1, 2], [2, 1], [3, 3], [4, 0]], dtype=jnp.int32), 2, 4
@@ -607,7 +607,7 @@ def test_jax_tier1_broadcast_subnormal_and_disjoint_weights() -> None:
     out = fc(cp_b, w_s)
     assert out.shape == (3, 5, 3)
     for b in range(3):
-        np.testing.assert_allclose(np.asarray(out[b]), np.asarray(fc(cp_b[b], w_s)), atol=1e-13)
+        np.testing.assert_allclose(np.asarray(out[b]), np.asarray(fc(cp_b[b], w_s)), atol=1e-13, rtol=0)
 
     cp_2 = jnp.asarray(rng.standard_normal((2, 1, 4, 3)), dtype=jnp.float64)
     w_2 = jnp.asarray(1.0 + 0.3 * np.abs(rng.standard_normal((3, 4))), dtype=jnp.float64)
@@ -684,7 +684,7 @@ def test_jax_tier1_broadcast_subnormal_and_disjoint_weights() -> None:
     cpm = jnp.array([[0.0, 0.0], [1.0, 2.0], [3.0, 0.0]], dtype=jnp.float64)
     wm = jnp.array([1e200, 1e-200, 1e200], dtype=jnp.float64)
     ym = fn_m(cpm, wm)
-    np.testing.assert_allclose(np.asarray(ym), np.array([[1.0, 2.0]]), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(ym), np.array([[1.0, 2.0]]), atol=1e-13, rtol=0)
     gm_p, gm_w = jax.grad(lambda c, w: jnp.sum(fn_m(c, w)), argnums=(0, 1))(cpm, wm)
     assert bool(jnp.all(jnp.isfinite(gm_p))) and bool(jnp.all(jnp.isfinite(gm_w)))
 
@@ -1467,9 +1467,9 @@ def test_jax_hodograph_matrix_parity_and_bcoo() -> None:
         rtj.hodograph_matrix(knots, deg, 1, dtype=jnp.int32)
 
     kv_bf16 = jnp.asarray([0.0, 0.0, 1.0, 1.0], dtype=jnp.bfloat16)
-    np.testing.assert_allclose(np.asarray(rtj.hodograph_matrix(kv_bf16, 1, 1)), [[-1.0, 1.0]])
+    np.testing.assert_allclose(np.asarray(rtj.hodograph_matrix(kv_bf16, 1, 1)), [[-1.0, 1.0]], atol=0, rtol=0)
     np.testing.assert_allclose(
-        np.asarray(rtj.hodograph_matrix_jax_bcoo(kv_bf16, 1, 1).todense()), [[-1.0, 1.0]]
+        np.asarray(rtj.hodograph_matrix_jax_bcoo(kv_bf16, 1, 1).todense()), [[-1.0, 1.0]], atol=0, rtol=0
     )
     with pytest.raises(TypeError):
         rt.NurbsCurve(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -73,6 +75,32 @@ def test_core_curve_eval_and_ders_vjp_jvp_parity(rational: bool) -> None:
         rhs_d += float(np.sum(vjp_d.grad_weights * tan_w))
     assert abs(lhs_d - rhs_d) < 1e-11 * max(1.0, abs(lhs_d), abs(rhs_d))
 
+    from scipy.interpolate import BSpline
+
+    # A cubic is polynomial inside each of these sampled knot spans.
+    # Evaluate its basis at u + i*h*du through the exact local Taylor
+    # polynomial, then propagate the control/weight perturbations through
+    # the rational quotient. The small complex step avoids subtraction.
+    basis = BSpline(curve.knots, np.eye(tan_p.shape[0]), curve.degree)
+    h = 1e-24
+    delta = 1j * h * tan_u[:, None]
+    controls = curve.ctrlpts + 1j * h * tan_p
+    weights = curve.weights + 1j * h * tan_w if rational else np.ones(len(tan_p))
+    jets = []
+    mass_derivatives = []
+    for k in range(3):
+        row = sum(basis(params, nu=k + j) * delta**j / math.factorial(j)
+                  for j in range(curve.degree - k + 1))
+        weighted = row * weights
+        num = weighted @ controls
+        mass_derivatives.append(weighted.sum(axis=-1, keepdims=True))
+        for j in range(1, k + 1):
+            num -= math.comb(k, j) * mass_derivatives[j] * jets[k - j]
+        jets.append(num / mass_derivatives[0])
+    expected = np.stack(jets, axis=1).imag / h
+    np.testing.assert_allclose(jvp, expected[:, 0, :], atol=1e-13, rtol=1e-13)
+    np.testing.assert_allclose(jvp_d, expected, atol=1e-11, rtol=1e-13)
+
 
 @pytest.mark.parametrize("rational", [False, True])
 def test_core_surface_eval_grid_ders1_and_projection_vjp(rational: bool) -> None:
@@ -110,8 +138,8 @@ def test_core_surface_eval_grid_ders1_and_projection_vjp(rational: bool) -> None
         grad_dist=grad_d,
         squared_dist=True,
     )
-    np.testing.assert_allclose(dvjp.grad_targets, pvjp.grad_targets, atol=1e-13)
-    np.testing.assert_allclose(dvjp.grad_ctrlpts, pvjp.grad_ctrlpts, atol=1e-13)
+    np.testing.assert_allclose(dvjp.grad_targets, pvjp.grad_targets, atol=1e-13, rtol=0)
+    np.testing.assert_allclose(dvjp.grad_ctrlpts, pvjp.grad_ctrlpts, atol=1e-13, rtol=0)
     assert pvjp.singular.shape == (2,)
     assert not np.any(pvjp.singular)
 
@@ -121,7 +149,7 @@ def test_core_lsq_diff_plans_and_f_contiguous_rejection() -> None:
     pts = np.ascontiguousarray(np.column_stack([t, np.sin(3.0 * t), np.cos(2.0 * t)]))
     plan, curve = rt.CurveLsqDiffPlan.from_points(pts, 3, 7, pin_endpoints=True, smoothing_lambda=0.01)
     solved = plan.solve(pts)
-    np.testing.assert_allclose(solved, curve.ctrlpts, atol=1e-13)
+    np.testing.assert_allclose(solved, curve.ctrlpts, atol=1e-13, rtol=0)
 
     gp = np.sin(np.arange(7 * 3, dtype=np.float64)).reshape(7, 3)
     dq = np.cos(np.arange(16 * 3, dtype=np.float64)).reshape(16, 3)
@@ -134,7 +162,7 @@ def test_core_lsq_diff_plans_and_f_contiguous_rejection() -> None:
     uu, vv = np.meshgrid(u, v, indexing="ij")
     grid = np.ascontiguousarray(np.stack([uu, vv, np.sin(uu) * np.cos(vv)], axis=-1))
     splan, surf = rt.SurfaceLsqDiffPlan.from_grid(grid, 2, 2, 5, 4, pin_endpoints=False, smoothing_lambda=0.02)
-    np.testing.assert_allclose(splan.solve(grid), surf.ctrlpts, atol=1e-13)
+    np.testing.assert_allclose(splan.solve(grid), surf.ctrlpts, atol=1e-13, rtol=0)
 
     f_pts = np.asfortranarray(pts)
     with pytest.raises(ValueError, match="C-contiguous"):
@@ -142,7 +170,7 @@ def test_core_lsq_diff_plans_and_f_contiguous_rejection() -> None:
     with pytest.raises(ValueError, match="C-contiguous"):
         rt.curve_eval_vjp(curve, np.array([0.2, 0.6]), np.asfortranarray(np.ones((2, 3))))
     assert splan.pin_endpoints is False
-    assert splan.smoothing_lambda == pytest.approx(0.02)
+    assert splan.smoothing_lambda == 0.02
 
 
 def test_core_diff_ffi_shape_validation_and_audit_regressions() -> None:
@@ -201,7 +229,7 @@ def test_core_diff_ffi_shape_validation_and_audit_regressions() -> None:
         crv_6x2, target_open, np.ascontiguousarray(proj_open.params), grad_u=np.array([1.0])
     )
     assert list(vjp_open.clamped) == [True]
-    np.testing.assert_allclose(vjp_open.grad_targets, np.zeros((1, 2)), atol=1e-15)
+    np.testing.assert_allclose(vjp_open.grad_targets, np.zeros((1, 2)), atol=1e-15, rtol=0)
 
     kink_crv = rt.NurbsCurve(
         2,
@@ -221,7 +249,7 @@ def test_core_diff_ffi_shape_validation_and_audit_regressions() -> None:
     )
     assert list(r_exact.clamped) == [True]
     assert list(r_left.clamped) == [True]
-    np.testing.assert_allclose(r_left.grad_targets, r_exact.grad_targets, atol=1e-11)
+    np.testing.assert_allclose(r_left.grad_targets, r_exact.grad_targets, atol=1e-11, rtol=0)
 
     strip = rt.NurbsSurface(
         1,
@@ -247,7 +275,7 @@ def test_core_diff_ffi_shape_validation_and_audit_regressions() -> None:
     )
     assert list(v1.singular) == [False]
     assert list(v2.singular) == [False]
-    np.testing.assert_allclose(v2.grad_targets, np.array([[1e-3, 1e3, 0.0]]), atol=1e-10)
+    np.testing.assert_allclose(v2.grad_targets, np.array([[1e-3, 1e3, 0.0]]), atol=1e-10, rtol=0)
 
     pts_huge = np.array(
         [[-1e308, -1e308], [-5e307, -2e307], [-1e307, 1e307], [1e307, -1e307], [5e307, 2e307], [1e308, 1e308]],

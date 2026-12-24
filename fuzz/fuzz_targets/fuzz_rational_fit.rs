@@ -4,6 +4,13 @@ use libfuzzer_sys::fuzz_target;
 use rtgeomdl_core::{fit_rational_curve, RationalFitOptions};
 
 fuzz_target!(|data: &[u8]| {
+    let Some((&mode, data)) = data.split_first() else {
+        return;
+    };
+    if mode & 1 != 0 {
+        rtgeomdl_fuzz::fit::check(data);
+        return;
+    }
     if data.len() < 4 {
         return;
     }

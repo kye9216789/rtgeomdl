@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -271,21 +272,64 @@ def test_batched_empty_extreme_scales_and_validation_errors():
 
 def test_batched_vjp_bitwise_thread_determinism():
     script = """
+import json
+import os
+
+thread_env = {
+    name: os.environ.get(name) for name in
+    ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+}
+
 import numpy as np
 import rtgeomdl as rg
+from scipy.interpolate import BSpline
 
 rng = np.random.default_rng(777)
-B, n_ctrl, dim, M = 64, 12, 3, 64
+B, n_ctrl, dim = 64, 12, 3
 deg = 3
 knots = rg.generate_uniform_knots(deg, n_ctrl)
 cp = rng.normal(size=(B, n_ctrl, dim))
 w_b = np.exp(rng.uniform(-0.5, 0.5, size=(B, n_ctrl)))
 w_s = w_b[0].copy()
-u = np.linspace(0.0, 1.0, M)
-g_c = rng.normal(size=(B, M, dim))
-g_d = rng.normal(size=(B, M, 3, dim))
 
-vc = rg.curve_eval_vjp_batch(knots, deg, cp, u, g_c, weights=w_s)
+def threshold_samples(work_per_sample):
+    # These calls have one tile. The batched point VJPs estimate work as
+    # B * (64 + samples * support * per-basis cost).
+    threshold = 240_000
+    first_parallel = (threshold - 64 * B + B * work_per_sample - 1) // (B * work_per_sample)
+    return first_parallel - 1, first_parallel
+
+def reference(basis, basis_derivatives, controls, weights, cotangents):
+    weighted_basis = basis * weights.ravel()
+    controls_flat = controls.reshape(len(controls), weights.size, -1)
+    mass = weighted_basis.sum(axis=-1)
+    fractions = weighted_basis / mass[:, None]
+    foot = np.einsum("mn,bnd->bmd", fractions, controls_flat)
+    residual = controls_flat[:, None, :, :] - foot[:, :, None, :]
+    contracted = np.einsum("bmnd,bmd->bmn", residual, cotangents)
+    du = [
+        np.einsum("mn,bmn->m", derivative * weights.ravel() / mass[:, None], contracted)
+        for derivative in basis_derivatives
+    ]
+    dc = np.einsum("mn,bmd->bnd", fractions, cotangents)
+    dw = np.einsum("mn,bmn->n", basis / mass[:, None], contracted)
+    return (*du, dc.reshape(controls.shape), dw.reshape(weights.shape))
+
+def check(actual, expected):
+    for a, e in zip(actual, expected, strict=True):
+        assert a.shape == e.shape
+        np.testing.assert_allclose(a, e, atol=1e-11, rtol=1e-12, equal_nan=False)
+
+curve_basis = BSpline(knots, np.eye(n_ctrl), deg)
+arrays = []
+for n_samples in threshold_samples((deg + 1) * (dim + 3)):
+    u = np.linspace(0.0, 1.0, n_samples)
+    g_c = rng.normal(size=(B, n_samples, dim))
+    vc = rg.curve_eval_vjp_batch(knots, deg, cp, u, g_c, weights=w_s)
+    got = (vc.grad_u, vc.grad_ctrlpts, vc.grad_weights)
+    check(got, reference(curve_basis(u), [curve_basis(u, nu=1)], cp, w_s, g_c))
+    arrays.extend(got)
+g_d = rng.normal(size=(B, u.size, 3, dim))
 vd = rg.curve_eval_ders_vjp_batch(knots, deg, cp, u, 2, g_d, weights=w_b)
 
 pu, pv, nu, nv = 3, 3, 6, 6
@@ -296,33 +340,60 @@ sw_b = np.exp(rng.uniform(-0.5, 0.5, size=(B, nu, nv)))
 sw_s = sw_b[0].copy()
 us = np.linspace(0.0, 1.0, 16)
 vs = np.linspace(0.0, 1.0, 16)
-g_sp = rng.normal(size=(B, 16, dim))
 g_sg = rng.normal(size=(B, 16, 16, dim))
 
 sp = rg.eval_surfaces_batch(ku, kv, pu, pv, scp, us, vs, weights=sw_b)
 sg = rg.eval_surfaces_grid_batch(ku, kv, pu, pv, scp, us, vs, weights=sw_b)
-vsp = rg.surface_eval_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_sp, weights=sw_s)
 vsg = rg.surface_eval_grid_vjp_batch(ku, kv, pu, pv, scp, us, vs, g_sg, weights=sw_s)
+
+def tensor_basis(u, v):
+    return np.einsum("mi,mj->mij", u, v).reshape(len(u), nu * nv)
+
+bu = BSpline(ku, np.eye(nu), pu)
+bv = BSpline(kv, np.eye(nv), pv)
+for n_samples in threshold_samples((pu + 1) * (pv + 1) * (dim + 4)):
+    u_pts = np.linspace(0.0, 1.0, n_samples)
+    v_pts = rng.permutation(u_pts)
+    g_sp = rng.normal(size=(B, n_samples, dim))
+    vsp = rg.surface_eval_vjp_batch(ku, kv, pu, pv, scp, u_pts, v_pts, g_sp, weights=sw_s)
+    got = (vsp.grad_u, vsp.grad_v, vsp.grad_ctrlpts, vsp.grad_weights)
+    u_basis, v_basis = bu(u_pts), bv(v_pts)
+    expected = reference(
+        tensor_basis(u_basis, v_basis),
+        [tensor_basis(bu(u_pts, nu=1), v_basis), tensor_basis(u_basis, bv(v_pts, nu=1))],
+        scp, sw_s, g_sp,
+    )
+    check(got, expected)
+    arrays.extend(got)
 
 import hashlib
 h = hashlib.sha256()
 for arr in (
-    vc.grad_u, vc.grad_ctrlpts, vc.grad_weights,
+    *arrays,
     vd.grad_u, vd.grad_ctrlpts, vd.grad_weights,
     sp, sg,
-    vsp.grad_u, vsp.grad_v, vsp.grad_ctrlpts, vsp.grad_weights,
     vsg.grad_u, vsg.grad_v, vsg.grad_ctrlpts, vsg.grad_weights,
 ):
     h.update(np.ascontiguousarray(arr).tobytes())
-print(h.hexdigest())
+print(json.dumps({"environment": thread_env, "digest": h.hexdigest()}))
 """
     digests = []
     for threads in ("1", "2", "4", "8"):
-        env = os.environ.copy()
-        env["RAYON_NUM_THREADS"] = threads
-        out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True).strip()
-        digests.append(out)
-    assert len(set(digests)) == 1, f"Non-deterministic across threads: {digests}"
+        expected_env = {
+            "RAYON_NUM_THREADS": threads,
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+        }
+        out = subprocess.check_output(
+            [sys.executable, "-c", script], env={**os.environ, **expected_env}, text=True, timeout=60,
+        )
+        result = json.loads(out)
+        assert result["environment"] == expected_env
+        digests.append(result["digest"])
+    # The digest verifies reproducibility under these settings. Native planner
+    # coverage belongs to the feature-enabled Rust tests.
+    assert len(set(digests)) == 1, f"Non-deterministic across thread settings: {digests}"
 
 
 def test_batched_weight_r1_extreme_scale_translation_and_error_regressions():

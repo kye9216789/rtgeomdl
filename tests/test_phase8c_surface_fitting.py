@@ -29,7 +29,7 @@ def test_a9_4_interpolate_surface_exact_recovery_and_geomdl_parity():
 
     u_bar, v_bar = rg.parameterize_grid(grid, method="chord")
     eval_grid = srf.eval_grid(u_bar, v_bar)
-    assert np.allclose(eval_grid, grid, atol=1e-12)
+    assert np.allclose(eval_grid, grid, atol=1e-12, rtol=0)
 
     nu, nv = 6, 5
     u_unif = np.linspace(0.0, 1.0, nu, dtype=np.float64)
@@ -47,9 +47,9 @@ def test_a9_4_interpolate_surface_exact_recovery_and_geomdl_parity():
     srf_true = rg.NurbsSurface(3, 2, cp_true, ku, kv)
     sampled = srf_true.eval_grid(u_unif, v_unif)
     recovered = rg.interpolate_surface(sampled, 3, 2, method="uniform")
-    assert np.allclose(recovered.ctrlpts, cp_true, atol=1e-10)
-    assert np.allclose(recovered.knots_u, ku, atol=1e-14)
-    assert np.allclose(recovered.knots_v, kv, atol=1e-14)
+    assert np.allclose(recovered.ctrlpts, cp_true, atol=1e-10, rtol=0)
+    assert np.allclose(recovered.knots_u, ku, atol=1e-14, rtol=0)
+    assert np.allclose(recovered.knots_v, kv, atol=1e-14, rtol=0)
 
     flat_pts = grid.reshape(-1, 3).tolist()
     for method, centripetal in [("chord", False), ("centripetal", True)]:
@@ -57,15 +57,15 @@ def test_a9_4_interpolate_surface_exact_recovery_and_geomdl_parity():
         g_srf = geomdl_fitting.interpolate_surface(
             flat_pts, 6, 5, 3, 2, centripetal=centripetal
         )
-        assert np.allclose(rt_srf.knots_u, g_srf.knotvector_u, atol=1e-12)
-        assert np.allclose(rt_srf.knots_v, g_srf.knotvector_v, atol=1e-12)
-        assert np.allclose(rt_srf.ctrlpts.reshape(-1, 3), g_srf.ctrlpts, atol=1e-9)
+        assert np.allclose(rt_srf.knots_u, g_srf.knotvector_u, atol=1e-12, rtol=0)
+        assert np.allclose(rt_srf.knots_v, g_srf.knotvector_v, atol=1e-12, rtol=0)
+        assert np.allclose(rt_srf.ctrlpts.reshape(-1, 3), g_srf.ctrlpts, atol=1e-9, rtol=0)
         for u in (0.0, 0.23, 0.57, 1.0):
             for v in (0.0, 0.31, 0.79, 1.0):
                 assert np.allclose(
                     rt_srf.eval(u, v),
                     g_srf.evaluate_single((u, v)),
-                    atol=1e-9,
+                    atol=1e-9, rtol=0,
                 )
 
     with pytest.raises(rg.NurbsError):
@@ -93,20 +93,20 @@ def test_a9_5_local_interpolate_surface_properties():
         for vk in v_bar[1:-1]:
             assert rg.knot_multiplicity(srf.knots_v, float(vk)) == 2
 
-        assert np.allclose(srf.eval_grid(u_bar, v_bar), grid, atol=1e-12)
+        assert np.allclose(srf.eval_grid(u_bar, v_bar), grid, atol=1e-12, rtol=0)
 
         for uk in u_bar[1:-1]:
             for v_test in (0.15, float(v_bar[2]), 0.82):
                 d_left = srf.eval_ders(float(uk), v_test, 1, side_u="left", side_v="right")
                 d_right = srf.eval_ders(float(uk), v_test, 1, side_u="right", side_v="right")
-                assert np.allclose(d_left[1, 0], d_right[1, 0], atol=1e-11)
-                assert np.allclose(d_left[0, 1], d_right[0, 1], atol=1e-11)
+                assert np.allclose(d_left[1, 0], d_right[1, 0], atol=1e-11, rtol=0)
+                assert np.allclose(d_left[0, 1], d_right[0, 1], atol=1e-11, rtol=0)
         for vk in v_bar[1:-1]:
             for u_test in (0.18, float(u_bar[2]), 0.77):
                 d_left = srf.eval_ders(u_test, float(vk), 1, side_u="right", side_v="left")
                 d_right = srf.eval_ders(u_test, float(vk), 1, side_u="right", side_v="right")
-                assert np.allclose(d_left[1, 0], d_right[1, 0], atol=1e-11)
-                assert np.allclose(d_left[0, 1], d_right[0, 1], atol=1e-11)
+                assert np.allclose(d_left[1, 0], d_right[1, 0], atol=1e-11, rtol=0)
+                assert np.allclose(d_left[0, 1], d_right[0, 1], atol=1e-11, rtol=0)
 
     plane_normal = np.array([0.3, -0.5, 0.8], dtype=np.float64)
     plane_normal /= np.linalg.norm(plane_normal)
@@ -129,7 +129,7 @@ def test_a9_5_local_interpolate_surface_properties():
         small_srf = rg.local_interpolate_surface(small_grid, tangent_method="bessel")
         assert small_srf.num_ctrlpts_u == 2 * small_n
         assert small_srf.num_ctrlpts_v == 2 * small_m
-        assert np.allclose(small_srf.eval_grid(su, sv), small_grid, atol=1e-12)
+        assert np.allclose(small_srf.eval_grid(su, sv), small_grid, atol=1e-12, rtol=0)
 
     big_grid = _sample_surface_grid(9, 9)
     perturbed = big_grid.copy()
@@ -138,24 +138,53 @@ def test_a9_5_local_interpolate_surface_properties():
     pert_srf = rg.local_interpolate_surface(perturbed, tangent_method="bessel")
     ub_base, vb_base = rg.parameterize_grid(big_grid, method="chord")
     ub_pert, vb_pert = rg.parameterize_grid(perturbed, method="chord")
-    far_u = np.linspace(0.0, float(min(ub_base[1], ub_pert[1])), 5, dtype=np.float64)
-    far_v = np.linspace(0.0, float(min(vb_base[1], vb_pert[1])), 5, dtype=np.float64)
+    np.testing.assert_allclose(
+        base_srf.ctrlpts[:2, :2], pert_srf.ctrlpts[:2, :2], atol=1e-12, rtol=0,
+    )
+    np.testing.assert_allclose(
+        base_srf.ctrlpts[0, 0], pert_srf.ctrlpts[0, 0], atol=1e-14, rtol=0,
+    )
+    np.testing.assert_allclose(
+        pert_srf.eval(float(ub_pert[4]), float(vb_pert[4]))
+        - base_srf.eval(float(ub_base[4]), float(vb_base[4])),
+        [0.0, 0.0, 1.5], atol=1e-12, rtol=0,
+    )
+
+    # Reflect the center across its four neighbors' common height. This
+    # preserves every chord and isolates locality from reparameterization.
+    center_height = big_grid[4, 4, 2]
+    for i, j in ((3, 4), (5, 4), (4, 3), (4, 5)):
+        big_grid[i, j, 2] = center_height + 0.75
+    perturbed = big_grid.copy()
+    perturbed[4, 4, 2] += 1.5
+    base_srf = rg.local_interpolate_surface(big_grid, tangent_method="bessel")
+    pert_srf = rg.local_interpolate_surface(perturbed, tangent_method="bessel")
+    ub_base, vb_base = rg.parameterize_grid(big_grid, method="chord")
+    ub_pert, vb_pert = rg.parameterize_grid(perturbed, method="chord")
+    np.testing.assert_allclose(ub_base, ub_pert, atol=1e-14, rtol=0)
+    np.testing.assert_allclose(vb_base, vb_pert, atol=1e-14, rtol=0)
     assert np.allclose(
         base_srf.ctrlpts[0:2, 0:2],
         pert_srf.ctrlpts[0:2, 0:2],
-        atol=1e-12,
+        atol=1e-12, rtol=0,
     )
     assert np.allclose(
         base_srf.ctrlpts[0, 0],
         pert_srf.ctrlpts[0, 0],
-        atol=1e-14,
+        atol=1e-14, rtol=0,
     )
-    assert not np.allclose(
-        base_srf.eval(float(ub_base[4]), float(vb_base[4])),
-        pert_srf.eval(float(ub_pert[4]), float(vb_pert[4])),
-        atol=1e-2,
+    np.testing.assert_allclose(
+        pert_srf.eval(float(ub_pert[4]), float(vb_pert[4]))
+        - base_srf.eval(float(ub_base[4]), float(vb_base[4])),
+        [0.0, 0.0, 1.5], atol=1e-12, rtol=0,
     )
-    assert far_u.shape == (5,) and far_v.shape == (5,)
+    for s in np.linspace(0.0, 1.0, 5):
+        for t in np.linspace(0.0, 1.0, 5):
+            base = base_srf.eval_ders(s * ub_base[1], t * vb_base[1], 1)
+            pert = pert_srf.eval_ders(s * ub_pert[1], t * vb_pert[1], 1)
+            np.testing.assert_allclose(base[0, 0], pert[0, 0], atol=1e-12, rtol=0)
+            np.testing.assert_allclose(base[1, 0], pert[1, 0], atol=1e-11, rtol=0)
+            np.testing.assert_allclose(base[0, 1], pert[0, 1], atol=1e-11, rtol=0)
 
 
 def test_a9_7_approximate_surface_parity_poles_and_smoothing():
@@ -165,14 +194,14 @@ def test_a9_7_approximate_surface_parity_poles_and_smoothing():
     assert "SurfaceFitResult" in repr(exact_approx)
     assert exact_approx.max_error < 1e-11
     assert exact_approx.rms_error < 1e-11
-    assert np.allclose(exact_approx.surface.ctrlpts, exact_interp.ctrlpts, atol=1e-11)
+    assert np.allclose(exact_approx.surface.ctrlpts, exact_interp.ctrlpts, atol=1e-11, rtol=0)
 
     res = rg.approximate_surface(grid, 3, 2, 6, 5, method="chord", pin_endpoints=True)
     srf = res.surface
-    assert np.allclose(srf.eval(0.0, 0.0), grid[0, 0], atol=1e-12)
-    assert np.allclose(srf.eval(1.0, 0.0), grid[-1, 0], atol=1e-12)
-    assert np.allclose(srf.eval(0.0, 1.0), grid[0, -1], atol=1e-12)
-    assert np.allclose(srf.eval(1.0, 1.0), grid[-1, -1], atol=1e-12)
+    assert np.allclose(srf.eval(0.0, 0.0), grid[0, 0], atol=1e-12, rtol=0)
+    assert np.allclose(srf.eval(1.0, 0.0), grid[-1, 0], atol=1e-12, rtol=0)
+    assert np.allclose(srf.eval(0.0, 1.0), grid[0, -1], atol=1e-12, rtol=0)
+    assert np.allclose(srf.eval(1.0, 1.0), grid[-1, -1], atol=1e-12, rtol=0)
     assert res.rms_error <= res.max_error + 1e-15
 
     flat_pts = grid.reshape(-1, 3).tolist()
@@ -190,10 +219,10 @@ def test_a9_7_approximate_surface_parity_poles_and_smoothing():
             ctrlpts_size_v=5,
             centripetal=centripetal,
         )
-        assert np.allclose(rt_res.surface.knots_u, g_srf.knotvector_u, atol=1e-12)
-        assert np.allclose(rt_res.surface.knots_v, g_srf.knotvector_v, atol=1e-12)
+        assert np.allclose(rt_res.surface.knots_u, g_srf.knotvector_u, atol=1e-12, rtol=0)
+        assert np.allclose(rt_res.surface.knots_v, g_srf.knotvector_v, atol=1e-12, rtol=0)
         assert np.allclose(
-            rt_res.surface.ctrlpts.reshape(-1, 3), g_srf.ctrlpts, atol=1e-9
+            rt_res.surface.ctrlpts.reshape(-1, 3), g_srf.ctrlpts, atol=1e-9, rtol=0
         )
 
     nu_p, nv_p = 8, 9
@@ -232,8 +261,8 @@ def test_compat_fitting_surface_parity_against_geomdl():
         uk_g, vl_g = geomdl_fitting.compute_params_surface(
             flat_pts, 8, 6, centripetal=centripetal
         )
-        assert np.allclose(uk_rt, uk_g, atol=1e-12)
-        assert np.allclose(vl_rt, vl_g, atol=1e-12)
+        assert np.allclose(uk_rt, uk_g, atol=1e-12, rtol=0)
+        assert np.allclose(vl_rt, vl_g, atol=1e-12, rtol=0)
 
         srf_i_rt = compat.fitting.interpolate_surface(
             flat_pts, 8, 6, 3, 2, centripetal=centripetal
@@ -241,11 +270,11 @@ def test_compat_fitting_surface_parity_against_geomdl():
         srf_i_g = geomdl_fitting.interpolate_surface(
             flat_pts, 8, 6, 3, 2, centripetal=centripetal
         )
-        assert np.allclose(srf_i_rt.ctrlpts, srf_i_g.ctrlpts, atol=1e-9)
+        assert np.allclose(srf_i_rt.ctrlpts, srf_i_g.ctrlpts, atol=1e-9, rtol=0)
         assert np.allclose(
             srf_i_rt.evaluate_single((0.35, 0.65)),
             srf_i_g.evaluate_single((0.35, 0.65)),
-            atol=1e-9,
+            atol=1e-9, rtol=0,
         )
 
         srf_a_rt = compat.fitting.approximate_surface(
@@ -268,9 +297,9 @@ def test_compat_fitting_surface_parity_against_geomdl():
             ctrlpts_size_v=4,
             centripetal=centripetal,
         )
-        assert np.allclose(srf_a_rt.ctrlpts, srf_a_g.ctrlpts, atol=1e-9)
+        assert np.allclose(srf_a_rt.ctrlpts, srf_a_g.ctrlpts, atol=1e-9, rtol=0)
         assert np.allclose(
             srf_a_rt.evaluate_single((0.42, 0.58)),
             srf_a_g.evaluate_single((0.42, 0.58)),
-            atol=1e-9,
+            atol=1e-9, rtol=0,
         )

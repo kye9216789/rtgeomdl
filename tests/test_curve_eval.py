@@ -203,7 +203,7 @@ def test_find_span_and_basis_funs():
 
     basis = basis_funs(span, 2.5, 2, knots)
     assert np.allclose(basis, np.array([0.125, 0.75, 0.125]), atol=1e-14, rtol=0.0)
-    assert math.isclose(float(np.sum(basis)), 1.0, abs_tol=1e-14)
+    assert math.isclose(float(np.sum(basis)), 1.0, rel_tol=0.0, abs_tol=1e-14)
 
 
 def test_validation_and_non_contiguous_errors():

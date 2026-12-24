@@ -39,10 +39,15 @@ def test_sphere_hole_refinement_within_budget(radius):
     surface = result.surface
     assert np.all(np.isfinite(surface.weights) & (surface.weights > 0))
 
-    # Both points are inside the unsampled disk. Evaluate in the known chart
-    # with SciPy to avoid conflating fit accuracy with native projection stops.
-    x = np.full(2, 23.5 / 48)
-    y = np.array([19.5, 16.5]) / 40
+    # Probe the interior and rim of the unsampled disk plus the parameter
+    # boundaries, using the known chart to avoid native projection stops.
+    angle = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    radial = np.array([0.06, 0.12])[:, None]
+    edge = np.linspace(0, 1, 17)
+    x = np.r_[23.5 / 48, 23.5 / 48, (0.5 + radial * np.cos(angle)).ravel(),
+              np.zeros_like(edge), np.ones_like(edge), edge, edge]
+    y = np.r_[19.5 / 40, 16.5 / 40, (0.5 + radial * np.sin(angle)).ravel(),
+              edge, edge, np.zeros_like(edge), np.ones_like(edge)]
     bu = BSpline(ku, np.eye(9), 2)(x)
     bv = BSpline(kv, np.eye(5), 2)(y)
     basis = bu[:, :, None] * bv[:, None, :] * surface.weights

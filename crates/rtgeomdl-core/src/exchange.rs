@@ -191,7 +191,7 @@ pub fn piecewise_power_to_bspline(
 
     let mut seg_pw: Vec<Vec<f64>> = Vec::with_capacity(nb);
     let mut seg_w: Vec<Vec<f64>> = Vec::with_capacity(nb);
-    let mut coord_scale = 0.0_f64;
+    let mut half_extents = Vec::with_capacity(nb);
 
     for (idx, seg) in segments.iter().enumerate() {
         if seg.degree != p || seg.dim != dim {
@@ -250,9 +250,10 @@ pub fn piecewise_power_to_bspline(
             });
         }
         if idx > 0 {
+            // Compare against adjacent span lengths independently of the parameter origin.
             let prev_end = segments[idx - 1].u_end;
             let gap = (seg.u_start - prev_end).abs();
-            let scale = prev_end.abs().max(seg.u_start.abs()).max(span);
+            let scale = span.min(prev_end - segments[idx - 1].u_start);
             if gap > 1e-9 * scale {
                 return Err(NurbsError::InvalidParameters {
                     reason: "power-basis segments must have contiguous parameter domains",
@@ -262,6 +263,7 @@ pub fn piecewise_power_to_bspline(
 
         let mut pw = vec![0.0_f64; n * dim];
         let mut ws = vec![0.0_f64; n];
+        let mut half_extent = 0.0_f64;
         for i in 0..n {
             for j in 0..=i {
                 let scale = if seg.local_domain {
@@ -300,15 +302,21 @@ pub fn piecewise_power_to_bspline(
                         value: euclid,
                     });
                 }
-                coord_scale = coord_scale.max(euclid.abs());
+                let first = pw[d] / ws[0];
+                let delta = euclid - first;
+                let half_delta = if delta.is_finite() {
+                    0.5 * delta
+                } else {
+                    0.5 * euclid - 0.5 * first
+                };
+                half_extent = half_extent.max(half_delta.abs());
             }
         }
+        half_extents.push(half_extent);
         seg_pw.push(pw);
         seg_w.push(ws);
     }
 
-    let eff_scale = if coord_scale > 0.0 { coord_scale } else { 1.0 };
-    let join_tol = remove_tol.max(1e-9) * eff_scale;
     let total_ctrl = nb * p + 1;
     let mut ctrlpts = Vec::with_capacity(total_ctrl * dim);
     let mut weights = if rational {
@@ -332,16 +340,25 @@ pub fn piecewise_power_to_bspline(
             let prev_last_base = (ctrlpts.len() / dim - 1) * dim;
             let w_prev = weights.as_ref().map_or(1.0, |ws| *ws.last().unwrap());
             let w_curr = seg_w[s][0];
-            let mut max_diff = 0.0_f64;
+            // Measure join mismatch in the local scale of the adjacent control nets.
+            let half_extent = half_extents[s - 1].max(half_extents[s]);
+            let join_tol = (half_extent * remove_tol.max(1e-9)) * 2.0;
             for d in 0..dim {
                 let p_prev = ctrlpts[prev_last_base + d];
                 let p_curr = seg_pw[s][d] / w_curr;
-                max_diff = max_diff.max((p_prev - p_curr).abs());
-            }
-            if max_diff > join_tol {
-                return Err(NurbsError::DegenerateData {
-                    reason: "adjacent power-basis segments are discontinuous at shared knot",
-                });
+                // Rational export/import rounds weighted coordinates before
+                // dehomogenizing. Budget for two length-n multiply/add
+                // contractions, per coordinate, at the endpoint's scale.
+                let roundoff = if rational {
+                    (4.0 * n as f64 * f64::EPSILON) * p_prev.abs().max(p_curr.abs())
+                } else {
+                    0.0
+                };
+                if (p_prev - p_curr).abs() > join_tol.max(roundoff) {
+                    return Err(NurbsError::DegenerateData {
+                        reason: "adjacent power-basis segments are discontinuous at shared knot",
+                    });
+                }
             }
             let ratio = w_prev / w_curr;
             for d in 0..dim {
@@ -709,5 +726,126 @@ mod tests {
             canonicalize_surface_for_exchange(&unclamped, -1.0),
             Err(NurbsError::InvalidRange { .. })
         ));
+    }
+
+    fn line_arc(start: f64, end: f64, x: f64) -> PowerBasisSegment {
+        PowerBasisSegment {
+            degree: 1,
+            dim: 2,
+            u_start: start,
+            u_end: end,
+            local_domain: true,
+            coeffs: vec![x, 0., 1., 0.],
+            weight_coeffs: None,
+        }
+    }
+
+    #[test]
+    fn power_basis_parameter_gaps_and_overlaps_are_translation_invariant() {
+        for origin in [0., 2.0_f64.powi(40)] {
+            for offset in [1., -0.5, 2.0_f64.powi(-12), -2.0_f64.powi(-12)] {
+                let arcs = [
+                    line_arc(origin, origin + 1., 0.),
+                    line_arc(origin + 1. + offset, origin + 3., 1.),
+                ];
+                let result = piecewise_power_to_bspline(&arcs, -1.);
+                assert!(
+                    matches!(result, Err(NurbsError::InvalidParameters { .. })),
+                    "origin {origin}, offset {offset}: {result:?}"
+                );
+            }
+            let arcs = [
+                line_arc(origin, origin + 1., 0.),
+                line_arc(origin + 1., origin + 3., 1.),
+            ];
+            let curve = piecewise_power_to_bspline(&arcs, -1.).unwrap();
+            for (delta, expected) in [(0., 0.), (0.5, 0.5), (1., 1.), (2., 1.5), (3., 2.)] {
+                assert_eq!(curve.eval(origin + delta).unwrap(), [expected, 0.]);
+            }
+        }
+    }
+
+    #[test]
+    fn power_basis_spatial_join_is_translation_invariant() {
+        for x in [0., 2.0_f64.powi(40)] {
+            for mismatch in [1., 2.0_f64.powi(-12), -2.0_f64.powi(-12)] {
+                let arcs = [line_arc(0., 1., x), line_arc(1., 2., x + 1. + mismatch)];
+                let result = piecewise_power_to_bspline(&arcs, -1.);
+                assert!(
+                    matches!(result, Err(NurbsError::DegenerateData { .. })),
+                    "x {x}, mismatch {mismatch}: {result:?}"
+                );
+            }
+            // Explicit rational arcs with equal weights still reject a resolved gap.
+            let mut arcs = [line_arc(0., 1., x), line_arc(1., 2., x + 2.)];
+            for arc in &mut arcs {
+                arc.weight_coeffs = Some(vec![1., 0.]);
+            }
+            assert!(matches!(
+                piecewise_power_to_bspline(&arcs, -1.),
+                Err(NurbsError::DegenerateData { .. })
+            ));
+            let arcs = [line_arc(0., 1., x), line_arc(1., 2., x + 1.)];
+            let curve = piecewise_power_to_bspline(&arcs, -1.).unwrap();
+            for delta in [0., 0.5, 1., 1.5, 2.] {
+                let point = curve.eval(delta).unwrap();
+                assert_eq!([point[0] - x, point[1]], [delta, 0.]);
+            }
+        }
+    }
+    #[test]
+    fn translated_rational_power_roundtrip_preserves_local_geometry() {
+        let mut max_err = [0.0_f64; 2];
+        for origin in [0., 2.0_f64.powi(40)] {
+            for i in 1..=100 {
+                let weights = [0.9, i as f64 / 17., 1.1, 0.7, 1.3];
+                let curve = NurbsCurve::new(
+                    2,
+                    2,
+                    (0..5)
+                        .flat_map(|j| [origin + j as f64, 0.5 * (j % 2) as f64])
+                        .collect(),
+                    vec![0., 0., 0., 0.5, 0.5, 1., 1., 1.],
+                    Some(weights.to_vec()),
+                )
+                .unwrap();
+                for local in [true, false] {
+                    let arcs = bspline_to_piecewise_power(&curve, local).unwrap();
+                    let recovered = piecewise_power_to_bspline(&arcs, -1.).unwrap_or_else(|e| {
+                        panic!("origin {origin}, weights {weights:?}, local={local}: {e}")
+                    });
+                    for j in 0..=32 {
+                        let u = j as f64 / 32.;
+                        let start = if u <= 0.5 { 0 } else { 2 };
+                        let t = 2. * u - (start / 2) as f64;
+                        let b = [(1. - t).powi(2), 2. * t * (1. - t), t * t];
+                        let mut expected = [0.; 2];
+                        let mut denominator = 0.;
+                        for (k, basis) in b.into_iter().enumerate() {
+                            let id = start + k;
+                            let bw = basis * weights[id];
+                            denominator += bw;
+                            expected[0] += bw * id as f64;
+                            expected[1] += bw * 0.5 * (id % 2) as f64;
+                        }
+                        let actual = recovered.eval(u).unwrap();
+                        let x_ulp = origin.next_up() - origin;
+                        for (d, (v, tol)) in
+                            [(actual[0] - origin, 8. * x_ulp + 2e-13), (actual[1], 2e-13)]
+                                .into_iter()
+                                .enumerate()
+                        {
+                            let err = (v - expected[d] / denominator).abs();
+                            assert!(
+                                err < tol,
+                                "origin {origin}, i {i}, local={local}, u={u}, d={d}, err={err}"
+                            );
+                            max_err[d] = max_err[d].max(err);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("translated power roundtrip maximum coordinate errors: {max_err:?}");
     }
 }

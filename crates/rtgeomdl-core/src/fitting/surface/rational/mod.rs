@@ -319,3 +319,164 @@ pub fn fit_rational_surface(
         converged,
     })
 }
+
+#[cfg(test)]
+mod verification_198 {
+    use super::*;
+
+    #[test]
+    fn grid_mask_excludes_objective_but_auto_axes_still_use_the_observation() {
+        let x = [0., 0.25, 0.5, 0.75];
+        let y = [0., 0.25, 0.5, 0.75, 1.];
+        let params = [0., 1. / 3., 2. / 3., 1.];
+        let clean: Vec<_> = x
+            .iter()
+            .flat_map(|&a| y.map(|b| [a, b, 0.]))
+            .flatten()
+            .collect();
+        let mut corrupt = clean.clone();
+        let height = 1e6_f64;
+        corrupt[5] = height;
+        let mut weights = [1.; 20];
+        weights[1] = 0.;
+        let run = |points: &[f64], uv| {
+            fit_rational_surface(
+                points,
+                Some((4, 5)),
+                1,
+                1,
+                2,
+                2,
+                None,
+                Some(&weights),
+                uv,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let baseline = run(&clean, None);
+        let auto = run(&corrupt, None);
+        // One column and one row have changed. In the affected column,
+        // the first chord has length h, and the other two have length .25.
+        let h = height.hypot(0.25);
+        let expected_u = (4. / 3. + h / (h + 0.5)) / 5.;
+        let expected_v = (0.75 + h / (2. * h + 0.5)) / 4.;
+        assert!((baseline.params_u[5] - 1. / 3.).abs() < 2e-15);
+        assert!((baseline.params_v[6] - 0.25).abs() < 2e-15);
+        assert!((auto.params_u[5] - expected_u).abs() < 2e-15);
+        assert!((auto.params_v[6] - expected_v).abs() < 2e-15);
+        for points in [&clean, &corrupt] {
+            let explicit = run(points, Some((&params, &y)));
+            assert!(explicit.max_error < 1e-13 && explicit.rms_error < 1e-13);
+            assert_eq!(explicit.params_u[5], params[1]);
+            assert_eq!(explicit.params_v[1], y[1]);
+            let p = explicit.surface.eval(0.37, 0.61).unwrap();
+            assert!((p[0] - 0.75 * 0.37).abs() < 1e-13);
+            assert!((p[1] - 0.61).abs() < 1e-13);
+            assert!(p[2].abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn joint_fit_moves_uv_on_single_spans_across_domain_scales() {
+        let t = [0., 0.25, 0.5, 0.75, 1.];
+        let points: Vec<_> = t
+            .iter()
+            .flat_map(|&x| t.map(|y| [x, y, 0.25 * x * y]))
+            .flatten()
+            .collect();
+        let widths = [32, 100, 499, 520].map(|e| 2_f64.powi(-e));
+        let mut domains = vec![(1., 1.)];
+        for width in widths {
+            domains.extend([(width, width), (width, 1.), (1., width)]);
+        }
+        domains.extend([(widths[0], widths[3]), (widths[3], widths[1])]);
+        let mut worst = 0.0_f64;
+        for (wu, wv) in domains {
+            let ku = [0., 0., wu, wu];
+            let kv = [0., 0., wv, wv];
+            let u = [0., 0.18 * wu, 0.56 * wu, 0.79 * wu, wu];
+            let v = [0., 0.29 * wv, 0.44 * wv, 0.69 * wv, wv];
+            let seed = NurbsSurface::new(
+                1,
+                1,
+                2,
+                2,
+                3,
+                vec![0., 0., 0., 0., 1., 0., 1., 0., 0., 1., 1., 0.25],
+                ku.to_vec(),
+                kv.to_vec(),
+                None,
+            )
+            .unwrap();
+            let fit = fit_rational_surface(
+                &points,
+                Some((5, 5)),
+                1,
+                1,
+                2,
+                2,
+                Some(&RationalSurfaceFitOptions {
+                    reparameterize: true,
+                    ..Default::default()
+                }),
+                None,
+                Some((&u, &v)),
+                Some(&seed),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(fit.iterations > 0);
+            let surface = &fit.surface;
+            let weights = surface.weights().unwrap();
+            let evaluate = |u: f64, v: f64| {
+                let basis = [(1. - u) * (1. - v), (1. - u) * v, u * (1. - v), u * v];
+                let mut out = [0.; 3];
+                let mut denominator = 0.;
+                for ((b, w), p) in basis
+                    .into_iter()
+                    .zip(weights)
+                    .zip(surface.ctrlpts().chunks_exact(3))
+                {
+                    let a = b * w;
+                    denominator += a;
+                    for (x, p) in out.iter_mut().zip(p) {
+                        *x += a * p;
+                    }
+                }
+                out.map(|x| x / denominator)
+            };
+            let mut max = 0.0_f64;
+            for (i, point) in points.chunks_exact(3).enumerate() {
+                let x = fit.params_u[i] / wu;
+                let y = fit.params_v[i] / wv;
+                assert!((0. ..=1.).contains(&x) && (0. ..=1.).contains(&y));
+                let q = evaluate(x, y);
+                let error = (q[0] - point[0])
+                    .hypot(q[1] - point[1])
+                    .hypot(q[2] - point[2]);
+                assert!(error.is_finite());
+                max = max.max(error);
+            }
+            eprintln!(
+                "widths=({wu:e},{wv:e}), iterations={}, max={max:e}",
+                fit.iterations
+            );
+            worst = worst.max(max);
+            assert!((max - fit.max_error).abs() < 2e-15);
+            for (axis_width, initial, result) in
+                [(wu, u[2], fit.params_u[12]), (wv, v[2], fit.params_v[12])]
+            {
+                let motion = ((result - initial) / axis_width).abs();
+                assert!(motion > 1e-3, "widths=({wu:e},{wv:e}), motion={motion:e}");
+            }
+            let p = evaluate(0.37, 0.61);
+            // The chart is gauge-dependent, but its entire image obeys z=xy/4.
+            assert!((p[2] - 0.25 * p[0] * p[1]).abs() < 1e-9);
+        }
+        assert!(worst < 1e-9, "max observation residual {worst:e}");
+    }
+}

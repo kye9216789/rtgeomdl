@@ -426,93 +426,66 @@ pub fn approximate_curve_constrained(
         None => approx_knots(degree, num_ctrlpts, &params)?,
     };
 
-    let mut deduped: Vec<CurveConstraint> = Vec::with_capacity(constraints.len());
-    let half_dom = (0.5 * knots[num_ctrlpts] - 0.5 * knots[degree]).abs();
-    let param_tol = 4.0 * f64::EPSILON * half_dom;
-    let values_equal = |a: f64, b: f64| -> bool {
-        (a - b).abs() <= 2.0 * f64::EPSILON * a.abs().max(b.abs())
-    };
-    for cons in constraints {
-        let is_exact_dup = deduped.iter().any(|existing| match (existing, cons) {
-            (
-                CurveConstraint::Point {
-                    param: p1,
-                    coords: c1,
-                },
-                CurveConstraint::Point {
-                    param: p2,
-                    coords: c2,
-                },
-            ) => {
-                (p1 - p2).abs() <= param_tol
-                    && c1.len() == c2.len()
-                    && c1
-                        .iter()
-                        .zip(c2.iter())
-                        .all(|(&a, &b)| values_equal(a, b))
-            }
-            (
-                CurveConstraint::FirstDeriv {
-                    param: p1,
-                    deriv: d1,
-                },
-                CurveConstraint::FirstDeriv {
-                    param: p2,
-                    deriv: d2,
-                },
-            ) => {
-                (p1 - p2).abs() <= param_tol
-                    && d1.len() == d2.len()
-                    && d1
-                        .iter()
-                        .zip(d2.iter())
-                        .all(|(&a, &b)| values_equal(a, b))
-            }
-            _ => false,
-        });
-        if !is_exact_dup {
-            deduped.push(cons.clone());
-        }
-    }
-    if deduped.len() > num_ctrlpts {
-        return Err(NurbsError::SingularSystem { rcond: 0.0 });
-    }
-
-    let k_cons = deduped.len();
     let n = num_ctrlpts - 1;
-    let mut m_mat = vec![0.0_f64; k_cons * num_ctrlpts];
-    let mut t_rhs = vec![0.0_f64; k_cons * dim];
+    let mut m_mat = Vec::new();
+    let mut t_rhs = Vec::new();
+    let mut unique = Vec::<(usize, usize, &[f64])>::new();
     let mut basis = vec![0.0_f64; degree + 1];
     let mut left = vec![0.0_f64; degree + 1];
     let mut right = vec![0.0_f64; degree + 1];
     let mut ders = vec![0.0_f64; 2 * (degree + 1)];
 
-    for (row, cons) in deduped.iter().enumerate() {
-        match cons {
+    for cons in constraints {
+        let (span, values, target, scaled) = match cons {
             CurveConstraint::Point { param, coords } => {
                 let scaled = norm.scale_point(coords)?;
                 let span = find_span(n, degree, *param, &knots)?;
                 basis_funs_into(
                     span, *param, degree, &knots, &mut basis, &mut left, &mut right,
                 )?;
-                let col_start = span - degree;
-                for (j, &val) in basis.iter().enumerate() {
-                    m_mat[row * num_ctrlpts + col_start + j] = val;
-                }
-                t_rhs[row * dim..(row + 1) * dim].copy_from_slice(&scaled);
+                (span, basis.as_slice(), coords.as_slice(), scaled)
             }
             CurveConstraint::FirstDeriv { param, deriv } => {
                 let scaled = norm.scale_vector(deriv)?;
                 let span = find_span(n, degree, *param, &knots)?;
                 ders_basis_funs_into(span, *param, degree, 1, &knots, &mut ders)?;
-                let col_start = span - degree;
-                for j in 0..=degree {
-                    m_mat[row * num_ctrlpts + col_start + j] = ders[(degree + 1) + j];
-                }
-                t_rhs[row * dim..(row + 1) * dim].copy_from_slice(&scaled);
+                (span, &ders[degree + 1..], deriv.as_slice(), scaled)
             }
+        };
+
+        // Compare assembled equations exactly, including their column
+        // indices. Short knot spans can give distinct rows at nearby
+        // parameters, while constant derivatives can give identical rows.
+        let start = values.iter().position(|&x| x != 0.);
+        let end = values.iter().rposition(|&x| x != 0.);
+        let (first, last, values) = match (start, end) {
+            (Some(a), Some(b)) => (span - degree + a, span - degree + b + 1, &values[a..=b]),
+            _ => (0, 0, &[][..]),
+        };
+        if let Some((row, &(_, _, previous))) =
+            unique.iter().enumerate().find(|&(row, &(a, b, _))| {
+                a == first
+                    && b == last
+                    && m_mat[row * num_ctrlpts + a..row * num_ctrlpts + b] == *values
+            })
+        {
+            // Check the original targets too: normalization can round
+            // different hard targets to the same floating-point value.
+            if previous != target || t_rhs[row * dim..(row + 1) * dim] != scaled {
+                return Err(NurbsError::SingularSystem { rcond: 0.0 });
+            }
+            continue;
         }
+        if unique.len() == num_ctrlpts {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+        let start = m_mat.len();
+        m_mat.resize(start + num_ctrlpts, 0.);
+        m_mat[start + first..start + last].copy_from_slice(values);
+        unique.push((first, last, target));
+        t_rhs.extend(scaled);
     }
+    let k_cons = unique.len();
 
     let mut ctrlpts = if k_cons == num_ctrlpts {
         solve_dense_lu(&m_mat, num_ctrlpts, &t_rhs, dim, LinalgPar::Seq)?
@@ -1085,5 +1058,140 @@ mod tests {
 
     fn opts_default_method() -> crate::param::ParamMethod {
         FitOptions::default().param_method
+    }
+}
+
+#[cfg(test)]
+mod verification_198 {
+    use super::*;
+
+    #[test]
+    fn adjacent_point_constraints_are_not_duplicates() {
+        // The requested endpoint conditions imply a constant zero line.
+        // A rank-revealing rejection is also valid at this separation.
+        let t = f64::EPSILON;
+        let constraints = [0., t].map(|param| CurveConstraint::Point {
+            param,
+            coords: vec![0.],
+        });
+        match approximate_curve_constrained(
+            &[0., 1., 2_f64.powi(52)],
+            1,
+            1,
+            2,
+            None,
+            &constraints,
+            None,
+            Some(&[0., t, 1.]),
+            Some(&[0., 0., 1., 1.]),
+        ) {
+            Ok(fit) => {
+                let cp = fit.curve.ctrlpts();
+                assert!(cp[0].abs() < 1e-12, "{cp:?}");
+                let second = (1. - t) * cp[0] + t * cp[1];
+                assert!(
+                    second.abs() < 1e-12,
+                    "second constraint residual {second:e}"
+                );
+            }
+            Err(NurbsError::SingularSystem { .. }) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn nearby_point_constraints_on_a_short_span_can_be_well_conditioned() {
+        let t = f64::EPSILON;
+        let constraints = [(0., 0.), (t, 0.), (1., 3.)].map(|(param, x)| CurveConstraint::Point {
+            param,
+            coords: vec![x],
+        });
+        // The first two rows are (1,0,0) and (1/2,1/2,0). The small
+        // parameter separation does not make those rows nearly dependent.
+        let fit = approximate_curve_constrained(
+            &[0., 1., 2., 3.],
+            1,
+            1,
+            3,
+            None,
+            &constraints,
+            None,
+            Some(&[0., t, 2. * t, 1.]),
+            Some(&[0., 0., 2. * t, 1., 1.]),
+        )
+        .unwrap();
+        for (&actual, expected) in fit.curve.ctrlpts().iter().zip([0., 0., 3.]) {
+            assert!((actual - expected).abs() < 1e-14, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn redundant_derivative_equations_at_distinct_parameters() {
+        let param = 0.25_f64;
+        let params = [0., param, 0.5, 1.];
+        let data = [0., 0.5, 1., 2.];
+        let knots = [0., 0., 1., 1.];
+        let solve = |constraints: &[CurveConstraint]| {
+            approximate_curve_constrained(
+                &data,
+                1,
+                1,
+                2,
+                None,
+                constraints,
+                None,
+                Some(&params),
+                Some(&knots),
+            )
+        };
+        let mut redundant = [0, 1, 2, 16].map(|offset| CurveConstraint::FirstDeriv {
+            param: f64::from_bits(param.to_bits() + offset),
+            deriv: vec![2.],
+        });
+        // The two-row case must not enter a singular square solve. Four
+        // copies also exceed the nominal constraint count before deduplication.
+        for count in [2, 4] {
+            let fit = solve(&redundant[..count]).unwrap();
+            let cp = fit.curve.ctrlpts();
+            assert!(cp[0].abs() < 2e-15 && (cp[1] - 2.).abs() < 2e-15, "{cp:?}");
+        }
+        if let CurveConstraint::FirstDeriv { deriv, .. } = &mut redundant[1] {
+            deriv[0] = f64::from_bits(2_f64.to_bits() + 1);
+        }
+        assert!(matches!(
+            solve(&redundant[..2]),
+            Err(NurbsError::SingularSystem { .. })
+        ));
+    }
+
+    #[test]
+    fn reduced_qr_fits_two_rhs_in_the_constraint_null_space() {
+        // The active observations see only P1/P2, leaving two exact zero
+        // columns in the full Gram matrix. The constraints set
+        // P0 = 2L - P1 and P3 = 2R - P2. The three observations in the
+        // middle interval have an added residual proportional to (1,-1,1),
+        // orthogonal to both line columns under weights (1,2,1).
+        let constraints = [(0.125, vec![2., -3.]), (0.875, vec![4., 5.])]
+            .map(|(param, coords)| CurveConstraint::Point { param, coords });
+        let result = approximate_curve_constrained(
+            &[9., 9., 1.5, 2., 0., 9.5, 2.5, 3., -8., -8.],
+            2,
+            1,
+            4,
+            Some(&[0., 1., 2., 1., 0.]),
+            &constraints,
+            None,
+            Some(&[0., 0.375, 0.5, 0.625, 1.]),
+            Some(&[0., 0., 0.25, 0.75, 1., 1.]),
+        )
+        .unwrap();
+        for (&actual, expected) in result
+            .curve
+            .ctrlpts()
+            .iter()
+            .zip([4., -11., 0., 5., 2., 7., 6., 3.])
+        {
+            assert!((actual - expected).abs() < 2e-13, "{actual} != {expected}");
+        }
     }
 }

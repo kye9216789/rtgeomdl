@@ -1438,6 +1438,24 @@ pub fn ders_one_basis_fun(
         ders_one_basis_fun_kernel(degree, knots, i, u, order, &mut ders, &mut n_tbl, &mut nd);
     }
 
+    if ders.iter().any(|v| !v.is_finite()) {
+        let support = &knots[i..=i + degree + 1];
+        if support.iter().all(|k| k.is_finite())
+            && support.windows(2).all(|pair| pair[0] <= pair[1])
+        {
+            // Extend the local support so the selected span has a complete
+            // stencil even outside the knot vector's global active domain.
+            let mut local = vec![support[0]; degree];
+            local.extend_from_slice(support);
+            local.resize(local.len() + degree, support[degree + 1]);
+            let span = local.partition_point(|&k| k <= u) - 1;
+            let jet = scaled_basis_jet(span, u, &local, degree, order.min(degree));
+            let column = 2 * degree - span;
+            for (dst, row) in ders.iter_mut().zip(jet.chunks_exact(stride)) {
+                *dst = row[column].to_f64();
+            }
+        }
+    }
     Ok(ders)
 }
 
@@ -2273,6 +2291,25 @@ pub fn hodograph_matrix_csr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_195_stationary_middle_basis_on_subnormal_span() {
+        let width = f64::from_bits(1 << 44); // 2^-1030
+        let knots = [0.0, 0.0, 0.0, width, width, width];
+        let mid = width * 0.5;
+        for u in [mid, mid.next_down(), mid.next_up()] {
+            let t = u / width;
+            // N(u) = 2t(1-t); N'(u) = 4(1/2-t)/width.
+            for order in [1, 2] {
+                let ders = ders_one_basis_fun(2, &knots, 1, u, order).unwrap();
+                assert_eq!(ders[0], 2.0 * t * (1.0 - t));
+                assert_eq!(ders[1], (4.0 * (0.5 - t)) / width, "u={u:e}");
+                if order == 2 {
+                    assert_eq!(ders[2], f64::NEG_INFINITY);
+                }
+            }
+        }
+    }
 
     #[test]
     fn subnormal_midpoints_round_once_with_sign() {

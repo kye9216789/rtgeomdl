@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
+
 use super::{validate_target_slice, SUPPORT_EPS};
 use crate::basis::{basis_funs, ders_basis_funs_into, find_span};
 use crate::error::NurbsError;
 use crate::homog::{pow2_max_scale, rat_deriv_quotient_2d};
-use crate::linalg::{solve_dense_llt, LinalgPar};
+use crate::linalg::{solve_dense_minimum_norm, LinalgPar};
 use crate::surface::NurbsSurface;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -256,12 +258,11 @@ pub fn modify_surface_weight(
     )
 }
 
-fn fill_surface_constraint_row(
+fn surface_constraint_row(
     surface: &NurbsSurface,
     constraint: &SurfaceConstraint,
-    row_out: &mut [f64],
     rhs_out: &mut [f64],
-) -> Result<(), NurbsError> {
+) -> Result<(usize, Vec<f64>), NurbsError> {
     let p = surface.degree_u();
     let q = surface.degree_v();
     let nu = surface.num_ctrlpts_u();
@@ -281,18 +282,11 @@ fn fill_surface_constraint_row(
             active_rational_surface_basis(surface, constraint.u, constraint.v)?;
         let first_u = span_u - p;
         let first_v = span_v - q;
-        let q1 = q + 1;
-        for r in 0..=p {
-            let row_base = (first_u + r) * nv + first_v;
-            for s in 0..=q {
-                row_out[row_base + s] = r_vals[r * q1 + s];
-            }
-        }
         let cur = surface.eval(constraint.u, constraint.v)?;
         for d in 0..dim {
             rhs_out[d] = constraint.target[d] - cur[d];
         }
-        return Ok(());
+        return Ok((first_u * nv + first_v, r_vals));
     }
 
     let span_u = find_span(nu - 1, p, constraint.u, surface.knots_u())?;
@@ -307,16 +301,14 @@ fn fill_surface_constraint_row(
     ders_basis_funs_into(span_u, constraint.u, p, a, surface.knots_u(), &mut ders_u)?;
     ders_basis_funs_into(span_v, constraint.v, q, b, surface.knots_v(), &mut ders_v)?;
 
-    match surface.weights() {
+    let row = match surface.weights() {
         None => {
             let du_row = &ders_u[a * p1..(a + 1) * p1];
             let dv_row = &ders_v[b * q1..(b + 1) * q1];
-            for (r, &du_r) in du_row.iter().enumerate() {
-                let row_base = (first_u + r) * nv + first_v;
-                for (s, &dv_s) in dv_row.iter().enumerate() {
-                    row_out[row_base + s] = du_r * dv_s;
-                }
-            }
+            du_row
+                .iter()
+                .flat_map(|&du| dv_row.iter().map(move |&dv| du * dv))
+                .collect()
         }
         Some(weights) => {
             let w_div = patch_weight_divisor(weights, first_u, first_v, p1, q1, nv);
@@ -362,15 +354,9 @@ fn fill_surface_constraint_row(
             )?;
 
             let target_cell = (a * grid_cols + b) * active_count;
-            let r_ab = &r_ders[target_cell..target_cell + active_count];
-            for r in 0..p1 {
-                let row_base = (first_u + r) * nv + first_v;
-                for s in 0..q1 {
-                    row_out[row_base + s] = r_ab[r * q1 + s];
-                }
-            }
+            r_ders[target_cell..target_cell + active_count].to_vec()
         }
-    }
+    };
 
     let cur_ders = surface.eval_ders(constraint.u, constraint.v, total_order)?;
     let rows = total_order + 1;
@@ -378,7 +364,7 @@ fn fill_surface_constraint_row(
     for d in 0..dim {
         rhs_out[d] = constraint.target[d] - cur_ders[cur_off + d];
     }
-    Ok(())
+    Ok((first_u * nv + first_v, row))
 }
 
 pub fn constrained_modify_surface(
@@ -400,39 +386,51 @@ pub fn constrained_modify_surface(
         return Err(NurbsError::SingularSystem { rcond: 0.0 });
     }
 
-    let mut a_mat = vec![0.0_f64; m * n_total];
     let mut delta_s = vec![0.0_f64; m * dim];
+    let rows = constraints
+        .iter()
+        .zip(delta_s.chunks_exact_mut(dim))
+        .map(|(constraint, rhs)| surface_constraint_row(surface, constraint, rhs))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    for (row, constraint) in constraints.iter().enumerate() {
-        let a_row = &mut a_mat[row * n_total..(row + 1) * n_total];
-        let rhs_row = &mut delta_s[row * dim..(row + 1) * dim];
-        fill_surface_constraint_row(surface, constraint, a_row, rhs_row)?;
+    let local_index = |i: usize| (i / (q + 1)) * nv + i % (q + 1);
+    let active: BTreeSet<_> = rows
+        .iter()
+        .flat_map(|(start, row)| {
+            row.iter()
+                .enumerate()
+                .filter(|(_, value)| **value != 0.0)
+                .map(move |(i, _)| start + local_index(i))
+        })
+        .collect();
+    let active: Vec<_> = active.into_iter().collect();
+    let n_active = active.len();
+    if m > n_active {
+        return Err(NurbsError::SingularSystem { rcond: 0.0 });
     }
 
-    let mut gram = vec![0.0_f64; m * m];
-    for i in 0..m {
-        let row_i = &a_mat[i * n_total..(i + 1) * n_total];
-        for j in i..m {
-            let row_j = &a_mat[j * n_total..(j + 1) * n_total];
-            let sum: f64 = row_i.iter().zip(row_j.iter()).map(|(&x, &y)| x * y).sum();
-            gram[i * m + j] = sum;
-            gram[j * m + i] = sum;
+    // A zero column places no restriction on the corresponding displacement,
+    // so its unique minimum-norm value is zero.
+    let mut a_mat = vec![0.0; m * n_active];
+    for ((start, local), row) in rows.into_iter().zip(a_mat.chunks_exact_mut(n_active)) {
+        for (i, value) in local
+            .into_iter()
+            .enumerate()
+            .filter(|(_, value)| *value != 0.0)
+        {
+            let col = active
+                .binary_search(&(start + local_index(i)))
+                .expect("active constraint column");
+            row[col] = value;
         }
     }
 
-    let y = solve_dense_llt(&gram, m, &delta_s, dim, LinalgPar::Seq)
-        .map_err(|_| NurbsError::SingularSystem { rcond: 0.0 })?;
-
+    let displacement =
+        solve_dense_minimum_norm(&mut a_mat, n_active, &mut delta_s, dim, LinalgPar::Seq)?;
     let mut new_ctrlpts = surface.ctrlpts().to_vec();
-    for k in 0..n_total {
-        let base = k * dim;
-        for row in 0..m {
-            let a_rk = a_mat[row * n_total + k];
-            if a_rk != 0.0 {
-                for d in 0..dim {
-                    new_ctrlpts[base + d] += a_rk * y[row * dim + d];
-                }
-            }
+    for (site, delta) in active.into_iter().zip(displacement.chunks_exact(dim)) {
+        for (point, delta) in new_ctrlpts[site * dim..][..dim].iter_mut().zip(delta) {
+            *point += delta;
         }
     }
 

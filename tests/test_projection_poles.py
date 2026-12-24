@@ -15,6 +15,11 @@ def test_default_projection_near_poles(shape):
     batch = surface.project_points_batch(targets)
     assert batch.distances.max() < 1e-9
     np.testing.assert_allclose(batch.points, targets, atol=1e-9, rtol=0)
+    evaluated = surface.eval_batch(batch.params_u, batch.params_v)
+    np.testing.assert_allclose(evaluated, batch.points, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(
+        batch.distances, np.linalg.norm(evaluated - targets, axis=1), atol=1e-12, rtol=0
+    )
     for i in (0, 39, 479, 959, 1439, 1919):
         scalar = surface.project_point(targets[i])
         assert (scalar.u, scalar.v, scalar.distance, scalar.converged) == (
@@ -34,6 +39,8 @@ def test_pole_remains_a_boundary_candidate(shape, z):
     for offset in (0, np.sign(z) * 0.25):
         result = surface.project_point(np.array([0.0, 0.0, z + offset]))
         np.testing.assert_allclose(result.point, [0, 0, z], atol=1e-12, rtol=0)
+        expected_v = 0.0 if z < 0 else 1.0
+        assert abs(result.v - expected_v) < 1e-12
         assert abs(result.distance - abs(offset)) < 1e-12
 
 

@@ -2230,10 +2230,12 @@ def test_torch_hodograph_matrix_parity_and_devices() -> None:
     torch.testing.assert_close(
         rtt.hodograph_matrix(kv_bf16, 1, 1),
         torch.tensor([[-1.0, 1.0]], dtype=torch.float64),
+        atol=0, rtol=0,
     )
     torch.testing.assert_close(
         rtt.hodograph_matrix_torch_csr(kv_bf16, 1, 1).to_dense(),
         torch.tensor([[-1.0, 1.0]], dtype=torch.float64),
+        atol=0, rtol=0,
     )
     with pytest.raises(TypeError):
         rt.NurbsCurve(1, [[torch.tensor(True), torch.tensor(False)], [torch.tensor(False), torch.tensor(True)]], [0.0, 0.0, 1.0, 1.0])
@@ -2339,15 +2341,22 @@ def test_torch_triton_curve_layer_parity_autograd_compile_and_cudagraph() -> Non
                         yt = layer(cp_t)
                         tk._TRITON_ENABLED = False
                         yp = layer(cp_p)
-                        y_scale = max(1.0, float(yp.detach().abs().max())) if yp.numel() > 0 else 1.0
-                        torch.testing.assert_close(yt, yp, atol=rtol * y_scale, rtol=rtol)
+                        if yp.numel():
+                            sample_axis = -2 if order == 0 else -3
+                            y_scale = yp.detach().abs().amax(dim=sample_axis, keepdim=True).clamp_min(1)
+                            torch.testing.assert_close(yt / y_scale, yp / y_scale, atol=rtol, rtol=rtol)
+                        else:
+                            torch.testing.assert_close(yt, yp, atol=0, rtol=0)
                         go = torch.tensor(rng.standard_normal(tuple(yt.shape)), device="cuda", dtype=dtype)
                         tk._TRITON_ENABLED = True
                         gt, = torch.autograd.grad(yt, cp_t, go)
                         tk._TRITON_ENABLED = False
                         gp, = torch.autograd.grad(yp, cp_p, go)
-                        g_scale = max(1.0, float(gp.detach().abs().max())) if gp.numel() > 0 else 1.0
-                        torch.testing.assert_close(gt, gp, atol=rtol * g_scale, rtol=rtol)
+                        if yp.numel():
+                            g_scale = gp.abs().amax(dim=-2, keepdim=True).clamp_min(1)
+                            torch.testing.assert_close(gt / g_scale, gp / g_scale, atol=rtol, rtol=rtol)
+                        else:
+                            torch.testing.assert_close(gt, gp, atol=0, rtol=0)
 
         kv = rt.generate_uniform_knots(5, 20)
         u_uns = rng.permutation(np.linspace(0.0, 1.0, 29, dtype=np.float64))
@@ -2356,6 +2365,19 @@ def test_torch_triton_curve_layer_parity_autograd_compile_and_cudagraph() -> Non
         cp_gc = torch.randn((3, 20, 4), device="cuda", dtype=torch.float64, requires_grad=True)
         w_gc = (torch.rand((3, 20), device="cuda", dtype=torch.float64) + 0.5).requires_grad_(True)
         tk._TRITON_ENABLED = True
+        # A parity comparison can pass if both calls fall back. Profile
+        # the warmed nonempty CUDA launch in each direction.
+        warm = layer64(cp_gc)
+        torch.autograd.grad(warm, cp_gc, torch.ones_like(warm))
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+            out = layer64(cp_gc)
+            torch.autograd.grad(out, cp_gc, torch.ones_like(out))
+            torch.cuda.synchronize()
+        launched = [event.name for event in profile.events()
+                    if event.device_type == torch.autograd.DeviceType.CUDA]
+        for direction in ("fwd", "bwd"):
+            assert any(f"_triton_curve_{direction}_kernel" in name for name in launched), launched
+
         assert torch.autograd.gradcheck(lambda x: layer64(x), (cp_gc,))
         assert torch.autograd.gradgradcheck(lambda x: layer64_o2(x), (cp_gc,))
         assert torch.autograd.gradgradcheck(lambda x: layer64(x), (cp_gc,), rtol=1e-4, atol=1e-3)

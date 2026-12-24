@@ -1,7 +1,7 @@
 use super::{checked_product_2, checked_product_3, validate_finite_slice};
 use crate::basis::{
     basis_funs_unchecked, ders_basis_funs_knot_tangent, ders_basis_funs_with_scratch,
-    find_span_from_hint, DersBasisScratch,
+    find_span_from_hint, DersBasisScratch, ScaledF64,
 };
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
@@ -12,8 +12,8 @@ use crate::linalg::{
     normal_equations_banded, BandedCholesky, BandedLu, LinalgPar, SymBandedMatrix, ThinQrPlan,
 };
 use crate::param::{
-    dist, half_dist, parameterize_grid, parameterize_points, validate_params_nondecreasing,
-    ParamMethod,
+    centripetal_step, chord_components, dist, half_dist, parameterize_grid, parameterize_points,
+    validate_params_nondecreasing, ParamMethod,
 };
 use crate::quad::gauss_legendre_half_rule;
 use crate::surface::NurbsSurface;
@@ -335,11 +335,7 @@ fn pullback_param_polyline(
     if method == ParamMethod::Uniform || count < 3 || scale_factor == 0.0 {
         return false;
     }
-    let gamma = match method {
-        ParamMethod::ChordLength => 1.0,
-        ParamMethod::Centripetal => 0.5,
-        ParamMethod::Uniform => return false,
-    };
+    let centripetal = method == ParamMethod::Centripetal;
     let n_seg = count - 1;
     let mut ells = Vec::with_capacity(n_seg);
     let mut steps = Vec::with_capacity(n_seg);
@@ -347,17 +343,21 @@ fn pullback_param_polyline(
     for j in 0..n_seg {
         let a_off = (base_pt + j * step_pts) * dim;
         let b_off = (base_pt + (j + 1) * step_pts) * dim;
-        let ell = dist(&pts[a_off..a_off + dim], &pts[b_off..b_off + dim]);
-        if !ell.is_finite() {
-            use_half = true;
-            break;
-        }
-        ells.push(ell);
-        steps.push(if method == ParamMethod::ChordLength {
-            ell
+        let a = &pts[a_off..a_off + dim];
+        let b = &pts[b_off..b_off + dim];
+        if centripetal {
+            let (scale, norm, factor) = chord_components(a, b);
+            ells.push((scale, norm, factor));
+            steps.push(centripetal_step(scale, norm, factor));
         } else {
-            ell.sqrt()
-        });
+            let ell = dist(a, b);
+            if !ell.is_finite() {
+                use_half = true;
+                break;
+            }
+            ells.push((ell, 1.0, 1.0));
+            steps.push(ell);
+        }
     }
     if use_half {
         ells.clear();
@@ -366,12 +366,8 @@ fn pullback_param_polyline(
             let a_off = (base_pt + j * step_pts) * dim;
             let b_off = (base_pt + (j + 1) * step_pts) * dim;
             let ell = half_dist(&pts[a_off..a_off + dim], &pts[b_off..b_off + dim]);
-            ells.push(ell);
-            steps.push(if method == ParamMethod::ChordLength {
-                ell
-            } else {
-                ell.sqrt()
-            });
+            ells.push((ell, 1.0, 0.5));
+            steps.push(ell);
         }
     }
     let mut max_c = 0.0_f64;
@@ -387,43 +383,90 @@ fn pullback_param_polyline(
         return false;
     }
     let mut total = 0.0_f64;
-    for c in &mut steps {
-        *c /= max_c;
-        total += *c;
+    for &step in &steps {
+        total += step / max_c;
     }
     if total == 0.0 || !total.is_finite() {
         return false;
     }
 
+    // The normalized station and suffix sums need headroom before the
+    // geometry can restore a tiny seed or shrink a large one.
+    let max_seed = grad_u[1..count - 1]
+        .iter()
+        .map(|seed| seed.abs())
+        .fold(0.0_f64, f64::max);
+    let seed_scale = if max_seed > 0.0
+        && (max_seed < f64::MIN_POSITIVE.sqrt() || max_seed > f64::MAX / (2.0 * count as f64))
+    {
+        max_seed
+    } else {
+        1.0
+    };
     let mut s_all = 0.0_f64;
     let mut acc = 0.0_f64;
     for k in 1..(count - 1) {
-        acc += steps[k - 1];
+        acc += steps[k - 1] / max_c;
         let uk = acc / total;
-        s_all += grad_u[k] * uk;
+        s_all += (grad_u[k] / seed_scale) * uk;
     }
 
     let inv_total = scale_factor / total;
-    let half_scale = if use_half { 0.25 } else { 1.0 };
     let mut suffix = 0.0_f64;
     for j in (0..n_seg).rev() {
         if j + 1 < count - 1 {
-            suffix += grad_u[j + 1];
+            suffix += grad_u[j + 1] / seed_scale;
         }
-        let ell = ells[j];
-        if ell == 0.0 || !ell.is_finite() {
+        let (scale, norm, factor) = ells[j];
+        if scale == 0.0 || !scale.is_finite() {
             continue;
         }
-        let grad_d_hat = (suffix - s_all) * inv_total;
-        if grad_d_hat == 0.0 {
+        let step_seed = suffix - s_all;
+        if step_seed == 0.0 {
             continue;
         }
-        let inv_ell = 1.0 / ell;
-        let coeff = (grad_d_hat * half_scale * gamma * steps[j] * inv_ell) * inv_ell;
+        // Differentiate the normalized chord step before applying its unit
+        // direction. Squaring an inverse length can overflow for tiny chords.
+        let (slope_numerator, slope_denominator) = if centripetal {
+            (0.5, steps[j])
+        } else {
+            (factor, 1.0)
+        };
+        let step_slope = slope_numerator / slope_denominator / max_c;
         let a_off = (base_pt + j * step_pts) * dim;
         let b_off = (base_pt + (j + 1) * step_pts) * dim;
         for c in 0..dim {
-            let delta = coeff * (pts[b_off + c] - pts[a_off + c]);
+            let a = pts[a_off + c];
+            let b = pts[b_off + c];
+            if a == b {
+                continue;
+            }
+            let difference = factor * b - factor * a;
+            let direction = (difference / scale) / norm;
+            let projected_seed = (step_seed * inv_total) * direction;
+            let delta = if seed_scale == 1.0
+                && direction.is_normal()
+                && projected_seed.is_normal()
+                && step_slope.is_normal()
+            {
+                projected_seed * step_slope
+            } else {
+                // The unit direction can round to zero even when its
+                // contribution after multiplying by the seed is finite.
+                let difference = ScaledF64::from_f64(b)
+                    .sub(ScaledF64::from_f64(a))
+                    .mul(ScaledF64::from_f64(factor));
+                ScaledF64::from_f64(step_seed)
+                    .mul(ScaledF64::from_f64(seed_scale))
+                    .mul(ScaledF64::from_f64(inv_total))
+                    .mul(difference)
+                    .div(ScaledF64::from_f64(scale))
+                    .div(ScaledF64::from_f64(norm))
+                    .mul(ScaledF64::from_f64(slope_numerator))
+                    .div(ScaledF64::from_f64(slope_denominator))
+                    .div(ScaledF64::from_f64(max_c))
+                    .to_f64()
+            };
             grad_pts[b_off + c] += delta;
             grad_pts[a_off + c] -= delta;
         }
@@ -1973,5 +2016,212 @@ impl SurfaceLsqDiffPlan {
 
         validate_finite_slice(&grad_grid, "grad_grid")?;
         Ok(grad_grid)
+    }
+}
+
+#[cfg(test)]
+mod validation_199 {
+    use super::*;
+
+    fn middle_pullback(points: &[f64], dim: usize) -> Vec<f64> {
+        let mut grad = vec![0.0; points.len()];
+        assert!(pullback_param_polyline(
+            points,
+            0,
+            1,
+            points.len() / dim,
+            dim,
+            ParamMethod::Centripetal,
+            &[0.0, 1.0, 0.0, 0.0][..points.len() / dim],
+            1.0,
+            &mut grad,
+        ));
+        grad
+    }
+
+    #[test]
+    fn validation_199_centripetal_tiny_nonzero_chord() {
+        let grad = middle_pullback(&[0.0, 0.0, 0.0, 1e-220, 1.0, 0.0], 2);
+        // u1 = sqrt(y)/(sqrt(y) + (1+y²)^(1/4)).
+        // At this scale all corrections to ±1/(2 sqrt(y)) round away.
+        for (index, expected) in [(0, 0.0), (1, -5e109), (3, 5e109), (4, -5e-111)] {
+            assert!(
+                (grad[index] - expected).abs() <= 4.0 * f64::EPSILON * expected.abs(),
+                "component {index}: got {:e}, expected {expected:e}",
+                grad[index]
+            );
+        }
+    }
+
+    #[test]
+    fn validation_199_centripetal_tiny_seed_and_chords() {
+        let tiny = f64::from_bits(1);
+        let mut grad = [0.0; 3];
+        assert!(pullback_param_polyline(
+            &[0.0, tiny, 2.0 * tiny],
+            0,
+            1,
+            3,
+            1,
+            ParamMethod::Centripetal,
+            &[0.0, 2.0 * tiny, 0.0],
+            1.0,
+            &mut grad,
+        ));
+        // Equal positive lengths d give du1/dd0=1/(8d) and du1/dd1=-1/(8d).
+        assert_eq!(grad, [-0.25, 0.5, -0.25]);
+    }
+
+    #[test]
+    fn validation_199_centripetal_subnormal_diagonal() {
+        let tiny = f64::from_bits(1);
+        let seed = 2.0_f64.powi(-1000);
+        let points = [0.0, 0.0, tiny, tiny, 2.0 * tiny, tiny];
+        let forward = parameterize_points(&points, 2, ParamMethod::Centripetal).unwrap();
+        let mut grad = [0.0; 6];
+        assert!(pullback_param_polyline(
+            &points,
+            0,
+            1,
+            3,
+            2,
+            ParamMethod::Centripetal,
+            &[0.0, seed, 0.0],
+            1.0,
+            &mut grad,
+        ));
+        // In units of tiny, the lengths are sqrt(2) and 1. Differentiate
+        // sqrt(d0)/(sqrt(d0)+sqrt(d1)) with respect to both lengths.
+        let step = 2.0_f64.sqrt().sqrt();
+        assert!((forward[1] - step / (1.0 + step)).abs() <= 2.0 * f64::EPSILON);
+        let common = (seed / tiny) / (2.0 * (1.0 + step).powi(2));
+        let first = common / (step * 2.0_f64.sqrt());
+        let second = -common * step;
+        for (actual, expected) in
+            grad.into_iter()
+                .zip([-first, -first, first - second, first, second, 0.0])
+        {
+            assert!(
+                (actual - expected).abs() <= 8.0 * f64::EPSILON * expected.abs(),
+                "{actual:e} vs {expected:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_199_centripetal_tiny_and_overflowing_chords() {
+        let tiny = f64::from_bits(1);
+        let huge = 1e308_f64;
+        // u1 = sqrt(tiny)/(sqrt(tiny) + sqrt(huge) + sqrt(2*huge)).
+        // The two large distances are constant to binary64 precision here.
+        let expected = 0.5 / tiny.sqrt() / (huge.sqrt() * (1.0 + 2.0_f64.sqrt()));
+        let grad = middle_pullback(&[0.0, tiny, -huge, huge], 1);
+        let diagonal = middle_pullback(&[0.0, 0.0, tiny, tiny, -huge, -huge, huge, huge], 2);
+        // On the diagonal u1 is unchanged, and by symmetry each partial
+        // derivative contributes half the derivative along the diagonal.
+        for (actual, expected) in
+            grad.into_iter()
+                .zip([-expected, expected, 0.0, 0.0])
+                .chain(diagonal.into_iter().zip([
+                    -0.5 * expected,
+                    -0.5 * expected,
+                    0.5 * expected,
+                    0.5 * expected,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]))
+        {
+            assert!(
+                (actual - expected).abs() <= 8.0 * f64::EPSILON * expected.abs(),
+                "{actual:e} vs {expected:e}"
+            );
+        }
+    }
+    #[test]
+    fn validation_199_pullback_subnormal_cotangent() {
+        let r = 5.0_f64.sqrt().sqrt();
+        let s = 10.0_f64.sqrt().sqrt();
+        let x = s / (2.0 * r * (r + s).powi(2) * 5.0_f64.sqrt());
+        let y = -r / (2.0 * s * (r + s).powi(2) * 10.0_f64.sqrt());
+        let expected = [-2.0 * x, -x, 2.0 * x - y, x + 3.0 * y, y, -3.0 * y];
+        for k in [
+            f64::from_bits(1),
+            f64::from_bits(16),
+            f64::from_bits(1 << 20),
+            1.0,
+        ] {
+            let points = [0.0, 0.0, 2.0 * k, k, 3.0 * k, -2.0 * k];
+            let mut actual = [0.0; 6];
+            assert!(pullback_param_polyline(
+                &points,
+                0,
+                1,
+                3,
+                2,
+                ParamMethod::Centripetal,
+                &[0.0, k, 0.0],
+                1.0,
+                &mut actual,
+            ));
+            for (a, e) in actual.into_iter().zip(expected) {
+                assert!(
+                    (a - e).abs() <= 8.0 * f64::EPSILON * e.abs(),
+                    "{k:e}: {a:e} vs {e:e}"
+                );
+            }
+        }
+
+        let k = 2.0_f64.powi(-500);
+        let cotangent = f64::from_bits(2);
+        let mut actual = [0.0; 6];
+        assert!(pullback_param_polyline(
+            &[0.0, 0.0, k, k, 2.0 * k, 2.0 * k],
+            0,
+            1,
+            3,
+            2,
+            ParamMethod::Centripetal,
+            &[0.0, cotangent, 0.0],
+            1.0,
+            &mut actual,
+        ));
+        let end = (cotangent / k) / 16.0;
+        for (a, e) in actual
+            .into_iter()
+            .zip([-end, -end, 2.0 * end, 2.0 * end, -end, -end])
+        {
+            assert!(
+                (a - e).abs() <= 8.0 * f64::EPSILON * e.abs(),
+                "{a:e} vs {e:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_199_pullback_transverse_product() {
+        let tiny = f64::from_bits(1);
+        for (method, expected) in [
+            (ParamMethod::Centripetal, -2.0_f64.powi(-62)),
+            (ParamMethod::ChordLength, -2.0_f64.powi(-61)),
+        ] {
+            let mut actual = [0.0; 6];
+            assert!(pullback_param_polyline(
+                &[0.0, 0.0, 16.0, tiny, 32.0, tiny],
+                0,
+                1,
+                3,
+                2,
+                method,
+                &[0.0, 2.0_f64.powi(1023), 0.0],
+                1.0,
+                &mut actual,
+            ));
+            assert_eq!(
+                [actual[1], actual[3], actual[5]],
+                [expected, -expected, 0.0]
+            );
+        }
     }
 }

@@ -473,3 +473,79 @@ fn test_tdm_sdm_gradient_matches_sdm_quadratic_model_fd() {
         assert!(res.rms_error < 1e-6, "strat={strat:?} rms={}", res.rms_error);
     }
 }
+
+#[test]
+fn validation_199_tiny_rational_jacobians() {
+    let tiny = f64::from_bits(16); // 2^-1070
+    for (weights, cases) in [
+        ([tiny, tiny], [(0.0, 0.0), (0.3, 0.3), (1.0, 1.0)]),
+        ([tiny, 1.0], [(0.0, 0.0), (tiny, 0.5), (1.0, 1.0)]),
+    ] {
+        let curve = NurbsCurve::new(
+            1,
+            1,
+            vec![1.0, 3.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            Some(weights.to_vec()),
+        )
+        .unwrap();
+        for (u, right) in cases {
+            for fixed in [false, true] {
+                let (p, eta) = super::rational_curve_jacobians(&curve, &[u], fixed).unwrap();
+                let left = 1.0 - right;
+                let cross = 2.0 * left * right;
+                let expected_eta = if fixed { vec![] } else { vec![cross] };
+                assert_eq!(p.len(), 2);
+                assert_eq!(eta.len(), expected_eta.len());
+                for (actual, expected) in p
+                    .into_iter()
+                    .zip([left, right])
+                    .chain(eta.into_iter().zip(expected_eta))
+                {
+                    assert!(
+                        (actual - expected).abs() <= 8.0 * f64::EPSILON,
+                        "u={u:e}, weights={weights:?}: {actual:e} vs {expected:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn validation_199_jacobian_normal_total_tiny_mass() {
+    let u = 2.0_f64.powi(-54);
+    let control = 2.0_f64.powi(1020);
+    for weight in [f64::MIN_POSITIVE, 1.0, f64::from_bits(1)] {
+        let curve = NurbsCurve::new(
+            1,
+            1,
+            vec![0.0, control],
+            vec![0.0, 0.0, 1.0, 1.0],
+            Some(vec![weight; 2]),
+        )
+        .unwrap();
+        let (p, eta) = super::rational_curve_jacobians(&curve, &[u], false).unwrap();
+        // Equal weights give the linear Bernstein row and eta_1 = u(1-u)P_1.
+        assert_eq!(p, [1.0, u]);
+        assert_eq!(eta, [u * control]);
+    }
+}
+
+#[test]
+fn validation_199_jacobian_log_product_outlives_rounded_influence() {
+    let tiny = f64::from_bits(1);
+    let control = 2.0_f64.powi(1020);
+    let curve = NurbsCurve::new(
+        1,
+        1,
+        vec![0.0, control],
+        vec![0.0, 0.0, 1.0, 1.0],
+        Some(vec![4.0 * tiny, tiny]),
+    )
+    .unwrap();
+    let (p, eta) = super::rational_curve_jacobians(&curve, &[tiny], false).unwrap();
+    // The exact right influence is about tiny/4, but times 2^1020 it is about 2^-56.
+    assert_eq!(p, [1.0, 0.0]);
+    assert_eq!(eta, [2.0_f64.powi(-56)]);
+}

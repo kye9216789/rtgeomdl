@@ -15,9 +15,20 @@ fn max_grid_diff(a: &NurbsSurface, b: &NurbsSurface, nu_s: usize, nv_s: usize) -
     let vs = linspace(v0, v1, nv_s);
     let ga = a.eval_grid(&us, &vs).unwrap();
     let gb = b.eval_grid(&us, &vs).unwrap();
+    assert_eq!(a.dim(), b.dim());
+    let expected_len = us.len() * vs.len() * a.dim();
+    assert!(expected_len > 0);
+    assert_eq!(ga.len(), expected_len);
+    assert_eq!(gb.len(), expected_len);
     ga.iter()
         .zip(gb.iter())
-        .map(|(&x, &y)| (x - y).abs())
+        .map(|(&x, &y)| {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "non-finite comparison: {x}, {y}"
+            );
+            (x - y).abs()
+        })
         .fold(0.0_f64, f64::max)
 }
 
@@ -93,11 +104,21 @@ fn test_a5_3_insert_knot_u_and_v_invariance_and_errors() {
         let srf = make_test_surface(3, 2, 6, 5, rational);
 
         let ins_u = srf.insert_knot_u(0.37, 2).unwrap();
+        let mut expected_knots = srf.knots_u().to_vec();
+        expected_knots.extend([0.37; 2]);
+        expected_knots.sort_by(f64::total_cmp);
+        assert_eq!(ins_u.knots_u(), expected_knots);
+        assert_eq!(ins_u.knots_v(), srf.knots_v());
         assert_eq!(ins_u.num_ctrlpts_u(), srf.num_ctrlpts_u() + 2);
         assert_eq!(ins_u.num_ctrlpts_v(), srf.num_ctrlpts_v());
         assert!(max_grid_diff(&srf, &ins_u, 11, 11) < 1e-12);
 
         let ins_v = srf.insert_knot_v(0.62, 2).unwrap();
+        let mut expected_knots = srf.knots_v().to_vec();
+        expected_knots.extend([0.62; 2]);
+        expected_knots.sort_by(f64::total_cmp);
+        assert_eq!(ins_v.knots_v(), expected_knots);
+        assert_eq!(ins_v.knots_u(), srf.knots_u());
         assert_eq!(ins_v.num_ctrlpts_u(), srf.num_ctrlpts_u());
         assert_eq!(ins_v.num_ctrlpts_v(), srf.num_ctrlpts_v() + 2);
         assert!(max_grid_diff(&srf, &ins_v, 11, 11) < 1e-12);
@@ -153,6 +174,12 @@ fn test_a5_5_refine_knots_u_v_and_simultaneous() {
         assert_eq!(ref_v.num_ctrlpts_v(), srf.num_ctrlpts_v() + kv_add.len());
         assert_eq!(ref_both.num_ctrlpts_u(), seq.num_ctrlpts_u());
         assert_eq!(ref_both.num_ctrlpts_v(), seq.num_ctrlpts_v());
+        assert_eq!(ref_both.knots_u(), seq.knots_u());
+        assert_eq!(ref_both.knots_v(), seq.knots_v());
+        assert_eq!(ref_u.knots_u(), seq.knots_u());
+        assert_eq!(ref_v.knots_v(), seq.knots_v());
+        assert_eq!(ref_u.knots_v(), srf.knots_v());
+        assert_eq!(ref_v.knots_u(), srf.knots_u());
         assert!(max_grid_diff(&srf, &ref_u, 11, 11) < 1e-12);
         assert!(max_grid_diff(&srf, &ref_v, 11, 11) < 1e-12);
         assert!(max_grid_diff(&srf, &ref_both, 11, 11) < 1e-12);
@@ -329,9 +356,11 @@ fn test_a5_10_elevate_degree_u_and_v_counts_invariance_and_bezier_crosscheck() {
 
             let dec_orig = srf.decompose_bezier().unwrap();
             let dec_eu = eu.decompose_bezier().unwrap();
-            assert_eq!(dec_orig.len(), dec_eu.len());
-            assert_eq!(dec_orig[0].len(), dec_eu[0].len());
+            assert_eq!(dec_orig.len(), k_int_u + 1);
+            assert_eq!(dec_eu.len(), k_int_u + 1);
             for (r0, r1) in dec_orig.iter().zip(dec_eu.iter()) {
+                assert_eq!(r0.len(), k_int_v + 1);
+                assert_eq!(r1.len(), k_int_v + 1);
                 for (p0, p1) in r0.iter().zip(r1.iter()) {
                     assert!(max_grid_diff(p0, p1, 5, 5) < 1e-12);
                 }
@@ -358,12 +387,16 @@ fn test_s5_4_remove_knot_u_and_v_roundtrip_and_single_line_blocking() {
         let ins_u = srf.insert_knot_u(0.41, 2).unwrap();
         let (rem_u, count_u) = ins_u.remove_knot_u(0.41, 2, 1e-10).unwrap();
         assert_eq!(count_u, 2);
+        assert_eq!(rem_u.knots_u(), srf.knots_u());
+        assert_eq!(rem_u.knots_v(), srf.knots_v());
         assert_eq!(rem_u.num_ctrlpts_u(), srf.num_ctrlpts_u());
         assert!(max_grid_diff(&srf, &rem_u, 11, 11) < 1e-12);
 
         let ins_v = srf.insert_knot_v(0.58, 2).unwrap();
         let (rem_v, count_v) = ins_v.remove_knot_v(0.58, 2, 1e-10).unwrap();
         assert_eq!(count_v, 2);
+        assert_eq!(rem_v.knots_v(), srf.knots_v());
+        assert_eq!(rem_v.knots_u(), srf.knots_u());
         assert_eq!(rem_v.num_ctrlpts_v(), srf.num_ctrlpts_v());
         assert!(max_grid_diff(&srf, &rem_v, 11, 11) < 1e-12);
 

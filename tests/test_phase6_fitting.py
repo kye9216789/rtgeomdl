@@ -1,7 +1,8 @@
 import numpy as np
 import pytest
 from geomdl import fitting as geomdl_fitting
-from scipy.interpolate import CubicHermiteSpline, CubicSpline, make_interp_spline, make_lsq_spline
+from scipy.interpolate import BSpline, CubicHermiteSpline, CubicSpline, make_interp_spline, make_lsq_spline
+from scipy.linalg import null_space
 
 import rtgeomdl as rg
 
@@ -21,24 +22,24 @@ def test_a9_1_example_9_1_and_geomdl_scipy_parity():
     params = rg.parameterize_points(pts, method="chord")
 
     eval_pts = crv.eval_batch(params)
-    assert np.allclose(eval_pts, pts, atol=1e-12)
+    assert np.allclose(eval_pts, pts, atol=1e-12, rtol=0)
 
     g_crv = geomdl_fitting.interpolate_curve(pts.tolist(), degree=3)
     us = np.linspace(0.0, 1.0, 41)
     g_pts = np.array(g_crv.evaluate_list(us.tolist()), dtype=np.float64)
-    assert np.allclose(crv.eval_batch(us), g_pts, atol=1e-9)
+    assert np.allclose(crv.eval_batch(us), g_pts, atol=1e-9, rtol=0)
 
     sp = make_interp_spline(params, pts, k=3, t=crv.knots)
-    assert np.allclose(crv.eval_batch(us), sp(us), atol=1e-11)
+    assert np.allclose(crv.eval_batch(us), sp(us), atol=1e-11, rtol=0)
 
     t = np.linspace(0.0, 2.0 * np.pi, 11)
     pts3 = np.column_stack([np.cos(t), np.sin(t), 0.25 * t])
     for degree in (1, 2, 3, 4, 5):
         c3 = rg.interpolate_curve(pts3, degree=degree, method="centripetal")
         u3 = rg.parameterize_points(pts3, method="centripetal")
-        assert np.allclose(c3.eval_batch(u3), pts3, atol=1e-11)
+        assert np.allclose(c3.eval_batch(u3), pts3, atol=1e-11, rtol=0)
         sp3 = make_interp_spline(u3, pts3, k=degree, t=c3.knots)
-        assert np.allclose(c3.eval_batch(us), sp3(us), atol=1e-11)
+        assert np.allclose(c3.eval_batch(us), sp3(us), atol=1e-11, rtol=0)
 
 
 def test_a9_1_periodic_and_validation_errors():
@@ -49,11 +50,11 @@ def test_a9_1_periodic_and_validation_errors():
     for degree in (2, 3, 4):
         crv = rg.interpolate_curve(ring, degree=degree, method="chord", periodic=True)
         assert crv.is_periodic(1e-10)
-        assert np.allclose(crv.eval_batch(params), ring, atol=1e-11)
+        assert np.allclose(crv.eval_batch(params), ring, atol=1e-11, rtol=0)
         a, b = crv.domain
         d_start = crv.eval_ders(a, degree - 1, side="right")
         d_end = crv.eval_ders(b, degree - 1, side="left")
-        assert np.allclose(d_start, d_end, atol=1e-9)
+        assert np.allclose(d_start, d_end, atol=1e-9, rtol=0)
 
     dup = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.0], [2.0, 1.0]], dtype=np.float64)
     with pytest.raises(ValueError):
@@ -81,7 +82,7 @@ def test_a9_2_tridiagonal_and_clamped_cubic_spline_scipy_parity():
         mat = np.diag(diag)
         if n > 1:
             mat += np.diag(sub, -1) + np.diag(sup, 1)
-        assert np.allclose(x, np.linalg.solve(mat, rhs), atol=1e-12)
+        assert np.allclose(x, np.linalg.solve(mat, rhs), atol=1e-12, rtol=0)
 
     params = np.array([0.0, 0.005, 0.02, 0.15, 0.65, 0.99, 1.0], dtype=np.float64)
     pts = np.column_stack([np.cos(3.0 * params), np.sin(2.5 * params), params**2 - 0.5 * params])
@@ -92,9 +93,9 @@ def test_a9_2_tridiagonal_and_clamped_cubic_spline_scipy_parity():
     cs = CubicSpline(params, pts, bc_type=((1, d0), (1, dn)))
 
     us = np.linspace(0.0, 1.0, 81)
-    assert np.allclose(crv.eval_batch(us), cs(us), atol=1e-10)
-    assert np.allclose(crv.eval_ders(0.0, 1)[1], d0, atol=1e-11)
-    assert np.allclose(crv.eval_ders(1.0, 1)[1], dn, atol=1e-11)
+    assert np.allclose(crv.eval_batch(us), cs(us), atol=1e-10, rtol=0)
+    assert np.allclose(crv.eval_ders(0.0, 1)[1], d0, atol=1e-11, rtol=0)
+    assert np.allclose(crv.eval_ders(1.0, 1)[1], dn, atol=1e-11, rtol=0)
 
     for count in (2, 3):
         u_small = np.linspace(0.0, 1.0, count)
@@ -103,7 +104,7 @@ def test_a9_2_tridiagonal_and_clamped_cubic_spline_scipy_parity():
         tn = np.array([1.0, np.cos(1.0)], dtype=np.float64)
         c_small = rg.interpolate_cubic_with_tangents(p_small, t0, tn, params=u_small)
         cs_small = CubicSpline(u_small, p_small, bc_type=((1, t0), (1, tn)))
-        assert np.allclose(c_small.eval_batch(us), cs_small(us), atol=1e-11)
+        assert np.allclose(c_small.eval_batch(us), cs_small(us), atol=1e-11, rtol=0)
 
 
 def test_s9_2_2_end_derivs_and_s9_2_4_hermite_scipy_parity():
@@ -115,21 +116,21 @@ def test_s9_2_2_end_derivs_and_s9_2_4_hermite_scipy_parity():
     for degree in (2, 3, 4, 5):
         crv = rg.interpolate_curve_end_derivs(pts, degree=degree, d0=d0, dn=dn, params=params)
         assert crv.domain == pytest.approx((2.0, 5.0))
-        assert np.allclose(crv.eval_batch(params), pts, atol=1e-11)
-        assert np.allclose(crv.eval_ders(params[0], 1)[1], d0, atol=1e-11)
-        assert np.allclose(crv.eval_ders(params[-1], 1)[1], dn, atol=1e-11)
+        assert np.allclose(crv.eval_batch(params), pts, atol=1e-11, rtol=0)
+        assert np.allclose(crv.eval_ders(params[0], 1)[1], d0, atol=1e-11, rtol=0)
+        assert np.allclose(crv.eval_ders(params[-1], 1)[1], dn, atol=1e-11, rtol=0)
 
     derivs = np.column_stack([-np.sin(params), np.cos(params), 0.4 * params])
     h3 = rg.interpolate_curve_hermite(pts, derivs, degree=3, params=params)
     sp_h3 = CubicHermiteSpline(params, pts, derivs)
     us = np.linspace(2.0, 5.0, 61)
-    assert np.allclose(h3.eval_batch(us), sp_h3(us), atol=1e-11)
+    assert np.allclose(h3.eval_batch(us), sp_h3(us), atol=1e-11, rtol=0)
 
     h2 = rg.interpolate_curve_hermite(pts, derivs, degree=2, params=params)
     for u_k, pt_k, d_k in zip(params, pts, derivs):
         ev = h2.eval_ders(float(u_k), 1)
-        assert np.allclose(ev[0], pt_k, atol=1e-11)
-        assert np.allclose(ev[1], d_k, atol=1e-11)
+        assert np.allclose(ev[0], pt_k, atol=1e-11, rtol=0)
+        assert np.allclose(ev[1], d_k, atol=1e-11, rtol=0)
 
 
 def test_s9_4_1_global_approx_geomdl_scipy_parity_and_fairness():
@@ -142,13 +143,13 @@ def test_s9_4_1_global_approx_geomdl_scipy_parity_and_fairness():
     g_crv = geomdl_fitting.approximate_curve(pts.tolist(), degree=3, ctrlpts_size=num_ctrlpts)
     us = np.linspace(0.0, 1.0, 51)
     g_pts = np.array(g_crv.evaluate_list(us.tolist()), dtype=np.float64)
-    assert np.allclose(res_pin.curve.eval_batch(us), g_pts, atol=1e-9)
+    assert np.allclose(res_pin.curve.eval_batch(us), g_pts, atol=1e-9, rtol=0)
 
     res_unpin = rg.approximate_curve(
         pts, degree=3, num_ctrlpts=num_ctrlpts, pin_endpoints=False, params=params
     )
     sp_lsq = make_lsq_spline(params, pts, res_unpin.curve.knots, k=3)
-    assert np.allclose(res_unpin.curve.eval_batch(us), sp_lsq(us), atol=1e-10)
+    assert np.allclose(res_unpin.curve.eval_batch(us), sp_lsq(us), atol=1e-10, rtol=0)
 
     def bending_energy(curve: rg.NurbsCurve) -> float:
         grid = np.linspace(0.0, 1.0, 201)
@@ -203,9 +204,19 @@ def test_a9_6_weighted_constrained_least_squares():
     )
     assert res.converged
     for u_c, q_c in p_constraints:
-        assert np.allclose(res.curve.eval(u_c), q_c, atol=1e-11)
+        assert np.allclose(res.curve.eval(u_c), q_c, atol=1e-11, rtol=0)
     for u_d, dv in d_constraints:
-        assert np.allclose(res.curve.eval_ders(u_d, 1)[1], dv, atol=1e-10)
+        assert np.allclose(res.curve.eval_ders(u_d, 1)[1], dv, atol=1e-10, rtol=0)
+    # Solve independently in the seven-dimensional constraint null space.
+    basis = BSpline(res.curve.knots, np.eye(12), 3)
+    design = basis(params)
+    constraints = np.vstack((basis([u for u, _ in p_constraints]),
+                             basis([u for u, _ in d_constraints], nu=1)))
+    targets = np.array([value for _, value in p_constraints + d_constraints])
+    particular = np.linalg.lstsq(constraints, targets, rcond=None)[0]
+    free = null_space(constraints)
+    correction = np.linalg.lstsq(design @ free, pts - design @ particular, rcond=None)[0]
+    np.testing.assert_allclose(res.curve.ctrlpts, particular + free @ correction, atol=1e-11, rtol=0)
 
     mid = 20
     prev_err = float("inf")
@@ -230,12 +241,12 @@ def test_a9_6_weighted_constrained_least_squares():
         pts, degree=3, num_ctrlpts=8, point_constraints=full_c, params=params
     )
     for u_c, q_c in full_c:
-        assert np.allclose(pure_interp.curve.eval(u_c), q_c, atol=1e-11)
+        assert np.allclose(pure_interp.curve.eval(u_c), q_c, atol=1e-11, rtol=0)
 
     no_c = rg.approximate_curve_constrained(pts, degree=3, num_ctrlpts=10, params=params)
     unpin = rg.approximate_curve(pts, degree=3, num_ctrlpts=10, pin_endpoints=False, params=params)
     us = np.linspace(0.0, 1.0, 31)
-    assert np.allclose(no_c.curve.eval_batch(us), unpin.curve.eval_batch(us), atol=1e-11)
+    assert np.allclose(no_c.curve.eval_batch(us), unpin.curve.eval_batch(us), atol=1e-11, rtol=0)
 
     with pytest.raises(ValueError):
         rg.approximate_curve_constrained(
@@ -276,7 +287,7 @@ def test_a9_8_and_a9_9_error_bounds_and_bounded_knot_removal():
     pred_even = np.array(
         [bnd_even * rg.one_basis_fun(3, knots_even, 3, float(u)) for u in grid]
     )
-    assert np.allclose(diff_even, pred_even, atol=1e-11)
+    assert np.allclose(diff_even, pred_even, atol=1e-11, rtol=0)
 
     ctrl_odd = np.vstack([ctrl, [7.0, 1.0]])
     knots_odd = np.array([0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0])
@@ -288,7 +299,7 @@ def test_a9_8_and_a9_9_error_bounds_and_bounded_knot_removal():
     pred_odd = np.array(
         [bnd_odd * rg.one_basis_fun(3, knots_odd, 3, float(u)) for u in grid]
     )
-    assert np.allclose(diff_odd, pred_odd, atol=1e-11)
+    assert np.allclose(diff_odd, pred_odd, atol=1e-11, rtol=0)
 
     base = rg.NurbsCurve(
         3,
@@ -369,7 +380,7 @@ def test_s9_3_local_interp_and_a9_12_local_cubic_approx():
     for method in ("bessel", "akima"):
         tangs = rg.estimate_tangents(pts, method=method)
         assert tangs.shape == pts.shape
-        assert np.allclose(np.linalg.norm(tangs, axis=1), 1.0, atol=1e-12)
+        assert np.allclose(np.linalg.norm(tangs, axis=1), 1.0, atol=1e-12, rtol=0)
 
         p_crv = rg.interp_local_parabolic(pts, method=method)
         assert p_crv.degree == 2
@@ -383,7 +394,7 @@ def test_s9_3_local_interp_and_a9_12_local_cubic_approx():
         for u_k in u_internal:
             dl = c_crv.eval_ders(float(u_k), 1, side="left")
             dr = c_crv.eval_ders(float(u_k), 1, side="right")
-            assert np.allclose(dl[0], dr[0], atol=1e-11)
+            assert np.allclose(dl[0], dr[0], atol=1e-11, rtol=0)
             tl = dl[1] / np.linalg.norm(dl[1])
             tr = dr[1] / np.linalg.norm(dr[1])
             assert float(np.dot(tl, tr)) > 1.0 - 1e-10
@@ -437,10 +448,10 @@ def test_phase6_review_regressions_and_edge_cases():
     )
     crv_big = rg.interpolate_curve(ring_big, degree=3, periodic=True)
     params_big = rg.parameterize_closed_points(ring_big, method="chord")
-    assert np.allclose(crv_big.eval_batch(params_big), ring_big, atol=1e-10)
+    assert np.allclose(crv_big.eval_batch(params_big), ring_big, atol=1e-10, rtol=0)
 
     crv_big_even = rg.interpolate_curve(ring_big, degree=2, periodic=True)
-    assert np.allclose(crv_big_even.eval_batch(params_big), ring_big, atol=1e-10)
+    assert np.allclose(crv_big_even.eval_batch(params_big), ring_big, atol=1e-10, rtol=0)
 
     params_nu = np.array([10.0, 11.2, 15.0, 21.5, 29.0, 30.0], dtype=np.float64)
     pts_nu = np.column_stack([np.sin(0.2 * params_nu), np.cos(0.15 * params_nu)])
@@ -449,7 +460,7 @@ def test_phase6_review_regressions_and_edge_cases():
     c_nu = rg.interpolate_cubic_with_tangents(pts_nu, d0_nu, dn_nu, params=params_nu)
     cs_nu = CubicSpline(params_nu, pts_nu, bc_type=((1, d0_nu), (1, dn_nu)))
     us_nu = np.linspace(10.0, 30.0, 51)
-    assert np.allclose(c_nu.eval_batch(us_nu), cs_nu(us_nu), atol=1e-11)
+    assert np.allclose(c_nu.eval_batch(us_nu), cs_nu(us_nu), atol=1e-11, rtol=0)
 
     a_dom, b_dom = crv_closed.domain
     u_per = np.linspace(a_dom, b_dom, 41)
@@ -486,8 +497,8 @@ def test_phase6_review_regressions_and_edge_cases():
     fit_unclamped = rg.approximate_curve(
         pts_2d, degree=3, num_ctrlpts=7, pin_endpoints=True, params=inner_u, knots=unclamped_kv
     )
-    assert np.allclose(fit_unclamped.curve.eval(float(inner_u[0])), pts_2d[0], atol=1e-11)
-    assert np.allclose(fit_unclamped.curve.eval(float(inner_u[-1])), pts_2d[-1], atol=1e-11)
+    assert np.allclose(fit_unclamped.curve.eval(float(inner_u[0])), pts_2d[0], atol=1e-11, rtol=0)
+    assert np.allclose(fit_unclamped.curve.eval(float(inner_u[-1])), pts_2d[-1], atol=1e-11, rtol=0)
 
     with pytest.raises(ValueError):
         rg.approximate_curve_constrained(
@@ -503,7 +514,7 @@ def test_phase6_review_regressions_and_edge_cases():
         num_ctrlpts=8,
         point_constraints=[(0.0, pts_2d[0]), (0.0, pts_2d[0]), (1.0, pts_2d[-1])],
     )
-    assert np.allclose(cons_dup.curve.eval(0.0), pts_2d[0], atol=1e-11)
+    assert np.allclose(cons_dup.curve.eval(0.0), pts_2d[0], atol=1e-11, rtol=0)
 
     pts_big = scale * pts_2d
     d0_big = scale * np.array([2.0, np.pi], dtype=np.float64)
@@ -533,7 +544,7 @@ def test_phase6_review_regressions_and_edge_cases():
         t_ref = rg.estimate_tangents(wave, method=method)
         for s in (1e-9, 1e9):
             t_s = rg.estimate_tangents(s * wave, method=method)
-            assert np.allclose(t_s, t_ref, atol=1e-12)
+            assert np.allclose(t_s, t_ref, atol=1e-12, rtol=0)
 
     zigzag = np.array(
         [[0.0, 0.0], [1.0, 1.0], [2.0, -1.0], [3.0, 1.0], [4.0, 0.0]], dtype=np.float64

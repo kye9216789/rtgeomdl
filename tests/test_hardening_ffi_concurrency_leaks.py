@@ -3,7 +3,10 @@ from __future__ import annotations
 import gc
 import math
 import pickle
+import subprocess
+import sys
 import threading
+import time
 import tracemalloc
 
 import numpy as np
@@ -131,7 +134,7 @@ def test_ffi_readonly_inputs_and_out_buffer_abuse():
     aliased_u = np.ascontiguousarray(buf[:10, 0])
     out_ok = np.empty((10, 3), dtype=np.float64)
     curve.eval_batch(aliased_u, out=out_ok)
-    np.testing.assert_allclose(out_ok, curve.eval_batch(aliased_u), atol=1e-15)
+    np.testing.assert_allclose(out_ok, curve.eval_batch(aliased_u), atol=1e-15, rtol=0, equal_nan=False)
 
     same_mem = np.zeros((10, 3), dtype=np.float64)
     same_mem[0, :3] = [0.0, 0.5, 1.0]
@@ -197,6 +200,18 @@ def test_ffi_overflow_and_empty_arrays_never_panic():
 
 
 def test_concurrency_oncelock_hammer_16_threads_shared_objects():
+    # A process deadline still applies if native code hangs holding the GIL.
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import runpy, sys; runpy.run_path(sys.argv[1])['_run_concurrency_hammer']()",
+            __file__,
+        ],
+        check=True, timeout=60,
+    )
+
+
+def _run_concurrency_hammer():
     curve = _sample_curve()
     surf = _sample_surface()
 
@@ -218,10 +233,11 @@ def test_concurrency_oncelock_hammer_16_threads_shared_objects():
     n_threads = 16
     barrier = threading.Barrier(n_threads)
     errors: list[BaseException] = []
+    completed = [0] * n_threads
 
-    def worker() -> None:
+    def worker(index: int) -> None:
         try:
-            barrier.wait()
+            barrier.wait(timeout=15)
             for _ in range(15):
                 np.testing.assert_array_equal(fresh_curve.eval_batch(u_c), ref_eval)
                 np.testing.assert_array_equal(fresh_curve.eval_ders_batch(u_c[:64], 2), ref_ders)
@@ -232,18 +248,60 @@ def test_concurrency_oncelock_hammer_16_threads_shared_objects():
                     fresh_surf.tessellate_adaptive(chord_tol=0.05, max_depth=4).vertices,
                     ref_mesh,
                 )
+                completed[index] += 1
         except BaseException as exc:
             errors.append(exc)
 
-    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    threads = [
+        threading.Thread(target=worker, args=(index,), daemon=True)
+        for index in range(n_threads)
+    ]
+    deadline = time.monotonic() + 45
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=max(0., deadline - time.monotonic()))
+    assert not any(t.is_alive() for t in threads), f"Timed out with worker progress {completed}"
     assert not errors, f"Concurrency errors: {errors!r}"
+    assert completed == [15] * n_threads
+
+    # The ready observer gets repeated opportunities to run during native
+    # evaluation over a one-second window. Keep the Python switch interval
+    # longer than the window so bytecode switching cannot supply progress.
+    ready = threading.Event()
+    gate = threading.Lock()
+    gate.acquire()
+    active = False
+    observed = False
+    params = np.tile(u_c, 2048)
+
+    def observe() -> None:
+        nonlocal observed
+        ready.set()
+        with gate:
+            observed = active
+
+    observer = threading.Thread(target=observe, daemon=True)
+    observer.start()
+    assert ready.wait(timeout=10)
+    switch_interval = sys.getswitchinterval()
+    sys.setswitchinterval(10)
+    try:
+        call = fresh_curve.eval_batch
+        observe_until = time.monotonic() + 1.0
+        active = True
+        gate.release()
+        while not observed and time.monotonic() < observe_until:
+            call(params)
+    finally:
+        active = False
+        sys.setswitchinterval(switch_interval)
+    observer.join(timeout=10)
+    assert observed, "Python observer made no progress during native eval_batch"
 
 
 def test_memory_leak_soak_bounded_allocations():
+    """Measure retained allocations visible to tracemalloc, excluding Rust heap."""
     curve = _sample_curve()
     surf = _sample_surface()
     u = np.linspace(0.0, 1.0, 256, dtype=np.float64)
@@ -254,16 +312,7 @@ def test_memory_leak_soak_bounded_allocations():
     theta = np.linspace(0.0, math.pi / 2.0, 32, dtype=np.float64)
     arc = np.ascontiguousarray(np.column_stack([np.cos(theta), np.sin(theta)]))
 
-    for _ in range(50):
-        curve.eval_batch(u, out=out_c)
-        surf.eval_grid(us, vs, out=out_s)
-        rg.fit_rational_curve(arc, 2, 3)
-
-    gc.collect()
-    tracemalloc.start()
-    snap_before = tracemalloc.take_snapshot()
-
-    for _ in range(500):
+    def exercise():
         curve.eval_batch(u, out=out_c)
         surf.eval_grid(us, vs, out=out_s)
         curve.basis_matrix_csr(u, 1, True)
@@ -271,9 +320,25 @@ def test_memory_leak_soak_bounded_allocations():
         rg.fit_rational_curve(arc, 2, 3)
         pickle.loads(pickle.dumps(curve))
 
-    gc.collect()
-    snap_after = tracemalloc.take_snapshot()
-    tracemalloc.stop()
+    own_tracer = not tracemalloc.is_tracing()
+    if own_tracer:
+        tracemalloc.start()
+    try:
+        for _ in range(50):
+            exercise()
+        gc.collect()
+        snap_before = tracemalloc.take_snapshot()
 
-    growth_bytes = sum(stat.size_diff for stat in snap_after.compare_to(snap_before, "filename"))
-    assert growth_bytes < 2 * 1024 * 1024, f"Unexpected Python heap growth: {growth_bytes} bytes"
+        for _ in range(500):
+            exercise()
+        gc.collect()
+        snap_after = tracemalloc.take_snapshot()
+    finally:
+        if own_tracer:
+            tracemalloc.stop()
+
+    # Shrinking unrelated allocations cannot offset retained allocations.
+    growth_bytes = sum(
+        max(stat.size_diff, 0) for stat in snap_after.compare_to(snap_before, "traceback")
+    )
+    assert growth_bytes < 2 * 1024 * 1024, f"Unexpected traced allocation growth: {growth_bytes} bytes"

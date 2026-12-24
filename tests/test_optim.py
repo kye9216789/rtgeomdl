@@ -514,6 +514,56 @@ def test_optim_cuda_graph_bit_exact_with_out_of_box_project() -> None:
     assert torch.equal(out_graph, out_eager)
 
 
+def _assert_rational_span_bounds(knots, degree, cp, weights, duration, violations, limits, atol):
+    from scipy.interpolate import BPoly, BSpline
+
+    n_ctrl, dim = cp.shape[-2:]
+    knots_active = np.unique(knots[degree:n_ctrl + 1])
+    param_rate = (knots_active[-1] - knots_active[0]) / duration
+    homogeneous = np.concatenate((cp * weights[..., None], weights[..., None]), axis=-1)
+    controls = np.moveaxis(homogeneous, 1, 0)
+    spline = BSpline(knots, controls, degree)
+    piecewise_bernstein = (
+        np.count_nonzero(knots == knots_active[0]) == degree + 1
+        and np.count_nonzero(knots == knots_active[-1]) == degree + 1
+        and all(np.count_nonzero(knots == knot) == degree for knot in knots_active[1:-1])
+    )
+    for index, (start, stop) in enumerate(zip(knots_active[:-1], knots_active[1:], strict=True)):
+        if piecewise_bernstein:
+            # The clamped C0 fixture already stores one Bernstein segment per span.
+            first = index * degree
+            segment = BPoly(controls[first:first + degree + 1, None], [start, stop])
+            params = np.linspace(start, stop, 129)
+        else:
+            # Take the left limit at interior right endpoints of ordinary splines.
+            segment = spline
+            end = np.nextafter(stop, start) if stop < knots_active[-1] else stop
+            params = np.linspace(start, end, 129)
+        jets = []
+        homogeneous_jets = [segment(params, nu=k) for k in range(len(limits) + 1)]
+        mass = homogeneous_jets[0][..., -1:]
+        for order, d_h in enumerate(homogeneous_jets):
+            numerator = d_h[..., :-1].copy()
+            for k in range(1, order + 1):
+                numerator -= math.comb(order, k) * homogeneous_jets[k][..., -1:] * jets[order - k]
+            jets.append(numerator / mass)
+        for order, (name, limit) in enumerate(limits.items(), start=1):
+            # Neighboring spans share the maximum of the two junction coefficients.
+            step = degree - order
+            bound_rows = violations[name].numpy().reshape(len(cp), -1, dim)
+            first = index * max(step, 1)
+            reported = (bound_rows[:, first:first + step + 1] + limit).max(axis=1)
+            expected = (np.abs(jets[order]) * param_rate**order).max(axis=0)
+            assert np.isfinite(reported).all()
+            # The local positive weights and low degree keep the quotient oracle
+            # well scaled. Retain the previous absolute floors and allow for
+            # roundoff at high physical derivatives on the short span.
+            rounding = 128 * np.finfo(np.float64).eps * expected
+            assert np.all(reported + rounding + atol[order - 1] >= expected), (
+                name, (start, stop), reported, expected
+            )
+
+
 def test_rational_bounds_soundness_collinear_nonuniform_and_nonunit_span() -> None:
     knots5 = np.array([0.0] * 6 + [0.2, 0.4, 0.6, 0.8] + [1.0] * 6, dtype=np.float64)
     grev5 = [float(knots5[i + 1 : i + 6].mean()) for i in range(10)]
@@ -521,38 +571,45 @@ def test_rational_bounds_soundness_collinear_nonuniform_and_nonunit_span() -> No
     w_osc = torch.tensor([[1.0 if i % 2 == 0 else 1.08 for i in range(10)]], dtype=torch.float64)
     b5 = ropt.ConvexHullBounds(knots5, 5, [-2.0], [2.0], [100.0], [0.5], j_max=[1.0], dtype=torch.float64)
     v5 = b5.violations(cp_grev, 0.5, w_osc)
-    l5 = rtt.NurbsCurveLayer(knots5, 5, np.linspace(0.0, 1.0, 1024), deriv_order=3, dtype=torch.float64)
-    d5 = ropt.ConvexHullBounds.scale_derivatives(l5(cp_grev, w_osc), 0.5)
-    assert float(v5["acc"].max()) + 0.5 >= float(d5[:, :, 2, :].abs().max()) - 1e-8
-    assert float(v5["jerk"].max()) + 1.0 >= float(d5[:, :, 3, :].abs().max()) - 1e-7
+    _assert_rational_span_bounds(
+        knots5, 5, cp_grev.numpy(), w_osc.numpy(), 0.5, v5,
+        {"vel": [100.0], "acc": [0.5], "jerk": [1.0]}, (1e-9, 1e-8, 1e-7),
+    )
 
     rng = np.random.default_rng(2026)
     configs = [
         (2, np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])),
         (3, np.array([0.0, 0.0, 0.0, 0.0, 0.25, 0.7, 1.0, 1.0, 1.0, 1.0])),
         (3, np.array([-2.0, -1.0, 0.0, 1.0, 2.5, 4.0, 5.0, 6.0, 7.0])),
-        (3, np.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0])),
+        (3, np.r_[np.zeros(4), np.full(3, 2.0**-12), np.ones(4)]),
         (4, np.array([0.0] * 5 + [0.3, 0.65] + [1.0] * 5)),
         (5, np.array([0.0] * 6 + [1.0, 2.2, 3.0] + [3.0] * 5)),
     ]
     for deg, kv in configs:
         n_ctrl = len(kv) - deg - 1
-        span = float(kv[n_ctrl] - kv[deg])
-        u = np.linspace(float(kv[deg]), float(kv[n_ctrl]), 512, dtype=np.float64)
-        j_lim = [0.0, 0.0] if deg >= 3 else None
-        b = ropt.ConvexHullBounds(kv, deg, [-100.0, -100.0], [100.0, 100.0], [0.0, 0.0], [0.0, 0.0], j_max=j_lim, dtype=torch.float64)
-        layer = rtt.NurbsCurveLayer(kv, deg, u, deriv_order=3 if deg >= 3 else 2, dtype=torch.float64)
-        cp_batch = torch.tensor(rng.normal(0.0, 1.5, size=(12, n_ctrl, 2)), dtype=torch.float64)
-        w_batch = torch.tensor(np.exp(rng.uniform(-1.2, 1.2, size=(12, n_ctrl))), dtype=torch.float64)
+        limits = {"vel": [0.25, 1.5], "acc": [0.5, 3.0]}
+        if deg >= 3:
+            limits["jerk"] = [1.0, 6.0]
+        b = ropt.ConvexHullBounds(
+            kv, deg, [-100.0, -100.0], [100.0, 100.0],
+            limits["vel"], limits["acc"], j_max=limits.get("jerk"), dtype=torch.float64,
+        )
+        cp = rng.normal(0.0, 1.5, size=(12, n_ctrl, 2))
+        # Give the axes distinct magnitudes and move the dominant axis between rows.
+        cp[::2, :, 0] *= 0.1
+        cp[1::2, :, 1] *= 0.1
+        weights = np.exp(rng.uniform(-1.2, 1.2, size=(12, n_ctrl)))
         dur = 1.7
-        viols = b.violations(cp_batch, dur, w_batch)
-        ders_phys = ropt.ConvexHullBounds.scale_derivatives(layer(cp_batch, w_batch), dur, param_span=span)
-        assert float(viols["vel"].amax(dim=-1).min() - ders_phys[:, :, 1, :].abs().amax(dim=(-2, -1)).min()) >= -1e-9
-        for row in range(12):
-            assert float(viols["vel"][row].max()) >= float(ders_phys[row, :, 1, :].abs().max()) - 1e-9
-            assert float(viols["acc"][row].max()) >= float(ders_phys[row, :, 2, :].abs().max()) - 1e-7
-            if deg >= 3:
-                assert float(viols["jerk"][row].max()) >= float(ders_phys[row, :, 3, :].abs().max()) - 1e-6
+        viols = b.violations(torch.from_numpy(cp), dur, torch.from_numpy(weights))
+        _assert_rational_span_bounds(kv, deg, cp, weights, dur, viols, limits, (1e-9, 1e-7, 1e-6))
+        slower = b.violations(torch.from_numpy(cp), 2 * dur, torch.from_numpy(weights))
+        for order, (name, limit) in enumerate(limits.items(), start=1):
+            axes = np.asarray(limit)
+            actual = slower[name].numpy().reshape(len(cp), -1, 2) + axes
+            reference = (viols[name].numpy().reshape(len(cp), -1, 2) + axes) / 2**order
+            # Powers of two are exact before adding the physical limits back.
+            atol = 16 * np.finfo(np.float64).eps * max(limit)
+            np.testing.assert_allclose(actual, reference, atol=atol, rtol=0, equal_nan=False)
 
     knots_03 = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0], dtype=np.float64)
     b03 = ropt.ConvexHullBounds(knots_03, 3, [-5.0], [5.0], [2.0], [10.0], dtype=torch.float64)
@@ -824,7 +881,7 @@ def test_optim_r2_atomic_apply_load_state_sync_fp16_alm_and_unclamped_knots() ->
         b_unc = ropt.ConvexHullBounds(kv_unc, 3, [-1.0], [1.0], [1.0], [1.0], dtype=torch.float64)
     assert len(ws) == 0
     assert np.all(np.isfinite(b_unc._bez_mat_f64))
-    np.testing.assert_allclose(b_unc._bez_mat_f64.sum(axis=-1), 1.0, atol=1e-13)
+    np.testing.assert_allclose(b_unc._bez_mat_f64.sum(axis=-1), 1.0, atol=1e-13, rtol=0)
 
     kv_a = np.array([0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
     kv_b = np.array([0.0, 0.0, 0.0, 0.0, 0.1, 2.9, 3.0, 3.0, 3.0, 3.0], dtype=np.float64)

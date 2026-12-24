@@ -93,7 +93,7 @@ def _assert_surface_geometry_close(
     vs = np.ascontiguousarray(np.linspace(v0, v1, nv), dtype=np.float64)
     ga = a.eval_grid(us, vs)
     gb = b.eval_grid(us, vs)
-    assert np.allclose(ga, gb, atol=atol)
+    assert np.allclose(ga, gb, atol=atol, rtol=0)
 
 
 def _to_compat_surface(srf: rg.NurbsSurface) -> compat_BSpline.Surface:
@@ -121,15 +121,15 @@ def test_insert_knot_uv_invariance_geomdl_parity_and_errors():
 
     g_copy = geomdl_operations.insert_knot(rat_g, [0.5, 0.25], [2, 2], inplace=False)
     rt_both = rat_rt.insert_knot_u(0.5, 2).insert_knot_v(0.25, 2)
-    assert np.allclose(rt_both.knots_u, np.array(g_copy.knotvector_u), atol=1e-12)
-    assert np.allclose(rt_both.knots_v, np.array(g_copy.knotvector_v), atol=1e-12)
+    assert np.allclose(rt_both.knots_u, np.array(g_copy.knotvector_u), atol=1e-12, rtol=0)
+    assert np.allclose(rt_both.knots_v, np.array(g_copy.knotvector_v), atol=1e-12, rtol=0)
     us = np.linspace(0.0, 1.0, 7)
     vs = np.linspace(0.0, 1.0, 7)
     for u in us:
         for v in vs:
             p_rt = rt_both.eval(float(u), float(v))
             p_g = np.array(g_copy.evaluate_single((float(u), float(v))), dtype=np.float64)
-            assert np.allclose(p_rt, p_g, atol=1e-9)
+            assert np.allclose(p_rt, p_g, atol=1e-9, rtol=0)
 
     noop_u0 = rat_rt.insert_knot_u(0.0, 1)
     noop_u1 = rat_rt.insert_knot_u(1.0, 2)
@@ -167,18 +167,18 @@ def test_refine_knots_invariance_equivalence_asymmetric_and_empty():
         seq = seq.insert_knot_u(float(u), 1)
     for v in add_v:
         seq = seq.insert_knot_v(float(v), 1)
-    assert np.allclose(ref_uv.knots_u, seq.knots_u, atol=1e-14)
-    assert np.allclose(ref_uv.knots_v, seq.knots_v, atol=1e-14)
-    assert np.allclose(ref_uv.ctrlpts, seq.ctrlpts, atol=1e-12)
+    assert np.allclose(ref_uv.knots_u, seq.knots_u, atol=1e-14, rtol=0)
+    assert np.allclose(ref_uv.knots_v, seq.knots_v, atol=1e-14, rtol=0)
+    assert np.allclose(ref_uv.ctrlpts, seq.ctrlpts, atol=1e-12, rtol=0)
     assert ref_uv.weights is not None and seq.weights is not None
-    assert np.allclose(ref_uv.weights, seq.weights, atol=1e-12)
+    assert np.allclose(ref_uv.weights, seq.weights, atol=1e-12, rtol=0)
 
     empty = np.array([], dtype=np.float64)
     assert np.array_equal(rat_rt.refine_knots_u(empty).ctrlpts, rat_rt.ctrlpts)
     assert np.array_equal(rat_rt.refine_knots_v(empty).ctrlpts, rat_rt.ctrlpts)
     assert np.array_equal(rat_rt.refine_knots().ctrlpts, rat_rt.ctrlpts)
-    assert np.allclose(rat_rt.refine_knots(new_knots_u=add_u).ctrlpts, ref_u.ctrlpts, atol=1e-14)
-    assert np.allclose(rat_rt.refine_knots(new_knots_v=add_v).ctrlpts, ref_v.ctrlpts, atol=1e-14)
+    assert np.allclose(rat_rt.refine_knots(new_knots_u=add_u).ctrlpts, ref_u.ctrlpts, atol=1e-14, rtol=0)
+    assert np.allclose(rat_rt.refine_knots(new_knots_v=add_v).ctrlpts, ref_v.ctrlpts, atol=1e-14, rtol=0)
 
 
 def test_split_uv_clamped_unclamped_and_geomdl_parity():
@@ -191,8 +191,8 @@ def test_split_uv_clamped_unclamped_and_geomdl_parity():
     vs = np.linspace(0.0, 1.0, 9, dtype=np.float64)
     ul = np.linspace(0.0, u_split, 7, dtype=np.float64)
     ur = np.linspace(u_split, 1.0, 7, dtype=np.float64)
-    assert np.allclose(lu.eval_grid(ul, vs), rat_rt.eval_grid(ul, vs), atol=1e-12)
-    assert np.allclose(ru.eval_grid(ur, vs), rat_rt.eval_grid(ur, vs), atol=1e-12)
+    assert np.allclose(lu.eval_grid(ul, vs), rat_rt.eval_grid(ul, vs), atol=1e-12, rtol=0)
+    assert np.allclose(ru.eval_grid(ur, vs), rat_rt.eval_grid(ur, vs), atol=1e-12, rtol=0)
 
     lv, rv = rat_rt.split_v(v_split)
     assert lv.domain_v == pytest.approx((0.0, v_split), abs=1e-14)
@@ -200,8 +200,8 @@ def test_split_uv_clamped_unclamped_and_geomdl_parity():
     us = np.linspace(0.0, 1.0, 9, dtype=np.float64)
     vl = np.linspace(0.0, v_split, 7, dtype=np.float64)
     vr = np.linspace(v_split, 1.0, 7, dtype=np.float64)
-    assert np.allclose(lv.eval_grid(us, vl), rat_rt.eval_grid(us, vl), atol=1e-12)
-    assert np.allclose(rv.eval_grid(us, vr), rat_rt.eval_grid(us, vr), atol=1e-12)
+    assert np.allclose(lv.eval_grid(us, vl), rat_rt.eval_grid(us, vl), atol=1e-12, rtol=0)
+    assert np.allclose(rv.eval_grid(us, vr), rat_rt.eval_grid(us, vr), atol=1e-12, rtol=0)
 
     unclamped = _make_unclamped_rational_surface()
     u0, u1 = unclamped.domain_u
@@ -212,23 +212,23 @@ def test_split_uv_clamped_unclamped_and_geomdl_parity():
     assert np.allclose(
         ulu.eval_grid(np.linspace(u0, um, 6), np.linspace(v0, v1, 6)),
         unclamped.eval_grid(np.linspace(u0, um, 6), np.linspace(v0, v1, 6)),
-        atol=1e-12,
+        atol=1e-12, rtol=0,
     )
     assert np.allclose(
         uru.eval_grid(np.linspace(um, u1, 6), np.linspace(v0, v1, 6)),
         unclamped.eval_grid(np.linspace(um, u1, 6), np.linspace(v0, v1, 6)),
-        atol=1e-12,
+        atol=1e-12, rtol=0,
     )
     ulv, urv = unclamped.split_v(vm)
     assert np.allclose(
         ulv.eval_grid(np.linspace(u0, u1, 6), np.linspace(v0, vm, 6)),
         unclamped.eval_grid(np.linspace(u0, u1, 6), np.linspace(v0, vm, 6)),
-        atol=1e-12,
+        atol=1e-12, rtol=0,
     )
     assert np.allclose(
         urv.eval_grid(np.linspace(u0, u1, 6), np.linspace(vm, v1, 6)),
         unclamped.eval_grid(np.linspace(u0, u1, 6), np.linspace(vm, v1, 6)),
-        atol=1e-12,
+        atol=1e-12, rtol=0,
     )
 
     c_rat = _to_compat_surface(rat_rt)
@@ -243,7 +243,7 @@ def test_split_uv_clamped_unclamped_and_geomdl_parity():
                 assert np.allclose(
                     cs.evaluate_single((u, v)),
                     gs.evaluate_single((u, v)),
-                    atol=1e-9,
+                    atol=1e-9, rtol=0,
                 )
 
     with pytest.raises(rg.DomainError):
@@ -270,27 +270,27 @@ def test_decompose_bezier_structure_invariance_geomdl_parity_and_unclamped():
             v0, v1 = patch.domain_v
             us = np.linspace(u0, u1, 5, dtype=np.float64)
             vs = np.linspace(v0, v1, 5, dtype=np.float64)
-            assert np.allclose(patch.eval_grid(us, vs), rat_rt.eval_grid(us, vs), atol=1e-12)
+            assert np.allclose(patch.eval_grid(us, vs), rat_rt.eval_grid(us, vs), atol=1e-12, rtol=0)
 
     for i in range(n_bu - 1):
         for j in range(n_bv):
-            assert np.allclose(patches[i][j].ctrlpts[-1, :, :], patches[i + 1][j].ctrlpts[0, :, :], atol=1e-12)
+            assert np.allclose(patches[i][j].ctrlpts[-1, :, :], patches[i + 1][j].ctrlpts[0, :, :], atol=1e-12, rtol=0)
     for i in range(n_bu):
         for j in range(n_bv - 1):
-            assert np.allclose(patches[i][j].ctrlpts[:, -1, :], patches[i][j + 1].ctrlpts[:, 0, :], atol=1e-12)
+            assert np.allclose(patches[i][j].ctrlpts[:, -1, :], patches[i][j + 1].ctrlpts[:, 0, :], atol=1e-12, rtol=0)
 
     g_patches = geomdl_operations.decompose_surface(rat_g)
     c_patches = compat_operations.decompose_surface(_to_compat_surface(rat_rt))
     assert len(c_patches) == len(g_patches) == n_bu * n_bv
     for cp, gp in zip(c_patches, g_patches):
         assert cp.domain == [(0.0, 1.0), (0.0, 1.0)]
-        assert np.allclose(np.array(cp.ctrlpts), np.array(gp.ctrlpts), atol=1e-9)
+        assert np.allclose(np.array(cp.ctrlpts), np.array(gp.ctrlpts), atol=1e-9, rtol=0)
         for u in (0.0, 0.3, 0.75, 1.0):
             for v in (0.0, 0.45, 0.85, 1.0):
                 assert np.allclose(
                     cp.evaluate_single((u, v)),
                     gp.evaluate_single((u, v)),
-                    atol=1e-9,
+                    atol=1e-9, rtol=0,
                 )
 
     unclamped = _make_unclamped_rational_surface()
@@ -327,9 +327,9 @@ def test_elevate_degree_uv_structure_invariance_and_bezier_crosscheck():
     ]
     for row_a, row_b in zip(elev_then_decomp, decomp_then_elev):
         for pa, pb in zip(row_a, row_b):
-            assert np.allclose(pa.ctrlpts, pb.ctrlpts, atol=1e-11)
+            assert np.allclose(pa.ctrlpts, pb.ctrlpts, atol=1e-11, rtol=0)
             assert pa.weights is not None and pb.weights is not None
-            assert np.allclose(pa.weights, pb.weights, atol=1e-11)
+            assert np.allclose(pa.weights, pb.weights, atol=1e-11, rtol=0)
 
     unclamped = _make_unclamped_rational_surface()
     with pytest.raises(rg.NurbsError):
@@ -346,15 +346,15 @@ def test_remove_knot_uv_roundtrip_perturbation_block_and_noops():
         ins_u = srf.insert_knot_u(0.5, 2)
         rec_u, rem_u = ins_u.remove_knot_u(0.5, num=2, tol=1e-11)
         assert rem_u == 2
-        assert np.allclose(rec_u.ctrlpts, srf.ctrlpts, atol=1e-11)
-        assert np.allclose(rec_u.knots_u, srf.knots_u, atol=1e-14)
+        assert np.allclose(rec_u.ctrlpts, srf.ctrlpts, atol=1e-11, rtol=0)
+        assert np.allclose(rec_u.knots_u, srf.knots_u, atol=1e-14, rtol=0)
         _assert_surface_geometry_close(srf, rec_u, atol=1e-12)
 
         ins_v = srf.insert_knot_v(0.25, 2)
         rec_v, rem_v = ins_v.remove_knot_v(0.25, num=2, tol=1e-11)
         assert rem_v == 2
-        assert np.allclose(rec_v.ctrlpts, srf.ctrlpts, atol=1e-11)
-        assert np.allclose(rec_v.knots_v, srf.knots_v, atol=1e-14)
+        assert np.allclose(rec_v.ctrlpts, srf.ctrlpts, atol=1e-11, rtol=0)
+        assert np.allclose(rec_v.knots_v, srf.knots_v, atol=1e-14, rtol=0)
         _assert_surface_geometry_close(srf, rec_v, atol=1e-12)
 
     ins_u = rat_rt.insert_knot_u(0.5, 1)
@@ -486,7 +486,7 @@ def test_clamp_unclamp_periodic_asymmetric_deg1_and_nonpositive_weight():
         assert reclamped.is_clamped_u
         assert reclamped.is_clamped_v
         _assert_surface_geometry_close(srf, reclamped, atol=1e-12)
-        assert np.allclose(reclamped.ctrlpts, srf.ctrlpts, atol=1e-11)
+        assert np.allclose(reclamped.ctrlpts, srf.ctrlpts, atol=1e-11, rtol=0)
 
         asym_u = srf.unclamp_u()
         assert not asym_u.is_clamped_u
@@ -567,7 +567,7 @@ def test_canonicalize_surface_and_curve_for_exchange():
     ts = np.linspace(0.0, 1.0, 9, dtype=np.float64)
     us_orig = np.ascontiguousarray(u0 + ts * (u1 - u0), dtype=np.float64)
     vs_orig = np.ascontiguousarray(v0 + ts * (v1 - v0), dtype=np.float64)
-    assert np.allclose(unclamped.eval_grid(us_orig, vs_orig), canon.eval_grid(ts, ts), atol=1e-11)
+    assert np.allclose(unclamped.eval_grid(us_orig, vs_orig), canon.eval_grid(ts, ts), atol=1e-11, rtol=0)
 
     const_w = np.full((unclamped.num_ctrlpts_u, unclamped.num_ctrlpts_v), 7.5, dtype=np.float64)
     srf_const = rg.NurbsSurface(
@@ -581,7 +581,7 @@ def test_canonicalize_surface_and_curve_for_exchange():
     canon_const = rg.canonicalize_surface_for_exchange(srf_const)
     assert canon_const.weights is None
     assert not canon_const.is_rational
-    assert np.allclose(srf_const.eval_grid(us_orig, vs_orig), canon_const.eval_grid(ts, ts), atol=1e-11)
+    assert np.allclose(srf_const.eval_grid(us_orig, vs_orig), canon_const.eval_grid(ts, ts), atol=1e-11, rtol=0)
 
     jitter_w = np.full_like(const_w, 100.0)
     jitter_w[0, 0] = 100.0 + 5e-11
@@ -622,7 +622,7 @@ def test_canonicalize_surface_and_curve_for_exchange():
     crv_const = rg.NurbsCurve(2, crv_cp, crv_kv, np.full(4, 7.5, dtype=np.float64))
     crv_const_c = rg.canonicalize_curve_for_exchange(crv_const)
     assert crv_const_c.weights is None
-    assert np.allclose(crv_const.eval_batch(ts), crv_const_c.eval_batch(ts), atol=1e-12)
+    assert np.allclose(crv_const.eval_batch(ts), crv_const_c.eval_batch(ts), atol=1e-12, rtol=0)
 
     crv_tiny = rg.NurbsCurve(
         2,
@@ -646,15 +646,15 @@ def test_reverse_swap_reparam_transforms_iso_and_f_contiguous():
     rev_v = rat_rt.reverse_v()
     for u in (0.0, 0.27, 0.63, 1.0):
         for v in (0.0, 0.31, 0.84, 1.0):
-            assert np.allclose(rev_u.eval(u, v), rat_rt.eval(1.0 - u, v), atol=1e-12)
-            assert np.allclose(rev_v.eval(u, v), rat_rt.eval(u, 1.0 - v), atol=1e-12)
+            assert np.allclose(rev_u.eval(u, v), rat_rt.eval(1.0 - u, v), atol=1e-12, rtol=0)
+            assert np.allclose(rev_v.eval(u, v), rat_rt.eval(u, 1.0 - v), atol=1e-12, rtol=0)
 
     swapped = rat_rt.swap_uv()
     assert swapped.degree_u == rat_rt.degree_v
     assert swapped.degree_v == rat_rt.degree_u
     for u in (0.0, 0.27, 0.63, 1.0):
         for v in (0.0, 0.31, 0.84, 1.0):
-            assert np.allclose(swapped.eval(v, u), rat_rt.eval(u, v), atol=1e-12)
+            assert np.allclose(swapped.eval(v, u), rat_rt.eval(u, v), atol=1e-12, rtol=0)
 
     rep = rat_rt.reparameterize_linear_u(-2.0, 6.0).reparameterize_linear_v(3.0, 11.0)
     assert rep.domain_u == pytest.approx((-2.0, 6.0), abs=1e-14)
@@ -663,7 +663,7 @@ def test_reverse_swap_reparam_transforms_iso_and_f_contiguous():
         assert np.allclose(
             rep.eval(-2.0 + 8.0 * t, 3.0 + 8.0 * t),
             rat_rt.eval(t, t),
-            atol=1e-12,
+            atol=1e-12, rtol=0,
         )
 
     angle = 0.6
@@ -674,7 +674,7 @@ def test_reverse_swap_reparam_transforms_iso_and_f_contiguous():
     for u in (0.15, 0.55, 0.9):
         for v in (0.2, 0.7):
             expected = rot @ rat_rt.eval(u, v) + trans
-            assert np.allclose(aff.eval(u, v), expected, atol=1e-12)
+            assert np.allclose(aff.eval(u, v), expected, atol=1e-12, rtol=0)
 
     proj_mat = np.array(
         [
@@ -691,18 +691,18 @@ def test_reverse_swap_reparam_transforms_iso_and_f_contiguous():
             p = rat_rt.eval(u, v)
             hp = proj_mat @ np.array([p[0], p[1], p[2], 1.0], dtype=np.float64)
             expected = hp[:3] / hp[3]
-            assert np.allclose(proj.eval(u, v), expected, atol=1e-12)
+            assert np.allclose(proj.eval(u, v), expected, atol=1e-12, rtol=0)
 
     for u_iso in (0.0, 0.43, 1.0):
         iso_u = rat_rt.extract_iso_u(u_iso)
         assert iso_u.degree == rat_rt.degree_v
         for v in (0.0, 0.25, 0.6, 1.0):
-            assert np.allclose(iso_u.eval(v), rat_rt.eval(u_iso, v), atol=1e-12)
+            assert np.allclose(iso_u.eval(v), rat_rt.eval(u_iso, v), atol=1e-12, rtol=0)
     for v_iso in (0.0, 0.52, 1.0):
         iso_v = rat_rt.extract_iso_v(v_iso)
         assert iso_v.degree == rat_rt.degree_u
         for u in (0.0, 0.25, 0.6, 1.0):
-            assert np.allclose(iso_v.eval(u), rat_rt.eval(u, v_iso), atol=1e-12)
+            assert np.allclose(iso_v.eval(u), rat_rt.eval(u, v_iso), atol=1e-12, rtol=0)
 
     f_rot = np.asfortranarray(rot)
     with pytest.raises(ValueError):
@@ -727,12 +727,12 @@ def test_compat_operations_surface_suite():
     ins_c = compat_operations.insert_knot(c_rat, [0.5, 0.25], [2, 1], inplace=False)
     assert ins_c.ctrlpts_size_u == c_rat.ctrlpts_size_u + 2
     assert ins_c.ctrlpts_size_v == c_rat.ctrlpts_size_v + 1
-    assert np.allclose(ins_c.evaluate_single((0.37, 0.61)), c_rat.evaluate_single((0.37, 0.61)), atol=1e-12)
+    assert np.allclose(ins_c.evaluate_single((0.37, 0.61)), c_rat.evaluate_single((0.37, 0.61)), atol=1e-12, rtol=0)
 
     rem_c = compat_operations.remove_knot(ins_c, [0.5, 0.25], [2, 1], tol=1e-11, inplace=False)
     assert rem_c.ctrlpts_size_u == c_rat.ctrlpts_size_u
     assert rem_c.ctrlpts_size_v == c_rat.ctrlpts_size_v
-    assert np.allclose(rem_c.evaluate_single((0.37, 0.61)), c_rat.evaluate_single((0.37, 0.61)), atol=1e-11)
+    assert np.allclose(rem_c.evaluate_single((0.37, 0.61)), c_rat.evaluate_single((0.37, 0.61)), atol=1e-11, rtol=0)
 
     c_inplace = _to_compat_surface(bs_rt)
     returned = compat_operations.insert_knot(c_inplace, [0.5, None], [1, 0], inplace=True)
@@ -742,14 +742,14 @@ def test_compat_operations_surface_suite():
     elev_c = compat_operations.elevate_degree(c_rat, [1, 2], inplace=False)
     assert elev_c.degree_u == c_rat.degree_u + 1
     assert elev_c.degree_v == c_rat.degree_v + 2
-    assert np.allclose(elev_c.evaluate_single((0.41, 0.63)), c_rat.evaluate_single((0.41, 0.63)), atol=1e-12)
+    assert np.allclose(elev_c.evaluate_single((0.41, 0.63)), c_rat.evaluate_single((0.41, 0.63)), atol=1e-12, rtol=0)
 
     red_u = compat_operations.reduce_degree(elev_c, tol=1e-9, direction="u")
     assert red_u.degree_u == c_rat.degree_u
     assert red_u.degree_v == c_rat.degree_v + 2
     red_v = compat_operations.reduce_degree(red_u, tol=1e-9, direction="v")
     assert red_v.degree_v == c_rat.degree_v + 1
-    assert np.allclose(red_v.evaluate_single((0.41, 0.63)), c_rat.evaluate_single((0.41, 0.63)), atol=1e-11)
+    assert np.allclose(red_v.evaluate_single((0.41, 0.63)), c_rat.evaluate_single((0.41, 0.63)), atol=1e-11, rtol=0)
 
     elev_both = compat_operations.elevate_degree(c_bs, 1)
     assert elev_both.degree_u == c_bs.degree_u + 1
@@ -757,18 +757,18 @@ def test_compat_operations_surface_suite():
     red_both = compat_operations.reduce_degree(elev_both, tol=1e-9)
     assert red_both.degree_u == c_bs.degree_u
     assert red_both.degree_v == c_bs.degree_v
-    assert np.allclose(red_both.evaluate_single((0.41, 0.63)), c_bs.evaluate_single((0.41, 0.63)), atol=1e-11)
+    assert np.allclose(red_both.evaluate_single((0.41, 0.63)), c_bs.evaluate_single((0.41, 0.63)), atol=1e-11, rtol=0)
 
     tr_c = compat_operations.transpose(c_bs, inplace=False)
     tr_g = geomdl_operations.transpose(bs_g, inplace=False)
     assert tr_c.degree_u == tr_g.degree_u
     assert tr_c.degree_v == tr_g.degree_v
-    assert np.allclose(tr_c.evaluate_single((0.62, 0.31)), tr_g.evaluate_single((0.62, 0.31)), atol=1e-12)
+    assert np.allclose(tr_c.evaluate_single((0.62, 0.31)), tr_g.evaluate_single((0.62, 0.31)), atol=1e-12, rtol=0)
 
     tr_rat = compat_operations.transpose(c_rat, inplace=False)
-    assert np.allclose(tr_rat.evaluate_single((0.62, 0.31)), c_rat.evaluate_single((0.31, 0.62)), atol=1e-12)
+    assert np.allclose(tr_rat.evaluate_single((0.62, 0.31)), c_rat.evaluate_single((0.31, 0.62)), atol=1e-12, rtol=0)
 
     shift = [2.5, -1.25, 4.0]
     sh_c = compat_operations.translate(c_rat, shift, inplace=False)
     sh_g = geomdl_operations.translate(rat_g, shift, inplace=False)
-    assert np.allclose(sh_c.evaluate_single((0.35, 0.72)), sh_g.evaluate_single((0.35, 0.72)), atol=1e-12)
+    assert np.allclose(sh_c.evaluate_single((0.35, 0.72)), sh_g.evaluate_single((0.35, 0.72)), atol=1e-12, rtol=0)

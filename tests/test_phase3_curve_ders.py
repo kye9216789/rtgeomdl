@@ -23,13 +23,13 @@ def test_bezier_and_power_basis_a1_1_to_a1_7():
     for n in (0, 1, 4, 18):
         for u in (0.0, 0.23, 0.5, 0.87, 1.0):
             all_b = rtgeomdl.all_bernstein(n, u)
-            assert math.isclose(float(np.sum(all_b)), 1.0, abs_tol=1e-14)
+            assert math.isclose(float(np.sum(all_b)), 1.0, rel_tol=0.0, abs_tol=1e-14)
             for i in range(n + 1):
-                assert math.isclose(rtgeomdl.bernstein(i, n, u), float(all_b[i]), abs_tol=1e-14)
+                assert math.isclose(rtgeomdl.bernstein(i, n, u), float(all_b[i]), rel_tol=0.0, abs_tol=1e-14)
                 assert math.isclose(
                     rtgeomdl.bernstein(i, n, u),
                     rtgeomdl.bernstein(n - i, n, 1.0 - u),
-                    abs_tol=1e-14,
+                    rel_tol=0.0, abs_tol=1e-14,
                 )
 
     ctrlpts = np.array(
@@ -99,7 +99,7 @@ def test_bspline_curve_ders_a3_2_a3_3_a3_4_parity_geomdl_and_scipy():
         hk = rt.derivative_curve(k)
         assert hk.degree == p - k
         sp_dk = sp.derivative(k)
-        assert np.allclose(hk.knots, knots[k : len(knots) - k], atol=1e-15)
+        assert np.allclose(hk.knots, knots[k : len(knots) - k], rtol=0.0, atol=1e-15)
         u_test = np.linspace(0.0, 1.0, 25, dtype=np.float64)
         assert np.allclose(hk.eval_batch(u_test), sp_dk(u_test), atol=1e-10, rtol=1e-10)
     with pytest.raises(ValueError, match="derivative order"):
@@ -169,7 +169,7 @@ def test_rational_circle_a4_2_golden_geomdl_fd_curvature_and_arc_length():
         assert rt.arc_length(0.0, u_s, tol=1e-12) == pytest.approx(float(target_s), abs=1e-10)
 
 
-def test_discontinuous_interior_knot_left_right_and_arc_length_kink():
+def test_c0_interior_knot_left_right_and_arc_length_kink():
     ctrlpts = np.array(
         [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [3.0, 1.0], [3.0, 2.0], [3.0, 3.0]],
         dtype=np.float64,
@@ -177,24 +177,27 @@ def test_discontinuous_interior_knot_left_right_and_arc_length_kink():
     knots = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
     rt = NurbsCurve(3, ctrlpts, knots)
 
+    for side in ("left", "right"):
+        np.testing.assert_array_equal(rt.eval_ders(0.5, 0, side=side)[0], [3.0, 0.0])
+
     tl = rt.tangent(0.5, side="left")
     tr = rt.tangent(0.5, side="right")
-    assert np.allclose(tl, [1.0, 0.0], atol=1e-12)
-    assert np.allclose(tr, [0.0, 1.0], atol=1e-12)
+    assert np.allclose(tl, [1.0, 0.0], rtol=0.0, atol=1e-12)
+    assert np.allclose(tr, [0.0, 1.0], rtol=0.0, atol=1e-12)
 
     assert rt.arc_length(tol=1e-12) == pytest.approx(6.0, abs=1e-11)
     u_corner = rt.param_at_length(3.0, tol=1e-11)
     assert u_corner == pytest.approx(0.5, abs=1e-10)
 
     u_kink_batch = np.array([0.5, 0.5], dtype=np.float64)
-    assert np.allclose(rt.tangent_batch(u_kink_batch, side="left"), [[1.0, 0.0], [1.0, 0.0]], atol=1e-12)
-    assert np.allclose(rt.tangent_batch(u_kink_batch, side="right"), [[0.0, 1.0], [0.0, 1.0]], atol=1e-12)
+    assert np.allclose(rt.tangent_batch(u_kink_batch, side="left"), [[1.0, 0.0], [1.0, 0.0]], rtol=0.0, atol=1e-12)
+    assert np.allclose(rt.tangent_batch(u_kink_batch, side="right"), [[0.0, 1.0], [0.0, 1.0]], rtol=0.0, atol=1e-12)
 
     rs_u, rs_pts = rt.resample_arc_length(7, tol=1e-11)
     assert rs_u.shape == (7,)
     assert rs_pts.shape == (7, 2)
     assert rs_u[3] == pytest.approx(0.5, abs=1e-10)
-    assert np.allclose(rs_pts[3], [3.0, 0.0], atol=1e-10)
+    assert np.allclose(rs_pts[3], [3.0, 0.0], rtol=0.0, atol=1e-10)
 
 
 def test_phase3_batch_diff_geom_signed_curvature_resampling_and_edge_cases():
@@ -230,25 +233,25 @@ def test_phase3_batch_diff_geom_signed_curvature_resampling_and_edge_cases():
     u = np.linspace(0.0, 1.0, 1024, dtype=np.float64)
     tangents = ccw.tangent_batch(u)
     assert tangents.shape == (1024, 2)
-    assert np.allclose(np.linalg.norm(tangents, axis=1), 1.0, atol=1e-13)
+    assert np.allclose(np.linalg.norm(tangents, axis=1), 1.0, rtol=0.0, atol=1e-13)
     pts = ccw.eval_batch(u)
-    assert np.allclose(np.sum(pts * tangents, axis=1), 0.0, atol=1e-12)
+    assert np.allclose(np.sum(pts * tangents, axis=1), 0.0, rtol=0.0, atol=1e-12)
 
     curv = ccw.curvature_batch(u)
     assert curv.shape == (1024,)
-    assert np.allclose(curv, 1.0, atol=1e-11)
+    assert np.allclose(curv, 1.0, rtol=0.0, atol=1e-11)
 
     assert ccw.signed_curvature_2d(0.3) == pytest.approx(1.0, abs=1e-12)
     assert cw.signed_curvature_2d(0.3) == pytest.approx(-1.0, abs=1e-12)
-    assert np.allclose(ccw.signed_curvature_2d_batch(u), 1.0, atol=1e-11)
-    assert np.allclose(cw.signed_curvature_2d_batch(u), -1.0, atol=1e-11)
+    assert np.allclose(ccw.signed_curvature_2d_batch(u), 1.0, rtol=0.0, atol=1e-11)
+    assert np.allclose(cw.signed_curvature_2d_batch(u), -1.0, rtol=0.0, atol=1e-11)
 
     rs_u_only = ccw.arc_length_params(17, tol=1e-11)
     rs_u, rs_pts = ccw.resample_arc_length(17, tol=1e-11)
     assert np.allclose(rs_u_only, rs_u, atol=0.0, rtol=0.0)
     angles = np.linspace(0.0, math.pi / 2.0, 17)
     expected_pts = np.column_stack([np.cos(angles), np.sin(angles)])
-    assert np.allclose(rs_pts, expected_pts, atol=1e-10)
+    assert np.allclose(rs_pts, expected_pts, rtol=0.0, atol=1e-10)
 
     curve_3d = NurbsCurve(
         2,

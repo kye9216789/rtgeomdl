@@ -213,6 +213,11 @@ where
     f(0, out1, out2, out3)
 }
 
+#[cfg(all(test, feature = "diff", feature = "parallel"))]
+std::thread_local! {
+    pub(crate) static LAST_RANGE_CHUNK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "diff")]
 #[inline]
 pub fn try_map_range_chunks<R, E, F>(
@@ -228,6 +233,8 @@ where
     #[cfg(feature = "parallel")]
     if let Some(chunk_size) = plan_parallel_chunk(len, work_per_item) {
         let num_chunks = len.div_ceil(chunk_size);
+        #[cfg(test)]
+        LAST_RANGE_CHUNK_COUNT.set(num_chunks);
         return (0..num_chunks)
             .into_par_iter()
             .map(|c| {
@@ -239,6 +246,8 @@ where
     }
     #[cfg(not(feature = "parallel"))]
     let _ = work_per_item;
+    #[cfg(all(test, feature = "parallel"))]
+    LAST_RANGE_CHUNK_COUNT.set(1);
     Ok(vec![f(0, len)?])
 }
 

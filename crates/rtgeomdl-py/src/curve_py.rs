@@ -246,6 +246,9 @@ impl PyNurbsCurve {
                     self.inner.eval_ders_batch_into(u_slice, order, out_slice)
                 }
                 Side::Left => {
+                    if u_slice.is_empty() {
+                        return self.inner.eval_ders_batch_into(u_slice, order, out_slice);
+                    }
                     for (&param, chunk) in u_slice.iter().zip(out_slice.chunks_exact_mut(stride)) {
                         self.inner
                             .eval_ders_side_into(param, order, Side::Left, chunk)?;

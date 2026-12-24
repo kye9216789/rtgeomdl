@@ -1,3 +1,4 @@
+use crate::basis::ScaledF64;
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 use crate::homog::local_weight_scale;
@@ -592,7 +593,9 @@ pub fn conic_shape_factor(w0: f64, w1: f64, w2: f64) -> Result<f64, NurbsError> 
             weight: w2,
         });
     }
-    Ok((w1 / w0) * (w1 / w2))
+    let middle = ScaledF64::from_f64(w1);
+    let endpoints = ScaledF64::from_f64(w0).mul(ScaledF64::from_f64(w2));
+    Ok(middle.mul(middle).div(endpoints).to_f64())
 }
 
 pub fn classify_conic_bezier(
@@ -1103,6 +1106,24 @@ pub fn make_higher_order_circle(
 mod tests {
     use super::*;
     use crate::basis::Side;
+
+    #[test]
+    fn validation_195_conic_weights_with_unbalanced_exponents() {
+        let w0 = f64::from_bits(1);
+        let w1 = 2.0_f64.powi(-26);
+        let w2 = 2.0_f64.powi(1022);
+        // Both w1^2 and w0*w2 are exactly 2^-52.
+        for (a, b) in [(w0, w2), (w2, w0)] {
+            assert_eq!(conic_shape_factor(a, w1, b).unwrap(), 1.0);
+            assert_eq!(conic_shape_factor(a, -w1, b).unwrap(), 1.0);
+            assert_eq!(
+                classify_conic_bezier(&[0.0, 0.0], &[1.0, 2.0], &[2.0, 0.0], a, w1, b).unwrap(),
+                ConicType::Parabola
+            );
+        }
+        // Both squared products underflow, while their quotient is finite.
+        assert_eq!(conic_shape_factor(w0, 2.0 * w0, w0).unwrap(), 4.0);
+    }
 
     #[test]
     fn test_a7_1_make_nurbs_circle_angles_3d_and_c1() {

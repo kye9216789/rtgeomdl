@@ -216,6 +216,68 @@ pub fn solve_dense_llt(
     Ok(out)
 }
 
+/// Solve a full-row-rank equality system for the minimum Euclidean norm.
+/// Row equilibration preserves the feasible set and avoids squaring the
+/// dynamic range of derivative constraints.
+pub(crate) fn solve_dense_minimum_norm(
+    matrix: &mut [f64],
+    n: usize,
+    rhs: &mut [f64],
+    num_rhs: usize,
+    par: LinalgPar,
+) -> Result<Vec<f64>, NurbsError> {
+    debug_assert_eq!(matrix.len() % n, 0);
+    let m = matrix.len() / n;
+    debug_assert!(0 < m && m <= n);
+    debug_assert_eq!(rhs.len(), m * num_rhs);
+    let singular = || NurbsError::SingularSystem { rcond: 0.0 };
+    for (row, targets) in matrix
+        .chunks_exact_mut(n)
+        .zip(rhs.chunks_exact_mut(num_rhs))
+    {
+        let mut scale = 0.0_f64;
+        for &v in row.iter() {
+            if !v.is_finite() {
+                return Err(singular());
+            }
+            scale = scale.max(v.abs());
+        }
+        if scale == 0.0 {
+            return Err(singular());
+        }
+        for v in row {
+            *v /= scale;
+        }
+        for t in targets {
+            *t /= scale;
+            if !t.is_finite() {
+                return Err(singular());
+            }
+        }
+    }
+    let factors = svd_dense(matrix, m, n, par)?;
+    let rcond = factors.s[m - 1] / factors.s[0];
+    if !rcond.is_finite() || rcond <= RCOND_TOL {
+        return Err(NurbsError::SingularSystem { rcond });
+    }
+
+    let mut solution = vec![0.0; n * num_rhs];
+    for (mode, &singular_value) in factors.s.iter().enumerate() {
+        for c in 0..num_rhs {
+            let projection: f64 = (0..m)
+                .map(|i| factors.u[i * m + mode] * rhs[i * num_rhs + c])
+                .sum();
+            let coefficient = projection / singular_value;
+            for j in 0..n {
+                solution[j * num_rhs + c] += factors.v[j * m + mode] * coefficient;
+            }
+        }
+    }
+    Ok(solution)
+}
+
+/// Solve an overdetermined least-squares system by unpivoted QR.
+/// The diagonal ratio is a pivot diagnostic and can depend on column order.
 pub fn solve_dense_qr_lstsq(
     a_row_major: &[f64],
     m: usize,

@@ -79,6 +79,32 @@ def test_fit_scattered_surface_exact_polynomial_and_hole_held_out() -> None:
         assert not res.params_v.flags.writeable
         held_err = _held_out_max_geometric_error(res.surface, gt)
         assert held_err < 1e-9, f"hole_r={hole_r} held_out max geometric error={held_err}"
+        # The single-patch fit has global support, including across the hole.
+        # Check the fitted surface in reverse using the analytic graph chart.
+        t = np.linspace(0.0, 1.0, 23)
+        x, y, z = res.surface.eval_grid(t, t).transpose(2, 0, 1)
+        assert np.all(np.isfinite([x, y, z]))
+        # The fit's rectangular UV domain can extend beyond the data
+        # footprint. Only assert graph accuracy inside that footprint.
+        inside = (0 <= x) & (x <= 1) & (0 <= y) & (y <= 1)
+        assert np.count_nonzero(inside) >= t.size
+        x, y, z = x[inside], y[inside], z[inside]
+        expected_z = 0.35 * (x - 0.4) ** 2 - 0.25 * (y - 0.5) ** 2 + 0.30 * x * y
+        np.testing.assert_allclose(z, expected_z, rtol=0, atol=1e-9)
+        edge = np.linspace(0.0, 1.0, 17)
+        u = np.r_[edge, edge, np.zeros_like(edge), np.ones_like(edge)]
+        v = np.r_[np.zeros_like(edge), np.ones_like(edge), edge, edge]
+        targets = gt.eval_batch(u, v)
+        projection = res.surface.project_points_batch(targets)
+        assert np.linalg.norm(projection.points - targets, axis=1).max() < 1e-9
+        if hole_r:
+            theta = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+            radial = np.array([0.0, hole_r / 2, hole_r])[:, None]
+            u = (0.5 + radial * np.cos(theta)).ravel()
+            v = (0.5 + radial * np.sin(theta)).ravel()
+            targets = gt.eval_batch(u, v)
+            projection = res.surface.project_points_batch(targets)
+            assert np.linalg.norm(projection.points - targets, axis=1).max() < 1e-9
 
     pts_h, _, _ = _sample_scattered_with_hole(gt, 500, seed=111, hole_radius=0.16)
     res_cubic = rt.fit_scattered_surface(
@@ -563,8 +589,8 @@ def test_scattered_jump_metrics_match_returned_uv(mode):
         params_u=np.r_[u, np.full(24, .495)], params_v=np.r_[v, edge], reparam=mode, max_iter=5,
     )
     errors = np.linalg.norm(result.surface.eval_batch(result.params_u, result.params_v) - points, axis=1)
-    assert result.rms_error == pytest.approx(np.sqrt(np.mean(errors**2)), abs=1e-12)
-    assert result.max_error == pytest.approx(errors.max(), abs=1e-12)
+    assert result.rms_error == pytest.approx(np.sqrt(np.mean(errors**2)), abs=1e-12, rel=0)
+    assert result.max_error == pytest.approx(errors.max(), abs=1e-12, rel=0)
     assert errors.max() < .3
 
 

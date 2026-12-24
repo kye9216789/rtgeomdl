@@ -326,9 +326,10 @@ assert np.linalg.norm(predicted - points, axis=1).max() < 1e-9
 
 Run `python examples/freeform_recovery.py` from the repository root with
 `rtgeomdl` installed. The example simulates a 120 × 80 mm patch with
-nonuniform knots and positive, unequal weights. It withholds a disk of
-27 points before adding independent noise (0.02 mm standard deviation per
-coordinate) to the other 293 observations. All four fits use the same
+nonuniform knots and positive, unequal weights. It holds out the 27 points
+inside a disk of radius 0.16 centered at (0.5, 0.5) in normalized UV space.
+The other 293 observations receive independent noise (0.02 mm standard
+deviation per coordinate) for the noisy fits. All four fits use the same
 spline space and a 30-step budget.
 
 - **Known UVs.** Keep measured pairs fixed and check the clean holdout at
@@ -338,8 +339,7 @@ spline space and a 30-step budget.
   with the measurement uncertainty.
 - **Unknown UVs.** Compare plane initialization with one manually supplied
   flat patch aligned to the workpiece. The example scores both against
-  the same clean XYZ targets. A smaller training RMS can accompany a larger
-  median distance in the hole. If a fit stops without convergence, inspect
+  the same clean XYZ targets. If a fit stops without convergence, inspect
   coverage around the gap and the orientation of the starting patch.
 - **Local projection.** Each row reports the median, maximum and number
   of unconverged projections with both the default tolerance and
@@ -349,6 +349,20 @@ spline space and a 30-step budget.
   Retry that target with `surface.project_point(target, init_uv=(u, v))`
   or increase `top_k`. Tightening the stopping tolerance alone cannot
   select the correct local minimum.
+
+In one synthetic run, all three noisy fits reported `converged=False`.
+The known-UV fit stopped after 10 steps. Both inferred-UV fits used all
+30 steps and gave the following distances with `point_tol=None` for
+holdout projection.
+
+| Inferred-UV initialization | Training RMS (mm) | Holdout median (mm) | Holdout maximum (mm) |
+| --- | ---: | ---: | ---: |
+| Automatic plane | 0.0209390 | 0.0090800 | 0.0540132 |
+| Supplied flat patch | 0.0165731 | 0.0285824 | 0.0376299 |
+
+The flat patch reduced training RMS and the largest holdout distance,
+but the automatic plane gave a smaller median distance. Which seed to
+prefer depends on the error metric and the scan.
 
 For a real scan, reserve an independently measured strip or a second pass
 for validation. Without reference points inside a gap, training residuals
@@ -569,6 +583,7 @@ Construct an immutable tensor-product B-spline or rational NURBS surface.
 
 - `eval_grid(us, vs)` returns `ndarray of float64, shape (len(us), len(vs), D)`.
 - `tessellate_uniform(nu, nv)` and `tessellate_adaptive(chord_tol, max_depth)` return `TriangleMesh`.
+  Fully repeated interior knots add separate one-sided vertices at the same UV coordinates, with separate face indices. The uniform mesh can therefore have more than `nu * nv` vertices. Adaptive refinement checks sampled chord errors and stops after at most `max_depth` rounds.
 
 **Raises**
 

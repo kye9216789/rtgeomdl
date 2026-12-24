@@ -75,7 +75,7 @@ def test_eval_ders_curves_batch_rational_parity(weights_mode: str) -> None:
         np.testing.assert_allclose(out[b], ref, rtol=1e-12, atol=1e-12)
 
 
-def test_eval_ders_curves_batch_side_left_and_c0_cminus1_knots() -> None:
+def test_eval_ders_curves_batch_one_sided_at_cminus1_knot() -> None:
     knots = np.array([0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0])
     ctrlpts = np.array(
         [
@@ -87,6 +87,13 @@ def test_eval_ders_curves_batch_side_left_and_c0_cminus1_knots() -> None:
     params = np.array([0.0, 0.5, 1.0])
     for side in ("left", "right"):
         out = rtgeomdl.eval_ders_curves_batch(knots, 2, ctrlpts, params, 2, side=side)
+        assert out.shape == (2, params.size, 3, 2)
+        # Quadratic Bézier endpoint derivatives on spans of width 1/2.
+        segment = ctrlpts[:, :3] if side == "left" else ctrlpts[:, 3:]
+        endpoint = segment[:, -1] if side == "left" else segment[:, 0]
+        edge = segment[:, -1] - segment[:, -2] if side == "left" else segment[:, 1] - segment[:, 0]
+        second = 8.0 * (segment[:, 2] - 2.0 * segment[:, 1] + segment[:, 0])
+        np.testing.assert_array_equal(out[:, 1], np.stack([endpoint, 4.0 * edge, second], axis=1))
         for b in range(2):
             crv = rtgeomdl.NurbsCurve(2, ctrlpts[b], knots)
             ref = crv.eval_ders_batch(params, 2, side=side)

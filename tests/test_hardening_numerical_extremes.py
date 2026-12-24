@@ -45,23 +45,34 @@ def test_extreme_scale_and_translation_invariance_sweep(scale: float, offset_mag
     ins = circle.insert_knot(0.37, 1)
     rem_tol = 1e-7 * scale + 1e-14 * offset_mag
     rem, count = ins.remove_knot(0.37, 1, tol=rem_tol)
-    assert count >= 1
-    np.testing.assert_allclose(rem.eval_batch(u), ev, atol=1e-6 * scale + 1e-10 * offset_mag)
+    assert count == 1
+    np.testing.assert_array_equal(rem.knots, circle.knots)
+    # Use local coordinates. Allow roundoff from lifting, projection and
+    # evaluation in world coordinates, measured in ULPs of the world origin.
+    local_ev = ev - offset
+    local_rem = rem.eval_batch(u) - offset
+    world_ulp = np.spacing(np.abs(offset))
+    assert local_rem.shape == local_ev.shape == (u.size, offset.size)
+    removal_error = np.abs(local_rem - local_ev)
+    removal_budget = 1e-6 * scale + 8 * world_ulp
+    assert np.all(removal_error <= removal_budget), (
+        removal_error.max(axis=0), removal_budget
+    )
 
     b_rat = rg.basis_matrix(circle, u, order=0, rational=True)
     np.testing.assert_allclose(
         b_rat @ circle.ctrlpts,
-        ev,
-        atol=1e-10 * max(scale, offset_mag, 1.0),
+        ev, equal_nan=False,
+        rtol=0.0, atol=1e-10 * max(scale, offset_mag, 1.0),
     )
 
     pts_sub = np.ascontiguousarray(pts[::4], dtype=np.float64)
     interp = rg.interpolate_curve(pts_sub, 3)
     np.testing.assert_allclose(
-        interp.eval(0.0), pts_sub[0], atol=1e-9 * max(scale, offset_mag, 1.0)
+        interp.eval(0.0), pts_sub[0], equal_nan=False, rtol=0.0, atol=1e-9 * max(scale, offset_mag, 1.0)
     )
     np.testing.assert_allclose(
-        interp.eval(1.0), pts_sub[-1], atol=1e-9 * max(scale, offset_mag, 1.0)
+        interp.eval(1.0), pts_sub[-1], equal_nan=False, rtol=0.0, atol=1e-9 * max(scale, offset_mag, 1.0)
     )
 
     pts_2d = np.ascontiguousarray(pts[:, :2], dtype=np.float64)
@@ -111,19 +122,19 @@ def test_high_degree_above_stack_limit_heap_fallback(degree: int):
     bs_ref = ScipyBSpline(knots, cp, degree, extrapolate=False)
 
     u = np.linspace(0.0, 1.0, 31, dtype=np.float64)
-    np.testing.assert_allclose(curve.eval_batch(u), bs_ref(u), atol=1e-12)
+    np.testing.assert_allclose(curve.eval_batch(u), bs_ref(u), equal_nan=False, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(
         curve.eval_ders_batch(u, 2)[:, 1, :],
-        bs_ref.derivative(1)(u),
-        atol=1e-10,
+        bs_ref.derivative(1)(u), equal_nan=False,
+        rtol=0.0, atol=1e-10,
     )
     b = rg.basis_matrix(curve, u, order=0)
-    np.testing.assert_allclose(b @ cp, bs_ref(u), atol=1e-12)
+    np.testing.assert_allclose(b @ cp, bs_ref(u), equal_nan=False, rtol=0.0, atol=1e-12)
 
     w = 1.0 + 0.3 * np.sin(np.arange(n_ctrl, dtype=np.float64))
     rat_curve = rg.NurbsCurve(degree, cp, knots, w)
     b_rat = rg.basis_matrix(rat_curve, u, order=0, rational=True)
-    np.testing.assert_allclose(b_rat @ cp, rat_curve.eval_batch(u), atol=1e-12)
+    np.testing.assert_allclose(b_rat @ cp, rat_curve.eval_batch(u), equal_nan=False, rtol=0.0, atol=1e-12)
     proj = rat_curve.project_point(rat_curve.eval(0.42), init_u=0.4)
     assert proj.distance < 1e-10
 
@@ -146,7 +157,7 @@ def test_high_degree_above_stack_limit_heap_fallback(degree: int):
     vs = np.linspace(0.0, 1.0, 5, dtype=np.float64)
     bu, bv = rg.surface_basis_matrices(surf, us, vs)
     grid_via_basis = np.einsum("iu,uvd,jv->ijd", bu.toarray(), scp, bv.toarray())
-    np.testing.assert_allclose(surf.eval_grid(us, vs), grid_via_basis, atol=1e-12)
+    np.testing.assert_allclose(surf.eval_grid(us, vs), grid_via_basis, equal_nan=False, rtol=0.0, atol=1e-12)
 
 
 def test_degenerate_c0_kinks_extreme_weights_and_nonuniform_knots():
@@ -156,7 +167,7 @@ def test_degenerate_c0_kinks_extreme_weights_and_nonuniform_knots():
     )
     kv_kink = np.array([0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], dtype=np.float64)
     kink = rg.NurbsCurve(2, cp_kink, kv_kink)
-    np.testing.assert_allclose(kink.eval(0.5), [2.0, 0.0], atol=1e-14)
+    np.testing.assert_allclose(kink.eval(0.5), [2.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-14)
     d_left = kink.eval_ders(0.5, 1, side="left")[1]
     d_right = kink.eval_ders(0.5, 1, side="right")[1]
     assert np.dot(d_left, d_right) < 0.0
@@ -182,7 +193,7 @@ def test_degenerate_c0_kinks_extreme_weights_and_nonuniform_knots():
     pts = extreme.eval_batch(u_probe)
     assert np.all(np.isfinite(pts))
     b_rat = rg.basis_matrix(extreme, u_probe, order=0, rational=True)
-    np.testing.assert_allclose(b_rat @ cp_nonunif, pts, atol=1e-11)
+    np.testing.assert_allclose(b_rat @ cp_nonunif, pts, equal_nan=False, rtol=0.0, atol=1e-11)
 
     theta = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False, dtype=np.float64)
     closed_pts = np.ascontiguousarray(
@@ -192,7 +203,7 @@ def test_degenerate_c0_kinks_extreme_weights_and_nonuniform_knots():
     periodic = rg.interpolate_curve(closed_pts, 3, periodic=True)
     assert rg.is_periodic_knots(periodic.knots, periodic.degree)
     u0, u1 = periodic.domain
-    np.testing.assert_allclose(periodic.eval(u0), periodic.eval(u1), atol=1e-12)
+    np.testing.assert_allclose(periodic.eval(u0), periodic.eval(u1), equal_nan=False, rtol=0.0, atol=1e-12)
 
 
 def test_geomdl_cookbook_corpus_compat_parity():
@@ -216,13 +227,13 @@ def test_geomdl_cookbook_corpus_compat_parity():
     for t in us:
         np.testing.assert_allclose(
             r_crv.evaluate_single(float(t)),
-            g_crv.evaluate_single(float(t)),
-            atol=1e-12,
+            g_crv.evaluate_single(float(t)), equal_nan=False,
+            rtol=0.0, atol=1e-12,
         )
         np.testing.assert_allclose(
             r_crv.derivatives(float(t), order=2),
-            g_crv.derivatives(float(t), order=2),
-            atol=1e-11,
+            g_crv.derivatives(float(t), order=2), equal_nan=False,
+            rtol=0.0, atol=1e-11,
         )
 
     g_surf = GeomdlBSpline.Surface()
@@ -249,13 +260,13 @@ def test_geomdl_cookbook_corpus_compat_parity():
         for vi in (0.0, 0.3, 0.6, 1.0):
             np.testing.assert_allclose(
                 r_surf.evaluate_single((ui, vi)),
-                g_surf.evaluate_single((ui, vi)),
-                atol=1e-12,
+                g_surf.evaluate_single((ui, vi)), equal_nan=False,
+                rtol=0.0, atol=1e-12,
             )
             np.testing.assert_allclose(
                 r_surf.derivatives(ui, vi, order=2),
-                g_surf.derivatives(ui, vi, order=2),
-                atol=1e-11,
+                g_surf.derivatives(ui, vi, order=2), equal_nan=False,
+                rtol=0.0, atol=1e-11,
             )
 
     g_rsurf = GeomdlNURBS.Surface()
@@ -286,13 +297,13 @@ def test_geomdl_cookbook_corpus_compat_parity():
         for vi in (0.0, 0.4, 0.8, 1.0):
             np.testing.assert_allclose(
                 r_rsurf.evaluate_single((ui, vi)),
-                g_rsurf.evaluate_single((ui, vi)),
-                atol=1e-12,
+                g_rsurf.evaluate_single((ui, vi)), equal_nan=False,
+                rtol=0.0, atol=1e-12,
             )
             np.testing.assert_allclose(
                 r_rsurf.derivatives(ui, vi, order=2),
-                g_rsurf.derivatives(ui, vi, order=2),
-                atol=1e-11,
+                g_rsurf.derivatives(ui, vi, order=2), equal_nan=False,
+                rtol=0.0, atol=1e-11,
             )
 
 

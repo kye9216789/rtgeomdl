@@ -17,14 +17,14 @@ from rtgeomdl.compat import NURBS as CompatNURBS
 from rtgeomdl.compat import exchange as compat_exchange
 
 
+def _face_cross_products(triangles: np.ndarray) -> np.ndarray:
+    return np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+
+
 def _mesh_surface_area(mesh: rg.TriangleMesh) -> float:
-    v = mesh.vertices
-    f = mesh.faces
-    v0 = v[f[:, 0]]
-    v1 = v[f[:, 1]]
-    v2 = v[f[:, 2]]
-    cross = np.cross(v1 - v0, v2 - v0)
-    return float(0.5 * np.linalg.norm(cross, axis=1).sum())
+    areas = 0.5 * np.linalg.norm(_face_cross_products(mesh.vertices[mesh.faces]), axis=1)
+    assert np.isfinite(areas).all()
+    return float(areas.sum())
 
 
 def _make_sphere(radius: float = 2.0) -> rg.NurbsSurface:
@@ -84,6 +84,10 @@ def test_tessellate_uniform_analytical_area_and_winding():
     assert mesh.faces.dtype == np.uint32
     assert mesh.num_vertices == 640
     assert mesh.num_faces == 2 * 63 * 9
+    i00 = (10 * np.arange(63)[:, None] + np.arange(9)).ravel()
+    lower = np.column_stack((i00, i00 + 10, i00 + 11))
+    upper = np.column_stack((i00, i00 + 11, i00 + 1))
+    np.testing.assert_array_equal(mesh.faces, np.stack((lower, upper), axis=1).reshape(-1, 3))
 
     expected_area = 2.0 * math.pi * 1.5 * 3.0
     assert abs(_mesh_surface_area(mesh) - expected_area) / expected_area < 2e-3
@@ -95,6 +99,9 @@ def test_tessellate_uniform_analytical_area_and_winding():
     avg_vert_normals = mesh.normals[f[:, 0]] + mesh.normals[f[:, 1]] + mesh.normals[f[:, 2]]
     dots = np.einsum("ij,ij->i", face_normals, avg_vert_normals)
     assert np.all(dots > 0.0)
+    # Revolving an upward profile gives outward winding.
+    face_centers = v[f].mean(axis=1)
+    assert np.all(np.einsum("ij,ij->i", face_normals[:, :2], face_centers[:, :2]) > 0.0)
 
     sphere = _make_sphere(radius=2.0)
     s_mesh = sphere.tessellate_uniform(nu=49, nv=25)
@@ -114,8 +121,11 @@ def test_tessellate_adaptive_chord_bound_and_flat_coarseness():
     plane_mesh = plane.tessellate_adaptive(chord_tol=1e-4, max_depth=6)
     assert plane_mesh.num_vertices == 9
     assert abs(_mesh_surface_area(plane_mesh) - 6.0) < 1e-12
+    plane_cross = _face_cross_products(plane_mesh.vertices[plane_mesh.faces])
+    assert np.all(plane_cross[:, 2] > 0)
 
-    torus = _make_torus(major_r=3.0, minor_r=1.0)
+    major_r = 3.0
+    torus = _make_torus(major_r=major_r, minor_r=1.0)
     chord_tol = 2e-2
     mesh = torus.tessellate_adaptive(chord_tol=chord_tol, max_depth=6)
     expected_torus_area = 4.0 * (math.pi**2) * 3.0 * 1.0
@@ -124,14 +134,25 @@ def test_tessellate_adaptive_chord_bound_and_flat_coarseness():
     uvs = mesh.uvs
     verts = mesh.vertices
     faces = mesh.faces
-    mid_uvs = (uvs[faces[:, 0]] + uvs[faces[:, 1]] + uvs[faces[:, 2]]) / 3.0
-    mid_verts = (verts[faces[:, 0]] + verts[faces[:, 1]] + verts[faces[:, 2]]) / 3.0
-    true_pts = torus.eval_batch(
-        np.ascontiguousarray(mid_uvs[:, 0], dtype=np.float64),
-        np.ascontiguousarray(mid_uvs[:, 1], dtype=np.float64),
-    )
-    max_dev = float(np.max(np.linalg.norm(true_pts - mid_verts, axis=1)))
-    assert max_dev <= chord_tol * 1.5
+    triangles = verts[faces]
+    centers = triangles.mean(axis=1)
+    rho = np.hypot(centers[:, 0], centers[:, 1])
+    assert np.all(np.isfinite(rho) & (rho > 0))
+    # The vector from the torus centerline to each face center points outward.
+    outward = centers.copy()
+    outward[:, :2] *= (1 - major_r / rho)[:, None]
+    signed = np.einsum("ij,ij->i", _face_cross_products(triangles), outward)
+    assert np.all(np.isfinite(signed) & (signed > 0))
+    # Probe the linear triangle interpolant at matched UVs, including its
+    # diagonal and other edges. These samples give no global error bound.
+    for barycentric in ([1 / 3] * 3, [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]):
+        uv = barycentric @ uvs[faces]
+        interpolated = barycentric @ triangles
+        true_pts = torus.eval_batch(uv[:, 0].copy(), uv[:, 1].copy())
+        deviations = np.linalg.norm(true_pts - interpolated, axis=1)
+        assert np.isfinite(deviations).all()
+        max_dev = float(deviations.max())
+        assert max_dev <= chord_tol, (barycentric, max_dev)
 
     with pytest.raises(rg.NurbsError):
         torus.tessellate_uniform(1, 4)
@@ -159,14 +180,14 @@ def test_compat_json_roundtrip_parity_with_geomdl(tmp_path: Path):
     u = np.linspace(0.0, 1.0, 25, dtype=np.float64)
     rt_pts = imported_curves[0].to_rtgeomdl().eval_batch(u)
     g_pts = np.array([g_crv.evaluate_single(float(t)) for t in u], dtype=np.float64)
-    np.testing.assert_allclose(rt_pts, g_pts, atol=1e-12)
+    np.testing.assert_allclose(rt_pts, g_pts, atol=1e-12, rtol=0)
 
     reexported_json = tmp_path / "rt_curve.json"
     compat_exchange.export_json(imported_curves[0].to_rtgeomdl(), reexported_json)
     g_reimported = geomdl_exchange.import_json(str(reexported_json))
     assert len(g_reimported) == 1
     g_back_pts = np.array([g_reimported[0].evaluate_single(float(t)) for t in u], dtype=np.float64)
-    np.testing.assert_allclose(g_back_pts, g_pts, atol=1e-12)
+    np.testing.assert_allclose(g_back_pts, g_pts, atol=1e-12, rtol=0)
 
     g_surf = GeomdlBSpline.Surface()
     g_surf.degree_u = 2
@@ -179,29 +200,45 @@ def test_compat_json_roundtrip_parity_with_geomdl(tmp_path: Path):
     g_surf.knotvector_u = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
     g_surf.knotvector_v = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
 
-    surf_json = tmp_path / "geomdl_surf.json"
-    geomdl_exchange.export_json(g_surf, str(surf_json))
-    imported_surfs = compat_exchange.import_json(surf_json)
-    assert len(imported_surfs) == 1
-    assert isinstance(imported_surfs[0], CompatBSpline.Surface)
+    g_rat = GeomdlNURBS.Surface()
+    g_rat.degree_u, g_rat.degree_v = 1, 2
+    controls = np.asarray(g_surf.ctrlpts2d, dtype=float)[:2, :, :3]
+    weights = np.array([[1.0, 0.75, 1.5], [1.25, 2.0, 0.5]])
+    homogeneous = np.concatenate(
+        (controls * weights[..., None], weights[..., None]), axis=-1,
+    )
+    g_rat.set_ctrlpts(homogeneous.reshape(-1, 4).tolist(), 2, 3)
+    g_rat.knotvector_u = [0.0, 0.0, 1.0, 1.0]
+    g_rat.knotvector_v = g_surf.knotvector_v
 
     us = np.linspace(0.0, 1.0, 7, dtype=np.float64)
-    vs = np.linspace(0.0, 1.0, 7, dtype=np.float64)
-    rt_grid = imported_surfs[0].to_rtgeomdl().eval_grid(us, vs)
-    g_grid = np.array(
-        [[g_surf.evaluate_single((float(ui), float(vi))) for vi in vs] for ui in us],
-        dtype=np.float64,
-    )
-    np.testing.assert_allclose(rt_grid, g_grid, atol=1e-12)
+    vs = np.linspace(0.0, 1.0, 9, dtype=np.float64)
+    for original, compat_type in ((g_surf, CompatBSpline.Surface), (g_rat, CompatNURBS.Surface)):
+        surf_json = tmp_path / "geomdl_surf.json"
+        geomdl_exchange.export_json(original, str(surf_json))
+        imported_surfs = compat_exchange.import_json(surf_json)
+        assert len(imported_surfs) == 1
+        assert isinstance(imported_surfs[0], compat_type)
 
-    rt_surf_json = tmp_path / "rt_surf.json"
-    compat_exchange.export_json(imported_surfs[0].to_rtgeomdl(), rt_surf_json)
-    g_surf_back = geomdl_exchange.import_json(str(rt_surf_json))
-    g_grid_back = np.array(
-        [[g_surf_back[0].evaluate_single((float(ui), float(vi))) for vi in vs] for ui in us],
-        dtype=np.float64,
-    )
-    np.testing.assert_allclose(g_grid_back, g_grid, atol=1e-12)
+        native = imported_surfs[0].to_rtgeomdl()
+        assert (native.degree_u, native.degree_v) == (original.degree_u, original.degree_v)
+        assert native.ctrlpts.shape[:2] == (original.ctrlpts_size_u, original.ctrlpts_size_v)
+        np.testing.assert_array_equal(native.knots_u, original.knotvector_u)
+        np.testing.assert_array_equal(native.knots_v, original.knotvector_v)
+        if original is g_rat:
+            np.testing.assert_array_equal(native.weights, weights)
+        g_grid = np.array(
+            [[original.evaluate_single((float(ui), float(vi))) for vi in vs] for ui in us]
+        )
+        np.testing.assert_allclose(native.eval_grid(us, vs), g_grid, atol=1e-12, rtol=0)
+
+        rt_surf_json = tmp_path / "rt_surf.json"
+        compat_exchange.export_json(native, rt_surf_json)
+        g_surf_back, = geomdl_exchange.import_json(str(rt_surf_json))
+        g_grid_back = np.array(
+            [[g_surf_back.evaluate_single((float(ui), float(vi))) for vi in vs] for ui in us]
+        )
+        np.testing.assert_allclose(g_grid_back, g_grid, atol=1e-12, rtol=0)
 
 
 def test_mesh_adapters_trimesh_pyvista_meshio(monkeypatch: pytest.MonkeyPatch):
@@ -220,8 +257,9 @@ def test_mesh_adapters_trimesh_pyvista_meshio(monkeypatch: pytest.MonkeyPatch):
     fake_trimesh.Trimesh = FakeTrimesh
     monkeypatch.setitem(sys.modules, "trimesh", fake_trimesh)
     tm = rg.to_trimesh(mesh)
-    assert tm.vertices.shape == mesh.vertices.shape
-    assert tm.faces.shape == mesh.faces.shape
+    np.testing.assert_array_equal(tm.vertices, mesh.vertices)
+    np.testing.assert_array_equal(tm.faces, mesh.faces)
+    np.testing.assert_array_equal(tm.vertex_normals, mesh.normals)
     assert tm.process is False
 
     fake_pv = types.ModuleType("pyvista")
@@ -235,9 +273,12 @@ def test_mesh_adapters_trimesh_pyvista_meshio(monkeypatch: pytest.MonkeyPatch):
     fake_pv.PolyData = FakePolyData
     monkeypatch.setitem(sys.modules, "pyvista", fake_pv)
     pv_poly = rg.to_pyvista(cyl, nu=6, nv=12)
-    assert pv_poly.vertices.shape == mesh.vertices.shape
-    assert pv_poly.faces.shape == (mesh.num_faces * 4,)
-    assert "Normals" in pv_poly.point_data and "UV" in pv_poly.point_data
+    np.testing.assert_array_equal(pv_poly.vertices, mesh.vertices)
+    cells = pv_poly.faces.reshape(mesh.num_faces, 4)
+    np.testing.assert_array_equal(cells[:, 0], np.full(mesh.num_faces, 3))
+    np.testing.assert_array_equal(cells[:, 1:], mesh.faces)
+    np.testing.assert_array_equal(pv_poly.point_data["Normals"], mesh.normals)
+    np.testing.assert_array_equal(pv_poly.point_data["UV"], mesh.uvs)
 
     fake_meshio = types.ModuleType("meshio")
 
@@ -251,4 +292,8 @@ def test_mesh_adapters_trimesh_pyvista_meshio(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(sys.modules, "meshio", fake_meshio)
     mi = rg.to_meshio(cyl, chord_tol=0.1, max_depth=3)
     assert mi.cells[0][0] == "triangle"
-    assert "normals" in mi.point_data and "uv" in mi.point_data
+    adaptive = cyl.tessellate_adaptive(chord_tol=0.1, max_depth=3)
+    np.testing.assert_array_equal(mi.points, adaptive.vertices)
+    np.testing.assert_array_equal(mi.cells[0][1], adaptive.faces)
+    np.testing.assert_array_equal(mi.point_data["normals"], adaptive.normals)
+    np.testing.assert_array_equal(mi.point_data["uv"], adaptive.uvs)

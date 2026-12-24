@@ -49,16 +49,26 @@ def _stub_callables():
                 if method.name == "__init__":
                     yield node.name, method, cls
                 elif not method.name.startswith("_"):
-                    member = getattr(cls, method.name)
-                    if not any(
-                        isinstance(d, ast.Name) and d.id == "property"
-                        for d in method.decorator_list
-                    ):
-                        yield f"{node.name}.{method.name}", method, member
+                    name = f"{node.name}.{method.name}"
+                    decorators = {
+                        d.id for d in method.decorator_list if isinstance(d, ast.Name)
+                    }
+                    descriptor = inspect.getattr_static(cls, method.name)
+                    if "property" in decorators:
+                        assert inspect.isdatadescriptor(descriptor), name
+                    else:
+                        assert not inspect.isdatadescriptor(descriptor), name
+                        assert isinstance(descriptor, staticmethod) == ("staticmethod" in decorators), name
+                        assert isinstance(descriptor, classmethod) == ("classmethod" in decorators), name
+                        yield name, method, getattr(cls, method.name)
 
 
 def test_core_signatures_match_stub():
     param = inspect.Parameter
+    opaque_defaults = {
+        ("make_nurbs_circle", "theta_end"),
+        ("make_revolved_surface", "angle"),
+    }
     for name, node, target in _stub_callables():
         args = node.args
         positional = args.posonlyargs + args.args
@@ -95,7 +105,7 @@ def test_core_signatures_match_stub():
         ):
             assert (arg, kind) == (stub_arg, stub_kind), name
             assert (value is param.empty) == (default is param.empty), (name, arg)
-            # PyO3 represents some older Rust expressions as opaque defaults.
-            if default is Ellipsis or (value is Ellipsis and name not in NEW_EXPORTS):
+            # These Rust angle expressions appear as Ellipsis in PyO3.
+            if default is Ellipsis or (value is Ellipsis and (name, arg) in opaque_defaults):
                 continue
             assert value == default, (name, arg)

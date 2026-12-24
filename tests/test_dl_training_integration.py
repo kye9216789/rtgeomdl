@@ -350,10 +350,83 @@ def test_torch_adversarial_nan_poisoning_cusp_kink_focal_and_c_minus_1_trajector
         assert torch.isfinite(cp_jump).all()
 
     arc = rt.make_nurbs_circle(
-        np.array([0.0, 0.0]), np.array([1.0, 0.0]), np.array([0.0, 1.0]), 1.0, 0.0, math.pi
+        np.array([0.0, 0.0]), np.array([1.0, 0.0]), np.array([0.0, 1.0]), 1.0, 0.0, math.tau
     )
     cp_f = nn.Parameter(torch.tensor(arc.ctrlpts, dtype=torch.float64))
-    w_f = nn.Parameter(torch.tensor(arc.weights, dtype=torch.float64))
+    exact_weights = torch.tensor(arc.weights, dtype=torch.float64, requires_grad=True)
+    # Opposite quadrant midpoints have known parameters and tangent directions.
+    # At the center all feet are equally valid. Seed an interior branch so
+    # the implicit singularity, rather than endpoint clamping, is exercised.
+    radius = 1e-4
+    direction = torch.full((2,), math.sqrt(0.5), dtype=torch.float64)
+    target = torch.stack((radius * direction, torch.zeros_like(direction), -radius * direction))
+    target.requires_grad_()
+    seed_u = [0.125, 0.125, 0.625]
+    u_s, foot, d2 = rtt.project_curve(
+        target, cp_f, arc.knots, arc.degree, weights=exact_weights,
+        init_u=seed_u, squared_dist=True,
+    )
+    torch.testing.assert_close(u_s[[0, 2]], target.new_tensor([seed_u[0], seed_u[2]]), atol=1e-9, rtol=0)
+    assert 0 < u_s[1] < 1
+    torch.testing.assert_close(foot[[0, 2]], torch.stack((direction, -direction)), atol=1e-8, rtol=0)
+    torch.testing.assert_close(foot.norm(dim=-1), torch.ones_like(u_s), atol=1e-13, rtol=0)
+    expected_d2 = target.new_tensor([(1 - radius)**2, 1, (1 - radius)**2])
+    distance = rtt.project_curve_distance(
+        target, cp_f, arc.knots, arc.degree, weights=exact_weights,
+        init_u=seed_u, squared=True,
+    )
+    for actual in (d2, distance):
+        torch.testing.assert_close(actual, expected_d2, atol=1e-13, rtol=0)
+
+    tangent = torch.stack((-direction[1], direction[0]))
+    speed = 8 * math.sqrt(2) / (1 + math.sqrt(0.5))
+    uv_gradient = torch.stack((tangent, torch.zeros_like(tangent), -tangent)) / (radius * speed)
+    foot_gradient = torch.stack((tangent * tangent[0], torch.zeros_like(tangent), tangent * tangent[0])) / radius
+    distance_gradient = 2 * (target.detach() - foot.detach())
+    for row in range(len(target)):
+        center = row == 1
+        # Use the known nearby minimizers and the reported center branch.
+        # The center contract holds u fixed and keeps the direct geometry
+        # derivatives. There is no unique classical projection derivative.
+        selected_u = u_s[row].detach() if center else u_s.new_tensor(seed_u[row])
+        span = min(int(4 * selected_u), 3)
+        t = (4 * selected_u - span).requires_grad_()
+        basis = torch.stack(((1 - t).square(), 2 * t * (1 - t), t.square()))
+        controls = cp_f[2 * span:2 * span + 3]
+        weighted = basis * exact_weights[2 * span:2 * span + 3]
+        foot_ref = (weighted[:, None] * controls).sum(dim=0) / weighted.sum()
+        torch.testing.assert_close(foot[row], foot_ref, atol=1e-8, rtol=0)
+        residual = foot_ref - target[row].detach()
+        distance_ref = residual.square().sum()
+        # The nearby stationary equation is g = (C - target) dot C'.
+        # On this unit circle dg/du = radius * |C'|² at the unique foot.
+        if center:
+            shift = 0 * distance_ref
+            projected_x = foot_ref[0]
+        else:
+            (g_local,) = torch.autograd.grad(distance_ref / 2, t, create_graph=True)
+            shift = -4 * g_local / (radius * speed**2)
+            tangent_x = tangent[0] if row == 0 else -tangent[0]
+            projected_x = foot_ref[0] + speed * tangent_x * (shift - shift.detach())
+        for scalar, gx_ref, reference in (
+            (u_s[row], uv_gradient[row], shift),
+            (foot[row, 0], foot_gradient[row], projected_x),
+            (d2[row], distance_gradient[row], distance_ref),
+            (distance[row], distance_gradient[row], distance_ref),
+        ):
+            gx, gp, gw = torch.autograd.grad(scalar, (target, cp_f, exact_weights), retain_graph=True)
+            gp_ref, gw_ref = torch.autograd.grad(reference, (cp_f, exact_weights), retain_graph=True)
+            expected = torch.zeros_like(gx)
+            expected[row] = gx_ref
+            torch.testing.assert_close(gx, expected, atol=1e-12, rtol=1e-8)
+            # Near the focus, the stationary correction is amplified by 1/radius
+            # and can cancel a direct term. Scale its roundoff in original units.
+            atol = 64 * torch.finfo(gp.dtype).eps / radius if not center else 1e-13
+            torch.testing.assert_close(gp, gp_ref, atol=atol, rtol=1e-8)
+            torch.testing.assert_close(gw, gw_ref, atol=atol, rtol=1e-8)
+
+    # Preserve the positive-weight training loop, initialized at the same circle.
+    w_f = nn.Parameter(torch.expm1(exact_weights.detach() - 0.1).log())
     opt_f = torch.optim.Adam([cp_f, w_f], lr=5e-3)
     for step in range(30):
         opt_f.zero_grad()

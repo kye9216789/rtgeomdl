@@ -31,7 +31,7 @@ def test_a7_1_make_nurbs_circle_and_s7_8_higher_order():
         assert crv.num_ctrlpts == 2 * expected_arcs + 1
         pts = crv.eval_batch(us)
         dists = np.linalg.norm(pts - center, axis=1)
-        assert np.allclose(dists, radius, atol=1e-13)
+        assert np.allclose(dists, radius, rtol=0.0, atol=1e-13)
         assert crv.arc_length(tol=1e-11) == pytest.approx(radius * sweep, rel=1e-10)
         assert crv.curvature(0.37) == pytest.approx(1.0 / radius, rel=1e-11)
 
@@ -39,11 +39,11 @@ def test_a7_1_make_nurbs_circle_and_s7_8_higher_order():
     assert wrapped.arc_length(tol=1e-11) == pytest.approx(radius * np.deg2rad(120.0), rel=1e-10)
 
     full = rg.make_nurbs_circle(center, x_ax, y_ax, radius)
-    assert np.allclose(full.eval(0.0), full.eval(1.0), atol=1e-13)
+    assert np.allclose(full.eval(0.0), full.eval(1.0), rtol=0.0, atol=1e-13)
     for k_u in (0.25, 0.5, 0.75):
         dl = full.eval_ders(k_u, 1, side="left")[1]
         dr = full.eval_ders(k_u, 1, side="right")[1]
-        assert np.allclose(dl, dr, atol=1e-12)
+        assert np.allclose(dl, dr, rtol=0.0, atol=1e-12)
 
     for deg in (3, 4, 5, 6):
         ho = rg.make_higher_order_circle(center, x_ax, y_ax, radius, degree=deg)
@@ -52,12 +52,12 @@ def test_a7_1_make_nurbs_circle_and_s7_8_higher_order():
         if deg == 5:
             assert ho.num_ctrlpts == 6
         pts = ho.eval_batch(us)
-        assert np.allclose(np.linalg.norm(pts - center, axis=1), radius, atol=1e-12)
+        assert np.allclose(np.linalg.norm(pts - center, axis=1), radius, rtol=0.0, atol=1e-12)
         assert ho.arc_length(tol=1e-10) == pytest.approx(2.0 * np.pi * radius, rel=1e-9)
         d0 = ho.eval_ders(0.0, 1)
         d1 = ho.eval_ders(1.0, 1)
-        assert np.allclose(d0[0], d1[0], atol=1e-12)
-        assert np.allclose(d0[1], d1[1], atol=1e-11)
+        assert np.allclose(d0[0], d1[0], rtol=0.0, atol=1e-12)
+        assert np.allclose(d0[1], d1[1], rtol=0.0, atol=1e-11)
 
     with pytest.raises(ValueError):
         rg.make_nurbs_circle(center, x_ax, y_ax, -1.0)
@@ -86,7 +86,7 @@ def test_a7_2_a7_3_and_s7_7_conics_classification_and_roundtrip():
     assert rg.classify_implicit_conic(c_e) == "ellipse"
     assert np.max(np.abs(eval_imp(c_e, crv_e.eval_batch(us)))) < 1e-12
     rt_e = rg.implicit_to_rational_conic(c_e, p0_e, p2_e, pm_e)
-    assert np.allclose(rg.rational_conic_to_implicit(rt_e), c_e, atol=1e-12)
+    assert np.allclose(rg.rational_conic_to_implicit(rt_e), c_e, rtol=0.0, atol=1e-12)
 
     p0_p = np.array([-1.0, 1.0])
     t0_p = np.array([1.0, -2.0])
@@ -100,7 +100,7 @@ def test_a7_2_a7_3_and_s7_7_conics_classification_and_roundtrip():
     assert rg.classify_implicit_conic(c_p) == "parabola"
     assert np.max(np.abs(eval_imp(c_p, crv_p.eval_batch(us)))) < 1e-12
     rt_p = rg.implicit_to_rational_conic(c_p, p0_p, p2_p, pm_p)
-    assert np.allclose(rg.rational_conic_to_implicit(rt_p), c_p, atol=1e-12)
+    assert np.allclose(rg.rational_conic_to_implicit(rt_p), c_p, rtol=0.0, atol=1e-12)
 
     t_h0, t_hm, t_h2 = -0.6, 0.2, 0.9
     p0_h = np.array([np.cosh(t_h0), np.sinh(t_h0)])
@@ -150,7 +150,7 @@ def test_a7_2_a7_3_and_s7_7_conics_classification_and_roundtrip():
         assert crv.num_ctrlpts == 2 * expected_segs + 1
         assert np.all(crv.weights > 0.0)
         pts = crv.eval_batch(us)
-        assert np.allclose(np.linalg.norm(pts, axis=1), 1.0, atol=1e-12)
+        assert np.allclose(np.linalg.norm(pts, axis=1), 1.0, rtol=0.0, atol=1e-12)
 
     semi = rg.make_one_conic_arc(
         np.array([1.0, 0.0]),
@@ -160,7 +160,7 @@ def test_a7_2_a7_3_and_s7_7_conics_classification_and_roundtrip():
         np.array([0.0, 1.0]),
     )
     assert semi.w1 == 0.0
-    assert np.allclose(semi.eval(0.5), [0.0, 1.0], atol=1e-12)
+    assert np.allclose(semi.eval(0.5), [0.0, 1.0], rtol=0.0, atol=1e-12)
 
     with pytest.raises(ValueError):
         rg.make_one_conic_arc(
@@ -207,7 +207,7 @@ def test_s9_3_3_and_a9_11_local_rat_quadratic():
     l_res = rg.approx_local_rat_quadratic(line, max_error=1e-6)
     assert l_res.converged
     assert l_res.curve.num_ctrlpts == 3
-    assert np.allclose(l_res.curve.weights, 1.0, atol=1e-12)
+    assert np.allclose(l_res.curve.weights, 1.0, rtol=0.0, atol=1e-12)
 
 
 def test_phase7_jacobians_mobius_gauge_and_rational_fitting():

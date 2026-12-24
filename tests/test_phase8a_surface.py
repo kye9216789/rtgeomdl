@@ -169,8 +169,8 @@ def test_surface_metadata_validation_and_aabb():
     assert "NurbsSurface" in repr(srf)
 
     aabb = srf.hull_aabb()
-    assert np.allclose(aabb.min, srf.ctrlpts.min(axis=(0, 1)), atol=1e-15)
-    assert np.allclose(aabb.max, srf.ctrlpts.max(axis=(0, 1)), atol=1e-15)
+    assert np.allclose(aabb.min, srf.ctrlpts.min(axis=(0, 1)), atol=1e-15, rtol=0)
+    assert np.allclose(aabb.max, srf.ctrlpts.max(axis=(0, 1)), atol=1e-15, rtol=0)
 
     cyl, _ = _make_cylinder()
     assert cyl.is_rational
@@ -204,14 +204,14 @@ def test_eval_batch_grid_parity_against_geomdl(factory):
     pair_vs = np.tile(vs, len(us))
     batch = rt_srf.eval_batch(pair_us, pair_vs)
     assert batch.shape == (len(us) * len(vs), 3)
-    assert np.allclose(batch, grid.reshape(-1, 3), atol=1e-13)
+    assert np.allclose(batch, grid.reshape(-1, 3), atol=1e-13, rtol=0)
 
     for i, u in enumerate(us):
         for j, v in enumerate(vs):
             pt_rt = rt_srf.eval(float(u), float(v))
             pt_g = np.array(g_srf.evaluate_single((float(u), float(v))), dtype=np.float64)
-            assert np.allclose(pt_rt, pt_g, atol=1e-12)
-            assert np.allclose(grid[i, j], pt_g, atol=1e-12)
+            assert np.allclose(pt_rt, pt_g, atol=1e-12, rtol=0)
+            assert np.allclose(grid[i, j], pt_g, atol=1e-12, rtol=0)
 
 
 def test_analytic_quadric_radii():
@@ -219,18 +219,18 @@ def test_analytic_quadric_radii():
     us = np.linspace(0.0, 1.0, 17, dtype=np.float64)
     vs = np.linspace(0.0, 1.0, 7, dtype=np.float64)
     pts_cyl = cyl.eval_grid(us, vs)
-    assert np.allclose(np.hypot(pts_cyl[:, :, 0], pts_cyl[:, :, 1]), 2.25, atol=1e-12)
-    assert np.allclose(pts_cyl[:, :, 2], 4.0 * vs[None, :], atol=1e-12)
+    assert np.allclose(np.hypot(pts_cyl[:, :, 0], pts_cyl[:, :, 1]), 2.25, atol=1e-12, rtol=0)
+    assert np.allclose(pts_cyl[:, :, 2], 4.0 * vs[None, :], atol=1e-12, rtol=0)
 
     sph, _ = _make_sphere(radius=3.5)
     pts_sph = sph.eval_grid(us, vs)
-    assert np.allclose(np.linalg.norm(pts_sph, axis=2), 3.5, atol=1e-12)
+    assert np.allclose(np.linalg.norm(pts_sph, axis=2), 3.5, atol=1e-12, rtol=0)
 
     tor, _ = _make_torus(major_r=3.0, minor_r=1.0)
     pts_tor = tor.eval_grid(us, vs)
     rho = np.hypot(pts_tor[:, :, 0], pts_tor[:, :, 1])
     tube_dist = np.hypot(rho - 3.0, pts_tor[:, :, 2])
-    assert np.allclose(tube_dist, 1.0, atol=1e-12)
+    assert np.allclose(tube_dist, 1.0, atol=1e-12, rtol=0)
 
 
 def test_eval_ders_parity_via_cpts_batch_and_higher_order():
@@ -248,26 +248,26 @@ def test_eval_ders_parity_via_cpts_batch_and_higher_order():
             d_rt = rt_srf.eval_ders(u, v, 2)
             d_cpts = rt_srf.eval_ders_via_cpts(u, v, 2)
             d_g = np.array(g_srf.derivatives(u, v, 2), dtype=np.float64)
-            assert np.allclose(d_rt, d_cpts, atol=1e-11)
-            assert np.allclose(batch_d[idx], d_rt, atol=1e-12)
+            assert np.allclose(d_rt, d_cpts, atol=1e-11, rtol=0)
+            assert np.allclose(batch_d[idx], d_rt, atol=1e-12, rtol=0)
             for k in range(3):
                 for l in range(3 - k):
-                    assert np.allclose(d_rt[k, l], d_g[k, l], atol=1e-9)
+                    assert np.allclose(d_rt[k, l], d_g[k, l], atol=1e-9, rtol=0)
 
     d_high_b = bspline_rt.eval_ders(0.31, 0.44, 4)
     d_high_b_cpts = bspline_rt.eval_ders_via_cpts(0.31, 0.44, 4)
     assert d_high_b.shape == (5, 5, 3)
-    assert np.allclose(d_high_b, d_high_b_cpts, atol=1e-10)
-    assert np.allclose(d_high_b[3, 0], 0.0, atol=1e-13)
-    assert np.allclose(d_high_b[4, 0], 0.0, atol=1e-13)
-    assert np.allclose(d_high_b[0, 4], 0.0, atol=1e-13)
+    assert np.allclose(d_high_b, d_high_b_cpts, atol=1e-10, rtol=0)
+    assert np.allclose(d_high_b[3, 0], 0.0, atol=1e-13, rtol=0)
+    assert np.allclose(d_high_b[4, 0], 0.0, atol=1e-13, rtol=0)
+    assert np.allclose(d_high_b[0, 4], 0.0, atol=1e-13, rtol=0)
 
     u0, v0 = 0.17, 0.21
     h = 1e-5
     d_high_r = tor_rt.eval_ders(u0, v0, 3)
     d_high_r_cpts = tor_rt.eval_ders_via_cpts(u0, v0, 3)
     assert d_high_r.shape == (4, 4, 3)
-    assert np.allclose(d_high_r, d_high_r_cpts, atol=1e-10)
+    assert np.allclose(d_high_r, d_high_r_cpts, atol=1e-10, rtol=0)
 
     fd_uuu = (tor_rt.eval_ders(u0 + h, v0, 2)[2, 0] - tor_rt.eval_ders(u0 - h, v0, 2)[2, 0]) / (2.0 * h)
     fd_uuv = (tor_rt.eval_ders(u0, v0 + h, 2)[2, 0] - tor_rt.eval_ders(u0, v0 - h, 2)[2, 0]) / (2.0 * h)
@@ -297,13 +297,13 @@ def test_eval_ders_one_sided_at_c0_crease():
 
     d_left = roof.eval_ders(0.5, 0.5, 1, side_u="left", side_v="right")
     d_right = roof.eval_ders(0.5, 0.5, 1, side_u="right", side_v="right")
-    assert np.allclose(d_left[1, 0], [2.0, 0.0, 2.0], atol=1e-12)
-    assert np.allclose(d_right[1, 0], [2.0, 0.0, -2.0], atol=1e-12)
+    assert np.allclose(d_left[1, 0], [2.0, 0.0, 2.0], atol=1e-12, rtol=0)
+    assert np.allclose(d_right[1, 0], [2.0, 0.0, -2.0], atol=1e-12, rtol=0)
 
     n_left = roof.normal(0.5, 0.5, side_u="left", side_v="right")
     n_right = roof.normal(0.5, 0.5, side_u="right", side_v="right")
-    assert np.allclose(n_left, [-math.sqrt(0.5), 0.0, math.sqrt(0.5)], atol=1e-12)
-    assert np.allclose(n_right, [math.sqrt(0.5), 0.0, math.sqrt(0.5)], atol=1e-12)
+    assert np.allclose(n_left, [-math.sqrt(0.5), 0.0, math.sqrt(0.5)], atol=1e-12, rtol=0)
+    assert np.allclose(n_right, [math.sqrt(0.5), 0.0, math.sqrt(0.5)], atol=1e-12, rtol=0)
 
 
 def test_normals_and_curvatures():
@@ -326,23 +326,30 @@ def test_normals_and_curvatures():
         for idx, (u, v) in enumerate(zip(us, vs)):
             n_rt = rt_srf.normal(float(u), float(v))
             _, n_g = geomdl_operations.normal(g_srf, (float(u), float(v)), normalize=True)
-            assert np.allclose(n_rt, np.array(n_g, dtype=np.float64), atol=1e-9)
-            assert np.allclose(nb[idx], n_rt, atol=1e-12)
+            assert np.allclose(n_rt, np.array(n_g, dtype=np.float64), atol=1e-9, rtol=0)
+            assert np.allclose(nb[idx], n_rt, atol=1e-12, rtol=0)
 
     n_south = sph_rt.normal(0.15, 0.0)
     n_north = sph_rt.normal(0.35, 1.0)
-    assert np.allclose(np.abs(n_south), [0.0, 0.0, 1.0], atol=1e-12)
-    assert np.allclose(np.abs(n_north), [0.0, 0.0, 1.0], atol=1e-12)
-    assert np.isclose(np.linalg.norm(n_south), 1.0, atol=1e-12)
-    assert np.isclose(np.linalg.norm(n_north), 1.0, atol=1e-12)
+    assert np.allclose(np.abs(n_south), [0.0, 0.0, 1.0], atol=1e-12, rtol=0)
+    assert np.allclose(np.abs(n_north), [0.0, 0.0, 1.0], atol=1e-12, rtol=0)
+    assert np.isclose(np.linalg.norm(n_south), 1.0, atol=1e-12, rtol=0)
+    assert np.isclose(np.linalg.norm(n_north), 1.0, atol=1e-12, rtol=0)
 
     radius = 2.5
     curv_sph = sph_rt.curvature(0.21, 0.37)
     assert not curv_sph.degenerate
-    assert np.isclose(curv_sph.gaussian, 1.0 / (radius * radius), atol=1e-10)
-    assert np.isclose(abs(curv_sph.mean), 1.0 / radius, atol=1e-10)
-    assert np.isclose(curv_sph.principal_min, curv_sph.principal_max, atol=1e-10)
-    assert np.allclose(curv_sph.normal, sph_rt.normal(0.21, 0.37), atol=1e-12)
+    assert np.isclose(curv_sph.gaussian, 1.0 / (radius * radius), atol=1e-10, rtol=0)
+    assert np.isclose(abs(curv_sph.mean), 1.0 / radius, atol=1e-10, rtol=0)
+    # At an umbilic, the nearly zero H²-K discriminant has roundoff at
+    # curvature-squared scale, which is amplified by the square root.
+    principal_roundoff = 4 * np.sqrt(np.finfo(float).eps) / radius
+    assert abs(curv_sph.principal_min - curv_sph.principal_max) < principal_roundoff
+    np.testing.assert_allclose(
+        [curv_sph.principal_min, curv_sph.principal_max],
+        curv_sph.mean, atol=principal_roundoff, rtol=0,
+    )
+    assert np.allclose(curv_sph.normal, sph_rt.normal(0.21, 0.37), atol=1e-12, rtol=0)
     assert "SurfaceCurvature" in repr(curv_sph)
 
     curv_pole = sph_rt.curvature(0.2, 0.0)
@@ -353,10 +360,10 @@ def test_normals_and_curvatures():
     curv_inner = tor_rt.curvature(0.15, 0.5)
     curv_top = tor_rt.curvature(0.15, 0.25)
     assert not curv_outer.degenerate and curv_outer.gaussian > 0.0
-    assert np.isclose(curv_outer.gaussian, 1.0 / (minor_r * (major_r + minor_r)), atol=1e-10)
+    assert np.isclose(curv_outer.gaussian, 1.0 / (minor_r * (major_r + minor_r)), atol=1e-10, rtol=0)
     assert not curv_inner.degenerate and curv_inner.gaussian < 0.0
-    assert np.isclose(curv_inner.gaussian, -1.0 / (minor_r * (major_r - minor_r)), atol=1e-10)
-    assert np.isclose(curv_top.gaussian, 0.0, atol=1e-10)
+    assert np.isclose(curv_inner.gaussian, -1.0 / (minor_r * (major_r - minor_r)), atol=1e-10, rtol=0)
+    assert np.isclose(curv_top.gaussian, 0.0, atol=1e-10, rtol=0)
 
 
 def test_invert_tangent_exact_offplane_anisotropic_and_pole():
@@ -410,7 +417,7 @@ def test_project_point_and_batch_frozen_arrays():
     assert res_on.distance < 1e-12
     assert abs(res_on.u - u_true) < 1e-10
     assert abs(res_on.v - v_true) < 1e-10
-    assert np.allclose(res_on.point, pt_on, atol=1e-12)
+    assert np.allclose(res_on.point, pt_on, atol=1e-12, rtol=0)
     assert "SurfaceProjectionResult" in repr(res_on)
 
     assert not res_on.point.flags.writeable
@@ -424,7 +431,7 @@ def test_project_point_and_batch_frozen_arrays():
     res_sph = sph.project_point(query_sph)
     assert res_sph.converged
     assert abs(res_sph.distance - 1.5) < 1e-10
-    assert np.allclose(res_sph.point, 2.5 * direction, atol=1e-10)
+    assert np.allclose(res_sph.point, 2.5 * direction, atol=1e-10, rtol=0)
 
     plane_cp = np.array(
         [
@@ -440,14 +447,14 @@ def test_project_point_and_batch_frozen_arrays():
     assert res_edge.converged
     assert abs(res_edge.u - 0.0) < 1e-12
     assert abs(res_edge.v - 0.5) < 1e-12
-    assert np.allclose(res_edge.point, [0.0, 1.0, 0.0], atol=1e-12)
+    assert np.allclose(res_edge.point, [0.0, 1.0, 0.0], atol=1e-12, rtol=0)
     assert abs(res_edge.distance - math.hypot(1.5, 2.0)) < 1e-12
 
     res_corner = plane.project_point(np.array([5.0, 4.0, -1.0], dtype=np.float64))
     assert res_corner.converged
     assert abs(res_corner.u - 1.0) < 1e-12
     assert abs(res_corner.v - 1.0) < 1e-12
-    assert np.allclose(res_corner.point, [3.0, 2.0, 0.0], atol=1e-12)
+    assert np.allclose(res_corner.point, [3.0, 2.0, 0.0], atol=1e-12, rtol=0)
     assert abs(res_corner.distance - math.sqrt(4.0 + 4.0 + 1.0)) < 1e-12
 
     targets = np.array(
@@ -463,9 +470,9 @@ def test_project_point_and_batch_frozen_arrays():
     assert "BatchSurfaceProjection" in repr(batch)
     assert "3" in repr(batch)
     assert np.all(batch.converged)
-    assert np.allclose(batch.params_u, [0.0, 0.5, 1.0], atol=1e-12)
-    assert np.allclose(batch.params_v, [0.5, 0.5, 1.0], atol=1e-12)
-    assert np.allclose(batch.points, [[0.0, 1.0, 0.0], [1.5, 1.0, 0.0], [3.0, 2.0, 0.0]], atol=1e-12)
+    assert np.allclose(batch.params_u, [0.0, 0.5, 1.0], atol=1e-12, rtol=0)
+    assert np.allclose(batch.params_v, [0.5, 0.5, 1.0], atol=1e-12, rtol=0)
+    assert np.allclose(batch.points, [[0.0, 1.0, 0.0], [1.5, 1.0, 0.0], [3.0, 2.0, 0.0]], atol=1e-12, rtol=0)
 
     for arr in (
         batch.params_u,
@@ -508,17 +515,17 @@ def test_compat_bspline_nurbs_surface_and_normal_parity():
     assert c_b.sample_size_v == 6
     assert c_b.domain == [(0.0, 1.0), (0.0, 1.0)]
     assert len(c_b.evalpts) == 30
-    assert np.allclose(c_b.bbox[0], g_b.bbox[0], atol=1e-12)
-    assert np.allclose(c_b.bbox[1], g_b.bbox[1], atol=1e-12)
-    assert np.allclose(c_b.evaluate_single((0.35, 0.62)), g_b.evaluate_single((0.35, 0.62)), atol=1e-12)
+    assert np.allclose(c_b.bbox[0], g_b.bbox[0], atol=1e-12, rtol=0)
+    assert np.allclose(c_b.bbox[1], g_b.bbox[1], atol=1e-12, rtol=0)
+    assert np.allclose(c_b.evaluate_single((0.35, 0.62)), g_b.evaluate_single((0.35, 0.62)), atol=1e-12, rtol=0)
 
     pairs = [(0.1, 0.2), (0.45, 0.75), (0.9, 0.15)]
-    assert np.allclose(c_b.evaluate_list(pairs), g_b.evaluate_list(pairs), atol=1e-12)
+    assert np.allclose(c_b.evaluate_list(pairs), g_b.evaluate_list(pairs), atol=1e-12, rtol=0)
     ders_cb = c_b.derivatives(0.35, 0.62, 2)
     ders_gb = g_b.derivatives(0.35, 0.62, 2)
     for k in range(3):
         for l in range(3 - k):
-            assert np.allclose(ders_cb[k][l], ders_gb[k][l], atol=1e-9)
+            assert np.allclose(ders_cb[k][l], ders_gb[k][l], atol=1e-9, rtol=0)
 
     c_b_flat = compat_BSpline.Surface()
     c_b_flat.degree_u = 2
@@ -528,27 +535,27 @@ def test_compat_bspline_nurbs_surface_and_normal_parity():
     c_b_flat.ctrlpts = c_b.ctrlpts
     c_b_flat.knotvector_u = c_b.knotvector_u
     c_b_flat.knotvector_v = c_b.knotvector_v
-    assert np.allclose(c_b_flat.evaluate_single((0.35, 0.62)), c_b.evaluate_single((0.35, 0.62)), atol=1e-13)
+    assert np.allclose(c_b_flat.evaluate_single((0.35, 0.62)), c_b.evaluate_single((0.35, 0.62)), atol=1e-13, rtol=0)
 
     roundtrip_b = compat_BSpline.Surface.from_rtgeomdl(c_b.to_rtgeomdl())
-    assert np.allclose(roundtrip_b.evaluate_single((0.35, 0.62)), c_b.evaluate_single((0.35, 0.62)), atol=1e-13)
+    assert np.allclose(roundtrip_b.evaluate_single((0.35, 0.62)), c_b.evaluate_single((0.35, 0.62)), atol=1e-13, rtol=0)
 
     n_compat_norm = compat_operations.normal(c_b, (0.35, 0.62), normalize=True)
     n_geomdl_norm = geomdl_operations.normal(g_b, (0.35, 0.62), normalize=True)
-    assert np.allclose(n_compat_norm[0], n_geomdl_norm[0], atol=1e-12)
-    assert np.allclose(n_compat_norm[1], n_geomdl_norm[1], atol=1e-9)
+    assert np.allclose(n_compat_norm[0], n_geomdl_norm[0], atol=1e-12, rtol=0)
+    assert np.allclose(n_compat_norm[1], n_geomdl_norm[1], atol=1e-9, rtol=0)
 
     n_compat_raw = compat_operations.normal(c_b, (0.35, 0.62), normalize=False)
     n_geomdl_raw = geomdl_operations.normal(g_b, (0.35, 0.62), normalize=False)
-    assert np.allclose(n_compat_raw[0], n_geomdl_raw[0], atol=1e-12)
-    assert np.allclose(n_compat_raw[1], n_geomdl_raw[1], atol=1e-9)
+    assert np.allclose(n_compat_raw[0], n_geomdl_raw[0], atol=1e-12, rtol=0)
+    assert np.allclose(n_compat_raw[1], n_geomdl_raw[1], atol=1e-9, rtol=0)
 
     n_compat_list = compat_operations.normal(c_b, pairs, normalize=True)
     n_geomdl_list = geomdl_operations.normal(g_b, pairs, normalize=True)
     assert len(n_compat_list) == len(pairs)
     for got, exp in zip(n_compat_list, n_geomdl_list):
-        assert np.allclose(got[0], exp[0], atol=1e-12)
-        assert np.allclose(got[1], exp[1], atol=1e-9)
+        assert np.allclose(got[0], exp[0], atol=1e-12, rtol=0)
+        assert np.allclose(got[1], exp[1], atol=1e-9, rtol=0)
 
     rt_n, g_n = _make_torus(major_r=3.0, minor_r=1.0)
     c_n = compat_NURBS.Surface()
@@ -564,13 +571,13 @@ def test_compat_bspline_nurbs_surface_and_normal_parity():
 
     assert c_n.rational
     assert len(c_n.evalpts) == 30
-    assert np.allclose(c_n.evaluate_single((0.22, 0.68)), g_n.evaluate_single((0.22, 0.68)), atol=1e-12)
-    assert np.allclose(c_n.evaluate_list(pairs), g_n.evaluate_list(pairs), atol=1e-12)
+    assert np.allclose(c_n.evaluate_single((0.22, 0.68)), g_n.evaluate_single((0.22, 0.68)), atol=1e-12, rtol=0)
+    assert np.allclose(c_n.evaluate_list(pairs), g_n.evaluate_list(pairs), atol=1e-12, rtol=0)
     ders_cn = c_n.derivatives(0.22, 0.68, 2)
     ders_gn = g_n.derivatives(0.22, 0.68, 2)
     for k in range(3):
         for l in range(3 - k):
-            assert np.allclose(ders_cn[k][l], ders_gn[k][l], atol=1e-9)
+            assert np.allclose(ders_cn[k][l], ders_gn[k][l], atol=1e-9, rtol=0)
 
     c_n_w = compat_NURBS.Surface()
     c_n_w.degree_u = 2
@@ -580,12 +587,12 @@ def test_compat_bspline_nurbs_surface_and_normal_parity():
     c_n_w.ctrlptsw = c_n.ctrlptsw
     c_n_w.knotvector_u = c_n.knotvector_u
     c_n_w.knotvector_v = c_n.knotvector_v
-    assert np.allclose(c_n_w.evaluate_single((0.22, 0.68)), c_n.evaluate_single((0.22, 0.68)), atol=1e-12)
+    assert np.allclose(c_n_w.evaluate_single((0.22, 0.68)), c_n.evaluate_single((0.22, 0.68)), atol=1e-12, rtol=0)
 
     roundtrip_n = compat_NURBS.Surface.from_rtgeomdl(c_n.to_rtgeomdl())
-    assert np.allclose(roundtrip_n.evaluate_single((0.22, 0.68)), c_n.evaluate_single((0.22, 0.68)), atol=1e-12)
+    assert np.allclose(roundtrip_n.evaluate_single((0.22, 0.68)), c_n.evaluate_single((0.22, 0.68)), atol=1e-12, rtol=0)
 
     n_tor_compat = compat_operations.normal(c_n, (0.22, 0.68), normalize=True)
     n_tor_geomdl = geomdl_operations.normal(g_n, (0.22, 0.68), normalize=True)
-    assert np.allclose(n_tor_compat[0], n_tor_geomdl[0], atol=1e-12)
-    assert np.allclose(n_tor_compat[1], n_tor_geomdl[1], atol=1e-9)
+    assert np.allclose(n_tor_compat[0], n_tor_geomdl[0], atol=1e-12, rtol=0)
+    assert np.allclose(n_tor_compat[1], n_tor_geomdl[1], atol=1e-9, rtol=0)

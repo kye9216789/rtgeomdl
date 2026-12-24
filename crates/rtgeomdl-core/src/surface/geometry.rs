@@ -2211,3 +2211,34 @@ mod geometry_scale_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn validation_197_higher_order_pole_normal() {
+    // S(u,v)=(uv²,v,0), so S_u × S_v=(0,0,v²). The second jet
+    // does not determine the normal at v=0 under the current API.
+    let surface = NurbsSurface::new(
+        1,
+        2,
+        2,
+        3,
+        3,
+        vec![
+            0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 1.0,
+            0.0,
+        ],
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    for u in [0.0, 0.375, 1.0] {
+        for v in [0.25, 2_f64.powi(-15), 2_f64.powi(-30)] {
+            assert_eq!(surface.normal(u, v).unwrap(), [0.0, 0.0, 1.0]);
+        }
+        assert!(matches!(
+            surface.normal(u, 0.0),
+            Err(NurbsError::ZeroTangent { .. })
+        ));
+    }
+}

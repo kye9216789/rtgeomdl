@@ -19,15 +19,15 @@ def test_part1_c_minus_1_elevate_and_degree_reduce_preserve_jump() -> None:
     pts = np.array([[float(i), float((i % 2) * 3), 0.5 * i] for i in range(8)], dtype=np.float64)
     crv = rg.NurbsCurve(3, pts, knots)
     el = crv.elevate_degree(1)
-    assert int(np.sum(np.isclose(el.knots, 0.5, atol=1e-15))) == 5
-    np.testing.assert_allclose(el.eval(0.5), crv.eval(0.5), atol=1e-12)
+    assert int(np.sum(np.isclose(el.knots, 0.5, rtol=0.0, atol=1e-15))) == 5
+    np.testing.assert_allclose(el.eval(0.5), crv.eval(0.5), equal_nan=False, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(
         el.eval_ders(0.5, 0, side="left")[0],
-        crv.eval_ders(0.5, 0, side="left")[0],
-        atol=1e-12,
+        crv.eval_ders(0.5, 0, side="left")[0], equal_nan=False,
+        rtol=0.0, atol=1e-12,
     )
     us = np.array([0.0, 0.25, 0.49, 0.5, 0.51, 0.75, 1.0], dtype=np.float64)
-    np.testing.assert_allclose(el.eval_batch(us), crv.eval_batch(us), atol=1e-12)
+    np.testing.assert_allclose(el.eval_batch(us), crv.eval_batch(us), equal_nan=False, rtol=0.0, atol=1e-12)
 
     c_left = rg.NurbsCurve(
         2,
@@ -42,12 +42,12 @@ def test_part1_c_minus_1_elevate_and_degree_reduce_preserve_jump() -> None:
     cj = rg.NurbsCurve(3, np.ascontiguousarray(np.vstack([c_left.ctrlpts, c_right.ctrlpts])), knots)
     dr, rep = cj.degree_reduce(1e-6)
     assert rep <= 1e-6
-    assert int(np.sum(np.isclose(dr.knots, 0.5, atol=1e-15))) == 3
-    np.testing.assert_allclose(dr.eval(0.5), cj.eval(0.5), atol=1e-12)
+    assert int(np.sum(np.isclose(dr.knots, 0.5, rtol=0.0, atol=1e-15))) == 3
+    np.testing.assert_allclose(dr.eval(0.5), cj.eval(0.5), equal_nan=False, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(
         dr.eval_ders(0.5, 0, side="left")[0],
-        cj.eval_ders(0.5, 0, side="left")[0],
-        atol=1e-12,
+        cj.eval_ders(0.5, 0, side="left")[0], equal_nan=False,
+        rtol=0.0, atol=1e-12,
     )
 
     s_cp = np.zeros((8, 2, 3), dtype=np.float64)
@@ -56,11 +56,11 @@ def test_part1_c_minus_1_elevate_and_degree_reduce_preserve_jump() -> None:
         s_cp[i, 1] = pts[i] + np.array([0.0, 0.0, 1.0])
     srf = rg.NurbsSurface(3, 1, s_cp, knots, np.array([0.0, 0.0, 1.0, 1.0]))
     s_el = srf.elevate_degree_u(1)
-    np.testing.assert_allclose(s_el.eval(0.5, 0.5), srf.eval(0.5, 0.5), atol=1e-12)
+    np.testing.assert_allclose(s_el.eval(0.5, 0.5), srf.eval(0.5, 0.5), equal_nan=False, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(
         s_el.eval_ders(0.5, 0.5, 0, side_u="left")[0, 0],
-        srf.eval_ders(0.5, 0.5, 0, side_u="left")[0, 0],
-        atol=1e-12,
+        srf.eval_ders(0.5, 0.5, 0, side_u="left")[0, 0], equal_nan=False,
+        rtol=0.0, atol=1e-12,
     )
 
 
@@ -78,25 +78,25 @@ def test_part1_extreme_knot_spans_subnormal_and_infinite_width() -> None:
     batch_inf = crv_inf.eval_batch(us_inf)
     scalar_inf = np.array([crv_inf.eval(float(u)) for u in us_inf])
     assert np.all(np.isfinite(batch_inf))
-    np.testing.assert_allclose(batch_inf, scalar_inf, atol=1e-12)
+    np.testing.assert_allclose(batch_inf, scalar_inf, equal_nan=False, rtol=0.0, atol=1e-12)
     al_inf = crv_inf.arc_length(-1.5e308, 1e308, 1e-10)
     assert math.isfinite(al_inf) and al_inf > 4.0
 
     pts4 = pts5[:4]
     ks_sym = np.array([-1e308] * 4 + [1e308] * 4, dtype=np.float64)
     crv_sym = rg.NurbsCurve(3, pts4, ks_sym)
-    np.testing.assert_allclose(crv_sym.eval(0.0), [1.5, 0.5625, 0.5], atol=1e-12)
+    np.testing.assert_allclose(crv_sym.eval(0.0), [1.5, 0.5625, 0.5], equal_nan=False, rtol=0.0, atol=1e-12)
     al_sym = crv_sym.arc_length(-1e308, 1e308, 1e-10)
     al_unit = rg.NurbsCurve(3, pts4, np.array([0.0] * 4 + [1.0] * 4)).arc_length(0.0, 1.0, 1e-10)
     assert abs(al_sym - al_unit) < 1e-9
 
     ks_sub = np.array([0.0, 0.0, 0.0, 0.0, 1e-310, 1e-310, 1e-310, 1e-310], dtype=np.float64)
     crv_sub = rg.NurbsCurve(3, pts4, ks_sub)
-    np.testing.assert_allclose(rg.basis_funs(3, 5e-311, 3, ks_sub), [0.125, 0.375, 0.375, 0.125], atol=1e-13)
+    np.testing.assert_allclose(rg.basis_funs(3, 5e-311, 3, ks_sub), [0.125, 0.375, 0.375, 0.125], equal_nan=False, rtol=0.0, atol=1e-13)
     assert abs(rg.one_basis_fun(3, ks_sub, 1, 5e-311) - 0.375) < 1e-13
     us_sub = np.array([0.0, 2.5e-311, 5e-311, 7.5e-311, 1e-310], dtype=np.float64)
-    np.testing.assert_allclose(crv_sub.eval(5e-311), [1.5, 0.5625, 0.5], atol=1e-12)
-    np.testing.assert_allclose(crv_sub.eval_batch(us_sub)[2], [1.5, 0.5625, 0.5], atol=1e-12)
+    np.testing.assert_allclose(crv_sub.eval(5e-311), [1.5, 0.5625, 0.5], equal_nan=False, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(crv_sub.eval_batch(us_sub)[2], [1.5, 0.5625, 0.5], equal_nan=False, rtol=0.0, atol=1e-12)
     al_sub = crv_sub.arc_length(0.0, 1e-310, 1e-10)
     assert abs(al_sub - al_unit) < 1e-9
 
@@ -119,25 +119,47 @@ def test_part1_subnormal_and_overflowing_weights_and_high_degree_p32() -> None:
     ref = rg.NurbsCurve(3, pts, ks, w_base)
     us = np.linspace(0.0, 1.0, 25, dtype=np.float64)
     ref_ev = ref.eval_batch(us)
-    ref_d2 = ref.eval_ders(0.5, 2)
-    ref_al = ref.arc_length(0.0, 1.0, 1e-10)
-
     for w_scale in (1e-315, 1e-310, 1e307):
-        crv = rg.NurbsCurve(3, pts, ks, w_base * w_scale)
-        np.testing.assert_allclose(crv.eval(0.5), ref.eval(0.5), atol=1e-11)
-        np.testing.assert_allclose(crv.eval_batch(us), ref_ev, atol=1e-11)
-        np.testing.assert_allclose(crv.eval_ders(0.5, 2), ref_d2, atol=1e-10)
-        np.testing.assert_allclose(crv.eval_ders_via_cpts(0.5, 2), ref_d2, atol=1e-10)
+        weights = w_base * w_scale
+        crv = rg.NurbsCurve(3, pts, ks, weights)
+        # Scaling can round subnormal input weights before the constructor
+        # sees them. An exact power-of-two lift preserves the stored ratios.
+        _, exponent = np.frexp(weights.max())
+        normalized = rg.NurbsCurve(3, pts, ks, np.ldexp(weights, -exponent))
+        ref_mid = normalized.eval(0.5)
+        ref_batch = normalized.eval_batch(us)
+        ref_d2 = normalized.eval_ders(0.5, 2)
+        ref_al = normalized.arc_length(0.0, 1.0, 1e-10)
+        abs_options = {"rtol": 0.0, "equal_nan": False}
+        np.testing.assert_allclose(crv.eval(0.5), ref_mid, atol=1e-11, **abs_options)
+        np.testing.assert_allclose(crv.eval_batch(us), ref_batch, atol=1e-11, **abs_options)
+        np.testing.assert_allclose(crv.eval_ders(0.5, 2), ref_d2, atol=1e-10, **abs_options)
+        np.testing.assert_allclose(crv.eval_ders_via_cpts(0.5, 2), ref_d2, atol=1e-10, **abs_options)
         assert abs(crv.arc_length(0.0, 1.0, 1e-10) - ref_al) < 1e-8
         b_data, b_idx, b_ptr, b_sh = crv.basis_matrix_csr(np.array([0.5]), 0, True)
         assert np.all(np.isfinite(b_data))
         np.testing.assert_allclose(
             (csr_matrix((b_data, b_idx, b_ptr), shape=b_sh) @ pts)[0],
-            ref.eval(0.5),
-            atol=1e-11,
+            ref_mid, atol=1e-11, **abs_options,
         )
         ins = crv.insert_knot(0.25, 1)
-        np.testing.assert_allclose(ins.eval_batch(us), ref_ev, atol=1e-11)
+        normalized_ins = normalized.insert_knot(0.25, 1)
+        # Check the new weights against the representable rounded result,
+        # allowing one ULP for the internal normalization and conversion.
+        ref_weights = np.ldexp(normalized_ins.weights, exponent)
+        assert ins.weights.shape == ref_weights.shape
+        assert np.all(np.abs(ins.weights - ref_weights) <= np.spacing(ref_weights))
+        np.testing.assert_allclose(ins.ctrlpts, normalized_ins.ctrlpts, atol=1e-11, **abs_options)
+        # Isolate rounding of the returned weights from geometric drift.
+        quantized_ref = rg.NurbsCurve(
+            3, normalized_ins.ctrlpts, normalized_ins.knots, np.ldexp(ins.weights, -exponent)
+        )
+        np.testing.assert_allclose(
+            ins.eval_batch(us), quantized_ref.eval_batch(us), atol=1e-11, **abs_options
+        )
+        np.testing.assert_allclose(
+            normalized_ins.eval_batch(us), ref_batch, atol=1e-11, **abs_options
+        )
 
     c_prod = rg.NurbsCurve(3, pts * 1e110, ks, w_base * 1e200)
     np.testing.assert_allclose(c_prod.eval(0.5) * 1e-110, ref.eval(0.5), rtol=1e-11, atol=1e-11)
@@ -160,8 +182,8 @@ def test_part1_subnormal_and_overflowing_weights_and_high_degree_p32() -> None:
     assert np.all(np.isfinite(cr32_el.ctrlpts))
     np.testing.assert_allclose(
         cr32_el.eval_batch(us32),
-        rg.NurbsCurve(p, pts32, kv32, ws32).eval_batch(us32),
-        atol=1e-5,
+        rg.NurbsCurve(p, pts32, kv32, ws32).eval_batch(us32), equal_nan=False,
+        rtol=0.0, atol=1e-5,
     )
 
 
@@ -190,7 +212,7 @@ def test_part1_projective_ops_scales_exchange_modify_and_tessellate() -> None:
         assert math.isfinite(al) and abs(al - al_ref * sc) / (al_ref * sc) < 1e-8
         scv = c2.signed_curvature_2d(0.35)
         assert math.isfinite(scv) and abs(scv - sc_ref / sc) / abs(sc_ref / sc) < 1e-10
-        np.testing.assert_allclose(c3.tangent(0.35), t_ref, atol=1e-12)
+        np.testing.assert_allclose(c3.tangent(0.35), t_ref, equal_nan=False, rtol=0.0, atol=1e-12)
 
     pts4 = np.array([[float(i), math.sin(i), 0.0] for i in range(5)], dtype=np.float64)
     c_tiny_pow = rg.NurbsCurve(4, pts4, np.array([0.0] * 5 + [1e-100] * 5))
@@ -229,7 +251,7 @@ def test_part1_projective_ops_scales_exchange_modify_and_tessellate() -> None:
         cm = rg.NurbsCurve(3, pts, ks, np.array([1.0, 2.0, 0.5, 3.0, 1.5]) * w_sc)
         tgt_d = cm.eval_ders(0.5, 1)[1] + np.array([0.1, 0.0, 0.0])
         res_m = rg.constrained_modify(cm, deriv_constraints=[(0.5, tgt_d)])
-        np.testing.assert_allclose(res_m.eval_ders(0.5, 1)[1], tgt_d, atol=1e-10)
+        np.testing.assert_allclose(res_m.eval_ders(0.5, 1)[1], tgt_d, equal_nan=False, rtol=0.0, atol=1e-10)
 
     c_wr = rg.NurbsCurve(3, pts, ks, np.array([1e-200, 1.0, 1e200, 1.0, 1e-200]))
     can = rg.canonicalize_curve_for_exchange(c_wr, 1e-12)
@@ -306,7 +328,7 @@ def test_part2_projection_conics_and_surface_construction_extremes() -> None:
     cj = rg.NurbsCurve(2, ctrl_j, knots_j)
     pj = cj.project_point(np.array([1.0, 0.0]))
     assert pj.converged and abs(pj.u - 0.5) < 1e-12 and pj.distance < 1e-12
-    np.testing.assert_allclose(pj.point, [1.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(pj.point, [1.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
 
     for s in (1e-300, 1e-165, 1e-13, 1e160, 1e307):
         cl = rg.NurbsCurve(1, np.array([[0.0, 0.0], [s, 0.0]]), np.array([0.0, 0.0, 1.0, 1.0]))
@@ -419,7 +441,7 @@ def test_part2_projection_conics_and_surface_construction_extremes() -> None:
     )
     assert np.all(np.isfinite(tri.ctrlpts))
     tri_ev = tri.eval_grid(np.linspace(0.0, 1.0, 5), np.linspace(0.0, 1.0, 5))
-    np.testing.assert_allclose(np.linalg.norm(tri_ev, axis=-1), 1.0, atol=1e-10)
+    np.testing.assert_allclose(np.linalg.norm(tri_ev, axis=-1), 1.0, equal_nan=False, rtol=0.0, atol=1e-10)
 
     c1 = rg.NurbsCurve(2, np.array([[0.0, 0.0, 0.0], [0.5, 1.0, 0.0], [1.0, 0.0, 0.0]]), np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), weights=np.array([1.0, 1e-8, 1.0]))
     c2 = rg.NurbsCurve(3, np.array([[0.0, 0.0, 1.0], [0.3, 1.0, 1.0], [0.7, 1.0, 1.0], [1.0, 0.0, 1.0]]), np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]))
@@ -463,8 +485,8 @@ def test_part3_param_linalg_and_fitting_extremes() -> None:
     for sc in (1e-200, 1e160, 1e200):
         uk, vl = rg.parameterize_grid(grid * sc, method="chord")
         assert np.all(np.isfinite(uk)) and np.all(np.isfinite(vl))
-        np.testing.assert_allclose(uk, uk_ref, atol=1e-12)
-        np.testing.assert_allclose(vl, vl_ref, atol=1e-12)
+        np.testing.assert_allclose(uk, uk_ref, equal_nan=False, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(vl, vl_ref, equal_nan=False, rtol=0.0, atol=1e-12)
         uk_c, vl_c = rg.parameterize_grid(grid * sc, method="centripetal")
         assert np.all(np.isfinite(uk_c)) and np.all(np.isfinite(vl_c))
 
@@ -474,7 +496,7 @@ def test_part3_param_linalg_and_fitting_extremes() -> None:
         np.array([-1e-315, -1e-315]),
         np.array([[3e-315], [2e-315], [3e-315]]),
     )
-    np.testing.assert_allclose(sol_sub, [[1.0], [1.0], [1.0]], atol=1e-10)
+    np.testing.assert_allclose(sol_sub, [[1.0], [1.0], [1.0]], equal_nan=False, rtol=0.0, atol=1e-10)
 
     sol_piv = rg.solve_tridiagonal(
         np.array([1.0, 1.0]),
@@ -482,7 +504,7 @@ def test_part3_param_linalg_and_fitting_extremes() -> None:
         np.array([1.0, 1.0]),
         np.array([[1.0 + 1e-14], [4.0], [2.0]]),
     )
-    np.testing.assert_allclose(sol_piv, [[1.0], [1.0], [1.0]], atol=1e-12)
+    np.testing.assert_allclose(sol_piv, [[1.0], [1.0], [1.0]], equal_nan=False, rtol=0.0, atol=1e-12)
 
     base_cp = np.array([[0.0, 0.0], [1.0, 2.2], [2.3, -0.5], [3.7, 2.4], [5.1, 0.3], [6.4, 1.9]], dtype=np.float64)
     kv = np.array([0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
@@ -507,7 +529,7 @@ def test_part3_param_linalg_and_fitting_extremes() -> None:
     ref_fw = rg.fit_rational_fixed_weights(pts7, 3, np.ones(7))
     for ws in (1e-300, 1e-15, 1e160, 1e300):
         r_fw = rg.fit_rational_fixed_weights(pts7, 3, np.full(7, ws))
-        np.testing.assert_allclose(r_fw.curve.ctrlpts, ref_fw.curve.ctrlpts, atol=1e-11)
+        np.testing.assert_allclose(r_fw.curve.ctrlpts, ref_fw.curve.ctrlpts, equal_nan=False, rtol=0.0, atol=1e-11)
 
     t15 = np.linspace(0.0, 1.0, 15, dtype=np.float64)
     pts15 = np.ascontiguousarray(np.column_stack([t15, np.sin(math.pi * t15), 0.3 * np.cos(2.0 * math.pi * t15)]))
@@ -515,8 +537,8 @@ def test_part3_param_linalg_and_fitting_extremes() -> None:
         t_ref = rg.estimate_tangents(pts15, method)
         for sc in (1e-160, 1e155):
             t_sc = rg.estimate_tangents(pts15 * sc, method)
-            np.testing.assert_allclose(np.linalg.norm(t_sc, axis=1), 1.0, atol=1e-13)
-            np.testing.assert_allclose(t_sc, t_ref, atol=1e-12)
+            np.testing.assert_allclose(np.linalg.norm(t_sc, axis=1), 1.0, equal_nan=False, rtol=0.0, atol=1e-13)
+            np.testing.assert_allclose(t_sc, t_ref, equal_nan=False, rtol=0.0, atol=1e-12)
 
     u10 = np.linspace(0.0, 1.0, 10, dtype=np.float64)
     v12 = np.linspace(0.0, 1.0, 12, dtype=np.float64)
@@ -669,7 +691,7 @@ def test_part4_diff_ffi_compat_and_stack_extremes(tmp_path: Path) -> None:
     c_jump = rg.NurbsCurve(1, np.array([[0.0, 0.0], [0.4, 0.0], [0.6, 0.0], [1.0, 0.0]]) * 1e-45, np.array([0.0, 0.0, 0.5, 0.5, 1.0, 1.0]))
     r_jump = rg.project_curve_vjp(c_jump, np.array([[0.55e-45, 0.1e-45]]), np.array([0.5]), grad_u=np.array([1.0]))
     assert list(r_jump.clamped) == [True]
-    np.testing.assert_allclose(r_jump.grad_targets, np.zeros((1, 2)), atol=1e-15)
+    np.testing.assert_allclose(r_jump.grad_targets, np.zeros((1, 2)), equal_nan=False, rtol=0.0, atol=1e-15)
 
     kv_off = np.array([1e8, 1e8, 1e8, 1e8 + 0.5, 1e8 + 0.5, 1e8 + 1.0, 1e8 + 1.0, 1e8 + 1.0], dtype=np.float64)
     c_off = rg.NurbsCurve(2, np.array([[0.0, 0.0], [0.5, 1.0], [1.0, 0.0], [1.5, 1.0], [2.0, 0.0]]), kv_off)
@@ -752,7 +774,7 @@ def test_part4_diff_ffi_compat_and_stack_extremes(tmp_path: Path) -> None:
         cb.ctrlpts = [[0.0, 0.0], [0.5 * sc, 1.0 * sc], [1.0 * sc, 0.0]]
         cb.knotvector = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
         _, t_vec = cb.tangent(0.25, normalize=True)
-        np.testing.assert_allclose(t_vec, [math.sqrt(0.5), math.sqrt(0.5)], atol=1e-14)
+        np.testing.assert_allclose(t_vec, [math.sqrt(0.5), math.sqrt(0.5)], equal_nan=False, rtol=0.0, atol=1e-14)
     with pytest.raises(ValueError):
         cb = BSpline.Curve()
         cb.delta = 1e-100
@@ -761,7 +783,7 @@ def test_part4_diff_ffi_compat_and_stack_extremes(tmp_path: Path) -> None:
         warnings.simplefilter("always")
         kv_n = compat_kv.normalize([-1e308, -0.5e308, 0.0, 0.5e308, 1e308])
     assert len(caught) == 0
-    np.testing.assert_allclose(kv_n, [0.0, 0.25, 0.5, 0.75, 1.0], atol=1e-14)
+    np.testing.assert_allclose(kv_n, [0.0, 0.25, 0.5, 0.75, 1.0], equal_nan=False, rtol=0.0, atol=1e-14)
 
     bad_json = tmp_path / "empty_surf.json"
     bad_json.write_text(
@@ -846,12 +868,12 @@ def test_rtgeomdl_114_interrogate_regressions() -> None:
     tgt_c1 = np.array([[2.0, 0.0]], dtype=np.float64)
     p_c1 = crv_c1.project_points_batch(tgt_c1)
     dvjp_c1 = rg.project_curve_distance_vjp(crv_c1, tgt_c1, p_c1.params, np.array([1.0]), squared=True)
-    np.testing.assert_allclose(dvjp_c1.grad_targets[0], [2.0, 0.0], atol=1e-12)
-    np.testing.assert_allclose(dvjp_c1.grad_ctrlpts[2], [-2.0, 0.0], atol=1e-12)
-    np.testing.assert_allclose(dvjp_c1.grad_ctrlpts[3], [0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(dvjp_c1.grad_targets[0], [2.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(dvjp_c1.grad_ctrlpts[2], [-2.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(dvjp_c1.grad_ctrlpts[3], [0.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
     pvjp_c1 = rg.project_curve_vjp(crv_c1, tgt_c1, p_c1.params, grad_points=np.array([[1.0, 0.0]]))
-    np.testing.assert_allclose(pvjp_c1.grad_ctrlpts[2], [1.0, 0.0], atol=1e-12)
-    np.testing.assert_allclose(pvjp_c1.grad_ctrlpts[3], [0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(pvjp_c1.grad_ctrlpts[2], [1.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(pvjp_c1.grad_ctrlpts[3], [0.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
 
     kv_s1 = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
     scp_c1 = np.zeros((6, 2, 3), dtype=np.float64)
@@ -864,14 +886,14 @@ def test_rtgeomdl_114_interrogate_regressions() -> None:
     sdvjp_c1 = rg.project_surface_distance_vjp(
         srf_c1, stgt_c1, sp_c1.params_u, sp_c1.params_v, np.array([1.0]), squared=True
     )
-    np.testing.assert_allclose(sdvjp_c1.grad_targets[0], [2.0, 0.0, 0.0], atol=1e-12)
-    np.testing.assert_allclose(sdvjp_c1.grad_ctrlpts[2, :, 0], [-1.0, -1.0], atol=1e-12)
-    np.testing.assert_allclose(sdvjp_c1.grad_ctrlpts[3, :, 0], [0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(sdvjp_c1.grad_targets[0], [2.0, 0.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(sdvjp_c1.grad_ctrlpts[2, :, 0], [-1.0, -1.0], equal_nan=False, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(sdvjp_c1.grad_ctrlpts[3, :, 0], [0.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-12)
 
     h160 = 1e-160
     kn160 = np.array([0.0, 0.0, 0.0, 0.0, h160, h160, h160, h160], dtype=np.float64)
     cc160 = rg.NurbsCurve(3, np.ones((4, 2), dtype=np.float64), kn160)
-    np.testing.assert_allclose(cc160.eval_ders(0.5 * h160, 2)[2], [0.0, 0.0], atol=1e-15)
+    np.testing.assert_allclose(cc160.eval_ders(0.5 * h160, 2)[2], [0.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-15)
     cp160 = np.array([[0.0, 0.0], [1.0, 2.0], [3.0, 1.0], [4.0, 0.0]], dtype=np.float64) * h160
     cprop = rg.NurbsCurve(3, cp160, kn160)
     np.testing.assert_allclose(
@@ -880,7 +902,7 @@ def test_rtgeomdl_114_interrogate_regressions() -> None:
         rtol=1e-12,
     )
     sc160 = rg.NurbsSurface(3, 1, np.ones((4, 2, 3), dtype=np.float64), kn160, kv_s1)
-    np.testing.assert_allclose(sc160.eval_ders(0.5 * h160, 0.5, 2)[2, 0], [0.0, 0.0, 0.0], atol=1e-15)
+    np.testing.assert_allclose(sc160.eval_ders(0.5 * h160, 0.5, 2)[2, 0], [0.0, 0.0, 0.0], equal_nan=False, rtol=0.0, atol=1e-15)
     sv160 = rg.surface_eval_ders1_vjp(
         sc160,
         np.array([0.5 * h160]),
@@ -889,7 +911,7 @@ def test_rtgeomdl_114_interrogate_regressions() -> None:
         np.zeros((1, 3)),
         np.zeros((1, 3)),
     )
-    np.testing.assert_allclose(sv160.grad_u, [0.0], atol=1e-15)
+    np.testing.assert_allclose(sv160.grad_u, [0.0], equal_nan=False, rtol=0.0, atol=1e-15)
 
     h310 = 1e-310
     kn310 = np.array([0.0, 0.0, h310, h310], dtype=np.float64)
@@ -948,10 +970,10 @@ def test_rtgeomdl_114_interrogate_regressions() -> None:
         np.array([0.0, 0.0, 0.5, 1.0, 1.0]),
         np.array([1e200, 1e-200, 1e200]),
     )
-    np.testing.assert_allclose(c_mix.eval(0.5), [1.0, 2.0], atol=1e-14)
+    np.testing.assert_allclose(c_mix.eval(0.5), [1.0, 2.0], equal_nan=False, rtol=0.0, atol=1e-14)
     v_mix = rg.curve_eval_vjp(c_mix, np.array([0.5]), np.array([[1.0, 1.0]]))
-    np.testing.assert_allclose(v_mix.grad_ctrlpts[1], [1.0, 1.0], atol=1e-14)
-    np.testing.assert_allclose(v_mix.grad_u, [0.0], atol=1e-14)
+    np.testing.assert_allclose(v_mix.grad_ctrlpts[1], [1.0, 1.0], equal_nan=False, rtol=0.0, atol=1e-14)
+    np.testing.assert_allclose(v_mix.grad_u, [0.0], equal_nan=False, rtol=0.0, atol=1e-14)
 
     s10 = 1e-10
     c_s10 = rg.NurbsCurve(2, np.array([[0.0, 0.0], [s10, 0.0], [s10, s10]]), kv_f8)
@@ -984,20 +1006,20 @@ def test_rtgeomdl_114_interrogate_regressions() -> None:
     rs_sub = srf_sub.project_point(t3d)
     rs_unit = srf_unit.project_point(t3d)
     assert rs_sub.converged
-    np.testing.assert_allclose(rs_sub.distance, rs_unit.distance, atol=1e-12)
+    np.testing.assert_allclose(rs_sub.distance, rs_unit.distance, equal_nan=False, rtol=0.0, atol=1e-12)
     assert not srf_sub.curvature(0.5e-310, 0.5).degenerate
     crv_sub = rg.NurbsCurve(3, np.ascontiguousarray(np.column_stack([base_x, base_z])), ku_sub)
     crv_unit = rg.NurbsCurve(3, np.ascontiguousarray(np.column_stack([base_x, base_z])), kv_arc)
     rc_sub = crv_sub.project_point(np.array([0.42, 0.25]))
     rc_unit = crv_unit.project_point(np.array([0.42, 0.25]))
     assert rc_sub.converged
-    np.testing.assert_allclose(rc_sub.distance, rc_unit.distance, atol=1e-12)
-    np.testing.assert_allclose(crv_sub.tangent(0.5e-310), crv_unit.tangent(0.5), atol=1e-12)
+    np.testing.assert_allclose(rc_sub.distance, rc_unit.distance, equal_nan=False, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(crv_sub.tangent(0.5e-310), crv_unit.tangent(0.5), equal_nan=False, rtol=0.0, atol=1e-12)
 
     c_f13 = rg.NurbsCurve(1, np.array([[0.0, 0.0], [h310, 0.0]]), kv_s1)
     r_f13 = c_f13.project_point(np.array([0.7 * h310, 0.2 * h310]), init_u=0.1)
     assert r_f13.converged
-    np.testing.assert_allclose(r_f13.u, 0.7, atol=1e-6)
+    np.testing.assert_allclose(r_f13.u, 0.7, equal_nan=False, rtol=0.0, atol=1e-6)
 
     for exp in (0, 6, 11, 50):
         sc = 10.0 ** exp
@@ -1013,6 +1035,6 @@ def test_rtgeomdl_114_interrogate_regressions() -> None:
     assert compat_kv.normalize([0.0, 0.0, 5e-324, 5e-324]) == [0.0, 0.0, 1.0, 1.0]
     np.testing.assert_allclose(
         compat_kv.normalize([0.0, 0.0, 5e-324, 1.5e-323, 1.5e-323]),
-        [0.0, 0.0, 1.0 / 3.0, 1.0, 1.0],
-        atol=1e-15,
+        [0.0, 0.0, 1.0 / 3.0, 1.0, 1.0], equal_nan=False,
+        rtol=0.0, atol=1e-15,
     )

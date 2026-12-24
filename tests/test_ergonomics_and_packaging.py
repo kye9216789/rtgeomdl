@@ -5,6 +5,9 @@ import copy
 import math
 from pathlib import Path
 import pickle
+import subprocess
+import sys
+import threading
 
 import numpy as np
 
@@ -86,6 +89,8 @@ def test_pickle_and_copy_roundtrip_curves():
             np.testing.assert_array_equal(restored.eval_batch(us), expected)
 
         for cloned in (copy.copy(curve), copy.deepcopy(curve)):
+            assert cloned is not curve
+            assert cloned.domain == curve.domain
             np.testing.assert_array_equal(cloned.eval_batch(us), expected)
 
 
@@ -111,13 +116,28 @@ def test_pickle_and_copy_roundtrip_surfaces():
             np.testing.assert_array_equal(restored.eval_grid(us, vs), expected)
 
         for cloned in (copy.copy(surface), copy.deepcopy(surface)):
+            assert cloned is not surface
+            assert (cloned.domain_u, cloned.domain_v) == (surface.domain_u, surface.domain_v)
             np.testing.assert_array_equal(cloned.eval_grid(us, vs), expected)
 
 
 def test_multithreaded_concurrent_eval_and_fit():
+    # Bound executor shutdown even if a worker deadlocks in native code.
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import runpy, sys; runpy.run_path(sys.argv[1])['_run_concurrent_eval_and_fit']()",
+            __file__,
+        ],
+        check=True, timeout=60,
+    )
+
+
+def _run_concurrent_eval_and_fit():
     curve = _make_rational_curve()
     surface = _make_rational_surface()
     us_c = np.linspace(0.0, 1.0, 2048, dtype=np.float64)
+    fit_queries = np.ascontiguousarray(us_c[::32])
     us_s = np.linspace(0.0, 1.0, 32, dtype=np.float64)
     vs_s = np.linspace(0.0, 1.0, 32, dtype=np.float64)
     theta = np.linspace(0.0, math.pi / 2.0, 64, dtype=np.float64)
@@ -127,18 +147,28 @@ def test_multithreaded_concurrent_eval_and_fit():
     ref_s = surface.eval_grid(us_s, vs_s)
     ref_fit = rg.fit_rational_curve(arc_samples, 2, 3)
 
-    def worker(idx: int) -> bool:
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        start.wait(timeout=15)
         out_c = curve.eval_batch(us_c)
         out_s = surface.eval_grid(us_s, vs_s)
         fit = rg.fit_rational_curve(arc_samples, 2, 3)
         np.testing.assert_array_equal(out_c, ref_c)
         np.testing.assert_array_equal(out_s, ref_s)
         assert abs(fit.max_error - ref_fit.max_error) <= 1e-12
-        return idx >= 0
+        assert fit.converged == ref_fit.converged
+        assert fit.iterations == ref_fit.iterations
+        np.testing.assert_array_equal(fit.curve.knots, ref_fit.curve.knots)
+        np.testing.assert_allclose(
+            fit.curve.eval_batch(fit_queries), ref_fit.curve.eval_batch(fit_queries),
+            atol=1e-12, rtol=0, equal_nan=False,
+        )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(worker, range(16)))
-    assert all(results)
+        futures = [pool.submit(worker) for _ in range(16)]
+        for future in futures:
+            future.result(timeout=30)
 
 
 def test_scope_and_citation_files_exist():

@@ -450,3 +450,148 @@ fn test_s11_4_warp_flatten_and_bend_curve_and_surface() {
         assert_eq!(bend_exact.eval(u).unwrap(), base);
     }
 }
+
+#[test]
+fn validation_197_surface_close_constraints() {
+    check_surface_minimum_displacement(1.0);
+}
+
+#[test]
+fn validation_197_surface_short_span() {
+    check_surface_minimum_displacement(2_f64.powi(-520));
+}
+
+fn check_surface_minimum_displacement(width: f64) {
+    let surface = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        2,
+        vec![0.0; 8],
+        vec![0.0, 0.0, width, width],
+        vec![0.0, 0.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let delta = 2_f64.powi(-30);
+    let constraints = if width == 1.0 {
+        vec![
+            SurfaceConstraint {
+                u: 0.5 - delta,
+                v: 0.5,
+                order_u: 0,
+                order_v: 0,
+                target: vec![1.0 - 2.0 * delta, -2.0 - 3.0 * delta],
+            },
+            SurfaceConstraint {
+                u: 0.5 + delta,
+                v: 0.5,
+                order_u: 0,
+                order_v: 0,
+                target: vec![1.0 + 2.0 * delta, -2.0 + 3.0 * delta],
+            },
+        ]
+    } else {
+        vec![SurfaceConstraint {
+            u: width * 0.5,
+            v: 0.5,
+            order_u: 1,
+            order_v: 0,
+            target: vec![2.0 / width, 3.0 / width],
+        }]
+    };
+    // The constraint right singular vectors are the normalized constant
+    // and U-antisymmetric vectors. The V-antisymmetric modes are null.
+    let mean = if width == 1.0 { [1.0, -2.0] } else { [0.0; 2] };
+    let result = constrained_modify_surface(&surface, &constraints).unwrap();
+    let slope = [2.0, 3.0];
+    let coeff_tol = if width == 1.0 { 5e-7 } else { 2e-15 };
+    for (i, row) in result.ctrlpts().chunks_exact(2).enumerate() {
+        for d in 0..2 {
+            let expected = mean[d] + (if i < 2 { -0.5 } else { 0.5 }) * slope[d];
+            assert!((row[d] - expected).abs() < coeff_tol, "{width}: {row:?}");
+        }
+    }
+    for c in constraints {
+        let t = c.u / width;
+        for d in 0..2 {
+            let p = result.ctrlpts();
+            let left = 0.5 * (p[d] + p[2 + d]);
+            let right = 0.5 * (p[4 + d] + p[6 + d]);
+            let (actual, expected) = if c.order_u == 0 {
+                ((1.0 - t) * left + t * right, c.target[d])
+            } else {
+                (right - left, width * c.target[d])
+            };
+            assert!(
+                (actual - expected).abs() < 3e-15,
+                "{width}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn validation_197_local_support_minimum_displacement() {
+    // A degree-one, multi-span 5x4 net. The first two sites share two
+    // control sites. The third is disjoint and has only one nonzero basis.
+    let knots_u = vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+    let knots_v = vec![0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
+    let old = vec![-0.0_f64; 40];
+    let surface = NurbsSurface::new(1, 1, 5, 4, 2, old.clone(), knots_u, knots_v, None).unwrap();
+    let constraints = [
+        SurfaceConstraint {
+            u: 0.125,
+            v: 0.125,
+            order_u: 0,
+            order_v: 0,
+            target: vec![1.0, -2.0],
+        },
+        SurfaceConstraint {
+            u: 0.375,
+            v: 0.125,
+            order_u: 0,
+            order_v: 0,
+            target: vec![2.0, 1.0],
+        },
+        SurfaceConstraint {
+            u: 1.0,
+            v: 1.0,
+            order_u: 0,
+            order_v: 0,
+            target: vec![4.0, 3.0],
+        },
+    ];
+    let out = constrained_modify_surface(&surface, &constraints).unwrap();
+    let cp = out.ctrlpts();
+    for (i, p) in cp.chunks_exact(2).enumerate() {
+        // A^T y gives the minimum norm. The first 2x2 Gram block has
+        // diagonal 1/4 and off-diagonal 1/8, so 1/4 y = [0,2] or
+        // [-10/3,8/3] for the two RHS. The endpoint block is identity.
+        let expected = match i {
+            0 | 1 => [0.0, -10.0 / 3.0],
+            4 | 5 => [2.0, -2.0 / 3.0],
+            8 | 9 => [2.0, 8.0 / 3.0],
+            19 => [4.0, 3.0],
+            _ => {
+                assert_eq!(p[0].to_bits(), old[2 * i].to_bits(), "inactive control {i}");
+                assert_eq!(
+                    p[1].to_bits(),
+                    old[2 * i + 1].to_bits(),
+                    "inactive control {i}"
+                );
+                continue;
+            }
+        };
+        for (x, y) in p.iter().zip(expected) {
+            assert!((x - y).abs() < 5e-15, "control {i}: {x} vs {y}");
+        }
+    }
+    for constraint in constraints {
+        let value = out.eval(constraint.u, constraint.v).unwrap();
+        for (x, y) in value.iter().zip(constraint.target) {
+            assert!((x - y).abs() < 3e-15, "constraint residual: {x} vs {y}");
+        }
+    }
+}

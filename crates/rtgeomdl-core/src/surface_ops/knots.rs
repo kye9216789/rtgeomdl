@@ -8,6 +8,33 @@ use crate::knot::is_periodic_knots;
 use crate::param::dist;
 use crate::surface::NurbsSurface;
 
+// Once a knot reaches degree multiplicity, its two pieces share one
+// control point. A fully repeated knot already has distinct endpoint controls.
+fn split_refined_knots(
+    knots: &[f64],
+    degree: usize,
+    span: usize,
+    mult: usize,
+    t: f64,
+) -> (usize, usize, Vec<f64>, Vec<f64>) {
+    let right_start = span - degree;
+    if mult > degree {
+        (
+            right_start,
+            right_start,
+            knots[..=span].to_vec(),
+            knots[right_start..].to_vec(),
+        )
+    } else {
+        let mut left = knots[..=span].to_vec();
+        left.push(t);
+        let mut right = Vec::with_capacity(knots.len() - right_start);
+        right.push(t);
+        right.extend_from_slice(&knots[right_start + 1..]);
+        (right_start + 1, right_start, left, right)
+    }
+}
+
 impl NurbsSurface {
     pub fn is_periodic_u(&self, tol: f64) -> bool {
         let p = self.degree_u();
@@ -173,20 +200,11 @@ impl NurbsSurface {
         let ncomp = hs.nv * hs.chunk_len();
         let (ins_pw, ins_knots) = insert_knot_kernel(&hs.pw, ncomp, &hs.knots_u, p, u, r)?;
 
-        let k_new = k + r;
-        let split_cp = k_new - p;
-
-        let left_nu = split_cp + 1;
+        let (left_nu, right_start, left_knots, right_knots) =
+            split_refined_knots(&ins_knots, p, k + r, s + r, u);
         let left_pw = ins_pw[..left_nu * ncomp].to_vec();
-        let mut left_knots = Vec::with_capacity(k_new + 2);
-        left_knots.extend_from_slice(&ins_knots[..=k_new]);
-        left_knots.push(u);
-
-        let right_pw = ins_pw[split_cp * ncomp..].to_vec();
+        let right_pw = ins_pw[right_start * ncomp..].to_vec();
         let right_nu = right_pw.len() / ncomp;
-        let mut right_knots = Vec::with_capacity(ins_knots.len() - (k_new - p + 1) + 1);
-        right_knots.push(u);
-        right_knots.extend_from_slice(&ins_knots[(k_new - p + 1)..]);
 
         let left = HomogSurface {
             degree_u: p,
@@ -237,21 +255,12 @@ impl NurbsSurface {
         let ncomp = hs.nu * chunk_len;
         let (ins_pw_t, ins_knots) = insert_knot_kernel(&pw_t, ncomp, &hs.knots_v, q, v, r)?;
 
-        let k_new = k + r;
-        let split_cp = k_new - q;
-
-        let left_nv = split_cp + 1;
+        let (left_nv, right_start, left_knots, right_knots) =
+            split_refined_knots(&ins_knots, q, k + r, s + r, v);
         let left_pw = transpose_flat_grid(&ins_pw_t[..left_nv * ncomp], left_nv, hs.nu, chunk_len);
-        let mut left_knots = Vec::with_capacity(k_new + 2);
-        left_knots.extend_from_slice(&ins_knots[..=k_new]);
-        left_knots.push(v);
-
-        let right_pw_t = &ins_pw_t[split_cp * ncomp..];
+        let right_pw_t = &ins_pw_t[right_start * ncomp..];
         let right_nv = right_pw_t.len() / ncomp;
         let right_pw = transpose_flat_grid(right_pw_t, right_nv, hs.nu, chunk_len);
-        let mut right_knots = Vec::with_capacity(ins_knots.len() - (k_new - q + 1) + 1);
-        right_knots.push(v);
-        right_knots.extend_from_slice(&ins_knots[(k_new - q + 1)..]);
 
         let left = HomogSurface {
             degree_u: hs.degree_u,
@@ -406,5 +415,58 @@ impl NurbsSurface {
             Ok((npw, nkn, deg, ()))
         })?;
         hs_uv.to_surface()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_full_multiplicity_in_both_directions() {
+        let knots = vec![0., 0., 0.5, 0.5, 1., 1.];
+        let mut points = Vec::new();
+        for x in [0., 1., 10., 11.] {
+            for y in [0., 1., 20., 21.] {
+                points.extend([x, y, x + 2. * y]);
+            }
+        }
+        let surface =
+            NurbsSurface::new(1, 1, 4, 4, 3, points, knots.clone(), knots.clone(), None).unwrap();
+        for along_u in [true, false] {
+            let (left, right) = if along_u {
+                surface.split_u(0.5)
+            } else {
+                surface.split_v(0.5)
+            }
+            .unwrap();
+            for (patch, lo, hi, jump) in [
+                (left, 0., 0.5, 0.),
+                (right, 0.5, 1., if along_u { 9. } else { 19. }),
+            ] {
+                let (split_knots, other_knots) = if along_u {
+                    (patch.knots_u(), patch.knots_v())
+                } else {
+                    (patch.knots_v(), patch.knots_u())
+                };
+                assert_eq!(split_knots, &[lo, lo, hi, hi]);
+                assert_eq!(other_knots, knots);
+                for t in [lo, 0.5 * (lo + hi), hi] {
+                    for (s, other_jump) in [(0.25, 0.), (0.75, if along_u { 19. } else { 9. })] {
+                        let split_coord = 2. * t + jump;
+                        let other_coord = 2. * s + other_jump;
+                        let (u, v, x, y) = if along_u {
+                            (t, s, split_coord, other_coord)
+                        } else {
+                            (s, t, other_coord, split_coord)
+                        };
+                        let point = patch.eval(u, v).unwrap();
+                        for (actual, expected) in point.iter().zip([x, y, x + 2. * y]) {
+                            assert!((actual - expected).abs() < 1e-13);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

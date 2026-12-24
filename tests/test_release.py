@@ -51,16 +51,16 @@ def make_matrix(directory, tags, wheel_version="1.2.3", source_version="1.2.3", 
             wheel.writestr("rtgeomdl-1.2.3.dist-info/WHEEL", f"Tag: {tag}\n")
 
 
-@pytest.mark.parametrize("replacement", [
-    "cp312-cp312-win_amd64",
-    "cp312-cp312-macosx_14_0_arm64",
-    "cp311-cp311-macosx_10_12_x86_64",
-    "cp312-abi3-macosx_10_12_x86_64",
-    "cp312-cp312-manylinux_2_28_x86_64.macosx_10_12_x86_64",
+@pytest.mark.parametrize(("replacement", "reason"), [
+    ("cp312-cp312-win_amd64", "Unexpected platform"),
+    ("cp312-cp312-macosx_14_0_arm64", "missing.*macosx_x86_64"),
+    ("cp311-cp311-macosx_10_12_x86_64", "CPython 3.12"),
+    ("cp312-abi3-macosx_10_12_x86_64", "CPython 3.12"),
+    ("cp312-cp312-manylinux_2_28_x86_64.macosx_10_12_x86_64", "Mixed wheel targets"),
 ])
-def test_six_wheels_cannot_mask_missing_intel_mac(tmp_path, replacement):
+def test_six_wheels_cannot_mask_missing_intel_mac(tmp_path, replacement, reason):
     make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in PLATFORMS[:-1]] + [replacement])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=reason):
         check_distributions(tmp_path, "1.2.3")
 
 
@@ -79,7 +79,10 @@ def test_each_platform_is_required(tmp_path, index):
     with pytest.raises(ValueError, match="Unexpected artifact"):
         check_distributions(tmp_path, "1.2.4")
     next(tmp_path.glob(f"*-{PLATFORMS[index]}.whl")).unlink()
-    with pytest.raises(ValueError, match="missing"):
+    target = PLATFORMS[index].split(".")[0]
+    if target.startswith("macosx"):
+        target = "macosx_" + target.split("_", 3)[-1]
+    with pytest.raises(ValueError, match=f"missing.*{target}"):
         check_distributions(tmp_path, "1.2.3")
 
 
@@ -91,13 +94,13 @@ def test_renamed_wheel_is_rejected(tmp_path):
         check_distributions(tmp_path, "1.2.3", rebuilt=True)
 
 
-@pytest.mark.parametrize("tag", [
-    "manylinux_2_17_x86_64",
-    "manylinux_2_28_x86_64.manylinux_2_28_aarch64",
-    "musllinux_1_2_aarch64.manylinux_2_28_aarch64",
+@pytest.mark.parametrize(("tag", "reason"), [
+    ("manylinux_2_17_x86_64", "Missing required Linux compatibility tag"),
+    ("manylinux_2_28_x86_64.manylinux_2_28_aarch64", "Mixed wheel targets"),
+    ("musllinux_1_2_aarch64.manylinux_2_28_aarch64", "Mixed wheel targets"),
 ])
-def test_linux_tag_requires_correct_baseline_and_consistent_target(tag):
-    with pytest.raises(ValueError):
+def test_linux_tag_requires_correct_baseline_and_consistent_target(tag, reason):
+    with pytest.raises(ValueError, match=reason):
         checks["release_target"](tag.split("."))
 
 

@@ -14,8 +14,8 @@ from rtgeomdl import compat
 
 
 def test_a6_1_a6_2_power_matrices_and_horner_parity():
-    assert np.allclose(rg.bezier_to_power_matrix(0), [[1.0]])
-    assert np.allclose(rg.power_to_bezier_matrix(0), [[1.0]])
+    np.testing.assert_array_equal(rg.bezier_to_power_matrix(0), [[1.0]])
+    np.testing.assert_array_equal(rg.power_to_bezier_matrix(0), [[1.0]])
     m3 = rg.bezier_to_power_matrix(3)
     expected_m3 = np.array(
         [
@@ -26,19 +26,19 @@ def test_a6_1_a6_2_power_matrices_and_horner_parity():
         ],
         dtype=np.float64,
     )
-    assert np.allclose(m3, expected_m3, atol=1e-14)
+    assert np.allclose(m3, expected_m3, atol=1e-14, rtol=0)
 
     for p in range(0, 9):
         m = rg.bezier_to_power_matrix(p)
         minv = rg.power_to_bezier_matrix(p)
-        assert np.allclose(m @ minv, np.eye(p + 1), atol=1e-12)
-        assert np.allclose(minv[:, 0], 1.0, atol=1e-14)
-        assert np.allclose(minv[p, :], 1.0, atol=1e-14)
+        assert np.allclose(m @ minv, np.eye(p + 1), atol=1e-12, rtol=0)
+        assert np.allclose(minv[:, 0], 1.0, atol=1e-14, rtol=0)
+        assert np.allclose(minv[p, :], 1.0, atol=1e-14, rtol=0)
 
     ctrlpts = np.array([[0.0, 1.0], [1.0, 3.0], [2.5, -1.0], [4.0, 2.0]], dtype=np.float64)
     coeffs = np.ascontiguousarray(m3 @ ctrlpts, dtype=np.float64)
     for u in [0.0, 0.2, 0.5, 0.85, 1.0]:
-        assert np.allclose(rg.horner1(coeffs, u), rg.point_on_bezier_curve(ctrlpts, u), atol=1e-13)
+        assert np.allclose(rg.horner1(coeffs, u), rg.point_on_bezier_curve(ctrlpts, u), atol=1e-13, rtol=0)
 
 
 def test_s6_6_bspline_piecewise_power_roundtrip_and_canonicalize():
@@ -62,12 +62,12 @@ def test_s6_6_bspline_piecewise_power_roundtrip_and_canonicalize():
         assert "PowerBasisSegment" in repr(segs[0])
         for seg in segs:
             for u in np.linspace(seg.u_start, seg.u_end, 7):
-                assert np.allclose(seg.eval(float(u)), crv.eval(float(u)), atol=1e-12)
+                assert np.allclose(seg.eval(float(u)), crv.eval(float(u)), atol=1e-12, rtol=0)
 
         recovered = rg.piecewise_power_to_bspline(segs, remove_tol=1e-10)
         assert recovered.knots.shape == crv.knots.shape
         us = np.linspace(0.0, 1.0, 25)
-        assert np.allclose(recovered.eval_batch(us), crv.eval_batch(us), atol=1e-10)
+        assert np.allclose(recovered.eval_batch(us), crv.eval_batch(us), atol=1e-10, rtol=0)
 
     circle = rg.make_nurbs_circle(
         np.array([0.0, 0.0, 0.0]),
@@ -80,10 +80,10 @@ def test_s6_6_bspline_piecewise_power_roundtrip_and_canonicalize():
     rat_segs = rg.bspline_to_piecewise_power(circle, local_domain=False)
     for seg in rat_segs:
         u_mid = 0.5 * (seg.u_start + seg.u_end)
-        assert np.allclose(seg.eval(u_mid), circle.eval(u_mid), atol=1e-12)
+        assert np.allclose(seg.eval(u_mid), circle.eval(u_mid), atol=1e-12, rtol=0)
     rec_circle = rg.piecewise_power_to_bspline(rat_segs, remove_tol=1e-10)
     us = np.linspace(0.0, 1.0, 25)
-    assert np.allclose(rec_circle.eval_batch(us), circle.eval_batch(us), atol=1e-10)
+    assert np.allclose(rec_circle.eval_batch(us), circle.eval_batch(us), atol=1e-10, rtol=0)
 
     unclamped_cp = np.array([[0.0, 0.0], [1.0, 2.0], [2.0, 1.0], [3.0, 0.0], [4.0, 1.5]])
     unclamped_kv = np.array([-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
@@ -92,10 +92,10 @@ def test_s6_6_bspline_piecewise_power_roundtrip_and_canonicalize():
     canon = rg.canonicalize_curve_for_exchange(unclamped, knot_tol=1e-12)
     assert canon.is_clamped
     assert canon.domain == (0.0, 1.0)
-    assert math.isclose(float(canon.weights[0]), 1.0, abs_tol=1e-15)
+    assert math.isclose(float(canon.weights[0]), 1.0, abs_tol=1e-15, rel_tol=0)
     u0, u1 = unclamped.domain
     t_vals = np.linspace(0.0, 1.0, 17)
-    assert np.allclose(canon.eval_batch(t_vals), unclamped.eval_batch(u0 + t_vals * (u1 - u0)), atol=1e-11)
+    assert np.allclose(canon.eval_batch(t_vals), unclamped.eval_batch(u0 + t_vals * (u1 - u0)), atol=1e-11, rtol=0)
 
 
 def test_ch11_curve_shape_modification_tools():
@@ -119,13 +119,13 @@ def test_ch11_curve_shape_modification_tools():
     c0 = crv.eval(u_bar)
     target = c0 + np.array([0.25, -0.35, 0.15])
     moved = rg.reposition_point(crv, u_bar, 4, target)
-    assert np.allclose(moved.eval(u_bar), target, atol=1e-12)
-    assert np.allclose(moved.eval(0.05), crv.eval(0.05), atol=1e-15)
+    assert np.allclose(moved.eval(u_bar), target, atol=1e-12, rtol=0)
+    assert np.allclose(moved.eval(0.05), crv.eval(0.05), atol=1e-15, rtol=0)
 
     alpha = 0.3
     mod_w = rg.modify_weight(crv, u_bar, 4, alpha)
     expected_w = (1.0 - alpha) * c0 + alpha * ctrlpts[4]
-    assert np.allclose(mod_w.eval(u_bar), expected_w, atol=1e-12)
+    assert np.allclose(mod_w.eval(u_bar), expected_w, atol=1e-12, rtol=0)
     with pytest.raises(rg.DomainError):
         rg.modify_weight(crv, u_bar, 3, 1.0)
     with pytest.raises(rg.DomainError):
@@ -134,7 +134,7 @@ def test_ch11_curve_shape_modification_tools():
     beta = 0.06
     mod_2w = rg.modify_two_weights(crv, u_bar, 3, beta)
     expected_2w = c0 + beta * (ctrlpts[3] - ctrlpts[4])
-    assert np.allclose(mod_2w.eval(u_bar), expected_2w, atol=1e-12)
+    assert np.allclose(mod_2w.eval(u_bar), expected_2w, atol=1e-12, rtol=0)
 
     p1 = crv.eval(0.3) + np.array([0.1, 0.2, -0.05])
     d2 = crv.eval_ders(0.7, 1)[1] + np.array([0.15, -0.1, 0.05])
@@ -143,8 +143,8 @@ def test_ch11_curve_shape_modification_tools():
         point_constraints=[(0.3, p1)],
         deriv_constraints=[(0.7, d2)],
     )
-    assert np.allclose(mod_c.eval(0.3), p1, atol=1e-12)
-    assert np.allclose(mod_c.eval_ders(0.7, 1)[1], d2, atol=1e-12)
+    assert np.allclose(mod_c.eval(0.3), p1, atol=1e-12, rtol=0)
+    assert np.allclose(mod_c.eval_ders(0.7, 1)[1], d2, atol=1e-12, rtol=0)
 
     with pytest.raises(rg.SingularSystemError):
         rg.constrained_modify(
@@ -156,7 +156,7 @@ def test_ch11_curve_shape_modification_tools():
 def test_geomdl_compat_layer_parity():
     pts_bs = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.5], [2.5, 1.5, -0.5], [4.0, 0.0, 1.0], [5.0, 2.0, 0.0]]
     kv_bs = compat.knotvector.generate(3, len(pts_bs))
-    assert np.allclose(kv_bs, geomdl_kv.generate(3, len(pts_bs)), atol=1e-14)
+    assert np.allclose(kv_bs, geomdl_kv.generate(3, len(pts_bs)), atol=1e-14, rtol=0)
     assert compat.knotvector.check(3, kv_bs, len(pts_bs))
 
     c_rt = compat.BSpline.Curve()
@@ -171,14 +171,14 @@ def test_geomdl_compat_layer_parity():
     c_g.knotvector = kv_bs
     c_g.sample_size = 21
 
-    assert np.allclose(c_rt.evalpts, c_g.evalpts, atol=1e-12)
-    assert np.allclose(c_rt.evaluate_single(0.37), c_g.evaluate_single(0.37), atol=1e-12)
-    assert np.allclose(c_rt.derivatives(0.42, order=2), c_g.derivatives(0.42, order=2), atol=1e-10)
-    assert np.allclose(c_rt.bbox, c_g.bbox, atol=1e-12)
+    assert np.allclose(c_rt.evalpts, c_g.evalpts, atol=1e-12, rtol=0)
+    assert np.allclose(c_rt.evaluate_single(0.37), c_g.evaluate_single(0.37), atol=1e-12, rtol=0)
+    assert np.allclose(c_rt.derivatives(0.42, order=2), c_g.derivatives(0.42, order=2), atol=1e-10, rtol=0)
+    assert np.allclose(c_rt.bbox, c_g.bbox, atol=1e-12, rtol=0)
     t_rt = compat.operations.tangent(c_rt, 0.42, normalize=True)
     t_g = geomdl_ops.tangent(c_g, 0.42, normalize=True)
-    assert np.allclose(t_rt[0], t_g[0], atol=1e-12)
-    assert np.allclose(t_rt[1], t_g[1], atol=1e-10)
+    assert np.allclose(t_rt[0], t_g[0], atol=1e-12, rtol=0)
+    assert np.allclose(t_rt[1], t_g[1], atol=1e-10, rtol=0)
 
     w_q = math.sqrt(0.5)
     n_rt = compat.NURBS.Curve()
@@ -192,21 +192,21 @@ def test_geomdl_compat_layer_parity():
     n_g.knotvector = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
 
     us = [0.0, 0.25, 0.5, 0.75, 1.0]
-    assert np.allclose(n_rt.evaluate_list(us), n_g.evaluate_list(us), atol=1e-12)
-    assert np.allclose(n_rt.weights, [1.0, w_q, 1.0], atol=1e-14)
-    assert math.isclose(compat.operations.length_curve(n_rt), math.pi / 2.0, abs_tol=1e-9)
+    assert np.allclose(n_rt.evaluate_list(us), n_g.evaluate_list(us), atol=1e-12, rtol=0)
+    assert np.allclose(n_rt.weights, [1.0, w_q, 1.0], atol=1e-14, rtol=0)
+    assert math.isclose(compat.operations.length_curve(n_rt), math.pi / 2.0, abs_tol=1e-9, rel_tol=0)
 
     ins_rt = compat.operations.insert_knot(n_rt, 0.5, num=1)
     ins_g = geomdl_ops.insert_knot(n_g, [0.5], [1])
-    assert np.allclose(ins_rt.evaluate_list(us), ins_g.evaluate_list(us), atol=1e-12)
+    assert np.allclose(ins_rt.evaluate_list(us), ins_g.evaluate_list(us), atol=1e-12, rtol=0)
     rem_rt = compat.operations.remove_knot(ins_rt, 0.5, num=1, tol=1e-10)
     assert len(rem_rt.ctrlpts) == 3
-    assert np.allclose(rem_rt.evaluate_list(us), n_rt.evaluate_list(us), atol=1e-10)
+    assert np.allclose(rem_rt.evaluate_list(us), n_rt.evaluate_list(us), atol=1e-10, rtol=0)
 
     left_rt, right_rt = compat.operations.split_curve(c_rt, 0.4)
     left_g, right_g = geomdl_ops.split_curve(c_g, 0.4)
-    assert np.allclose(left_rt.evaluate_single(0.2), left_g.evaluate_single(0.2), atol=1e-12)
-    assert np.allclose(right_rt.evaluate_single(0.7), right_g.evaluate_single(0.7), atol=1e-12)
+    assert np.allclose(left_rt.evaluate_single(0.2), left_g.evaluate_single(0.2), atol=1e-12, rtol=0)
+    assert np.allclose(right_rt.evaluate_single(0.7), right_g.evaluate_single(0.7), atol=1e-12, rtol=0)
 
     dec_rt = compat.operations.decompose_curve(c_rt)
     dec_g = geomdl_ops.decompose_curve(c_g)
@@ -214,10 +214,10 @@ def test_geomdl_compat_layer_parity():
 
     elev_rt = compat.operations.elevate_degree(n_rt, t=1)
     assert elev_rt.degree == 3
-    assert np.allclose(elev_rt.evaluate_list(us), n_rt.evaluate_list(us), atol=1e-12)
+    assert np.allclose(elev_rt.evaluate_list(us), n_rt.evaluate_list(us), atol=1e-12, rtol=0)
     red_rt = compat.operations.reduce_degree(elev_rt, tol=1e-9)
     assert red_rt.degree == 2
-    assert np.allclose(red_rt.evaluate_list(us), n_rt.evaluate_list(us), atol=1e-9)
+    assert np.allclose(red_rt.evaluate_list(us), n_rt.evaluate_list(us), atol=1e-9, rtol=0)
 
     span_rt = compat.helpers.find_span_binsearch(3, kv_bs, len(pts_bs), 0.42)
     span_g = geomdl_helpers.find_span_binsearch(3, kv_bs, len(pts_bs), 0.42)
@@ -225,19 +225,19 @@ def test_geomdl_compat_layer_parity():
     assert np.allclose(
         compat.helpers.basis_function(3, kv_bs, span_rt, 0.42),
         geomdl_helpers.basis_function(3, kv_bs, span_g, 0.42),
-        atol=1e-14,
+        atol=1e-14, rtol=0,
     )
     assert np.allclose(
         compat.helpers.basis_function_ders(3, kv_bs, span_rt, 0.42, 2),
         geomdl_helpers.basis_function_ders(3, kv_bs, span_g, 0.42, 2),
-        atol=1e-12,
+        atol=1e-12, rtol=0,
     )
 
     interp_rt = compat.fitting.interpolate_curve(pts_bs, 3, centripetal=True)
     interp_g = geomdl_fitting.interpolate_curve(pts_bs, 3, centripetal=True)
-    assert np.allclose(interp_rt.evaluate_list(us), interp_g.evaluate_list(us), atol=1e-10)
+    assert np.allclose(interp_rt.evaluate_list(us), interp_g.evaluate_list(us), atol=1e-10, rtol=0)
 
     approx_pts = [[t, math.sin(t), math.cos(0.5 * t)] for t in np.linspace(0.0, 4.0, 25)]
     approx_rt = compat.fitting.approximate_curve(approx_pts, 3, ctrlpts_size=8, centripetal=True)
     approx_g = geomdl_fitting.approximate_curve(approx_pts, 3, ctrlpts_size=8, centripetal=True)
-    assert np.allclose(approx_rt.evaluate_list(us), approx_g.evaluate_list(us), atol=1e-9)
+    assert np.allclose(approx_rt.evaluate_list(us), approx_g.evaluate_list(us), atol=1e-9, rtol=0)

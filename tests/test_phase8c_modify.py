@@ -47,9 +47,9 @@ def test_surface_reposition_and_weight_modification():
         target = s0 + np.array([0.2, -0.3, 0.45], dtype=np.float64)
 
         moved = rg.reposition_surface_point(srf, u_bar, v_bar, 3, 3, target)
-        assert np.allclose(moved.eval(u_bar, v_bar), target, atol=1e-12)
-        assert np.allclose(moved.eval(0.0, 0.0), srf.eval(0.0, 0.0), atol=1e-15)
-        assert np.allclose(moved.eval(1.0, 1.0), srf.eval(1.0, 1.0), atol=1e-15)
+        assert np.allclose(moved.eval(u_bar, v_bar), target, atol=1e-12, rtol=0)
+        assert np.allclose(moved.eval(0.0, 0.0), srf.eval(0.0, 0.0), atol=1e-15, rtol=0)
+        assert np.allclose(moved.eval(1.0, 1.0), srf.eval(1.0, 1.0), atol=1e-15, rtol=0)
 
         with pytest.raises(rg.DomainError):
             rg.reposition_surface_point(srf, 0.05, 0.05, 6, 6, target)
@@ -57,9 +57,9 @@ def test_surface_reposition_and_weight_modification():
         alpha = 0.25
         weighted = rg.modify_surface_weight(srf, u_bar, v_bar, 3, 3, alpha)
         expected = (1.0 - alpha) * s0 + alpha * srf.ctrlpts[3, 3]
-        assert np.allclose(weighted.eval(u_bar, v_bar), expected, atol=1e-12)
-        assert np.allclose(weighted.eval(0.0, 0.0), srf.eval(0.0, 0.0), atol=1e-15)
-        assert np.allclose(weighted.eval(1.0, 1.0), srf.eval(1.0, 1.0), atol=1e-15)
+        assert np.allclose(weighted.eval(u_bar, v_bar), expected, atol=1e-12, rtol=0)
+        assert np.allclose(weighted.eval(0.0, 0.0), srf.eval(0.0, 0.0), atol=1e-15, rtol=0)
+        assert np.allclose(weighted.eval(1.0, 1.0), srf.eval(1.0, 1.0), atol=1e-15, rtol=0)
 
         with pytest.raises(rg.DomainError):
             rg.modify_surface_weight(srf, u_bar, v_bar, 3, 3, 1.0)
@@ -90,12 +90,12 @@ def test_constrained_modify_surface_nonrational_rational_and_singular():
             (0.5, 0.5, 1, 1, duv_target),
         ]
         mod = rg.constrained_modify_surface(srf, constraints)
-        assert np.allclose(mod.eval(0.25, 0.3), p1, atol=1e-11)
-        assert np.allclose(mod.eval(0.75, 0.7), p2, atol=1e-11)
+        assert np.allclose(mod.eval(0.25, 0.3), p1, atol=1e-11, rtol=0)
+        assert np.allclose(mod.eval(0.75, 0.7), p2, atol=1e-11, rtol=0)
         ders_mid = mod.eval_ders(0.5, 0.5, 2)
-        assert np.allclose(ders_mid[1, 0], du_target, atol=1e-11)
-        assert np.allclose(ders_mid[0, 1], dv_target, atol=1e-11)
-        assert np.allclose(ders_mid[1, 1], duv_target, atol=1e-11)
+        assert np.allclose(ders_mid[1, 0], du_target, atol=1e-11, rtol=0)
+        assert np.allclose(ders_mid[0, 1], dv_target, atol=1e-11, rtol=0)
+        assert np.allclose(ders_mid[1, 1], duv_target, atol=1e-11, rtol=0)
 
     srf = _make_patch(rational=False)
     with pytest.raises(rg.SingularSystemError):
@@ -114,7 +114,7 @@ def test_warp_flatten_and_bend_curve_and_surface():
     warped_c = rg.warp_curve(crv, 0.2, 0.8, direction, 0.75, refine_knots_count=6)
     assert warped_c.eval(0.5)[2] > crv.eval(0.5)[2] + 0.1
     for u_out in (0.0, 0.1, 0.19, 0.81, 0.9, 1.0):
-        assert np.allclose(warped_c.eval(u_out), crv.eval(u_out), atol=1e-14)
+        assert np.allclose(warped_c.eval(u_out), crv.eval(u_out), atol=1e-14, rtol=0)
     with pytest.raises(rg.DomainError):
         rg.warp_curve(crv, 0.2, 0.8, np.array([0.0, 0.0, 0.0]), 0.5)
 
@@ -124,7 +124,7 @@ def test_warp_flatten_and_bend_curve_and_surface():
     )
     assert warped_s.eval(0.5, 0.5)[2] > srf.eval(0.5, 0.5)[2] + 0.05
     for u_out, v_out in [(0.05, 0.5), (0.95, 0.5), (0.5, 0.05), (0.5, 0.95)]:
-        assert np.allclose(warped_s.eval(u_out, v_out), srf.eval(u_out, v_out), atol=1e-14)
+        assert np.allclose(warped_s.eval(u_out, v_out), srf.eval(u_out, v_out), atol=1e-14, rtol=0)
 
     plane_origin = np.array([0.0, 0.0, 0.2], dtype=np.float64)
     plane_normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
@@ -157,7 +157,7 @@ def test_warp_flatten_and_bend_curve_and_surface():
     d_after = float(np.linalg.norm(bent_c.eval(0.5) - attractor))
     assert d_after < d_before
     for u_out in (0.0, 0.1, 0.19, 0.81, 0.9, 1.0):
-        assert np.allclose(bent_c.eval(u_out), crv.eval(u_out), atol=1e-14)
+        assert np.allclose(bent_c.eval(u_out), crv.eval(u_out), atol=1e-14, rtol=0)
     with pytest.raises(rg.DomainError):
         rg.bend_curve(crv, 0.2, 0.8, attractor, -0.1)
     with pytest.raises(rg.DomainError):
@@ -169,7 +169,7 @@ def test_warp_flatten_and_bend_curve_and_surface():
         np.linalg.norm(srf.eval(0.5, 0.5) - attr_s)
     )
     for u_out, v_out in [(0.05, 0.5), (0.95, 0.5), (0.5, 0.05), (0.5, 0.95)]:
-        assert np.allclose(bent_s.eval(u_out, v_out), srf.eval(u_out, v_out), atol=1e-14)
+        assert np.allclose(bent_s.eval(u_out, v_out), srf.eval(u_out, v_out), atol=1e-14, rtol=0)
     with pytest.raises(rg.DomainError):
         rg.bend_surface(srf, (0.2, 0.8), (0.2, 0.8), attr_s, -0.01)
     with pytest.raises(rg.DomainError):

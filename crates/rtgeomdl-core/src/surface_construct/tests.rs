@@ -772,3 +772,103 @@ fn test_coons_and_gordon_surfaces() {
         Err(NurbsError::DegenerateData { .. })
     ));
 }
+
+#[test]
+fn validation_197_stationary_sweep_frame() {
+    // C(v)=(0,0,(2v-1)^3). Its tangent has constant direction except
+    // at the central station, where both first and second jets vanish.
+    let trajectory = NurbsCurve::from_points(
+        3,
+        &[
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+        ],
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap();
+    let section = line_curve([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    for mode in [SweepFrameMode::Frenet, SweepFrameMode::RotationMinimizing] {
+        assert!(matches!(
+            make_sweep_surface_interp(&section, &trajectory, 3, 2, mode, None),
+            Err(NurbsError::ZeroTangent { u: 0.5 })
+        ));
+        // Four stations avoid the stationary point. The frame convention for
+        // an initially straight +z tangent picks +x as the section x-axis.
+        let sweep = make_sweep_surface_interp(&section, &trajectory, 4, 3, mode, None).unwrap();
+        for v in [0.0, 0.375, 0.5, 0.83, 1.0] {
+            let point = sweep.eval(0.75, v).unwrap();
+            assert!(
+                dist(&point, &[0.75, 0.0, (2.0 * v - 1.0).powi(3)]) < 3e-14,
+                "{point:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn validation_197_network_interior_tangents() {
+    // z=u²(1+2v)+v³(3-u) belongs to both the Coons blend space
+    // and the tensor polynomial space of this non-square Gordon network.
+    let u_curve = |v: f64| {
+        let pts: Vec<_> = (0..=2)
+            .map(|i| {
+                let u = i as f64 / 2.0;
+                [
+                    u,
+                    v,
+                    if i == 2 { 1.0 + 2.0 * v } else { 0.0 } + v.powi(3) * (3.0 - u),
+                ]
+            })
+            .collect();
+        NurbsCurve::from_points(2, &pts, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], None).unwrap()
+    };
+    let v_curve = |u: f64| {
+        let pts: Vec<_> = (0..=3)
+            .map(|j| {
+                let v = j as f64 / 3.0;
+                [
+                    u,
+                    v,
+                    u * u * (1.0 + 2.0 * v) + if j == 3 { 3.0 - u } else { 0.0 },
+                ]
+            })
+            .collect();
+        NurbsCurve::from_points(3, &pts, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], None)
+            .unwrap()
+    };
+    let us = [0.0, 0.375, 1.0];
+    let vs = [0.0, 0.125, 0.625, 1.0];
+    let u_curves = vs.map(u_curve);
+    let v_curves = us.map(v_curve);
+    let coons = make_coons_surface(
+        &u_curves[0],
+        &u_curves[3],
+        &v_curves[0],
+        &v_curves[2],
+        1e-12,
+    )
+    .unwrap();
+    let gordon = make_gordon_surface(&u_curves, &v_curves, &us, &vs, 1e-12).unwrap();
+    for surface in [coons.surface, gordon] {
+        for (u, v) in [(0.21875_f64, 0.53_f64), (0.79, 0.42)] {
+            let expected = [
+                u,
+                v,
+                u * u * (1.0 + 2.0 * v) + v.powi(3) * (3.0 - u),
+                0.0,
+                1.0,
+                2.0 * u * u + 3.0 * v * v * (3.0 - u),
+                1.0,
+                0.0,
+                2.0 * u * (1.0 + 2.0 * v) - v.powi(3),
+            ];
+            let actual = surface.eval_ders(u, v, 1).unwrap();
+            for (x, y) in actual[..9].iter().zip(expected) {
+                assert!((x - y).abs() < 5e-14, "u={u}, v={v}: {x} vs {y}");
+            }
+        }
+    }
+}

@@ -123,7 +123,8 @@ where
             (out_of_range || too_slow, s, cand)
         };
 
-        if use_bisect {
+        let prev = x;
+        let at_ulp_limit = if use_bisect {
             dx_old = dx;
             let diff = xh - xl;
             dx = if diff.is_finite() {
@@ -133,36 +134,24 @@ where
             };
             x = xl + dx;
             let x_ulp = 2.0 * f64::EPSILON * x.abs();
-            if x == xl || x == xh || (xl - x).abs() <= x_ulp {
-                return Ok(RootResult1D {
-                    x,
-                    f_val: f,
-                    iterations: iter,
-                    converged: true,
-                });
-            }
+            x == xl || x == xh || (xl - x).abs() <= x_ulp
         } else {
             dx_old = dx;
             dx = step;
-            let prev = x;
             x = x_cand;
             let x_ulp = 2.0 * f64::EPSILON * x.abs();
-            if x == prev || (prev - x).abs() <= x_ulp {
-                return Ok(RootResult1D {
-                    x,
-                    f_val: f,
-                    iterations: iter,
-                    converged: true,
-                });
-            }
+            x == prev || (prev - x).abs() <= x_ulp
+        };
+
+        if x != prev {
+            (f, df) = f_and_df(x)?;
         }
 
-        let (f_next, df_next) = f_and_df(x)?;
-        f = f_next;
-        df = df_next;
-
         let span_width = (xh - xl).abs();
-        if dx.abs() <= tol_x || f.abs() <= tol_f || (span_width.is_finite() && span_width <= tol_x)
+        if at_ulp_limit
+            || dx.abs() <= tol_x
+            || f.abs() <= tol_f
+            || (span_width.is_finite() && span_width <= tol_x)
         {
             return Ok(RootResult1D {
                 x,
@@ -385,6 +374,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_195_ulp_exit_residual_matches_returned_point() {
+        let a = 1.0;
+        let b = a + 2.0_f64.powi(-48);
+        let x0 = a + 2.0_f64.powi(-50);
+        let r = x0.next_up();
+        let newton = safeguarded_newton_1d(|x| Ok((x - r, 1.0)), a, b, x0, 0.0, 0.0, 2).unwrap();
+        assert_eq!(newton.x, r);
+        assert_eq!(newton.f_val, 0.0);
+        assert!(newton.converged);
+
+        // With Newton disabled, the updated bracket two ULPs wide reaches
+        // its exact midpoint in one bisection and takes the ULP exit there.
+        let bisect = safeguarded_newton_1d(
+            |x| Ok((x - r, 0.0)),
+            x0.next_down(),
+            r.next_up(),
+            x0,
+            0.0,
+            0.0,
+            2,
+        )
+        .unwrap();
+        assert_eq!(bisect.x, r);
+        assert_eq!(bisect.f_val, 0.0);
+        assert!(bisect.converged);
+    }
 
     #[test]
     fn test_safeguarded_newton_1d_smooth_and_flat() {

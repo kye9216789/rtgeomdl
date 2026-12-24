@@ -380,3 +380,46 @@ fn test_sparse_cholesky_plan_and_surface_fairness_invariants() {
         Err(NurbsError::InvalidRange { .. })
     ));
 }
+
+#[test]
+fn validation_197_qr_diagonal_ratio_and_permutations() {
+    for exponent in [-10, -30] {
+        let d = 2_f64.powi(exponent);
+        // det(A^T A) = d^4, hence sigma_min/sigma_max = d^2/sigma_max^2.
+        let sigma_max_sq = (1.0 + 2.0 * d * d + (1.0 + 4.0 * d * d).sqrt()) / 2.0;
+        let ratio = d * d / sigma_max_sq;
+        assert!(ratio < 1.0e-5);
+        for swap in [false, true] {
+            let a = if swap {
+                [1.0, d, d, 0.0, 0.0, 0.0]
+            } else {
+                [d, 1.0, 0.0, d, 0.0, 0.0]
+            };
+            // Noise along the second row is amplified by 1/d^2; noise in
+            // the third row is orthogonal to both columns.
+            let noise = 4.0 * d * d;
+            let b = [3.0 + 2.0 * d, -1.0 + d, 3.0 * d + noise, -d, 0.125, -0.25];
+            let result = solve_dense_qr_lstsq(&a, 3, 2, &b, 2, LinalgPar::Seq);
+            let extreme_permutation = swap && exponent == -30;
+            let x = match result {
+                Err(NurbsError::SingularSystem { .. }) if extreme_permutation => continue,
+                other => other.unwrap(),
+            };
+            let expected = [-2.0, 1.0, 3.0 + 4.0 * d, -1.0];
+            for j in 0..2 {
+                for c in 0..2 {
+                    let index = 2 * if swap { 1 - j } else { j } + c;
+                    if !extreme_permutation {
+                        assert!((x[index] - expected[2 * j + c]).abs() < 2e-9, "{x:?}");
+                    }
+                }
+            }
+            for c in 0..2 {
+                for i in 0..2 {
+                    let residual = a[2 * i] * x[c] + a[2 * i + 1] * x[2 + c] - b[2 * i + c];
+                    assert!(residual.abs() < 8.0 * f64::EPSILON, "{residual}");
+                }
+            }
+        }
+    }
+}

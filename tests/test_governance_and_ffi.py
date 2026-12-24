@@ -181,10 +181,23 @@ def test_api_symmetries_eval_ders_batch_side_and_tolerance_options():
 
     assert left_batch.shape == (3, 3, 2)
     assert right_batch.shape == (3, 3, 2)
+    # Quadratic Bernstein halves over spans of width 1/2. The second
+    # derivative is constant and the two tangent limits at 1/2 differ.
+    left_expected = [
+        [[1, 0.5], [4, 0], [0, -16]],
+        [[2, 0], [4, -4], [0, -16]],
+        [[3, 0.5], [4, 0], [0, -16]],
+    ]
+    right_expected = np.array(left_expected)
+    right_expected[1, 1] = [4, 4]
+    np.testing.assert_allclose(left_batch, left_expected, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(right_batch, right_expected, atol=1e-12, rtol=0)
     for idx, u in enumerate(us):
-        assert np.allclose(left_batch[idx], kink_curve.eval_ders(float(u), 2, side="left"), atol=1e-12)
-        assert np.allclose(right_batch[idx], kink_curve.eval_ders(float(u), 2, side="right"), atol=1e-12)
-    assert not np.allclose(left_batch[1, 1], right_batch[1, 1], atol=1e-6)
+        for side, expected in (("left", left_expected), ("right", right_expected)):
+            np.testing.assert_allclose(
+                kink_curve.eval_ders(float(u), 2, side=side), expected[idx],
+                atol=1e-12, rtol=0,
+            )
 
     t = np.linspace(0.0, np.pi, 40)
     pts = np.column_stack([t, np.sin(t)])
@@ -198,9 +211,22 @@ def test_api_symmetries_eval_ders_batch_side_and_tolerance_options():
     assert fit_res.max_error <= 1e-2 + 1e-9
 
     c1 = _make_sample_curve()
-    c2 = _make_sample_curve().reparameterize_linear(0.0, 2.0)
+    # Distinct geometry, degree and an interior knot, on a different domain.
+    # The quadratic is the line (2 + 2t, 3 - 2t).
+    c2 = rg.NurbsCurve(
+        2, np.array([[2., 3.], [3., 2.], [4., 1.]]),
+        np.array([-1., -1., -1., 3., 3., 3.]),
+    ).insert_knot(0.0)
     compat = rg.make_compatible((c1, c2))
     assert len(compat) == 2
+    t = np.linspace(0.0, 1.0, 33)
+    q = 1.0 - t
+    expected_c1 = np.column_stack((3 * t, 6 * q**2 * t - 3 * q * t**2))
+    expected_c2 = np.column_stack((2 + 2 * t, 3 - 2 * t))
+    for curve, expected in zip(compat, (expected_c1, expected_c2), strict=True):
+        assert curve.degree == 3 and curve.domain == (0.0, 1.0)
+        np.testing.assert_array_equal(curve.knots, [0.] * 4 + [0.25] * 2 + [1.] * 4)
+        np.testing.assert_allclose(curve.eval_batch(t), expected, atol=1e-12, rtol=0)
 
 
 def test_stub_runtime_and_all_ast_parity():

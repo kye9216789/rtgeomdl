@@ -30,32 +30,32 @@ def test_jax_x32_projection_lossless_residuals_domain_boundary_kink_and_clarke()
         jax.grad(lambda x_: jnp.sum(rtj.project_curve_distance(x_, ctrl, knots_01, 2)))
     )(x_far)
     assert g_d01.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(g_d01)))
-    np.testing.assert_allclose(np.asarray(g_d01), np.array([[1.0, 0.0]], dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_d01), np.array([[1.0, 0.0]], dtype=np.float32), atol=1e-5, rtol=0)
 
     g_p01 = jax.jit(
         jax.grad(lambda x_: jnp.sum(rtj.project_curve(x_, ctrl, knots_01, 2)[0]))
     )(x_far)
-    np.testing.assert_allclose(np.asarray(g_p01), np.zeros((1, 2), dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(g_p01), np.zeros((1, 2), dtype=np.float32), atol=1e-6, rtol=0)
 
     knots_03 = np.array([0.3, 0.3, 0.3, 1.0, 1.0, 1.0], dtype=np.float64)
     g_bnd = jax.jit(
         jax.grad(lambda x_: jnp.sum(rtj.project_curve(x_, ctrl, knots_03, 2)[0]))
     )(jnp.array([[-1.0, 0.0]], dtype=jnp.float32))
-    np.testing.assert_allclose(np.asarray(g_bnd), np.zeros((1, 2), dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(g_bnd), np.zeros((1, 2), dtype=np.float32), atol=1e-6, rtol=0)
 
     knots_kink = np.array([0.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 1.0, 1.0], dtype=np.float64)
     p_kink = jnp.array([[0.0, 0.0], [0.5, 0.8], [1.0, 0.0], [1.5, 0.8], [2.0, 0.0]], dtype=jnp.float32)
     g_kink = jax.jit(
         jax.grad(lambda x_: jnp.sum(rtj.project_curve(x_, p_kink, knots_kink, 2)[0]))
     )(jnp.array([[1.0, -0.6]], dtype=jnp.float32))
-    np.testing.assert_allclose(np.asarray(g_kink), np.zeros((1, 2), dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(g_kink), np.zeros((1, 2), dtype=np.float32), atol=1e-6, rtol=0)
 
     knots_u = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
     p_quad = jnp.array([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)
     g_on = jax.jit(
         jax.grad(lambda x_: jnp.sum(rtj.project_curve_distance(x_, p_quad, knots_u, 2, squared=False)))
     )(jnp.array([[0.5, 0.0]], dtype=jnp.float32))
-    np.testing.assert_allclose(np.asarray(g_on), np.zeros((1, 2), dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(g_on), np.zeros((1, 2), dtype=np.float32), atol=1e-6, rtol=0)
 
     ku = np.array([0.0, 0.0, 0.1, 0.1], dtype=np.float64)
     kv = np.array([0.0, 0.0, 0.1, 0.1], dtype=np.float64)
@@ -71,7 +71,7 @@ def test_jax_x32_projection_lossless_residuals_domain_boundary_kink_and_clarke()
         jax.grad(lambda x_: jnp.sum(rtj.project_surface(x_, s_cp, ku, kv, 1, 1)[0]))
     )(x_sfar)
     assert bool(jnp.all(jnp.isfinite(gs_d)))
-    np.testing.assert_allclose(np.asarray(gs_p), np.zeros((1, 3), dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(gs_p), np.zeros((1, 3), dtype=np.float32), atol=1e-6, rtol=0)
 
 
 def test_jax_x32_vmap_auto_lsq_and_ndim_checks() -> None:
@@ -120,7 +120,7 @@ def test_jax_x32_boundary_snapping_and_disjoint_weights() -> None:
     cp = jnp.array([[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]], dtype=jnp.float32)
     u_s, _, _ = rtj.project_curve(jnp.array([[2.0, 0.0]], dtype=jnp.float32), cp, kv_08, 2)
     y = rtj.eval_curve(u_s, cp, kv_08, 2)
-    np.testing.assert_allclose(np.asarray(y), np.array([[1.0, 0.0]], dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(y), np.array([[1.0, 0.0]], dtype=np.float32), atol=1e-6, rtol=0)
     gu, gp = jax.jit(jax.grad(lambda u_, p_: jnp.sum(rtj.eval_curve(u_, p_, kv_08, 2)), argnums=(0, 1)))(u_s, cp)
     assert bool(jnp.all(jnp.isfinite(gu))) and bool(jnp.all(jnp.isfinite(gp)))
 
@@ -136,7 +136,7 @@ def test_jax_x32_boundary_snapping_and_disjoint_weights() -> None:
         jnp.array([[2.0, 2.0, 0.0]], dtype=jnp.float32), scp, ku_08, ku_08, 1, 1
     )
     ys = rtj.eval_surface(pu_s, pv_s, scp, ku_08, ku_08, 1, 1)
-    np.testing.assert_allclose(np.asarray(ys), np.array([[1.0, 1.0, 0.0]], dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(ys), np.array([[1.0, 1.0, 0.0]], dtype=np.float32), atol=1e-6, rtol=0)
     yg = rtj.eval_surface_grid(pu_s, pv_s, scp, ku_08, ku_08, 1, 1)
     assert bool(jnp.all(jnp.isfinite(yg)))
 
@@ -150,7 +150,7 @@ def test_jax_x32_boundary_snapping_and_disjoint_weights() -> None:
     fn_d = jax.jit(rtj.make_curve_eval_fn(kv_d, 1, np.array([0.1, 0.9], dtype=np.float64)))
     out_d = fn_d(cp_d, w_d)
     np.testing.assert_allclose(
-        np.asarray(out_d), np.array([[0.3, 0.0], [2.7, 1.0]], dtype=np.float32), atol=1e-6
+        np.asarray(out_d), np.array([[0.3, 0.0], [2.7, 1.0]], dtype=np.float32), atol=1e-6, rtol=0
     )
     gp_d, gw_d = jax.grad(lambda c, w: jnp.sum(fn_d(c, w)), argnums=(0, 1))(cp_d, w_d)
     assert bool(jnp.all(jnp.isfinite(gp_d))) and bool(jnp.all(jnp.isfinite(gw_d)))
@@ -220,12 +220,12 @@ def test_jax_x32_batched_projection_and_empty_batch() -> None:
     assert gt.shape == x_b.shape and gt.dtype == jnp.float32
     assert gp.shape == ctrl_b.shape and gw.shape == w_b.shape
     assert bool(jnp.all(jnp.isfinite(gt))) and bool(jnp.all(jnp.isfinite(gp)))
-    np.testing.assert_allclose(np.asarray(gt[0, 0]), np.array([1.0, 0.0], dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(gt[0, 0]), np.array([1.0, 0.0], dtype=np.float32), atol=1e-5, rtol=0)
 
     gu_t = jax.jit(
         jax.grad(lambda x_: jnp.sum(rtj.project_curve(x_, ctrl_b, knots_01, 2, weights=w_b)[0]))
     )(x_b)
-    np.testing.assert_allclose(np.asarray(gu_t[0, 0]), np.zeros(2, dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(gu_t[0, 0]), np.zeros(2, dtype=np.float32), atol=1e-6, rtol=0)
 
     ku = np.array([0.0, 0.0, 0.1, 0.1], dtype=np.float64)
     scp_b = jnp.stack(

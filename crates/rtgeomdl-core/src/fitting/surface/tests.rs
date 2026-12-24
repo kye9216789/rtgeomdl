@@ -12,9 +12,17 @@ use crate::param::{parameterize_grid, ParamMethod};
 use crate::surface::NurbsSurface;
 
 fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
+    assert!(!a.is_empty());
+    assert_eq!(a.len(), b.len());
     a.iter()
         .zip(b.iter())
-        .map(|(&x, &y)| (x - y).abs())
+        .map(|(&x, &y)| {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "non-finite comparison: {x}, {y}"
+            );
+            (x - y).abs()
+        })
         .fold(0.0_f64, f64::max)
 }
 
@@ -435,7 +443,12 @@ fn test_fit_scattered_surface_held_out_exact_recovery_holes_and_invariance() {
             res.max_error, res.rms_error, res.iterations
         );
         let proj = res.surface.project_points_batch(&t_held, None).unwrap();
-        let max_held = proj.distances.into_iter().fold(0.0_f64, f64::max);
+        assert_eq!(proj.distances.len(), t_held.len() / 3);
+        assert!(!proj.distances.is_empty());
+        let max_held = proj.distances.into_iter().fold(0.0_f64, |max, distance| {
+            assert!(distance.is_finite() && distance >= 0.0);
+            max.max(distance)
+        });
         assert!(
             max_held / scale < 1e-9,
             "scale={scale} shift={shift} held-out max_err/scale={}",
@@ -661,6 +674,7 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
         None,
     )
     .unwrap();
+    assert_eq!(sub_res.surface.ctrlpts().len(), 3 * 3 * 3);
     assert!(sub_res.surface.ctrlpts().iter().all(|v| v.is_finite()));
 
     let mut plane_pts = Vec::with_capacity(200 * 3);
@@ -693,6 +707,7 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
             Some(&k_tiny),
         )
         .unwrap();
+        assert_eq!(r_dt.surface.ctrlpts().len(), 4 * 4 * 3);
         assert!(r_dt.surface.ctrlpts().iter().all(|v| v.is_finite()));
         assert!(r_dt.max_error < 1e-6);
     }
@@ -718,6 +733,7 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
         None,
     )
     .unwrap();
+    assert_eq!(r_big_lam.surface.ctrlpts().len(), 5 * 5 * 3);
     assert!(r_big_lam.surface.ctrlpts().iter().all(|v| v.is_finite()));
     assert!(r_big_lam.max_error < 0.1);
 
@@ -753,11 +769,11 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
         )
         .unwrap();
         assert!(r_fil.max_error < 0.1, "fillet lam={lam}: {}", r_fil.max_error);
-        let max_cp = r_fil
-            .surface
-            .ctrlpts()
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        assert_eq!(r_fil.surface.ctrlpts().len(), 4 * 4 * 3);
+        let max_cp = r_fil.surface.ctrlpts().iter().fold(0.0_f64, |acc, &v| {
+            assert!(v.is_finite());
+            acc.max(v.abs())
+        });
         assert!(max_cp < 5.0, "fillet lam={lam}: max_cp={max_cp}");
     }
 
@@ -782,10 +798,14 @@ fn test_fit_scattered_surface_cylinder_sphere_giant_hole_and_validation() {
         Some(&k1_tiny),
     )
     .unwrap();
+    assert_eq!(r_bilin_tiny.surface.ctrlpts().len(), 3 * 3 * 3);
     let max_cp_b = r_bilin_tiny
         .surface
         .ctrlpts()
         .iter()
-        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        .fold(0.0_f64, |acc, &v| {
+            assert!(v.is_finite());
+            acc.max(v.abs())
+        });
     assert!(r_bilin_tiny.max_error < 1.0 && max_cp_b < 2.0);
 }

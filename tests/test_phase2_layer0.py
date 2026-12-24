@@ -59,7 +59,7 @@ def test_all_basis_funs_matches_basis_funs():
             expected = basis_funs(span, u, j, kv)
             assert np.allclose(tbl[: j + 1, j], expected, atol=1e-15, rtol=0.0)
             assert np.all(tbl[j + 1 :, j] == 0.0)
-            assert math.isclose(float(np.sum(tbl[: j + 1, j])), 1.0, abs_tol=1e-14)
+            assert math.isclose(float(np.sum(tbl[: j + 1, j])), 1.0, rel_tol=0.0, abs_tol=1e-14)
 
 
 def test_ders_basis_funs_matches_geomdl_and_ex2_3_and_fd():
@@ -107,7 +107,7 @@ def test_one_basis_fun_and_ders_one_basis_fun_match_geomdl():
         for i in range(n + 1):
             v = one_basis_fun(p, kv, i, u)
             gd_v = geomdl_helpers.basis_function_one(p, kv_list, i, u)
-            assert math.isclose(v, gd_v, abs_tol=1e-14)
+            assert math.isclose(v, gd_v, rel_tol=0.0, abs_tol=1e-14)
 
             dv = ders_one_basis_fun(p, kv, i, u, 4)
             gd_dv = np.asarray(geomdl_helpers.basis_function_ders_one(p, kv_list, i, u, p), dtype=np.float64)
@@ -136,12 +136,12 @@ def test_knot_utilities_match_geomdl_and_identities():
 
             rt_p = generate_periodic_knots(deg, ncp)
             assert not is_clamped(rt_p, deg)
-            assert math.isclose(rt_p[deg], 0.0, abs_tol=1e-15)
-            assert math.isclose(rt_p[ncp], 1.0, abs_tol=1e-15)
+            assert math.isclose(rt_p[deg], 0.0, rel_tol=0.0, abs_tol=1e-15)
+            assert math.isclose(rt_p[ncp], 1.0, rel_tol=0.0, abs_tol=1e-15)
 
     params = np.array([0.0, 5.0 / 17.0, 9.0 / 17.0, 14.0 / 17.0, 1.0], dtype=np.float64)
     u_avg = average_knots(3, params)
-    assert np.allclose(u_avg, [0, 0, 0, 0, 28.0 / 51.0, 1, 1, 1, 1], atol=1e-15)
+    assert np.allclose(u_avg, [0, 0, 0, 0, 28.0 / 51.0, 1, 1, 1, 1], rtol=0.0, atol=1e-15)
 
     u_end = average_knots_with_end_ders(3, params)
     assert len(u_end) == (len(params) + 2) + 3 + 1
@@ -155,7 +155,7 @@ def test_knot_utilities_match_geomdl_and_identities():
     for u in np.linspace(0.0, 1.0, 30):
         sp = find_span(7, 3, float(u), kv_approx)
         bf = basis_funs(sp, float(u), 3, kv_approx)
-        assert math.isclose(float(np.dot(bf, xi[sp - 3 : sp + 1])), float(u), abs_tol=1e-14)
+        assert math.isclose(float(np.dot(bf, xi[sp - 3 : sp + 1])), float(u), rel_tol=0.0, abs_tol=1e-14)
 
     noisy = np.array([0.0, 0.0, 0.0, 0.5, 0.5 + 1e-11, 1.0, 1.0, 1.0], dtype=np.float64)
     assert knot_multiplicity(noisy, 0.5) == 1
@@ -166,17 +166,17 @@ def test_knot_utilities_match_geomdl_and_identities():
 def test_parameterization_and_a9_3_surface_grid():
     q = np.array([[0, 0], [3, 4], [-1, 4], [-4, 0], [-4, -3]], dtype=np.float64)
     u_chord = parameterize_points(q, "chord")
-    assert np.allclose(u_chord, [0.0, 5 / 17, 9 / 17, 14 / 17, 1.0], atol=1e-15)
+    assert np.allclose(u_chord, [0.0, 5 / 17, 9 / 17, 14 / 17, 1.0], rtol=0.0, atol=1e-15)
 
     q_dup = np.array([[0, 0], [1, 0], [1, 0], [2, 0]], dtype=np.float64)
     with pytest.raises(ValueError, match="duplicate"):
         parameterize_points(q_dup, "chord")
     q_clean = deduplicate_consecutive_points(q_dup, tol=1e-12)
     assert q_clean.shape == (3, 2)
-    assert np.allclose(parameterize_points(q_clean, "chord"), [0.0, 0.5, 1.0], atol=1e-15)
+    assert np.allclose(parameterize_points(q_clean, "chord"), [0.0, 0.5, 1.0], rtol=0.0, atol=1e-15)
 
     sq = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float64)
-    assert np.allclose(parameterize_closed_points(sq, "chord"), [0.0, 0.25, 0.5, 0.75], atol=1e-15)
+    assert np.allclose(parameterize_closed_points(sq, "chord"), [0.0, 0.25, 0.5, 0.75], rtol=0.0, atol=1e-15)
 
     grid = np.array(
         [
