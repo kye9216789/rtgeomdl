@@ -1,0 +1,157 @@
+"""Cold joint UV recovery on unit-scale revolution patches (RTGEOMDL-167)."""
+
+import numpy as np
+import pytest
+from scipy.interpolate import BSpline
+from scipy.spatial import cKDTree
+
+import rtgeomdl as rt
+from test_rational_surface_recovery import _constructed, _samples, _xyz
+
+
+def _evaluator(surface):
+    """Independent homogeneous evaluation on the supplied unit knot domains."""
+    net = surface.ctrlpts
+    nu, nv = net.shape[:2]
+    bu = BSpline(surface.knots_u, np.eye(nu), surface.degree_u, extrapolate=False)
+    bv = BSpline(surface.knots_v, np.eye(nv), surface.degree_v, extrapolate=False)
+    w = surface.weights.reshape(nu, nv, 1)
+    assert np.all(np.isfinite(w) & (w > 0))
+    hom = np.concatenate((net * w, w), axis=-1)
+
+    def evaluate(uv, *, derivatives=False):
+        u, v = uv.T
+        a, b = bu(u), bv(v)
+        h = np.einsum("ni,nj,ijc->nc", a, b, hom)
+        p = h[:, :3] / h[:, 3:]
+        if not derivatives:
+            return p
+        du = np.einsum("ni,nj,ijc->nc", bu(u, nu=1), b, hom)
+        dv = np.einsum("ni,nj,ijc->nc", a, bv(v, nu=1), hom)
+        jac = [(d[:, :3] - p * d[:, 3:]) / h[:, 3:] for d in (du, dv)]
+        return p, np.stack(jac, axis=-1)
+
+    return evaluate
+
+
+def _forward(evaluate, targets):
+    """Feasible upper bounds only. Retry unresolved points near folds and seams."""
+    grid = np.stack(
+        np.meshgrid(np.linspace(0, 1, 100), np.linspace(0, 1, 95)), axis=-1
+    ).reshape(-1, 2)
+    indices = cKDTree(evaluate(grid)).query(targets, k=5)[1]
+    best = np.full(len(targets), np.inf)
+    for seed in indices.T:
+        active = np.flatnonzero(best >= 1e-12)
+        uv = grid[seed[active]]
+        for _ in range(15):
+            if not len(active):
+                break
+            p, jac = evaluate(uv, derivatives=True)
+            residual = p - targets[active]
+            best[active] = np.minimum(best[active], np.linalg.norm(residual, axis=1))
+            # Limit steps to less than a quarter-circle span and stay feasible.
+            step = (np.linalg.pinv(jac) @ residual[..., None])[..., 0]
+            uv = np.clip(uv - np.clip(step, -0.15, 0.15), 0, 1)
+            keep = best[active] >= 1e-12
+            active, uv = active[keep], uv[keep]
+    return best.max()
+
+
+def _reverse_lower(shape, points):
+    """Lower bounds in the radial-height plane, ignoring angular extent."""
+    x, y, z = points.T
+    rho = np.hypot(x, y)
+    if shape == "torus":
+        return np.abs(np.hypot(rho - 2, z) - 0.7)
+    if shape == "cone":
+        return np.abs(rho + z / 2 - 1) / np.sqrt(1.25)
+    assert shape == "revolved"
+    # z = v + v². Extend the radius constantly outside the height interval.
+    # |dr/dz| = |(2 - 5v)/(1 + 2v)| <= 2, so rho - r(z) is sqrt(5)-Lipschitz.
+    v = (np.sqrt(1 + 4 * np.clip(z, 0, 2)) - 1) / 2
+    return np.abs(rho - (1 + 2 * v - 2.5 * v**2)) / np.sqrt(5)
+
+
+def _interior(shape):
+    # Offset the middle latitude from the training grid, including at u = 1/2.
+    u = np.linspace(0.025, 0.975, 33)
+    v = np.linspace(0.03, 0.97, 29)
+    v[len(v) // 2] += 0.01
+    return _xyz(shape, u[:, None], v).reshape(-1, 3)
+
+
+@pytest.mark.parametrize("shape", ["cone", "torus", "revolved"])
+def test_unknown_uv_distance_controls(shape):
+    evaluate = _evaluator(_constructed(shape))
+    targets = _interior(shape)
+    assert _forward(evaluate, targets) < 1e-11
+    u, v, points = _samples(shape, True)
+    observed = evaluate(np.column_stack((u, v)))
+    np.testing.assert_allclose(observed, points, atol=1e-13, rtol=0)
+    assert _reverse_lower(shape, observed).max() < 1e-13
+    # A displaced patch must fail both directions, even with free UV.
+    shift = np.array([0.0, 0.0, 0.05])
+    assert _reverse_lower(shape, observed + shift).max() > 0.01
+    assert _forward(evaluate, targets[::100] - shift) > 0.01
+
+
+@pytest.mark.parametrize(
+    "shape,sample",
+    [
+        ("cone", "cloud"),
+        ("torus", "cloud"),
+        ("revolved", "cloud"),
+        ("torus", "grid"),
+        ("revolved", "rigid_cloud"),
+    ],
+)
+def test_unknown_uv_recovery(shape, sample):
+    ref = _constructed(shape)
+    _, _, points = _samples(shape, sample != "grid")
+    targets = _interior(shape)
+    rotation, offset = np.eye(3), np.zeros(3)
+    if sample == "rigid_cloud":
+        rotation = np.array([[0.0, -1.0, 0.0], [0.6, 0.0, -0.8], [0.8, 0.0, 0.6]])
+        offset = np.array([3.0, -7.0, 4.0])
+        points = points @ rotation.T + offset
+        targets = targets @ rotation.T + offset
+
+    result = rt.fit_rational_surface(
+        np.ascontiguousarray(points),
+        ref.degree_u,
+        ref.degree_v,
+        *ref.ctrlpts.shape[:2],
+        knots_u=ref.knots_u,
+        knots_v=ref.knots_v,
+        reparameterize=True,
+        max_iter=60,
+        tol=1e-13,
+    )
+    evaluate = _evaluator(result.surface)
+    observed = evaluate(np.column_stack((result.params_u, result.params_v)))
+    reverse = _reverse_lower(shape, (observed - offset) @ rotation).max()
+    forward = _forward(evaluate, targets)
+    assert reverse < 1e-9 and forward < 1e-9, (reverse, forward)
+
+
+@pytest.mark.parametrize("budget", [1, 2, 5, 9])
+def test_revolution_initialization_shares_joint_iteration_budget(budget):
+    ref = _constructed("revolved")
+    _, _, points = _samples("revolved", False)
+    result = rt.fit_rational_surface(
+        points,
+        ref.degree_u,
+        ref.degree_v,
+        *ref.ctrlpts.shape[:2],
+        knots_u=ref.knots_u,
+        knots_v=ref.knots_v,
+        reparameterize=True,
+        max_iter=budget,
+        tol=1e-13,
+    )
+    assert 0 <= result.iterations <= budget
+    if budget <= 2:
+        assert not result.converged
+    if budget == 9:
+        assert result.max_error < 1e-9

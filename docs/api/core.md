@@ -231,7 +231,21 @@ supply the original knots and UVs. The nonlinear solve can still fail to
 converge. Sample weights must be nonnegative with at least one positive
 entry. They determine each observation's influence on the fit.
 
-With no UVs, grids use chord lengths along each axis. Clouds use the
+With `reparameterize=True`, `init_mode="auto"` and no supplied UVs or
+initial surface, the fitter first checks for a surface of revolution in
+compatible spline spaces. It estimates the axis from positive-weight
+samples and checks the symmetry across their full support. For a quadratic
+angular direction and a supported linear, parabolic or circular profile,
+it can infer UVs from angles and meridian coordinates. This heuristic
+works best on exact, densely sampled surfaces with separate Bézier spans.
+Missing sectors can make an open sweep indistinguishable from a closed
+one. A sphere has no unique axis, so it uses the general initializer.
+When a revolution map is recognized, up to eight iterations of the supplied
+budget fit controls and weights at fixed UVs. At least one iteration is
+reserved for joint refinement and the full convergence check.
+
+When no such map is found and UVs are absent, grids use chord lengths
+along each axis. Clouds use the
 scattered initializer selected by `init_mode`, or projection onto the
 supplied initial surface. For grids, chord lengths include all grid
 coordinates, even if an observation has zero weight. Supply axes explicitly
@@ -258,8 +272,8 @@ UVs to the knot domain. On the first and last grid rows, the initial u
 coordinate stays fixed. The first and last columns similarly retain v.
 This also applies to explicit grid axes. Interior pairs can move independently.
 
-For a cloud without supplied UVs or a starting surface, refinement starts
-with a margin at each end of each parameter axis. The margin is the domain
+For a cloud using the general initializer without UVs or a starting
+surface, refinement starts with a margin at each end of each parameter axis. The margin is the domain
 length divided by the square root of the positive-weight sample count,
 capped at one quarter of the narrower boundary span. A projection corrects
 each trial cloud pair only if it reduces that point's distance. The full

@@ -1,5 +1,7 @@
 //! Joint fitting in a centered, isotropically scaled Euclidean frame.
 mod assembly;
+mod axis;
+mod chart;
 mod solver;
 mod uv;
 
@@ -37,11 +39,6 @@ fn grid_params(
     domains: [(f64, f64); 2],
 ) -> Result<Params, NurbsError> {
     let (rows, cols) = shape;
-    if rows < 2 || cols < 2 || rows.checked_mul(cols) != Some(points.len() / 3) {
-        return Err(NurbsError::InvalidParameters {
-            reason: "grid shape must match the 3D points and contain at least two samples per axis",
-        });
-    }
     let axes;
     let (us, vs) = if let Some((u, v)) = params {
         if u.len() != rows || v.len() != cols {
@@ -137,7 +134,38 @@ pub fn fit_rational_surface(
         knots_v.or_else(|| initial_surface.map(NurbsSurface::knots_v)),
         init_params,
     )?;
+    if let Some((rows, cols)) = grid_shape {
+        if rows < 2 || cols < 2 || rows.checked_mul(cols) != Some(points.len() / 3) {
+            return Err(NurbsError::InvalidParameters {
+                reason:
+                    "grid shape must match the 3D points and contain at least two samples per axis",
+            });
+        }
+    }
+    let weights = ws.unwrap_or_else(|| vec![1.; m]);
+    let cold = opt.reparameterize && init_params.is_none() && initial_surface.is_none();
+    let revolution = if cold
+        && opt.init_mode == SurfaceInitMode::Auto
+        && degree_u == 2
+        && (1..=2).contains(&degree_v)
+    {
+        axis::revolution_axis(&norm.points, &weights).and_then(|axis| {
+            chart::revolution_params(
+                &norm.points,
+                &weights,
+                axis,
+                grid_shape,
+                degree_u,
+                degree_v,
+                &ku,
+                &kv,
+            )
+        })
+    } else {
+        None
+    };
     let grid = grid_shape
+        .filter(|_| revolution.is_none())
         .map(|shape| {
             grid_params(
                 shape,
@@ -147,8 +175,9 @@ pub fn fit_rational_surface(
             )
         })
         .transpose()?;
-    let uv = grid
+    let uv = revolution
         .as_ref()
+        .or(grid.as_ref())
         .map(|(u, v)| (u.as_slice(), v.as_slice()))
         .or(init_params);
     let (mut u, mut v) = scattered::parameterize_scattered_surface(
@@ -161,7 +190,7 @@ pub fn fit_rational_surface(
         &ku,
         &kv,
         opt.init_mode,
-        ws.as_deref(),
+        point_weights.map(|_| weights.as_slice()),
         &[],
         0.,
         None,
@@ -173,16 +202,8 @@ pub fn fit_rational_surface(
     // Scatter extrema are observed samples, not prescribed patch edges.
     // Leave one nominal sample spacing for correcting the initial map, capped
     // at a quarter of the first/last knot cell to retain boundary support.
-    if opt.reparameterize
-        && grid_shape.is_none()
-        && init_params.is_none()
-        && initial_surface.is_none()
-    {
-        let spacing = 1.
-            / (ws
-                .as_ref()
-                .map_or(m, |w| w.iter().filter(|&&x| x > 0.).count()) as f64)
-                .sqrt();
+    if cold && grid_shape.is_none() && revolution.is_none() {
+        let spacing = 1. / (weights.iter().filter(|&&x| x > 0.).count() as f64).sqrt();
         for (axis, knots, p, n) in [(&mut u, &ku, degree_u, nu), (&mut v, &kv, degree_v, nv)] {
             let (lo, hi) = (knots[p], knots[n]);
             let margin =
@@ -193,7 +214,6 @@ pub fn fit_rational_surface(
             }
         }
     }
-    let weights = ws.unwrap_or_else(|| vec![1.; m]);
     // A cold start obtains XYZ from the solver's conditional linear fit.
     let mut xyz = vec![0.; 3 * count];
     if let Some(s) = initial_surface {
@@ -217,18 +237,33 @@ pub fn fit_rational_surface(
         kv,
         initial_surface.and_then(|s| s.weights().map(<[f64]>::to_vec)),
     )?;
-    let (surface, iterations, converged) = solver::optimize(
-        &surface,
-        &norm.points,
-        &mut u,
-        &mut v,
-        &weights,
-        lambda,
-        opt.max_iter,
-        opt.tol,
-        opt.reparameterize,
-        grid_shape,
-    )?;
+    let mut optimize = |seed: &NurbsSurface, budget, joint| {
+        solver::optimize(
+            seed,
+            &norm.points,
+            &mut u,
+            &mut v,
+            &weights,
+            lambda,
+            budget,
+            opt.tol,
+            joint,
+            grid_shape,
+        )
+    };
+    // Keep the inferred angles while the initially polynomial net acquires
+    // rational weights. Otherwise UV motion absorbs the arc error. The
+    // exact-profile checks take five steps. Allow eight, reserving at least
+    // one joint iteration to assess stationarity in the full space.
+    let (surface, used) = if revolution.is_some() && opt.max_iter > 1 {
+        let (seed, used, _) = optimize(&surface, (opt.max_iter - 1).min(8), false)?;
+        (seed, used)
+    } else {
+        (surface, 0)
+    };
+    let (surface, joint_steps, converged) =
+        optimize(&surface, opt.max_iter - used, opt.reparameterize)?;
+    let iterations = used + joint_steps;
     let mut cp = surface.ctrlpts().to_vec();
     norm.unscale_ctrlpts(&mut cp, 3);
     let surface = NurbsSurface::new(

@@ -1,6 +1,4 @@
-#[cfg(test)]
-use super::SvdFactors;
-use super::{LinalgPar, RCOND_TOL};
+use super::{LinalgPar, SvdFactors, RCOND_TOL};
 use crate::error::NurbsError;
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -909,8 +907,7 @@ pub fn symmetric_eigen_dense(
     Ok((eigenvalues, eigenvectors))
 }
 
-#[cfg(test)]
-pub fn svd_dense(
+pub(crate) fn svd_dense(
     a_row_major: &[f64],
     m: usize,
     n: usize,
