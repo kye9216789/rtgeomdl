@@ -551,13 +551,15 @@ available samples. A fitted pole can have a small residual spread.
 The search treats an edge as collapsed for choosing starts if its
 sampled spread is within roundoff of the surface scale or at most
 `sqrt(float64 epsilon)` times the spread on the adjacent grid line.
-If two or more starts all lie on one such edge, the search keeps
-them in order and tries up to two additional starts
-on the adjacent grid line. If these are opposite endpoints, it also
-tries the nearest interior sample on that line when available.
-Coincident points can have different
-transverse derivatives, and the two sides of a seam can allow different
-steps. This costs up to three extra local solves per affected cell without
+A noisy fit can leave a wider edge. The same fallback applies when
+every sample on the edge is closer to the target than the nearest
+sample on the adjacent grid line. In either case, if two or more
+ranked starts all lie on that edge, the search keeps them in order
+and tries the two closest starts on the adjacent line. If these are
+opposite endpoints, it also tries the nearest interior sample on that
+line when available. Coincident points can have different transverse
+derivatives, and the two sides of a seam can allow different steps.
+This costs up to three extra local solves per affected cell without
 increasing grid density. With `top_k=1` there is no such fallback.
 A converged local solve does not guarantee a global minimum.
 

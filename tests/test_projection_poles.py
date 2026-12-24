@@ -148,3 +148,27 @@ def test_nearly_collapsed_edge_in_either_direction(scale):
     for patch in (surface, surface.swap_uv()):
         result = patch.project_point(target)
         assert np.linalg.norm(patch.eval(result.u, result.v) - target) < 1e-9 * scale
+
+
+def test_noisy_cone_crowded_apex_starts():
+    # RTGEOMDL-178. Noise opens the apex, but its entire sampled edge
+    # outranks the closest inward sample on the original failing fit.
+    def transform(points):
+        return points[..., [1, 2, 0]] + np.array([3.0, -2.0, 5.0])
+
+    u, v, points = _samples("cone", True)
+    noisy = transform(points) + 1e-4 * np.random.default_rng(175).normal(size=points.shape)
+    fitted = _fixed_fit("cone", u, v, noisy)
+    a, b, held = _held("cone")
+    # Include both sides of the seam and the opposite meridian. The noisy
+    # fit need only match the feasible distance at the known parameters.
+    rows = np.array([0, 24, 47])
+    targets = np.ascontiguousarray(transform(held[rows, 35]))
+    feasible = fitted.eval_batch(a[rows], np.full(len(rows), b[35]))
+    bound = np.linalg.norm(feasible - targets, axis=1)
+    for patch in (fitted, fitted.swap_uv()):
+        batch = patch.project_points_batch(targets)
+        projected = patch.eval_batch(batch.params_u, batch.params_v)
+        assert np.all(np.linalg.norm(projected - targets, axis=1) <= bound + 1e-9)
+        scalar = patch.project_point(targets[1])
+        assert np.linalg.norm(patch.eval(scalar.u, scalar.v) - targets[1]) <= bound[1] + 1e-9

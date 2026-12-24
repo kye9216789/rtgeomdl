@@ -1363,18 +1363,15 @@ fn select_grid_candidates(
     }
     // Coincident edge points can have different transverse derivatives.
     // Preserve every ranked start in order. When the entire multi-start
-    // set lies on one collapsed edge, append the two closest samples one
+    // set crowds one edge, append the two closest samples one
     // grid line inward so both sides of a seam can compete.
-    if ws.candidates.len() >= 2 && cell_grid.collapsed_edges.contains(&true) {
+    if ws.candidates.len() >= 2 {
         for (edge, &collapsed) in cell_grid.collapsed_edges.iter().enumerate() {
-            if !collapsed {
-                continue;
-            }
-            let (count, stride, inward) = match edge {
-                0 => (nv_s, 1, nv_s),
-                1 => (nv_s, 1, grid_len - 2 * nv_s),
-                2 => (nu_s, nv_s, 1),
-                _ => (nu_s, nv_s, nv_s - 2),
+            let (count, stride, boundary, inward) = match edge {
+                0 => (nv_s, 1, 0, nv_s),
+                1 => (nv_s, 1, grid_len - nv_s, grid_len - 2 * nv_s),
+                2 => (nu_s, nv_s, 0, 1),
+                _ => (nu_s, nv_s, nv_s - 1, nv_s - 2),
             };
             if ws.candidates.iter().all(|&(_, i)| match edge {
                 0 => i < nv_s,
@@ -1386,6 +1383,15 @@ fn select_grid_candidates(
                 for k in 0..count {
                     let i = inward + k * stride;
                     insert_top_k(&mut ws.global_top, 3, (dists[i], i));
+                }
+                // Noise can open a pole enough to fail the geometric
+                // collapse test. If even the farthest edge sample beats
+                // the nearest inward sample, distance ranking alone
+                // excludes that entire line regardless of its direction.
+                if !collapsed
+                    && !(0..count).all(|k| dists[boundary + k * stride] < ws.global_top[0].0)
+                {
+                    break;
                 }
                 // Both endpoints can step onto the same boundary minimum
                 // on a sparse grid. Also try the closest interior start then.
