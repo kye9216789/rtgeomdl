@@ -244,9 +244,13 @@ The solver starts with a conditional linear control fit, then applies
 sparse Levenberg–Marquardt steps to XYZ and centered log weights.
 The weight scale is arbitrary. A positive `smoothing_lambda` penalizes the
 integral of squared Euclidean second derivatives on the normalized parameter
-domain, counting the mixed derivative twice. Span-wise Gauss quadrature
-approximates this term and does not penalize jumps between spans. Check
-accuracy separately for extreme weight ratios and tightly clustered knots.
+domain, counting the mixed derivative twice. Gauss quadrature uses local
+knot coordinates and subdivides each span where the rational denominator
+varies rapidly. The same rule applies to trial costs and derivatives.
+It integrates within spans and does not penalize jumps across knots.
+Subdivision is bounded and can raise an error when the denominator varies
+too sharply. Check accuracy separately for extreme weight ratios and tightly
+clustered knots. With zero smoothing the solver skips quadrature entirely.
 The iteration budget must be positive. With `reparameterize=True`, the solver
 alternates fixed-UV steps with projection and retains only closer pairs.
 Convergence is local and does not establish uniqueness.
