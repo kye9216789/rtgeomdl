@@ -150,7 +150,9 @@ pub fn fit_rational_surface(
         && (1..=2).contains(&degree_v)
     {
         let sphere = if grid_shape.is_none() && degree_v == 2 {
-            chart::sphere_cloud_params(&norm.points, &weights, &ku, &kv)
+            let offset = norm.center.iter().fold(0_f64, |r, &x| r.hypot(x));
+            let roundoff = (f64::EPSILON * offset) / norm.scale;
+            chart::sphere_cloud_params(&norm.points, roundoff, &weights, &ku, &kv)
         } else {
             None
         };

@@ -306,6 +306,7 @@ pub(super) fn revolution_params(
 /// Positive weights define support, independent of their relative magnitudes.
 pub(super) fn sphere_cloud_params(
     points: &[f64],
+    input_roundoff: f64,
     weights: &[f64],
     ku: &[f64],
     kv: &[f64],
@@ -364,13 +365,20 @@ pub(super) fn sphere_cloud_params(
     }
     let mut u = vec![eu[0]; weights.len()];
     let mut v = vec![ev[0]; weights.len()];
+    // A point and the support-derived center both inherit the rounding
+    // of translated coordinates. Decline recognition if that allowance
+    // would exceed one part per million of the fitted radius.
+    let radial_tol = (2. * input_roundoff).max(TOL * radius);
+    if radial_tol > 1e-6 * radius {
+        return None;
+    }
     let du = TAU / (eu.len() - 1) as f64;
     let dv = PI / (ev.len() - 1) as f64;
     for (i, p) in active() {
         let (x, y, z) = (p[0] - c[0], p[1] - c[1], p[2] - c[2]);
         let rho = x.hypot(y);
         let r = rho.hypot(z);
-        if !r.is_finite() || (r - radius).abs() > TOL * radius {
+        if !r.is_finite() || (r - radius).abs() > radial_tol {
             return None;
         }
         u[i] = arc_parameter(y.atan2(x).rem_euclid(TAU), du, &eu);
@@ -403,7 +411,7 @@ mod tests {
         }
         points.extend([1e308; 3]);
         weights.push(0.);
-        let (u, v) = sphere_cloud_params(&points, &weights, &ku, &kv).unwrap();
+        let (u, v) = sphere_cloud_params(&points, 0., &weights, &ku, &kv).unwrap();
         let angle = |t: f64| 2. * t.atan2(2_f64.sqrt() * (1. - t) + t);
         let decode = |t: f64, edges: &[f64]| {
             let k = edges.windows(2).position(|w| t <= w[1]).unwrap();
@@ -416,12 +424,14 @@ mod tests {
             assert!((b - (i % 11 + 1) as f64 * PI / 12.).abs() < 1e-13);
         }
         assert_eq!((u[264], v[264]), (-2., 3.));
-        assert!(sphere_cloud_params(&points, &weights, &ku, &[0., 0., 0., 1., 1., 1.]).is_none());
+        assert!(
+            sphere_cloud_params(&points, 0., &weights, &ku, &[0., 0., 0., 1., 1., 1.]).is_none()
+        );
         points[0] += 1e-4;
-        assert!(sphere_cloud_params(&points, &weights, &ku, &kv).is_none());
+        assert!(sphere_cloud_params(&points, 0., &weights, &ku, &kv).is_none());
         points[0] -= 1e-4;
         weights[..132].fill(0.);
-        assert!(sphere_cloud_params(&points, &weights, &ku, &kv).is_none());
+        assert!(sphere_cloud_params(&points, 0., &weights, &ku, &kv).is_none());
     }
 
     #[test]

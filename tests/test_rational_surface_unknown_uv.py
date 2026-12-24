@@ -171,13 +171,13 @@ def _sphere_errors(surface, rotation, center):
     return _forward(evaluate, targets), radial.max()
 
 
-@pytest.mark.parametrize("exact", [True, False], ids=["exact", "masked_cloud"])
-def test_unknown_uv_sphere_coverage(exact):
+@pytest.mark.parametrize("case", ["exact", "masked_cloud", "translated_tiny"])
+def test_unknown_uv_sphere_coverage(case):
     # RTGEOMDL-168. A converged spherical locus can still miss an interior cap.
     ref = _constructed("sphere")
     rotation = Rotation.from_rotvec([1.7, 0.1, -2.3]).as_matrix()
     center = np.array([-11.0, -3.0, 7.0])
-    if exact:
+    if case == "exact":
         surface = rt.NurbsSurface(
             ref.degree_u,
             ref.degree_v,
@@ -190,6 +190,8 @@ def test_unknown_uv_sphere_coverage(exact):
         u, v, draw = np.random.default_rng(2531).uniform(size=(3, 1900))
         keep = ((u - 0.35) ** 2 + (v - 0.65) ** 2 > 0.13**2) & (draw < 0.35 + 0.65 * v)
         points = _xyz("sphere", u[keep], v[keep]) @ rotation.T + center
+        if case == "translated_tiny":
+            points = (points - center) * 1e-5 + 1e4
         masked = np.vstack((points, [[1e308] * 3, [-1e308] * 3]))
         surface = rt.fit_rational_surface(
             masked,
@@ -203,5 +205,19 @@ def test_unknown_uv_sphere_coverage(exact):
             max_iter=60,
             tol=1e-13,
         ).surface
+    if case == "translated_tiny":
+        # Compare the represented net in radius units. Allow for input and
+        # control quantization at the translation, including near the poles.
+        surface = rt.NurbsSurface(
+            2,
+            2,
+            (surface.ctrlpts - 1e4) / 1e-5,
+            ref.knots_u,
+            ref.knots_v,
+            surface.weights.reshape(ref.ctrlpts.shape[:2]),
+        )
+        forward, radial = _sphere_errors(surface, rotation, np.zeros(3))
+        assert max(forward, radial) * 1e-5 < 1e-9, (forward, radial)
+        return
     forward, radial = _sphere_errors(surface, rotation, center)
     assert forward < 1e-9 and radial < 1e-9, (forward, radial)
