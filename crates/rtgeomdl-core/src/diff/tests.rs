@@ -2855,3 +2855,60 @@ fn validation_199_native_vjp_rayon_threshold() {
             }
         });
 }
+
+fn station_gradient_203(points: &[f64], seed: f64, method: crate::ParamMethod) -> Vec<f64> {
+    let (plan, _) = CurveLsqDiffPlan::from_points(
+        points,
+        2,
+        1,
+        2,
+        method,
+        None,
+        false,
+        0.0,
+        None,
+        Some(&[0.0, 0.0, 1.0, 1.0]),
+    )
+    .unwrap();
+    plan.vjp_full(
+        points,
+        &[0.0; 4],
+        2,
+        method,
+        false,
+        true,
+        Some(&[0.0, seed, 0.0]),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn curve_station_203_subnormal_scale() {
+    let k = f64::from_bits(1);
+    let g = station_gradient_203(
+        &[0.0, 0.0, 2.0 * k, k, 3.0 * k, -2.0 * k],
+        k,
+        crate::ParamMethod::Centripetal,
+    );
+    // u = sqrt(L1)/(sqrt(L1)+sqrt(L2)), du = u(1-u)/2 d log(L1/L2).
+    let u = 1.0 / (1.0 + 2_f64.sqrt().sqrt());
+    let a = u * (1.0 - u) / 2.0;
+    for (actual, factor) in g.iter().zip([-0.4, -0.2, 0.5, -0.1, -0.1, 0.3]) {
+        assert!((actual - a * factor).abs() <= 8.0 * f64::EPSILON * a);
+    }
+}
+
+#[test]
+fn curve_station_203_transverse() {
+    let k = f64::from_bits(1);
+    for (method, exponent) in [
+        (crate::ParamMethod::Centripetal, -62),
+        (crate::ParamMethod::ChordLength, -61),
+    ] {
+        let g = station_gradient_203(&[0.0, 0.0, 16.0, k, 32.0, k], 2_f64.powi(1023), method);
+        // Equal chords give seed * u(1-u) * power * k / 16^2.
+        let expected = 2_f64.powi(exponent);
+        assert_eq!([g[1], g[3], g[5]], [-expected, expected, 0.0]);
+    }
+}

@@ -323,6 +323,7 @@ fn pullback_auto_knots(
 #[allow(clippy::too_many_arguments)]
 fn pullback_param_polyline(
     pts: &[f64],
+    original: Option<(&[f64], f64)>,
     base_pt: usize,
     step_pts: usize,
     count: usize,
@@ -438,7 +439,7 @@ fn pullback_param_polyline(
         for c in 0..dim {
             let a = pts[a_off + c];
             let b = pts[b_off + c];
-            if a == b {
+            if a == b && original.is_none_or(|(raw, _)| raw[a_off + c] == raw[b_off + c]) {
                 continue;
             }
             let difference = factor * b - factor * a;
@@ -453,9 +454,15 @@ fn pullback_param_polyline(
             } else {
                 // The unit direction can round to zero even when its
                 // contribution after multiplying by the seed is finite.
-                let difference = ScaledF64::from_f64(b)
-                    .sub(ScaledF64::from_f64(a))
-                    .mul(ScaledF64::from_f64(factor));
+                // Normalization may collapse a transverse component. Recover
+                // its difference in normalized units before applying the seed.
+                let difference = match original {
+                    Some((raw, unit)) if a == b => ScaledF64::from_f64(raw[b_off + c])
+                        .sub(ScaledF64::from_f64(raw[a_off + c]))
+                        .div(ScaledF64::from_f64(unit)),
+                    _ => ScaledF64::from_f64(b).sub(ScaledF64::from_f64(a)),
+                }
+                .mul(ScaledF64::from_f64(factor));
                 ScaledF64::from_f64(step_seed)
                     .mul(ScaledF64::from_f64(seed_scale))
                     .mul(ScaledF64::from_f64(inv_total))
@@ -1499,6 +1506,14 @@ impl CurveLsqDiffPlan {
         } else {
             0.0
         };
+        // A subnormal scale may have no finite reciprocal even for a finite ratio.
+        let normalized_seed = |seed: f64| {
+            if inv_scale.is_finite() {
+                seed * inv_scale
+            } else {
+                seed / norm.scale
+            }
+        };
         if let Some(egk) = ext_grad_knots {
             if egk.len() != self.knots.len() {
                 return Err(NurbsError::OutputBufferMismatch {
@@ -1509,7 +1524,7 @@ impl CurveLsqDiffPlan {
             validate_finite_slice(egk, "grad_knots")?;
             if need_knots && inv_scale > 0.0 {
                 for (dst, &src) in grad_knots.iter_mut().zip(egk.iter()) {
-                    *dst += src * inv_scale;
+                    *dst += normalized_seed(src);
                 }
             }
         }
@@ -1532,12 +1547,13 @@ impl CurveLsqDiffPlan {
             validate_finite_slice(egp, "grad_params")?;
             if inv_scale > 0.0 {
                 for (dst, &src) in grad_u.iter_mut().zip(egp.iter()) {
-                    *dst += src * inv_scale;
+                    *dst += normalized_seed(src);
                 }
             }
         }
         pullback_param_polyline(
             &norm.points,
+            Some((points, norm.scale)),
             0,
             1,
             self.num_points,
@@ -1982,6 +1998,7 @@ impl SurfaceLsqDiffPlan {
                 for l in 0..nv_pts {
                     pullback_param_polyline(
                         &norm.points,
+                        None,
                         l,
                         nv_pts,
                         nu_pts,
@@ -2001,6 +2018,7 @@ impl SurfaceLsqDiffPlan {
                 for k in 0..nu_pts {
                     pullback_param_polyline(
                         &norm.points,
+                        None,
                         k * nv_pts,
                         1,
                         nv_pts,
@@ -2027,6 +2045,7 @@ mod validation_199 {
         let mut grad = vec![0.0; points.len()];
         assert!(pullback_param_polyline(
             points,
+            None,
             0,
             1,
             points.len() / dim,
@@ -2059,6 +2078,7 @@ mod validation_199 {
         let mut grad = [0.0; 3];
         assert!(pullback_param_polyline(
             &[0.0, tiny, 2.0 * tiny],
+            None,
             0,
             1,
             3,
@@ -2081,6 +2101,7 @@ mod validation_199 {
         let mut grad = [0.0; 6];
         assert!(pullback_param_polyline(
             &points,
+            None,
             0,
             1,
             3,
@@ -2156,6 +2177,7 @@ mod validation_199 {
             let mut actual = [0.0; 6];
             assert!(pullback_param_polyline(
                 &points,
+                None,
                 0,
                 1,
                 3,
@@ -2178,6 +2200,7 @@ mod validation_199 {
         let mut actual = [0.0; 6];
         assert!(pullback_param_polyline(
             &[0.0, 0.0, k, k, 2.0 * k, 2.0 * k],
+            None,
             0,
             1,
             3,
@@ -2209,6 +2232,7 @@ mod validation_199 {
             let mut actual = [0.0; 6];
             assert!(pullback_param_polyline(
                 &[0.0, 0.0, 16.0, tiny, 32.0, tiny],
+                None,
                 0,
                 1,
                 3,
