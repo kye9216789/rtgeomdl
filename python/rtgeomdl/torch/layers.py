@@ -28,6 +28,7 @@ from rtgeomdl.torch._kernels import (
     _BandedCurveChunkedFwd,
     _BlockBandedBmmFwd,
     _BlockBandedCurveFwd,
+    _CpuBlockBmm,
     _ScatteredSurfaceChunkedFwd,
     _broadcast_ctrl_and_weight,
     _build_1d_basis_plan,
@@ -456,7 +457,17 @@ class NurbsCurveLayer(nn.Module):
                     return _contract_bmm_plain(
                         field, bb, win_flat, inv_perm, self.num_samples, k1, self._bmm_meta
                     )
-                return _BlockBandedBmmFwd.apply(
+                # The packed BMM basis is also a sequence of equal-width
+                # blocks when samples are ordered and no padding was needed.
+                kernel = _BlockBandedBmmFwd
+                if (
+                    dev.type == "cpu"
+                    and field.numel() > self.num_ctrlpts * field.shape[-1]
+                    and perm is None
+                    and self._bmm_meta[0] * self._bmm_meta[1] == self.num_samples
+                ):
+                    kernel = _CpuBlockBmm
+                return kernel.apply(
                     field, bb, win_flat, perm, inv_perm, self.num_samples, k1, self._bmm_meta
                 )
             if self._block_meta is not None:

@@ -532,6 +532,37 @@ class _BlockBandedBmmFwd(torch.autograd.Function):
         return gf, None, None, None, None, None, None, None
 
 
+class _CpuBlockBmm(_BlockBandedBmmFwd):
+    """Keep the batched forward, pack contiguous output gradients one window at a time."""
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
+        # Sample-major gradients already feed BMM directly. For batch-major
+        # gradients the full transpose can displace the working set from cache.
+        # Small FP64 products favor a single BMM. Use the aspect ratio of
+        # the packed control matrix to keep narrow products on that path.
+        if (
+            not grad_out.is_contiguous()
+            or grad_out.numel() == 0
+            or (
+                grad_out.dtype == torch.float64
+                and grad_out.numel() < ctx.n_samples * ctx.k1 * ctx.n_ctrl
+            )
+        ):
+            return _BlockBandedBmmFwd.backward(ctx, grad_out)
+        basis, _ = ctx.saved_tensors
+        _, rows, width, starts = ctx.bmm_meta
+        size = rows * ctx.k1 * width
+        blocks = tuple(
+            (start, start + width, i * rows, (i + 1) * rows, i * size, size)
+            for i, start in enumerate(starts)
+        )
+        grad = _BlockBandedCurveBwd.apply(
+            grad_out, basis.flatten(), None, None, ctx.n_ctrl, ctx.n_samples, ctx.k1, blocks
+        )
+        return grad, None, None, None, None, None, None, None
+
+
 class _BlockBandedBmmBwd(torch.autograd.Function):
     @staticmethod
     def forward(
