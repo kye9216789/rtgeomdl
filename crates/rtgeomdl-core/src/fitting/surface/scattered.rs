@@ -1670,7 +1670,34 @@ fn solve_pdm_dense_qr(
         }
         row_idx += 1;
     }
-    solve_dense_qr_lstsq(&a_mat, active_m, n_total, &b_mat, dim, LinalgPar::Seq)
+    // Uneven sampling can give high-degree basis columns very different
+    // norms. Equilibrate the weighted design so the QR diagonal guard tests
+    // dependence relative to each column's support. Keep the original
+    // support check upstream and undo the change of variables for every RHS.
+    let mut scales = vec![0.0_f64; n_total];
+    for row in a_mat.chunks_exact(n_total) {
+        for (scale, &x) in scales.iter_mut().zip(row) {
+            *scale += x * x;
+        }
+    }
+    for scale in &mut scales {
+        if !scale.is_finite() || *scale == 0.0 {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+        *scale = scale.sqrt();
+    }
+    for row in a_mat.chunks_exact_mut(n_total) {
+        for (x, scale) in row.iter_mut().zip(&scales) {
+            *x /= scale;
+        }
+    }
+    let mut solution = solve_dense_qr_lstsq(&a_mat, active_m, n_total, &b_mat, dim, LinalgPar::Seq)?;
+    for (point, scale) in solution.chunks_exact_mut(dim).zip(scales) {
+        for x in point {
+            *x /= scale;
+        }
+    }
+    Ok(solution)
 }
 
 fn fairness_max_abs(fairness: &[(usize, usize, f64)]) -> f64 {
@@ -4298,4 +4325,35 @@ pub fn fit_scattered_surface(
         iterations,
         converged,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_qr_distinguishes_uneven_support_from_dependent_columns() {
+        // The last two samples separate the v and uv terms. Their small v
+        // makes the raw last pivot ~1e-15, versus ~2e-12 after equilibration.
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let vs = [0.0, 0.0, 0.001, 0.001];
+        for delta in [1e-12, 0.0] {
+            let us = [0.0, 1.0, 0.5, 0.5 + delta];
+            let rows = eval_basis_rows_2d(&us, &vs, &knots, &knots, 1, 1, 2, 2).unwrap();
+            let points: Vec<_> = us.iter().zip(vs).flat_map(|(&u, v)| [u, v]).collect();
+            let result = solve_pdm_dense_qr(&rows, &points, None, 2, 1, 1, 2, 2);
+            if delta == 0.0 {
+                assert!(matches!(result, Err(NurbsError::SingularSystem { .. })));
+                continue;
+            }
+            let cp = result.unwrap();
+            for (&u, v) in us.iter().zip(vs) {
+                for (d, expected) in [u, v].into_iter().enumerate() {
+                    let lo = (1.0 - v) * cp[d] + v * cp[2 + d];
+                    let hi = (1.0 - v) * cp[4 + d] + v * cp[6 + d];
+                    assert!(((1.0 - u) * lo + u * hi - expected).abs() < 1e-12);
+                }
+            }
+        }
+    }
 }
