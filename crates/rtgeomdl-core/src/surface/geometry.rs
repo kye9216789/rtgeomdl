@@ -419,6 +419,7 @@ struct CellGrid {
     sample_us: Vec<f64>,
     sample_vs: Vec<f64>,
     sample_points: Vec<f64>,
+    collapsed_edges: [bool; 4],
 }
 
 struct SurfaceProjectionCache<'a> {
@@ -542,7 +543,21 @@ impl<'a> SurfaceProjectionCache<'a> {
                 let grid_len = nu_s * nv_s;
                 max_grid_len = max_grid_len.max(grid_len);
                 total_grid_len = total_grid_len.saturating_add(grid_len);
+                // A pole can differ by roundoff across rational evaluations.
+                // This only classifies seeds, never snaps geometry or parameters.
+                let pole_tol = 32.0 * f64::EPSILON * geom_scale;
+                let point = |i: usize| &sample_points[i * dim..(i + 1) * dim];
+                let collapsed = |start, stride, count| {
+                    (1..count).all(|k| dist(point(start), point(start + k * stride)) <= pole_tol)
+                };
+                let collapsed_edges = [
+                    collapsed(0, 1, nv_s),
+                    collapsed(grid_len - nv_s, 1, nv_s),
+                    collapsed(0, nv_s, nu_s),
+                    collapsed(nv_s - 1, nv_s, nu_s),
+                ];
                 cells.push(CellGrid {
+                    collapsed_edges,
                     cell: SurfaceCell {
                         u_min: ua,
                         u_max: ub,
@@ -1334,6 +1349,39 @@ fn select_grid_candidates(
             }
             if !ws.candidates.iter().any(|&(_, existing)| existing == pair.1) {
                 ws.candidates.push(pair);
+            }
+        }
+    }
+    // At a collapsed edge, tied samples can occupy every Newton start.
+    // Keep a pole start and recover the missing tangent direction one
+    // grid line inward. Retain two starts there when possible because
+    // coincident seam endpoints have different feasible Newton steps.
+    if ws.candidates.len() >= 2 && cell_grid.collapsed_edges.contains(&true) {
+        for (edge, &collapsed) in cell_grid.collapsed_edges.iter().enumerate() {
+            if !collapsed {
+                continue;
+            }
+            let (count, stride, inward) = match edge {
+                0 => (nv_s, 1, nv_s),
+                1 => (nv_s, 1, grid_len - 2 * nv_s),
+                2 => (nu_s, nv_s, 1),
+                _ => (nu_s, nv_s, nv_s - 2),
+            };
+            if ws.candidates.iter().all(|&(_, i)| match edge {
+                0 => i < nv_s,
+                1 => i >= grid_len - nv_s,
+                2 => i % nv_s == 0,
+                _ => i % nv_s == nv_s - 1,
+            }) {
+                let slots = (ws.candidates.len() - 1).min(2);
+                ws.global_top.clear();
+                for k in 0..count {
+                    let i = inward + k * stride;
+                    insert_top_k(&mut ws.global_top, slots, (dists[i], i));
+                }
+                ws.candidates.truncate(ws.candidates.len() - slots);
+                ws.candidates.extend_from_slice(&ws.global_top);
+                break;
             }
         }
     }

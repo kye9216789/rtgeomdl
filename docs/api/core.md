@@ -543,6 +543,16 @@ Construct an immutable tensor-product B-spline or rational NURBS surface.
 - `ValueError` — If any array input is not C-contiguous `float64`.
 - `NurbsError` / `DomainError` — On invalid knot dimensions, non-positive weights, or out-of-domain parameters.
 
+**Projection near poles**
+
+For `project_point` and `project_points_batch`, keep the default
+`top_k=4` near collapsed edges such as a sphere pole or cone apex.
+If all starting samples lie on the same collapsed edge, the search
+keeps a pole candidate and uses up to two other slots for nearby
+interior samples. With `top_k=1` or `2`, the search can miss the
+closest point near a seam. A converged local solve does not guarantee
+a global minimum.
+
 **Examples**
 
 ```python
