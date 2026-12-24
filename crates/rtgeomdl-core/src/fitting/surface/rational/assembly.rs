@@ -186,6 +186,12 @@ struct Normal {
     cost: f64,
     gradient: Vec<f64>,
     blocks: BTreeMap<(usize, usize), Block>,
+    // All nodes of a knot cell use the same lower triangle, in control order.
+    cell: Vec<((usize, usize), Block)>,
+    ids: Vec<usize>,
+    numerator: Vec<f64>,
+    quotient: Vec<f64>,
+    columns: Vec<(usize, f64, [f64; 3])>,
 }
 
 fn dot(x: [f64; 3], y: [f64; 3]) -> f64 {
@@ -193,6 +199,15 @@ fn dot(x: [f64; 3], y: [f64; 3]) -> f64 {
 }
 
 impl Normal {
+    fn support(&mut self, s: &NurbsSurface, first_u: usize, first_v: usize) {
+        self.ids.clear();
+        for i in first_u..=first_u + s.degree_u() {
+            for j in first_v..=first_v + s.degree_v() {
+                self.ids.push(i * s.num_ctrlpts_v() + j);
+            }
+        }
+    }
+
     fn sample(
         &mut self,
         s: &NurbsSurface,
@@ -206,17 +221,17 @@ impl Normal {
         let nv = s.degree_v() + 1;
         let n = nu * nv;
         let side = if target.is_some() { 1 } else { 3 };
-        let mut ids = Vec::with_capacity(n);
-        for i in x.first..x.first + nu {
-            for j in y.first..y.first + nv {
-                ids.push(i * s.num_ctrlpts_v() + j);
-            }
+        if target.is_some() {
+            self.support(s, x.first, y.first);
         }
+        let ids = &self.ids;
         let scale = s
             .weights()
             .map_or(1., |w| ids.iter().map(|&i| w[i]).fold(0., f64::max));
         // Treat all local basis numerators as one vector sharing W.
-        let mut numerator = vec![0.; side * side * n];
+        let numerator = &mut self.numerator;
+        // Every active row is overwritten. Higher mixed rows stay zero.
+        numerator.resize(side * side * n, 0.);
         let mut denominator = [0.; 9];
         for (k, &id) in ids.iter().enumerate() {
             let w = s.weights().map_or(1., |ws| ws[id] / scale);
@@ -229,15 +244,16 @@ impl Normal {
                 }
             }
         }
-        let mut r = vec![0.; numerator.len()];
+        let r = &mut self.quotient;
+        r.resize(numerator.len(), 0.);
         homog::rat_deriv_quotient_2d(
-            &numerator,
+            numerator,
             &denominator[..side * side],
             n,
             side - 1,
             side - 1,
             u,
-            &mut r,
+            r,
         )?;
         let mut jet = [[0.; 3]; 9];
         for (d, row) in r.chunks_exact(n).enumerate() {
@@ -263,7 +279,9 @@ impl Normal {
             if self.gradient.is_empty() {
                 continue;
             }
-            let mut columns = Vec::with_capacity(n);
+            let columns = &mut self.columns;
+            columns.clear();
+            let mut cell = self.cell.iter_mut();
             for (k, &id) in ids.iter().enumerate() {
                 let a = r[d * n + k];
                 // dS/dlog(w_i) = R_i (P_i-S). Differentiate this
@@ -284,8 +302,14 @@ impl Normal {
                 }
                 self.gradient[4 * id + 3] += factor * dot(b, residual);
                 columns.push((id, a, b));
-                for &(j, h, f) in &columns {
-                    let block = self.blocks.entry((id, j)).or_default();
+                for &(j, h, f) in columns.iter() {
+                    let block = if target.is_some() {
+                        self.blocks.entry((id, j)).or_default()
+                    } else {
+                        let (key, block) = cell.next().expect("complete cell triangle");
+                        debug_assert_eq!(*key, (id, j));
+                        block
+                    };
                     block.xyz += factor * a * h;
                     block.log_log += factor * dot(b, f);
                     for c in 0..3 {
@@ -366,12 +390,26 @@ pub(super) fn assemble(
                         *w /= max;
                     }
                 }
+                normal.support(surface, x.first, y.first);
+                if linearize {
+                    // Move existing sums so overlapping cells retain the exact
+                    // per-node accumulation order without repeated tree searches.
+                    for (k, &i) in normal.ids.iter().enumerate() {
+                        for &j in &normal.ids[..=k] {
+                            let key = (i, j);
+                            normal
+                                .cell
+                                .push((key, normal.blocks.remove(&key).unwrap_or_default()));
+                        }
+                    }
+                }
                 let yn = y.nodes(&local, 1, nu)?;
                 for (t, wx, xrow) in x.nodes(&local, nv, nv)? {
                     for (_, wy, yrow) in &yn {
                         normal.sample(surface, t, &xrow, yrow, None, lambda * wx * wy)?;
                     }
                 }
+                normal.blocks.extend(normal.cell.drain(..));
             }
         }
     }
@@ -416,6 +454,32 @@ mod tests {
             linearize,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn overlapping_cells_preserve_data_and_fairness_gram() {
+        // With weights fixed, XYZ residuals are linear up to the data offset.
+        // A full gradient difference therefore checks the accumulated XYZ block
+        // exactly, including the controls shared across the interior knot.
+        let dir: Vec<_> = (0..40)
+            .map(|i| if i % 4 == 3 { 0. } else { (i as f64).cos() })
+            .collect();
+        let run = |h| evaluate(&patch(h, &dir, 1.), &[0.3; 15], 0.01, true);
+        let base = run(0.);
+        let shifted = run(1.);
+        let mut product = [0.; 40];
+        for (i, j, a) in base.lower {
+            product[i] += a * dir[j];
+            if i != j {
+                product[j] += a * dir[i];
+            }
+        }
+        for (i, &value) in product.iter().enumerate() {
+            if i % 4 != 3 {
+                let difference = shifted.gradient[i] - base.gradient[i];
+                assert!((difference - value).abs() < 1e-12 * (1. + value.abs()));
+            }
+        }
     }
 
     #[test]
