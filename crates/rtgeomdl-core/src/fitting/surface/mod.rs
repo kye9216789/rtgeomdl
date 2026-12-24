@@ -1,11 +1,13 @@
 mod global;
 mod local;
+mod rational;
 mod scattered;
 #[cfg(test)]
 mod tests;
 
 pub use global::{approximate_surface, interpolate_surface, interpolate_surface_with_params};
 pub use local::local_interpolate_surface;
+pub use rational::{fit_rational_surface, RationalSurfaceFitOptions};
 pub use scattered::{
     fit_scattered_surface, ScatteredReparamMode, ScatteredSurfaceFitOptions,
     ScatteredSurfaceFitResult, SurfaceInitMode,

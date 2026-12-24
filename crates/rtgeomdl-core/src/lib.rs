@@ -76,8 +76,9 @@ pub use fitting::reduce::{
     knot_removal_error_bound, remove_knots_bounded, remove_knots_bounded_with_errors,
 };
 pub use fitting::surface::{
-    approximate_surface, fit_scattered_surface, interpolate_surface,
-    interpolate_surface_with_params, local_interpolate_surface, ScatteredReparamMode,
+    approximate_surface, fit_rational_surface, fit_scattered_surface, interpolate_surface,
+    interpolate_surface_with_params, local_interpolate_surface, RationalSurfaceFitOptions,
+    ScatteredReparamMode,
     ScatteredSurfaceFitOptions, ScatteredSurfaceFitResult, SurfaceFitResult, SurfaceInitMode,
 };
 pub use fitting::{FitOptions, FitResult};

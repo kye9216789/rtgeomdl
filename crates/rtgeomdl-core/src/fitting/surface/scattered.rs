@@ -106,7 +106,7 @@ fn safe_dom_tol(lo: f64, hi: f64) -> f64 {
 }
 
 #[inline]
-fn interp_domain(lo: f64, hi: f64, t: f64) -> f64 {
+pub(super) fn interp_domain(lo: f64, hi: f64, t: f64) -> f64 {
     let tc = t.clamp(0.0, 1.0);
     let span = hi - lo;
     let val = if span.is_finite() {
@@ -130,7 +130,7 @@ fn try_vec_zero(len: usize, reason: &'static str) -> Result<Vec<f64>, NurbsError
     Ok(v)
 }
 
-fn validate_scattered_options(opts: &ScatteredSurfaceFitOptions) -> Result<(), NurbsError> {
+pub(super) fn validate_scattered_options(opts: &ScatteredSurfaceFitOptions) -> Result<(), NurbsError> {
     if !opts.smoothing_lambda.is_finite() || opts.smoothing_lambda < 0.0 {
         return Err(NurbsError::InvalidRange {
             reason: "smoothing_lambda must be finite and non-negative",
@@ -348,16 +348,16 @@ fn canonicalize_sign(v: &mut [f64]) {
     }
 }
 
-struct WeightedNormalizedData {
-    points: Vec<f64>,
-    center: Vec<f64>,
-    scale: f64,
+pub(super) struct WeightedNormalizedData {
+    pub(super) points: Vec<f64>,
+    pub(super) center: Vec<f64>,
+    pub(super) scale: f64,
     active_indices: Vec<usize>,
     has_zero_weights: bool,
 }
 
 impl WeightedNormalizedData {
-    fn unscale_ctrlpts(&self, ctrlpts: &mut [f64], dim: usize) {
+    pub(super) fn unscale_ctrlpts(&self, ctrlpts: &mut [f64], dim: usize) {
         for pt in ctrlpts.chunks_exact_mut(dim) {
             for (d, slot) in pt.iter_mut().enumerate().take(dim) {
                 *slot = *slot * self.scale + self.center[d];
@@ -366,7 +366,7 @@ impl WeightedNormalizedData {
     }
 }
 
-fn normalize_weighted_points(
+pub(super) fn normalize_weighted_points(
     points: &[f64],
     dim: usize,
     weights: Option<&[f64]>,
@@ -443,7 +443,7 @@ fn normalize_weighted_points(
     })
 }
 
-fn weighted_max_rms(dists: &[f64], weights: Option<&[f64]>) -> (f64, f64) {
+pub(super) fn weighted_max_rms(dists: &[f64], weights: Option<&[f64]>) -> (f64, f64) {
     let mut max_d = 0.0_f64;
     let mut w_sum = 0.0_f64;
     for (k, &d) in dists.iter().enumerate() {
