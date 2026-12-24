@@ -1,10 +1,35 @@
 # Batched constrained optimization (`rtgeomdl.optim`)
 
-Install with `pip install "rtgeomdl[torch]"`. The solver runs batched L-BFGS
+This development API requires the Torch extra. From a source checkout, run `pip install ".[torch]"`. The solver runs batched L-BFGS
 with an augmented Lagrangian for inequalities expressed as `g(x) <= 0`.
 It takes an initial tensor of shape `(B, D)`. Write row-independent callbacks
 that accept `(N, D)` and return objective values `(N,)` and constraints
 `(N, C)`. Line search can evaluate several candidates per row at once.
+
+## From spline controls to constraints
+
+Use `hodograph_matrix(knots, degree, order)` to map polynomial controls
+to derivative controls. For an affine traversal of a parameter interval
+of length `param_span` in positive time `duration`, order `k` scales by
+`(param_span / duration)**k`. Apply
+`ConvexHullBounds.scale_derivatives(ders, duration, param_span=...)` to
+sampled derivatives shaped `(..., N, K+1, D)`. Position is unchanged.
+Avoid applying the factor twice.
+
+Construct `ConvexHullBounds(knots, degree, q_lower, q_upper, v_max, a_max)`
+with per-coordinate limits and optional `j_max`. Call
+`violations(ctrlpts, duration, weights)` and concatenate its values along
+the last axis for a solver callback. The keys are `pos`, `vel`, `acc`,
+optional `jerk` and, with weights, `w_step` and `w_span`. Positive residuals
+indicate failed bounds. Conservative bounds can reject a feasible trajectory.
+For rational curves use positive weights, keep `rational_safety_margin=True`
+and check both weight residuals even when using `bounded_weights(raw_u)`.
+Polynomial derivative controls alone cannot bound a varying rational denominator.
+
+`ALMConfig` and `LBFGSConfig` configure the outer and inner schedules.
+For explicit state management, `AugmentedLagrangianState` maintains the
+inequality penalties and multipliers, and `BatchedLBFGS.step_` performs
+one update. Reset state before reusing it for an unrelated problem.
 
 ## Check the returned rows
 

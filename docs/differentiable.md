@@ -1,8 +1,17 @@
-# Differentiable NURBS (`v0.3.5`)
+# Differentiable NURBS
 
 `rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
 
-All kernels backpropagate exact analytic derivatives through rational NURBS evaluation, arbitrary-order derivatives, closest-point projection, and linear least-squares fitting.
+This guide covers the development tree. For fixed grids, Tier 1 supports
+higher-order differentiation. For variable sample locations, projection and
+linear least squares, Tier 2 provides first-order derivatives on the host.
+At a projection tie or a change of active constraints, the selected branch
+can change and a classical derivative need not exist.
+
+For trajectory constraints and fixed-budget solving, see
+[batched optimization](api/optim.md). To inspect optional CUDA fusion or
+a fallback, use the [Torch backward callback](api/torch.md#inspect-a-curve-backward-pass)
+in eager mode.
 
 ---
 
@@ -25,7 +34,7 @@ Neither `torch` nor `jax` is a required dependency. Framework-free analytic VJP/
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | Fixed evaluation grid `(u, v)`; neural decoders, PINNs, batched GPU/MPS training, HVP/Hessians | **Tier 1:**<br>Torch: `NurbsCurveLayer`, `NurbsSurfaceLayer`<br>JAX: `make_curve_eval_fn`, `make_surface_eval_fn` | `ctrlpts`, `weights` | Native CPU, CUDA, Apple MPS; `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`; `jax.jit`, `jax.vmap`, `jax.lax.scan` | 1st & 2nd | Dtype-aware `block_basis="auto" | True | False` (Torch); `persistent=False` (`state_dict() == {}`); autocast-safe forward & backward (`v0.3.4`) |
 | Sparse B-spline linear operators (non-rational) | **Sparse Basis:**<br>SciPy: `basis_matrix`<br>Torch: `basis_matrix_torch_csr`<br>JAX: `basis_matrix_jax_bcoo` | `ctrlpts` (via sparse matmul) | Torch CPU/CUDA eager only; JAX BCOO; SciPy CSR | Framework native | `basis_matrix_torch_csr` raises `NotImplementedError` on MPS and `RuntimeError` during CUDA Graph capture |
-| Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: host Rust `f64` VJP<br>JAX: `pure_callback(vmap_method="sequential")` + `custom_vjp` | 1st (`create_graph=True` raises `NotImplementedError`) | Supports arbitrary `(*batch, ...)`, `B=0`, and packed shared/singleton `(1, M)` weights; heterogeneous `(B, M)` weights use an internal Python loop |
+| Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: host Rust `f64` VJP<br>JAX: `pure_callback(vmap_method="sequential")` + `custom_vjp` | 1st (`create_graph=True` raises `NotImplementedError`) | Batch dimensions broadcast, including empty batches. Shared and per-item weights use Rust kernels. |
 | Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Broadcast batch dimensions**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
 | Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Broadcast batch dimensions**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
 | Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | Same as Tier 2 Eval | 1st | `fit_curve_lsq` returns `(ctrlpts, knots, params)` with exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization and knots; `*_with_plan` differentiates linearly at fixed `(params, knots)` |
@@ -43,7 +52,7 @@ flowchart TB
     end
 
     subgraph T2["Tier 2 & Core: Analytic Rust Kernels (1st-Order AD, float64)"]
-        E["Eval / Ders VJP & JVP (batched, B=0, singleton weights)"]
+        E["Eval / Ders VJP & JVP (batched, B=0, shared or per-item weights)"]
         P["Projection: Envelope Theorem + 4-State KKT-IFT (batched)"]
         L["Differentiable Linear LSQ (exact implicit VJP + *_with_plan)"]
     end
@@ -70,20 +79,21 @@ flowchart TB
 
 ---
 
-## Operational Contracts (`v0.3.5`)
+## Operational Contracts (development)
 
 ### 1. `block_basis` Dispatch and Automatic Re-Planning (`RTGEOMDL-145`)
 
 `NurbsCurveLayer` and `NurbsSurfaceLayer` accept `block_basis: bool | Literal["auto"] = "auto"`:
 
-- **`block_basis="auto"` (default):** Selects the contraction kernel from accumulation precision:
-  - `float32` accumulation (`float32`, `float16`, `bfloat16`): uses packed 2D dense GEMM if `n_ctrl <= 256` and `N * (deriv_order + 1) * n_ctrl <= 1_048_576` (`4 MiB`); otherwise uses single-`torch.bmm` permuted block-banded SpMM (for both sorted and unsorted `params`), with variable-width block and chunked fallbacks for irregular knots or extreme dimensions.
-  - `float64` accumulation: uses packed 2D dense GEMM if `n_ctrl <= 128` and `N * (deriv_order + 1) * n_ctrl <= 262_144` (`2 MiB`); otherwise uses block-banded SpMM.
+- **`block_basis="auto"` (default):** Plans the Torch fallback by accumulation precision. Eligible CUDA curves may use Triton before this plan runs.
+  - `float32` accumulation (`float32`, `float16`, `bfloat16`): uses packed 2D dense GEMM if `n_ctrl <= 256` and `N * (deriv_order + 1) * n_ctrl <= 1_048_576` (`4 MiB`).
+  - `float64` accumulation: uses packed 2D dense GEMM if `n_ctrl <= 128` and `N * (deriv_order + 1) * n_ctrl <= 262_144` (`2 MiB`).
+  - Above either limit, the planner tries fixed-width BMM, variable-width blocks or chunked contraction.
   - Calling `.float()` or `.double()` on an `"auto"` layer re-plans buffers inside `_apply` automatically without adding persistent keys to `state_dict()`.
-- **`block_basis=False`:** Forces packed 2D dense GEMM up to `4_194_304` elements; falls back to chunked contraction above that limit.
-- **`block_basis=True`:** Forces block-banded SpMM when block limits hold (`<= 64` blocks and `<= 2_097_152` elements); falls back to dense or chunked contraction otherwise.
+- **`block_basis=False`:** Prefers packed 2D dense GEMM up to `4_194_304` elements; falls back to chunked contraction above that limit.
+- **`block_basis=True`:** Prefers block-banded SpMM when block limits hold (`<= 64` blocks and `<= 2_097_152` elements); falls back to dense or chunked contraction otherwise.
 - Passing any value other than `"auto"`, `True`, or `False` (including integers `0` or `1`) raises `ValueError`.
-- `_BlockBandedBmmBwd` (`v0.3.4` / `v0.3.5`, `RTGEOMDL-144`, `RTGEOMDL-155`) uses a zero-copy fast path on contiguous gradients and device-aware batch chunking for non-contiguous/separated-derivative gradients (`> 8 MiB` on CUDA, `> 64 MiB` on CPU/MPS, up to 4 chunks). On RTX 4090 `fp64` separated-derivative workloads (`M=256, N=1024, B=64, D=7`), this keeps peak VRAM at `39.1 MB` (`-5.2 MB` vs unchunked `44.4 MB`, beating `v0.3.2`) while keeping CUDA Graph latency at `0.430 ms` (`1.41×` faster than `v0.3.4`'s `2 MiB` threshold, within `1.2%` of unchunked) and restoring unchunked macOS CPU `fp64` and MPS speed.
+- CPU curve backward may pack ordered, unpadded batches one window at a time. Legacy batched cotangents use BMM. See the [curve layer notes](api/torch.md) for gradient layout, dtype and batch restrictions and [measured timings](benchmarks.md) for workload details.
 
 ### 2. Checkpoints and `state_dict()` (`RTGEOMDL-141`)
 
@@ -118,7 +128,7 @@ Every rational weight must satisfy $0 < w_i < \infty$.
 
 ### 5. Tier 2 Batching, Return Order, and Platform Limits
 
-- **Tier 2 `eval_*` weights:** Arbitrary leading batch dims `(*batch, M, D)`, empty batches `B=0`, shared weights `(M,)`, and broadcast singleton weights `(1, M)` dispatch through a single packed Rust call (`11.74×` speedup on Apple MPS at `B=16`). Multi-batch heterogeneous weights `w(B, M)` (`B > 1`) iterate in an internal Python loop (`2.0×–2.75×` overhead); use Tier 1 layers for batched heterogeneous weights.
+- **Tier 2 `eval_*` weights:** Curve weights end in `(M,)` and surface weights in `(Nu, Nv)`. Leading dimensions broadcast with the control batch. Shared and singleton weights retain a packed path. Distinct per-item weights use batched Rust evaluation and VJPs. Gradients sum over broadcast axes back to each input shape. Evaluation parameters are shared across the batch. For fixed samples and higher derivatives of the loss, choose Tier 1.
 - **Tier 2 `project_*` batching** broadcasts leading dimensions of targets `(..., N_targets, D)`, controls `(..., M, D)` or `(..., Nu, Nv, D)`, and optional weights `(..., M)` or `(..., Nu, Nv)`. All four projection and distance functions can share one geometry across target batches.
 - **Tier 2 `fit_*_lsq` return order:**
   - `fit_curve_lsq` returns `(ctrlpts, knots, params)`.

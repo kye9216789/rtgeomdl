@@ -1,6 +1,6 @@
 # PyTorch Bridge (`rtgeomdl.torch`)
 
-Install with `pip install "rtgeomdl[torch]"` (`torch >= 2.2`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams and end-to-end training guides.
+For these development APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.2`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams and end-to-end training guides.
 
 ---
 
@@ -13,6 +13,7 @@ Install with `pip install "rtgeomdl[torch]"` (`torch >= 2.2`). See [Differentiab
 | `NurbsCurveLayer` | `nn.Module` evaluating batched curves and derivatives `0..deriv_order` on CPU, CUDA, and Apple MPS (`block_basis="auto" | True | False`, `persistent=False`). |
 | `NurbsSurfaceLayer` | `nn.Module` evaluating batched grid (`grid=True`) or scattered (`grid=False`) tensor-product surfaces on CPU, CUDA, and Apple MPS. |
 | `basis_matrix_torch_csr` | Sparse CSR B-spline basis tensor for CPU and CUDA eager execution. |
+| `hodograph_matrix`, `hodograph_matrix_torch_csr` | Dense and CSR maps from polynomial control points to derivative control points. See [time scaling and bounds](optim.md). |
 
 ### Tier 2 — Dynamic Evaluation, Projection & Linear LSQ (1st-Order AD Only)
 
@@ -20,7 +21,7 @@ Install with `pip install "rtgeomdl[torch]"` (`torch >= 2.2`). See [Differentiab
 | :--- | :--- |
 | `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
 | `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `project_curve_distance`, `project_surface_distance` | Envelope-theorem point-to-NURBS distance for a single unbatched curve or surface. |
+| `project_curve_distance`, `project_surface_distance` | Envelope-theorem distances with broadcast target and geometry batches. |
 | `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)`. |
 | `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots. |
 | `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Differentiable linear B-spline LSQ reusing a prebuilt `CurveLsqDiffPlan` / `SurfaceLsqDiffPlan`. |
@@ -49,7 +50,7 @@ Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_ord
 - `device : torch.device or str, optional` — Target device. If `None`, resolves PyTorch's active default device.
 - `validate_weights : bool, default False` — If `True`, checks `w > 0` and finiteness via `torch.aminmax` in eager mode only.
 - `out_dtype : torch.dtype, optional` — Cast forward output to this floating-point dtype (e.g., `torch.float32` for high-order `float16` derivatives).
-- `block_basis : {'auto', True, False}, default 'auto'` — Kernel dispatch override (`v0.3.4`).
+- `block_basis : {'auto', True, False}, default 'auto'` — Torch fallback planning preference. Eligible CUDA curves may use Triton first.
 
 **Forward Inputs & Returns**
 
@@ -65,8 +66,9 @@ Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_ord
 
 **Notes**
 
-- **`block_basis="auto"` thresholds (`v0.3.4`):** Uses packed 2D GEMM if `M <= 256` and `N * (K + 1) * M <= 1_048_576` in `float32` accumulation, or `M <= 128` and `N * (K + 1) * M <= 262_144` in `float64`; otherwise uses single-`torch.bmm` permuted block-banded SpMM (for sorted and unsorted `params`). Calling `.float()` / `.double()` re-plans `"auto"` layers automatically.
-- **Device-aware BMM backward chunking (`v0.3.5`, `RTGEOMDL-155`):** `_BlockBandedBmmBwd` uses a zero-copy fast path on contiguous gradients and chunks non-contiguous gradients above `8 MiB` on CUDA (`64 MiB` on CPU/MPS, max 4 chunks).
+- **Torch planning.** For `"auto"`, dense packing requires both `M <= 256` and `N * (K + 1) * M <= 1_048_576` in float32 accumulation. The float64 limits are 128 and 262,144 respectively. Otherwise the planner tries fixed-width BMM, variable-width blocks or chunked contraction. Calling `.float()` or `.double()` replans automatic layers.
+- **CPU curve backward.** Ordered, unpadded multi-item batches can pack one window at a time with nonempty contiguous gradients. For float64, flattened batch size times feature count must also reach the control count. Legacy batched cotangents (`is_grads_batched=True`) stay on BMM.
+- **BMM backward.** Without permutation or padding, gradients contiguous after moving sample and derivative axes first can reuse storage. Otherwise, for flattened batch size above one, the packing targets are 8 MiB on CUDA and 64 MiB on CPU/MPS. The four-chunk limit means peak storage can exceed the target.
 - **Checkpoints (`persistent=False`):** `layer.state_dict()` is `{}`. Save `(knots, degree, params, deriv_order)` separately. Load `<= v0.3.2` checkpoints with `strict=False`.
 - **Autocast (`v0.3.4` / `v0.3.5`):** Forward and backward contractions disable ambient `torch.amp.autocast` internally across CPU, CUDA, and MPS, while bypassing `_NoAutocastMm` completely when outer autocast is inactive (`RTGEOMDL-155`).
 
@@ -177,8 +179,8 @@ Evaluate curves or surfaces with differentiable evaluation parameters `(u, v)`, 
 
 - `u, v : Tensor, shape (N,)` (`eval_curve`, `eval_curve_ders`, `eval_surface`) or `us : Tensor, shape (Nu,)`, `vs : Tensor, shape (Nv,)` (`eval_surface_grid`) — Evaluation parameters (differentiable).
 - `ctrlpts : Tensor, shape (*batch, M, D)` or `(*batch, Nu, Nv, D)` — Supports arbitrary leading batch dims, including empty batches `B=0`.
-- `weights : Tensor, optional` — Shared `(M,)` and broadcast singleton `(1, M)` weights use one packed Rust FFI call. Heterogeneous per-batch weights `(B, M)` (`B > 1`) iterate in a Python loop (`2.0×–2.75×` overhead).
-- **Returns:** `Tensor` with matching leading `*batch` dimensions.
+- `weights : Tensor, optional` — Shape `(*batch, M)` for curves or `(*batch, Nu, Nv)` for surfaces. Leading dimensions broadcast with those of `ctrlpts`. Shared, singleton and distinct per-item weights use Rust evaluation and backward kernels.
+- **Returns:** `Tensor` with the broadcast batch dimensions. The VJP reduces each gradient to its original input shape.
 
 **Raises**
 
@@ -191,11 +193,13 @@ Evaluate curves or surfaces with differentiable evaluation parameters `(u, v)`, 
 ::: rtgeomdl.torch.project_curve
 ::: rtgeomdl.torch.project_surface
 
-Project target points `(N_targets, D)` onto a **single unbatched** curve `(M, D)` or surface `(Nu, Nv, D)`.
+Targets `(..., N, D)`, curve controls `(..., M, D)` or surface controls `(..., Nu, Nv, D)`, and optional weights broadcast over leading dimensions. Weights omit the coordinate axis. A single geometry can serve many target batches. Empty batches retain their leading dimensions and still undergo input validation.
+
+For example, targets `(4, 1, N, D)` and curves `(3, M, D)` produce distances `(4, 3, N)`. Prefix every shape below with the broadcast dimensions.
 
 **Returns**
 
-- `project_curve_distance`, `project_surface_distance` — `Tensor` of shape `(N_targets,)` containing distances (or squared distances when `squared=True`).
+- `project_curve_distance`, `project_surface_distance` — `Tensor` of shape `(N,)` containing distances (or squared distances when `squared=True`).
 - `project_curve` — 3-tuple `(params, points, distances)` of shapes `((N,), (N, D), (N,))`.
 - `project_surface` — 4-tuple `(params_u, params_v, points, distances)` of shapes `((N,), (N,), (N, D), (N,))`.
 

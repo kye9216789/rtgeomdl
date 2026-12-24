@@ -1,6 +1,43 @@
 # Cross-Platform Benchmarks
 
-This page reports measured cross-platform performance for **`rtgeomdl v0.3.3`–`v0.3.5`** on Linux/WSL2 NVIDIA RTX 4090 (CUDA) and macOS Apple Silicon (M1 Pro CPU, MPS, and JAX).
+## Development measurements
+
+These Apple M1 Pro results cover specific workloads on a shared host. They
+do not establish a general speedup or predict CUDA performance. The first
+two measurements used the RTGEOMDL-173 staged copy at `b72e530` (layer
+SHA-256 prefix `8c79b86e9e32`, earlier native binary `24e5a43912cb`).
+The complete native build provenance is unavailable. The RTGEOMDL-170
+curve-layer measurement predates the batched VJP fix in `444f19f`.
+
+- **CPU curve batches.** With 64 degree-five polynomial curves, 160 controls,
+  seven coordinates and orders 0–4, `eval_ders_curves_batch` took 2.65 ms
+  median (2.73 ms p95) for 1,024 ordered parameters. SciPy 1.18.1 took
+  6.04 ms (6.10 ms p95) with prebuilt `BSpline` coefficients stacked across
+  curves, five derivative calls and no output assembly. At 1,021 shuffled
+  parameters the medians were 2.59 and 6.22 ms (p95 2.706 and 6.389 ms). Maximum per-order relative
+  L2 difference was below `2.7e-16` on these float64 inputs.
+- **Tier 2 weights.** Torch 2.16 CPU float64, 64 cubic curves or bicubic
+  surfaces, 16 controls per axis, three coordinates and 1,021 paired
+  samples. Median paired time ratios for distinct versus shared weights
+  ranged from 1.005 to 1.015 across forward and forward plus backward
+  with a sum loss. Both batch experiments used four Rayon threads, one
+  OpenMP thread, six warmups and 31 measurements per variant.
+- **Tier 1 curve layer.** With one Torch CPU thread, float64, 64 degree-five
+  curves, 256 controls, seven coordinates and 1,024 ordered samples, the
+  layer took 7.27 ms median (7.64 ms p95) versus 9.61 ms (9.87 ms p95)
+  for packed dense multiplication with a precomputed SciPy basis. This
+  includes backward on separate mean-square losses for orders 0–2 weighted
+  by 1, 0.1 and 0.01. The median paired speedup over 40 measurements after
+  eight warmups was 1.32×, below the 1.75× target in this provisional run. This comparison uses a
+  different baseline and loss from the CPU batch evaluation above.
+
+## Historical results
+
+The original protocol for the reported 1.79× CPU speedup was unavailable
+for replay. The development measurements above cannot establish a regression
+against that number.
+
+The following tables report measured cross-platform performance for **`rtgeomdl v0.3.3`–`v0.3.5`** on Linux/WSL2 NVIDIA RTX 4090 (CUDA) and macOS Apple Silicon (M1 Pro CPU, MPS, and JAX).
 
 ---
 
@@ -113,6 +150,6 @@ Measured on **macOS Apple M1 Pro** for 2D trajectory optimization (`B=16` and `B
 ## 6. Known Performance Constraints
 
 1. **`validate_weights=True` host sync:** Adds **`1.33×` (`+0.32 ms`) on Apple MPS** and **`1.04×–1.43×` on CUDA eager**. Use `validate_weights=False` + `F.softplus(raw_w) + 1e-4` in training loops.
-2. **Tier 2 batched weights (`eval_*`):** Shared `(M,)` and singleton `(1, M)` weights run in one packed Rust call (**11.74×** faster on Apple MPS at `B=16`). Heterogeneous per-batch weights `w(B, M)` (`B > 1`) execute a per-batch Python loop (`2.0×–2.75×` overhead); use Tier 1 layers instead.
+2. **Tier 2 batched weights:** Shared and distinct weights use Rust kernels in the development tree. See the measurements above for the tested shapes.
 3. **Apple MPS `LBFGS(..., line_search_fn="strong_wolfe")`:** PyTorch's Strong Wolfe line search triggers repeated CPU–GPU scalar syncs on MPS. Use Adam/AdamW on MPS or run L-BFGS on CPU/CUDA.
 4. **Core Geometry Suite:** For the 35-algorithm non-differentiable NumPy/Rust benchmark suite against `geomdl` and `scipy.interpolate`, see [`benchmarks/README.md`](https://github.com/kye9216789/rtgeomdl/blob/main/benchmarks/README.md).
