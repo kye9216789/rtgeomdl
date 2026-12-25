@@ -68,7 +68,13 @@ def _curve_trusted(
         if w is not None:
             # Differentiate W C = A. Above degree A and W vanish, but
             # quotient derivatives generally do not.
-            denominators.append(coeff.sum(-1, keepdim=True))
+            den = coeff.sum(-1, keepdim=True)
+            if k == 0:
+                # W / scale is exactly one at this evaluation point.
+                # Re-summing normalized terms can round below one and
+                # overflow a maximum seed. Keep the full differential.
+                den = (den - den.detach()) + 1.
+            denominators.append(den)
             for i in range(1, min(k, plan.degree) + 1):
                 value = value - comb(k, i) * denominators[i] * derivatives[k-i]
             value = value / denominators[0]

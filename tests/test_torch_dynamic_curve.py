@@ -207,3 +207,25 @@ def test_extreme_cotangent_nonconstant(device, power, unit, delta):
         for actual, ref in [(gu, [.75*(g*delta)]), (gp[:, 0], [.25*g, .75*g]),
                             (gw, [-3*base, base])]:
             torch.testing.assert_close(actual, u.new_tensor(ref), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("order", [None, 1])
+def test_extreme_seed_denominator_rounding(device, order):
+    k = np.array([0., 0., 1., 1.])
+    for x, end, weights, g in [(.02, 1., [1., 3.], torch.finfo(torch.double).max),
+                                (.5, 0., [2.**-32]*2, 2.**993)]:
+        u = torch.tensor([x], dtype=torch.double, device=device, requires_grad=True)
+        p = _leaf(u.new_tensor([[end], [1.]]))
+        w = _leaf(u.new_tensor(weights))
+        y = _try_curve(u, p, w, k, 1, order)
+        seed = torch.zeros_like(y)
+        seed.flatten()[0] = g
+        gu, gp, gw = torch.autograd.grad(y, (u, p, w), seed)
+        if end:
+            fractions = np.array([1-x, 3*x]) / (1+2*x)
+            torch.testing.assert_close(gp[:, 0], u.new_tensor(fractions*g), rtol=1e-15, atol=0.)
+            assert gu.item() == 0. and not gw.count_nonzero()
+        else:
+            torch.testing.assert_close(gu, u.new_tensor([g]), rtol=0., atol=0.)
+            torch.testing.assert_close(gp[:, 0], u.new_tensor([g/2]*2), rtol=0., atol=0.)
+            torch.testing.assert_close(gw, u.new_tensor([-2.**1023, 2.**1023]), rtol=0., atol=0.)
