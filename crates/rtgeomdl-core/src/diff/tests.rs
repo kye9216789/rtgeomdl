@@ -2935,3 +2935,39 @@ fn curve_station_203_transverse() {
         assert_eq!([g[1], g[3], g[5]], [-expected, expected, 0.0]);
     }
 }
+
+#[test]
+fn regular_curve_point_seed_range() {
+    for (length, width, exponent) in [
+        (2., 1., 1023),
+        (2f64.powi(1022), 1., 2),
+        (1., 2f64.powi(-1020), 4),
+        (1., 2f64.powi(-1020), -100),
+        (2f64.powi(-500), 1., -600),
+    ] {
+        let line = NurbsCurve::from_points(
+            1,
+            &[[0., 0.], [length, 0.]],
+            vec![0., 0., width, width],
+            None,
+        )
+        .unwrap();
+        for sign in [1., -1.] {
+            let q = sign * 2f64.powi(exponent);
+            let v = project_curve_vjp(
+                &line,
+                &[length / 4., length / 4.],
+                &[width / 4.],
+                None,
+                Some(&[q, 0.]),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(v.singular, [false]);
+            assert_eq!(v.clamped, [false]);
+            assert_eq!(v.grad_targets, [q, 0.]);
+            assert_eq!(v.grad_ctrlpts, [0., -q / 4., 0., q / 4.]);
+        }
+    }
+}

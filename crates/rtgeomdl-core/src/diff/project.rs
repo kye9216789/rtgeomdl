@@ -8,7 +8,7 @@ use super::{
 };
 use crate::basis::{
     basis_funs_unchecked, find_span_from_hint, find_span_side, find_span_unchecked,
-    DersBasisScratch, Side,
+    DersBasisScratch, ScaledF64, Side,
 };
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
@@ -921,6 +921,26 @@ pub fn project_surface_distance_vjp(
     })
 }
 
+// Recompute only range-sensitive rows. Keep the inverse Hessian in extended
+// exponent form until it has multiplied each tangent or residual component.
+#[cold]
+fn scaled_curve_adjoint(
+    gu: f64,
+    gy: Option<&[f64]>,
+    tangent: &[f64],
+    h_ref: f64,
+    h_s: f64,
+) -> ScaledF64 {
+    let s = ScaledF64::from_f64;
+    let mut rhs = s(gu);
+    if let Some(seed) = gy {
+        for (&g, &t) in seed.iter().zip(tangent) {
+            rhs = rhs.add(s(g).mul(s(t)));
+        }
+    }
+    rhs.div(s(-h_s)).div(s(h_ref)).div(s(h_ref))
+}
+
 pub fn project_curve_vjp(
     curve: &NurbsCurve,
     targets: &[f64],
@@ -1055,12 +1075,17 @@ pub fn project_curve_vjp(
                 );
             }
 
-            let mut bar_u_tot = grad_u.map_or(0.0, |gu| gu[idx]);
-            if let Some(gp_slice) = grad_points {
-                let gy = &gp_slice[idx * dim..(idx + 1) * dim];
+            let gu = grad_u.map_or(0.0, |g| g[idx]);
+            let gy = grad_points.map(|g| &g[idx * dim..(idx + 1) * dim]);
+            let mut bar_u_tot = gu;
+            let mut rescale = false;
+            let mut residual_factor = None;
+            if let Some(seed) = gy {
                 for d in 0..dim {
-                    gc0[d] += gy[d];
-                    bar_u_tot += gy[d] * c1[d];
+                    gc0[d] += seed[d];
+                    let term = seed[d] * c1[d];
+                    rescale |= !term.is_normal() && seed[d] != 0.0 && c1[d] != 0.0;
+                    bar_u_tot += term;
                 }
             }
 
@@ -1153,28 +1178,37 @@ pub fn project_curve_vjp(
                     let s_h_s = c1_s_sq + t_part_s.abs() + n_abs_s;
                     if !h_s.is_finite() || s_h_s == 0.0 || h_s <= SINGULAR_REL_TOL * s_h_s {
                         singular[local] = true;
-                    } else if bar_u_tot != 0.0 {
-                        let coeff = (-bar_u_tot / h_s) / h_ref;
-                        if !coeff.is_finite() {
-                            singular[local] = true;
-                        } else {
-                            let inv_scale = 1.0 / h_ref;
-                            let use_inv = inv_scale.is_finite();
+                    } else if rescale || bar_u_tot != 0.0 {
+                        let rhs = -bar_u_tot / h_s;
+                        let coeff = rhs / h_ref;
+                        rescale |= !rhs.is_normal() || !coeff.is_normal();
+                        if !rescale {
                             for d in 0..dim {
-                                let c1_sd = if use_inv {
-                                    c1[d] * inv_scale
-                                } else {
-                                    c1[d] / h_ref
-                                };
-                                let r_sd = if use_inv {
-                                    r_vec[d] * inv_scale
-                                } else {
-                                    r_vec[d] / h_ref
-                                };
-                                gx_slot[d] -= coeff * c1_sd;
-                                gc0[d] += coeff * c1_sd;
-                                gc1[d] = coeff * r_sd;
+                                let t = c1[d] / h_ref;
+                                let r = r_vec[d] / h_ref;
+                                diff_buf[d] = coeff * t;
+                                gc1[d] = coeff * r;
+                                if (c1[d] != 0.0 && (!t.is_normal() || !diff_buf[d].is_normal()))
+                                    || (r_vec[d] != 0.0 && (!r.is_normal() || !gc1[d].is_normal()))
+                                {
+                                    rescale = true;
+                                    break;
+                                }
                             }
+                        }
+                        if rescale {
+                            let factor = scaled_curve_adjoint(gu, gy, &c1, h_ref, h_s);
+                            for d in 0..dim {
+                                diff_buf[d] = factor.mul(ScaledF64::from_f64(c1[d])).to_f64();
+                            }
+                            // Delay rounding the residual term until the basis span
+                            // scale is known. A tiny gc1 can still give a normal VJP.
+                            gc1.copy_from_slice(&r_vec);
+                            residual_factor = Some(factor);
+                        }
+                        for d in 0..dim {
+                            gx_slot[d] -= diff_buf[d];
+                            gc0[d] += diff_buf[d];
                         }
                     }
                 }
@@ -1187,6 +1221,7 @@ pub fn project_curve_vjp(
                     side_u,
                     &gc0,
                     &gc1,
+                    residual_factor,
                     &mut basis_scratch,
                     &mut nders,
                     &mut hint,
