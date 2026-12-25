@@ -76,11 +76,43 @@ impl BandedQr {
         if rcond <= RCOND_TOL {
             return Err(NurbsError::SingularSystem { rcond });
         }
+        let rcond = Self::estimate_rcond(&upper, max);
+        if rcond <= RCOND_TOL {
+            return Err(NurbsError::SingularSystem { rcond });
+        }
         Ok(Self {
             rows: m,
             upper,
             rotations,
         })
+    }
+
+    // Equal pivots can hide exponential growth in back substitution.
+    // For T = R / max_diag, solve T x = b, greedily choosing each b_i
+    // from {-1, 1} to maximize |x_i| given the already solved suffix.
+    // Thus ||x||_inf <= ||T^-1||_inf, with equality for bidiagonal T.
+    // This screens for growth, not a certificate of good conditioning.
+    fn estimate_rcond(upper: &[Vec<f64>], max_diag: f64) -> f64 {
+        let mut x = vec![0.0; upper.len()];
+        let mut norm = 0.0_f64;
+        let mut growth = 0.0_f64;
+        for (i, row) in upper.iter().enumerate().rev() {
+            let diag = row[0] / max_diag;
+            let mut row_sum = diag;
+            let mut dot = 0.0;
+            for (j, &entry) in row.iter().enumerate().skip(1) {
+                let value = entry / max_diag;
+                row_sum += value.abs();
+                dot += value * x[i + j];
+            }
+            x[i] = (-1.0_f64.copysign(dot) - dot) / diag;
+            if !x[i].is_finite() {
+                return 0.0;
+            }
+            growth = growth.max(x[i].abs());
+            norm = norm.max(row_sum);
+        }
+        1.0 / (norm * growth)
     }
 
     fn triangular(&self, x: &mut [f64], dim: usize, transpose: bool) {
@@ -151,6 +183,29 @@ impl BandedQr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growth_check_handles_both_signs_and_extreme_uniform_scaling() {
+        // The infinity condition is 2*(3^40-1) regardless of scale or sign.
+        for scale in [1e-300, 1.0, 1e300] {
+            for sign in [-1.0, 1.0] {
+                let rows = (0..40)
+                    .map(|i| {
+                        let mut row = vec![scale];
+                        if i < 39 {
+                            row.push(sign * 3.0 * scale);
+                        }
+                        (i, i, row)
+                    })
+                    .collect();
+                let Err(NurbsError::SingularSystem { rcond }) = BandedQr::factor(rows, 40) else {
+                    panic!("expected a condition diagnostic");
+                };
+                let condition = 2.0 * (3.0_f64.powi(40) - 1.0);
+                assert!((rcond * condition - 1.0).abs() < 100.0 * f64::EPSILON);
+            }
+        }
+    }
 
     #[test]
     fn tall_local_design_retains_only_band_and_rotations() {
