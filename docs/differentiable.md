@@ -119,7 +119,18 @@ Within `v0.3.3+`, `load_state_dict(..., strict=True)` succeeds across re-gridded
 - **Autocast-safe forward and backward (`v0.3.4` / `v0.3.5`, `RTGEOMDL-143`, `RTGEOMDL-155`):** When outer `torch.amp.autocast` is active, Tier 1 wraps dense `torch.mm`/`torch.matmul` contractions in double-backward-safe `_NoAutocastMm` / `_NoAutocastMatmulLeft2D` and guards all custom contraction kernels with `torch.amp.autocast(..., enabled=False)`. When outer autocast is inactive, dense contractions call plain `torch.mm`/`torch.matmul` directly with zero wrapper overhead (`RTGEOMDL-155`). Calling `.backward()` inside `torch.amp.autocast("mps" | "cuda" | "cpu", dtype=...)` keeps `float32` master parameter gradients finite and avoids `index_add_`/`addmm_` dtype mismatch errors. (On `v0.3.3`, calling `.backward()` inside `autocast("mps", dtype=torch.float16)` produced `w.grad = NaN`; upgrade to `v0.3.4+`.)
 - **High-order `float16` overflow (`deriv_order >= 2`):** Spline derivatives scale as $O(p^k / h^k)$. Rational `deriv_order >= 2` and high-degree non-rational derivatives (such as `deg=7, deriv_order=4`) exceed `float16`'s maximum finite value (`65,504`) and overflow to `inf`.
 - **`out_dtype=torch.float32` (or `jnp.float32`):** Keeps the **forward** output tensor in `float32` at zero extra compute. It does not change the dtype of backward gradients for parameters stored in `float16`.
-- **Training rule for `deriv_order >= 2`:** Use `bfloat16` (max finite value `3.4e38`), keep trainable `ctrlpts`/`weights` in `float32` master parameters under `torch.amp.autocast`, or apply `torch.amp.GradScaler`.
+- **Training with large derivatives (RTGEOMDL-236)** — Keep trainable controls and weights in FP32. Autocast and loss scaling cannot increase the range of an FP16 leaf gradient. A finite FP32 output can still yield an infinite FP16 gradient, especially when summing derivatives across samples or sharing weights across a batch. Gradients are never clipped to fit the leaf.
+
+For example, create the FP32 parameters **before** constructing the optimizer and pass them directly to the layer. Casting an FP16 parameter inside the forward pass still sends its gradient back to the FP16 leaf.
+
+```python
+ctrl = torch.nn.Parameter(initial_ctrl.detach().float())
+weights = torch.nn.Parameter(initial_weights.detach().float())
+optimizer = torch.optim.Adam([ctrl, weights])
+with torch.amp.autocast(ctrl.device.type, dtype=torch.float16):
+    loss = layer(ctrl, weights).sum()  # layer configured with out_dtype=torch.float32
+loss.backward()
+```
 
 ### 4. Positive Weights and `validate_weights` (`RTGEOMDL-133`)
 
