@@ -2971,3 +2971,31 @@ fn regular_curve_point_seed_range() {
         }
     }
 }
+
+#[test]
+fn linear_projection_weights_ignore_geometric_seeds() {
+    let curve = NurbsCurve::from_points(
+        1,
+        &[[34., 32.], [33., 32.], [32., 288.]],
+        vec![0., 0., 0.625, 1., 1.],
+        Some(vec![2., 1., 1.]),
+    )
+    .unwrap();
+    let x = [33.5, 32.25, 34.25, 32.25];
+    let a = curve.project_points_batch(&x, None, None).unwrap();
+    assert_eq!(a.converged, [true, true]);
+    for q in [2f64.powi(50), -2f64.powi(50)] {
+        let gd = [-q, q];
+        let gu = [q.signum(), -q.signum()];
+        let only = project_curve_distance_vjp(&curve, &x, &a.params, &gd, false).unwrap();
+        assert_eq!(only.grad_weights.unwrap(), [0.; 3]);
+        let full = project_curve_vjp(
+            &curve, &x, &a.params, Some(&gu), None, Some(&gd), false,
+        )
+        .unwrap();
+        let dw = full.grad_weights.unwrap();
+        assert!((dw[0] - gu[0] * 5. / 72.).abs() < 2e-15);
+        assert!((dw[1] + gu[0] * 5. / 36.).abs() < 2e-15);
+        assert_eq!(dw[2], 0.);
+    }
+}

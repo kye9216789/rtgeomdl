@@ -487,6 +487,69 @@ fn scaled_cos_dot(a: &[f64], b: &[f64], a_norm: f64, b_norm: f64) -> f64 {
     acc
 }
 
+// The low-level VJPs also accept arbitrary supplied parameters. Only use
+// line invariance for a regular interior foot, never for a knot, a collapsed
+// chord or an off-stationary iterate. Use the same relative tolerance as KKT.
+fn regular_line_foot(
+    curve: &NurbsCurve,
+    span: usize,
+    u: f64,
+    residual: &[f64],
+    chord: &mut [f64],
+) -> bool {
+    let knots = curve.knots();
+    let Some(w) = curve.weights() else {
+        return false;
+    };
+    if !(knots[span] < u && u < knots[span + 1] && w[span - 1] > 0.0 && w[span] > 0.0) {
+        return false;
+    }
+    let dim = curve.dim();
+    let p = curve.ctrlpts();
+    for (d, v) in chord.iter_mut().enumerate() {
+        *v = p[span * dim + d] - p[(span - 1) * dim + d];
+    }
+    let length = safe_norm(chord);
+    let dist = safe_norm(residual);
+    if !length.is_finite() || length == 0.0 || !dist.is_finite() {
+        return false;
+    }
+    let cosine = scaled_cos_dot(chord, residual, length, dist).abs();
+    // Near contact, rounding the rational point by a few ulps of the chord
+    // can dominate the cosine. Bound the tangential defect in length units.
+    cosine <= KKT_ACTIVE_REL_TOL || cosine * dist <= 16.0 * f64::EPSILON * length
+}
+
+// At fixed Euclidean fraction the inverse rational map has derivatives
+// (u-a)(b-u)/(b-a) times (1/w_left, -1/w_right). Retain exponent range
+// through the span factors, seed and weight division.
+fn add_line_parameter_weights(
+    curve: &NurbsCurve,
+    span: usize,
+    u: f64,
+    gu: f64,
+    grad: &mut [f64],
+) {
+    let w = curve.weights().unwrap();
+    let knots = curve.knots();
+    let left = u - knots[span];
+    let right = knots[span + 1] - u;
+    // Divide the larger interval first so its fraction lies in [1/2, 1].
+    let slope = left.min(right) * (left.max(right) / (knots[span + 1] - knots[span]));
+    let seeded = gu * slope;
+    if slope.is_normal() && seeded.is_normal() {
+        grad[span - 1] += seeded / w[span - 1];
+        grad[span] -= seeded / w[span];
+        return;
+    }
+    let s = ScaledF64::from_f64;
+    let a = s(curve.knots()[span]);
+    let b = s(curve.knots()[span + 1]);
+    let slope = s(gu).mul(s(u).sub(a)).mul(b.sub(s(u))).div(b.sub(a));
+    grad[span - 1] += slope.div(s(w[span - 1])).to_f64();
+    grad[span] -= slope.div(s(w[span])).to_f64();
+}
+
 pub fn project_curve_distance_vjp(
     curve: &NurbsCurve,
     targets: &[f64],
@@ -608,6 +671,7 @@ pub fn project_curve_distance_vjp(
             if gc_vec.iter().all(|&v| v == 0.0) {
                 continue;
             }
+            let invariant = p == 1 && regular_line_foot(curve, span, u, &r_vec, &mut c_alt);
             r_vec.copy_from_slice(&gc_vec);
 
             match weights {
@@ -634,7 +698,9 @@ pub fn project_curve_distance_vjp(
                         let mut g_dot_diff = 0.0_f64;
                         for (d, &gc_d) in r_vec.iter().enumerate() {
                             grad_p[base + d] += rj * gc_d;
-                            g_dot_diff += gc_d * (ctrlpts[base + d] - c_pt[d]);
+                            if !invariant {
+                                g_dot_diff += gc_d * (ctrlpts[base + d] - c_pt[d]);
+                            }
                         }
                         if g_dot_diff != 0.0 {
                             gw[cidx] += scale_w((nb * g_dot_diff) / w0_val, w_div);
@@ -1214,6 +1280,18 @@ pub fn project_curve_vjp(
                 }
             }
 
+            let mut row_weights = grad_w.as_deref_mut();
+            if p == 1 && is_rat && !is_clamped && !singular[local] {
+                let span = find_span_from_hint(num_ctrlpts - 1, p, u, curve.knots(), hint);
+                if regular_line_foot(curve, span, u, &r_vec, &mut diff_buf) {
+                    // Point and envelope seeds cannot change the line foot via
+                    // weights. Separate gu before large terms can cancel it.
+                    if gu != 0.0 {
+                        add_line_parameter_weights(curve, span, u, gu, row_weights.unwrap());
+                    }
+                    row_weights = None;
+                }
+            }
             if gc0.iter().any(|&v| v != 0.0) || gc1.iter().any(|&v| v != 0.0) {
                 accumulate_curve_ders1_ctrl_vjp(
                     curve,
@@ -1226,7 +1304,7 @@ pub fn project_curve_vjp(
                     &mut nders,
                     &mut hint,
                     &mut grad_p,
-                    grad_w.as_deref_mut(),
+                    row_weights,
                 )?;
             }
         }

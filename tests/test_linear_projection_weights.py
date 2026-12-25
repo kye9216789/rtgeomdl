@@ -1,0 +1,108 @@
+"""Weight changes reparameterize the active line without moving its foot."""
+import numpy as np
+import pytest
+
+import rtgeomdl as rt
+
+
+def segment(reverse):
+    p = np.array([[0., 256.], [1., 0.], [2., 0.]]) + [32., 32.]
+    w = np.array([1., 1., 2.])
+    if reverse:
+        p, w = p[::-1].copy(), w[::-1].copy()
+    x = np.array([[1.5, .25], [2.25, .25]]) + [32., 32.]
+    # Non-unit domain, unequal spans. The second target is strictly pinned.
+    return x, p, w, [-2., -2., .5, 2., 2.]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("sign", [-1., 1.])
+@pytest.mark.parametrize("squared", [True, False])
+def test_linear_inverse_and_invariance(reverse, sign, squared):
+    x, p, w, k = segment(reverse)
+    c = rt.NurbsCurve(1, p, k, w)
+    result = c.project_points_batch(x)
+    assert all(result.converged)
+    u = result.params
+    gu = np.array([sign, -sign])
+    gd = -gu * 2.**50
+    gy = np.column_stack([-gd, gd])
+    ref = sign * (2.5 if reverse else 1.5) * (2 / 9) * np.array([0., 1., -.5])
+    if reverse:
+        ref = -ref[::-1]
+    for a, b, d in [(None, gy, None), (None, None, gd), (gu, None, None), (gu, gy, gd)]:
+        v = rt.project_curve_vjp(c, x, u, grad_u=a, grad_points=b, grad_dist=d,
+                                 squared_dist=squared)
+        assert v.clamped.tolist() == [False, True] and not any(v.singular)
+        if a is None:
+            np.testing.assert_array_equal(v.grad_weights, np.zeros(3))
+        else:
+            np.testing.assert_allclose(v.grad_weights, ref, atol=0., rtol=2e-14)
+    only = rt.project_curve_distance_vjp(c, x, u, gd, squared=squared)
+    np.testing.assert_array_equal(only.grad_weights, np.zeros(3))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("mask", [4, 5, 6, 7])
+def test_partial_weight_masks(device, mask):
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    x, p, w, k = segment(True)
+    args = [torch.tensor(v, device=device, requires_grad=bool(mask & (1 << j)))
+            for j, v in enumerate((x, p, w))]
+    active = [a for a in args if a.requires_grad]
+    u, y, d = ops.project_curve(*args[:2], k, 1, args[2])
+    s = u.new_tensor([1., -1.])
+    q = s * 2.**50
+    dw = torch.autograd.grad((u, y, d), active, (s, torch.stack((q, -q), -1), -q))[-1]
+    torch.testing.assert_close(dw, u.new_tensor([5 / 18, -5 / 9, 0.]), rtol=2e-14, atol=0.)
+    only = ops.project_curve_distance(*args[:2], k, 1, args[2])
+    dw = torch.autograd.grad(only, active, q)[-1]
+    torch.testing.assert_close(dw, torch.zeros_like(dw), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("offset", [0., 1e-12, 1e-8, 1e-5])
+def test_roundoff_at_close_line_foot(offset):
+    c = rt.NurbsCurve(1, np.array([[0., 0.], [1., 0.]]), [0., 0., 1., 1.],
+                     np.array([1., 2.]))
+    x = np.array([[.5, offset]])
+    a = c.project_points_batch(x)
+    assert a.converged[0]
+    v = rt.project_curve_vjp(c, x, a.params, grad_points=np.array([[2.**50, 0.]]))
+    d = rt.project_curve_distance_vjp(c, x, a.params, np.array([2.**50]))
+    for row in (v, d):
+        np.testing.assert_array_equal(row.grad_weights, [0., 0.])
+
+
+def test_arbitrary_supplied_parameter_and_collapsed_line():
+    k, w = [0., 0., 1., 1.], np.array([1., 2.])
+    x, u = np.array([[.1, .5]]), np.array([.25])
+    line = rt.NurbsCurve(1, np.array([[0., 0.], [2., 0.]]), k, w)
+    # At this unresolved parameter Cx=.8. Keep the fixed-parameter envelope.
+    only = rt.project_curve_distance_vjp(line, x, u, np.ones(1))
+    ref = (.7 / np.hypot(.7, .5)) * np.array([-.48, .24])
+    np.testing.assert_allclose(only.grad_weights, ref, rtol=1e-14, atol=0.)
+    full = rt.project_curve_vjp(line, x, u, grad_dist=np.ones(1))
+    np.testing.assert_allclose(full.grad_weights, ref, rtol=1e-14, atol=0.)
+    flat = rt.NurbsCurve(1, np.zeros((2, 2)), k, w)
+    singular = rt.project_curve_vjp(flat, x, u, grad_u=np.ones(1))
+    assert singular.singular[0]
+    np.testing.assert_array_equal(singular.grad_weights, np.zeros(2))
+    with pytest.raises(ValueError, match="non-finite"):
+        rt.project_curve_vjp(line, x, u, grad_u=np.array([np.inf]))
+
+
+def test_inverse_weight_range_and_true_overflow():
+    p = np.array([[0., 0.], [1., 0.]])
+    x = np.array([[.5, .25]])
+    # gu * width would underflow before division by the equal weights.
+    h, weight = 2.**-700, 2.**-500
+    c = rt.NurbsCurve(1, p, [0., 0., h, h], np.array([weight, weight]))
+    v = rt.project_curve_vjp(c, x, np.array([h / 2]), grad_u=np.array([weight]))
+    assert not v.singular[0]
+    np.testing.assert_array_equal(v.grad_weights, [h / 4, -h / 4])
+    c = rt.NurbsCurve(1, p, [0., 0., 1., 1.], np.full(2, 2.**-1030))
+    with pytest.raises(ValueError, match="non-finite.*grad_weights"):
+        rt.project_curve_vjp(c, x, np.array([.5]), grad_u=np.ones(1))
