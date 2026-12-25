@@ -61,7 +61,25 @@ from rtgeomdl.torch._triton_kernels import (
 _TRITON_F64_PREWARM_MAX_BYTES: int = 4 * 1024 * 1024
 
 
-class NurbsCurveLayer(nn.Module):
+class _FixedBasisLayer(nn.Module):
+    """Derived device copies are local to this module instance."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._fp64_basis: dict[str, Tensor] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        state.pop("_fp64_basis", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        # Also accept whole-module checkpoints predating the cache.
+        self._fp64_basis = {}
+
+
+class NurbsCurveLayer(_FixedBasisLayer):
     col_indices: Tensor
     basis_vals: Tensor
     dense_basis: Tensor | None
@@ -271,6 +289,7 @@ class NurbsCurveLayer(nn.Module):
         )
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsCurveLayer:
+        self._fp64_basis.clear()
         super()._apply(fn, recurse=recurse)
         self._triton_idx_cache.clear()
         self._triton_val_cache.clear()
@@ -506,7 +525,7 @@ class NurbsCurveLayer(nn.Module):
         return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)
 
 
-class NurbsSurfaceLayer(nn.Module):
+class NurbsSurfaceLayer(_FixedBasisLayer):
     _scatter_basis: Tensor | None
     _scatter_windows: Tensor | None
     _scatter_order: Tensor | None
@@ -735,6 +754,7 @@ class NurbsSurfaceLayer(nn.Module):
         self._scatter_basis = None
         self._scatter_windows = None
         self._scatter_order = None
+        self._fp64_basis.clear()
         super()._apply(fn, recurse=recurse)
         self.u_indices = _restore_int_buffer(self.u_indices, self._u_indices_np)
         self.v_indices = _restore_int_buffer(self.v_indices, self._v_indices_np)

@@ -56,6 +56,34 @@ The result uses `out_dtype` when supplied. Otherwise it uses the promoted
 dtype of the control points and optional weights. A leaf tensor's gradient
 uses the leaf's own dtype even when the output has higher precision.
 
+**Compiling fixed curves and surfaces.** For repeated FP64 evaluation,
+construct the layer on the input device with `dtype=torch.float64` or call
+`layer.double()` before compilation. Matching FP32 buffers and inputs also
+avoid mixed-precision basis transfers.
+
+If you need to keep FP32 buffers and use FP64 inputs, run one ordinary eager
+call on the final device before compiling. Use representative controls and
+weights with the same dtypes as the compiled call. Omit the weights argument
+for a nonrational layer.
+
+```python
+with torch.inference_mode():
+    layer(ctrl64, weights64)
+compiled = torch.compile(layer, fullgraph=True)
+points = compiled(ctrl64, weights64)
+```
+
+The eager call caches exact FP64 coefficients from the original setup for
+the selected dense, packed or banded basis. Gradients still work outside
+inference mode. This cache costs eight bytes per coefficient and is excluded
+from checkpoints. Repeat warmup after moving, converting or reloading the
+layer. A cold compiled call leaves the cache empty, so each execution can
+rebuild the basis and repeat host-to-device transfers on CUDA. Compiling
+with `fullgraph=True` alone does not prevent those transfers. Warming
+the cache after a compiled call can trigger recompilation and consume
+another graph specialization. Triton uses
+its own cache, and deterministic dense chunks are built separately.
+
 This quadratic has control values `[0, 0, 1]` over a span of length
 `h = 1/256`. Its second derivative is `2 / h**2 = 131072`, above the
 FP16 maximum of 65,504. Each line prints the derivative and whether

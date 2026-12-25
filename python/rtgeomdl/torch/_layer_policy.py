@@ -11,6 +11,12 @@ from torch import Tensor, nn
 from rtgeomdl.torch._common import _accum_dtype, _promote_dtypes, _require_same_device
 
 
+try:
+    from torch.compiler import is_compiling as _is_compiling
+except ImportError:  # Torch 2.2
+    from torch._dynamo import is_compiling as _is_compiling
+
+
 def _plan_dtype(dtype: torch.dtype, out_dtype: torch.dtype | None) -> torch.dtype:
     dtype = _accum_dtype(dtype)
     return dtype if out_dtype is None else torch.promote_types(dtype, _accum_dtype(out_dtype))
@@ -59,6 +65,28 @@ def _select_buf(
         or (acc_dtype == torch.float32 and buf.dtype in (torch.float16, torch.bfloat16))
     ):
         return buf.to(device=dev, dtype=acc_dtype)
+    if buf.dtype == torch.float32 and acc_dtype == torch.float64 and dev.type != "meta":
+        # A plan has one snapshot per active axis. Replace its device copy
+        # rather than retaining a history of devices or caching dense chunks.
+        cached = owner._fp64_basis.get(snap_attr)
+        if cached is None or cached.device != dev:
+            snapshot = getattr(owner, snap_attr)
+            if dev.type == "cuda":
+                # The blocking upload already owns storage. An extra async
+                # clone could still be pending when another stream reads it.
+                with torch.inference_mode(False):
+                    cached = torch.from_numpy(snapshot).to(device=dev, dtype=acc_dtype)
+            else:
+                cached = _buffer_from_numpy(snapshot, dev, acc_dtype)
+            # A compiled call can itself run under grad. Only publish plain
+            # eager tensors, never trace outputs or transient wrappers.
+            if (
+                not _is_compiling()
+                and type(cached) is Tensor
+                and not torch._C._functorch.is_functorch_wrapped_tensor(cached)
+            ):
+                owner._fp64_basis[snap_attr] = cached
+        return cached
     return _buffer_from_numpy(getattr(owner, snap_attr), dev, acc_dtype)
 
 
