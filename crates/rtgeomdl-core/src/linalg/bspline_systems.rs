@@ -236,6 +236,51 @@ pub fn normal_equations_banded(
     Ok(ntn)
 }
 
+// Evaluate in span coordinates. Adding a Gauss offset to a large absolute
+// knot can move a node by a significant fraction of a short span.
+fn for_each_fairness_node(
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+    mut visit: impl FnMut(usize, f64, &[f64]) -> Result<(), NurbsError>,
+) -> Result<(), NurbsError> {
+    let order = degree - 1;
+    let panels = order.div_ceil(16);
+    let rule = gauss_legendre_half_rule(order.min(16))?;
+    let mut ders = vec![0.0; 3 * (degree + 1)];
+    let mut scratch = DersBasisScratch::new(degree);
+    let mut local = Vec::with_capacity(2 * (degree + 1));
+    for span in degree..num_ctrlpts {
+        let a = knots[span];
+        let width = knots[span + 1] - a;
+        if width <= 0.0 {
+            continue;
+        }
+        let first = span - degree;
+        local.clear();
+        local.extend(knots[first..=span + degree + 1].iter().map(|k| k - a));
+        // Every local window has the same span index but different denominators.
+        scratch.invalidate_cache();
+        for panel in 0..panels {
+            let half = 0.5 / panels as f64;
+            let mid = (panel as f64 + 0.5) / panels as f64;
+            for &(xi, wi) in rule {
+                let mut node = |alpha: f64| {
+                    ders_basis_funs_with_scratch(
+                        degree, alpha * width, degree, 2, &local, &mut ders, &mut scratch,
+                    );
+                    visit(first, half * wi * width, &ders[2 * (degree + 1)..])
+                };
+                node(mid - half * xi)?;
+                if xi != 0.0 {
+                    node(mid + half * xi)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn fairness_matrix_banded(
     knots: &[f64],
     degree: usize,
@@ -256,79 +301,14 @@ pub fn fairness_matrix_banded(
         return Ok(energy);
     }
 
-    let req_order = degree - 1;
-    let sub_panels = req_order.div_ceil(16);
-    let gl_order = req_order.min(16);
-    let half_rule = gauss_legendre_half_rule(gl_order)?;
-    let mut ders = vec![0.0_f64; 3 * (degree + 1)];
-    let mut basis_scratch = DersBasisScratch::new(degree);
-    let d2_off = 2 * (degree + 1);
-
-    let accumulate_node = |span: usize,
-                           u: f64,
-                           w_quad: f64,
-                           ders_buf: &mut [f64],
-                           scratch: &mut DersBasisScratch,
-                           out: &mut SymBandedMatrix|
-     -> Result<(), NurbsError> {
-        let col_start = span - degree;
-        ders_basis_funs_with_scratch(span, u, degree, 2, knots, ders_buf, scratch);
-        let d2 = &ders_buf[d2_off..d2_off + degree + 1];
-        for i in 0..=degree {
-            let row = col_start + i;
-            let w_di = w_quad * d2[i];
+    for_each_fairness_node(knots, degree, num_ctrlpts, |first, w, d2| {
+        for (i, &di) in d2.iter().enumerate() {
             for (j, &dj) in d2.iter().enumerate().take(i + 1) {
-                let col = col_start + j;
-                out.add_lower(row, col, w_di * dj)?;
+                energy.add_lower(first + i, first + j, w * di * dj)?;
             }
         }
         Ok(())
-    };
-
-    for span in degree..num_ctrlpts {
-        let a = knots[span];
-        let b = knots[span + 1];
-        if b <= a {
-            continue;
-        }
-        let panel_len = (b - a) / sub_panels as f64;
-        for panel in 0..sub_panels {
-            let pa = a + panel as f64 * panel_len;
-            let pb = if panel + 1 == sub_panels {
-                b
-            } else {
-                pa + panel_len
-            };
-            let half = 0.5 * (pb - pa);
-            let mid = 0.5 * (pa + pb);
-
-            for &(xi, wi) in half_rule {
-                let w_quad = half * wi;
-                if xi == 0.0 {
-                    accumulate_node(span, mid, w_quad, &mut ders, &mut basis_scratch, &mut energy)?;
-                } else {
-                    let dx = half * xi;
-                    accumulate_node(
-                        span,
-                        mid - dx,
-                        w_quad,
-                        &mut ders,
-                        &mut basis_scratch,
-                        &mut energy,
-                    )?;
-                    accumulate_node(
-                        span,
-                        mid + dx,
-                        w_quad,
-                        &mut ders,
-                        &mut basis_scratch,
-                        &mut energy,
-                    )?;
-                }
-            }
-        }
-    }
-
+    })?;
     Ok(energy)
 }
 
@@ -366,54 +346,14 @@ pub(crate) fn fairness_sqrt_bands(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let req_order = degree - 1;
-    let sub_panels = req_order.div_ceil(16);
-    let gl_order = req_order.min(16);
-    let half_rule = gauss_legendre_half_rule(gl_order)?;
-    let mut ders = vec![0.0_f64; 3 * (degree + 1)];
-    let mut basis_scratch = DersBasisScratch::new(degree);
-    let d2_off = 2 * (degree + 1);
-    let mut rows: Vec<f64> = Vec::new();
+    let mut rows = Vec::new();
     let mut starts = Vec::new();
-
-    let mut push_node = |span: usize, u: f64, w_quad: f64| {
-        let sqrt_w = w_quad.sqrt();
-        let col_start = span - degree;
-        ders_basis_funs_with_scratch(span, u, degree, 2, knots, &mut ders, &mut basis_scratch);
-        let d2 = &ders[d2_off..d2_off + degree + 1];
-        starts.push(col_start);
+    for_each_fairness_node(knots, degree, num_ctrlpts, |first, w, d2| {
+        starts.push(first);
+        let sqrt_w = w.sqrt();
         rows.extend(d2.iter().map(|&di| sqrt_w * di));
-    };
-
-    for span in degree..num_ctrlpts {
-        let a = knots[span];
-        let b = knots[span + 1];
-        if b <= a {
-            continue;
-        }
-        let panel_len = (b - a) / sub_panels as f64;
-        for panel in 0..sub_panels {
-            let pa = a + panel as f64 * panel_len;
-            let pb = if panel + 1 == sub_panels {
-                b
-            } else {
-                pa + panel_len
-            };
-            let half = 0.5 * (pb - pa);
-            let mid = 0.5 * (pa + pb);
-            for &(xi, wi) in half_rule {
-                let w_quad = half * wi;
-                if xi == 0.0 {
-                    push_node(span, mid, w_quad);
-                } else {
-                    let dx = half * xi;
-                    push_node(span, mid - dx, w_quad);
-                    push_node(span, mid + dx, w_quad);
-                }
-            }
-        }
-    }
-
+        Ok(())
+    })?;
     Ok((rows, starts))
 }
 

@@ -727,6 +727,7 @@ fn accumulate_fairness_knot_vjp(
     let r_min_all = degree + 1;
     let r_max_all = num_ctrlpts - 1;
 
+    let mut local = Vec::with_capacity(2 * p1);
     for span in degree..num_ctrlpts {
         let a = knots[span];
         let b = knots[span + 1];
@@ -740,6 +741,10 @@ fn accumulate_fairness_knot_vjp(
         }
         let first = span - degree;
         let span_len = b - a;
+        // Translate primal values by a fixed origin. The knot and node
+        // tangents remain in the original coordinates.
+        local.clear();
+        local.extend(knots[first..=span + degree + 1].iter().map(|k| k - a));
 
         for panel in 0..sub_panels {
             let p_a_frac = panel as f64 * inv_sub;
@@ -761,7 +766,7 @@ fn accumulate_fairness_knot_vjp(
                 };
                 let n_nodes = if xi == 0.0 { 1 } else { 2 };
                 for &alpha in &alphas[..n_nodes] {
-                    let t_q = a + alpha * span_len;
+                    let t_q = alpha * span_len;
                     for (r, gk_slot) in grad_knots.iter_mut().enumerate().take(r_hi + 1).skip(r_lo) {
                         let du_tan = if r == span {
                             1.0 - alpha
@@ -778,13 +783,13 @@ fn accumulate_fairness_knot_vjp(
                             0.0
                         };
                         ders_basis_funs_knot_tangent(
-                            span,
+                            degree,
                             t_q,
                             du_tan,
                             degree,
                             2,
-                            knots,
-                            r,
+                            &local,
+                            r - first,
                             &mut ders_v,
                             &mut ders_t,
                         );
