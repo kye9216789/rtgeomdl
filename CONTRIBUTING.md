@@ -85,3 +85,49 @@ of release jobs using the PyPI or GitHub release actions or direct `cargo publis
 lines. Extend the recognizer when introducing a different publication mechanism.
 Update it alongside intentional workflow changes. It does not execute Actions
 or establish hosted runner availability.
+
+## Single-span precision checks
+
+Run `python -m pytest -q tests/test_curve_precision.py` with Torch and the
+matching extension. These small CPU and MPS cases check values and first-order
+pullbacks on a clamped unit Bézier span. They require no training. The
+[reference](tests/bernstein_reference.py) uses exact fractions of the **quantized**
+controls, weights, parameters and output cotangent. Pass the cotangent directly
+to `autograd.grad` to avoid another rounded reduction. Only dynamic evaluation
+has a parameter leaf. Check output and individual gradient dtypes even under AMP.
+
+The prospective #252 policy uses the following componentwise screen for
+ordinary, finite, normal arithmetic. For degree `p`, `n=p+1` controls, `m`
+samples and `d` coordinates, charge two operations per dot-product term.
+Use `b=4p+1` for basis recurrence and storage, `h=b+2n+5` for normalization,
+homogeneous lift and contraction, and `q=2h+2` for the quotient. These depths
+are first-order estimates, not error guarantees for arbitrary splines.
+
+| Component | Polynomial depth | Rational depth |
+| --- | --- | --- |
+| Value | b+2n | q |
+| Control VJP | b+2m | h+b+2m+6 |
+| Weight VJP | N/A | q+h+b+2m+2d+8 |
+| Parameter VJP | b+2n+2d+3 | q+h+b+2n+2d+8 |
+
+For each component use its absolute term sum `S` before cancellation. For
+example, with normalized positive basis rows `R`, the value scale is
+`H=R @ abs(P)`, and the control scale is `R.T @ abs(seed)`. Bound the
+weight derivative's difference by `abs(P)+H`. In the parameter derivative,
+add the two lower-degree Bernstein terms when bounding their difference.
+
+Let `u=eps/2` for each dtype and `E=S*k*u_A/(1-k*u_A)` for depth `k`
+with `k*u_A < 1`. Fixed computation uses accumulation dtype `A` at least
+FP32 and as wide as the inputs and requested return. The dynamic bridge uses
+FP64. Compare each absolute error against `E + u64*abs(ref)`. Only for a
+narrower output or leaf `T`, add `u_T*(abs(ref)+E) + minsub_T/2`. Keep the
+original reference allowance even though the comparator now stays exact.
+Do not tune this budget to observed maxima.
+
+Reject nonfinite results. Classify range before converting to floats, even
+when only the scale exceeds FP64. When `E >= abs(ref) > 0`, the absolute
+test still applies but relative precision is unresolved. Distinguish an exact
+structural zero from cancellation. Keep subnormal, overflow and extreme
+intermediate cases separate. In particular, #268 tracks finite endpoints
+corrupted by homogeneous overflow and gradient contamination. The normal
+screen does not certify these cases or device residency.
