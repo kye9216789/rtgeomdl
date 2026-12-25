@@ -23,7 +23,6 @@ from rtgeomdl.torch._common import (
     _DENSE_BASIS_FORCED_MAX_ELEMS,
     _DENSE_BASIS_MAX_CTRL_F32,
     _DENSE_BASIS_MAX_ELEMS_F32,
-    _accum_dtype,
     _autocast_disabled_active,
     _is_functorch_tensor,
     _is_mps_deterministic,
@@ -172,44 +171,6 @@ def _build_block_basis(
     inv_perm = np.empty(m, dtype=np.int64)
     inv_perm[perm] = np.arange(m, dtype=np.int64)
     return permuted[0], permuted[1], perm, inv_perm
-
-
-def _restore_buffer_from_f64(buf: Tensor, snap: np.ndarray) -> Tensor:
-    if buf.device.type == "meta":
-        return buf
-    target_dtype = _accum_dtype(buf.dtype)
-    with torch.inference_mode(False):
-        if target_dtype in (torch.float32, torch.float64):
-            restored = (
-                torch.from_numpy(snap).to(dtype=target_dtype).to(device=buf.device).contiguous().clone()
-            )
-            if buf.dtype == target_dtype and not buf.is_inference():
-                buf.copy_(restored)
-                return buf
-            return restored
-        return buf.clone() if buf.is_inference() else buf
-
-
-def _restore_int_buffer(buf: Tensor, snap: np.ndarray) -> Tensor:
-    if buf.device.type == "meta":
-        return buf
-    with torch.inference_mode(False):
-        return torch.from_numpy(snap).to(device=buf.device, dtype=buf.dtype).contiguous().clone()
-
-
-def _select_basis_tensor(
-    buf: Tensor, snap: np.ndarray, dev: torch.device, acc_dtype: torch.dtype
-) -> Tensor:
-    needs_snap = (
-        (acc_dtype == torch.float64 and buf.dtype != torch.float64)
-        or (acc_dtype == torch.float32 and buf.dtype in (torch.float16, torch.bfloat16))
-    )
-    if needs_snap:
-        with torch.inference_mode(False):
-            return torch.from_numpy(snap).to(dtype=acc_dtype).to(device=dev).contiguous().clone()
-    if buf.device != dev or buf.dtype != acc_dtype:
-        return buf.to(device=dev, dtype=acc_dtype)
-    return buf
 
 
 def _normalize_weights_torch(w_w: Tensor, dims: int | tuple[int, ...]) -> Tensor:
