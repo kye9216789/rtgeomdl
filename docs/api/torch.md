@@ -255,7 +255,7 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 
 ## Tier 2: Dynamic Evaluation, Projection & Linear LSQ
 
-All Tier 2 PyTorch functions bridge to Rust `float64` VJP kernels and support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
+Tier 2 PyTorch functions use local CUDA evaluation where eligible and otherwise bridge to Rust `float64` VJP kernels. They support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
 
 ### Forward values used by backward
 
@@ -298,6 +298,27 @@ Both paths support first-order loss differentiation only. Interior ties
 use the right span and the upper endpoint uses the last nonempty left
 span. A jump has no two-sided derivative. Extreme seeds, intermediate
 overflow, cancellation and leaf rounding can still limit accuracy.
+
+### Dynamic CUDA surfaces
+
+Paired evaluation gathers the active control patch per sample. Grids expand
+the two one-dimensional basis matrices and contract one axis at a time.
+A grid with sample counts `m,n` and net shape `U,V` uses axis matrices of
+size `m*U + n*V`, plus intermediates of size `m*V` or `n*U` per batch and
+channel. It avoids an active patch for every grid point. Scattered work
+scales with the number of pairs times `(degree_u+1)*(degree_v+1)` per
+batch and channel. Tracked inputs retain local coefficients or evaluated
+partials for backward. Each call recomputes both axes from the supplied UVs.
+
+Both modes reuse the curve knot plans, degree and magnitude bounds, and
+one synchronous validation decision. Lower-precision parameters within
+the native endpoint snap tolerance use the endpoint derivative. Invalid
+inputs retain native diagnostics. Rational FP64 nets with a nonzero control
+magnitude below `2^-988` use native execution. To bound temporary storage,
+grids also use native execution when `max(m,n)*max(U,V) > 8*(U*V+m*n)`.
+These bounds do not guarantee accuracy for nearly cancelling sums, extreme
+cotangents or poorly conditioned rational derivatives. Use a fixed layer
+when UVs stay constant and their gradients are unnecessary.
 
 **Parameters & Returns**
 

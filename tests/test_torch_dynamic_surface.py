@@ -30,11 +30,14 @@ def _basis(x, k, degree):
 
 @pytest.mark.parametrize("layout", ["poly", "shared", "cross", "weights"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_changing_surface(device, layout, dtype):
+@pytest.mark.parametrize("grid", [False, True])
+def test_changing_surface(device, layout, dtype, grid):
     ku = np.array([0.]*3 + [.5, .5] + [1.]*3)
     kv = np.array([0.]*4 + [.25] + [1.]*4)
     u = _leaf(torch.tensor([0., .125, .5, 1.], device=device, dtype=dtype))
     v = _leaf(u.new_tensor([1., .5, .25, 0.]))
+    if grid:
+        v = v[:-1].detach().requires_grad_()
     p = _leaf(torch.arange(100, device=device, dtype=dtype).sin().view(2, 1, 5, 5, 2))
     w = _leaf(torch.arange(75, device=device, dtype=torch.double).cos().view(1, 3, 5, 5) + 2)
     if layout == "poly":
@@ -46,12 +49,17 @@ def test_changing_surface(device, layout, dtype):
     inputs = (u, v, p) if w is None else (u, v, p, w)
     for _ in range(2):
         a, b = _basis(u, ku, 2), _basis(v, kv, 3)
-        h = a[:, :, None] * b[:, None, :]
+        h = (a[:, None, :, None] * b[None, :, None, :] if grid
+             else a[:, :, None] * b[:, None, :])
+        if grid:
+            h = h.flatten(0, 1)
         if w is not None:
             h = h * w[..., None, :, :]
             h = h / h.sum((-1, -2), keepdim=True)
         ref = (h[..., None] * p.double()[..., None, :, :, :]).sum((-2, -3))
-        y = _try_surface(u, v, p, w, ku, kv, 2, 3)
+        if grid:
+            ref = ref.unflatten(-2, (u.numel(), v.numel()))
+        y = _try_surface(u, v, p, w, ku, kv, 2, 3, grid=grid)
         assert y.dtype == (dtype if w is None else torch.double)
         seed = torch.arange(y.numel(), device=device, dtype=y.dtype).cos().view(y.shape)
         seed = torch.stack((seed, seed), -1)[..., 0]
@@ -81,3 +89,65 @@ def test_paired_surface_edges(device):
     for bad in (u[:0], u + 1., u * float("inf")):
         assert _try_surface(u, bad, p, w, k, k, 1, 1) is None
     assert _try_surface(u, u, p, -w, k, k, 1, 1) is None
+
+
+@pytest.mark.parametrize("grid", [False, True])
+def test_surface_full_break_and_endpoint_snap(device, grid):
+    k = np.array([0., 0., .5, .5, 1., 1.])
+    eps = torch.finfo(torch.float32).eps
+    u = torch.tensor([-2*eps, .5, 1+2*eps], device=device, requires_grad=True, dtype=torch.float32)
+    v = u.detach().clone().requires_grad_()
+    p = u.new_tensor(np.add.outer([0., 1., 4., 2.], [0., 2., 8., 11.]))[..., None]
+    y = _try_surface(u, v, p, None, k, k, 1, 1, grid=grid)
+    du, dv = torch.autograd.grad(y.sum(), (u, v))
+    factor = 3 if grid else 1
+    assert y.flatten()[y.numel()//2].item() == 12.
+    torch.testing.assert_close(du, u.new_tensor([2., -4., -4.])*factor)
+    torch.testing.assert_close(dv, v.new_tensor([4., 6., 6.])*factor)
+    assert _try_surface(u - eps, v, p, None, k, k, 1, 1, grid=grid) is None
+
+
+@pytest.mark.parametrize("m,n,batch", [(0, 3, 1), (2, 0, 1), (0, 0, 1), (3, 2, 0)])
+def test_empty_surface_grid(device, m, n, batch):
+    k = np.array([0., 0., 1., 1.])
+    u = torch.zeros(m, device=device, requires_grad=True)
+    v = torch.ones(n, device=device, requires_grad=True)
+    p = _leaf(u.new_zeros((batch, 2, 2, 3)))
+    w = _leaf(u.new_ones((2, 2)))
+    y = _try_surface(u, v, p, w, k, k, 1, 1, grid=True)
+    assert y.shape == (batch, m, n, 3)
+    for g in torch.autograd.grad(y.sum(), (u, v, p, w)):
+        assert not g.count_nonzero()
+    assert _try_surface(u, v, p, -w, k, k, 1, 1, grid=True) is None
+
+
+@pytest.mark.parametrize("grid", [False, True])
+def test_public_surface_dispatch(device, grid, monkeypatch):
+    from rtgeomdl.torch import ops_eval
+
+    native = ops_eval._EvalSurfaceGridFn if grid else ops_eval._EvalSurfaceFn
+    fn = ops_eval.eval_surface_grid if grid else ops_eval.eval_surface
+    calls = []
+    original = native.apply
+
+    def bridge(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(native, "apply", bridge)
+    k = np.array([0., 0., 1., 1.])
+    p = torch.arange(4, device=device, dtype=torch.double).reshape(2, 2, 1)
+    u = p.new_tensor([.25, .75], requires_grad=True)
+    v = p.new_tensor([.5, .125], requires_grad=True)
+    y = fn(u, v, p, k, k, 1, 1)
+    ref = 2*u[:, None] + v if grid else 2*u + v
+    torch.testing.assert_close(y[..., 0], ref)
+    assert len(calls) == int(device == "cpu")
+    with pytest.raises(NotImplementedError, match="1st-order"):
+        torch.autograd.grad(y.sum(), u, create_graph=True)
+    calls.clear()
+    from rtgeomdl import DomainError
+
+    with pytest.raises(DomainError):
+        fn(u, v + 1., p, k, k, 1, 1)
+    assert len(calls) == 1

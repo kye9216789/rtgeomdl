@@ -86,19 +86,113 @@ class _Scattered(torch.autograd.Function):
         return axis(du), axis(dv), dp, dw, None, None
 
 
-def _surface_trusted(up, vp, u, v, p, w):
+def _dense_axis(plan, x, differentiate):
+    ids, row, derivative = _axis(plan, x, differentiate)
+
+    def expand(values):
+        return values.new_zeros((x.numel(), plan.n_ctrl)).scatter_(1, ids, values)
+
+    return expand(row), None if derivative is None else expand(derivative)
+
+
+def _product(a, b, net, *, first=None):
+    """Apply A and B along independent net axes, minimizing the first result."""
+    if first == "v" or (first is None and a.shape[0] * b.shape[1] > b.shape[0] * a.shape[1]):
+        return _product(b, a, net.transpose(-3, -2), first="u").transpose(-3, -2)
+    tmp = (a @ net.flatten(-2)).unflatten(-1, net.shape[-2:])
+    return b @ tmp
+
+
+class _Grid(torch.autograd.Function):
+    """Separable contractions. Never gather local patches per grid point."""
+
+    @staticmethod
+    def forward(ctx, u, v, p, w, up, vp):
+        a, da = _dense_axis(up, u, ctx.needs_input_grad[0])
+        b, db = _dense_axis(vp, v, ctx.needs_input_grad[1])
+        net = p.double()
+        weight = scale = None
+        if w is not None:
+            # Divide out the common scale before forming homogeneous data
+            # and seeding its transpose (including equal extreme weights).
+            scale = w.double().amax((-2, -1), keepdim=True)
+            weight = (w.double() / scale).unsqueeze(-1)
+            # Center homogeneous coordinates to avoid differentiating a
+            # large constant translation. Subtraction also snapshots p.
+            # Project zero onto each coordinate range. A remote large
+            # control must not erase a tiny endpoint by translation.
+            origin = net.amin((-3, -2), keepdim=True).clamp_min(0) + net.amax(
+                (-3, -2), keepdim=True).clamp_max(0)
+            net = net - origin
+            weighted, channel = torch.broadcast_tensors(net * weight, weight)
+            data = torch.cat((weighted, channel[..., :1]), -1)
+        else:
+            data = net
+        value = _product(a, b, data)
+        den = None
+        if weight is not None:
+            den = value[..., -1:]
+            value = value[..., :-1] / den
+
+        def tangent(left, right, axis):
+            # Difference controls before interpolation on the other axis.
+            partial = _product(left, right, data, first=axis)
+            if den is None:
+                return partial
+            return (partial[..., :-1] - value * partial[..., -1:]) / den
+
+        du = tangent(da, b, "u") if da is not None else None
+        dv = tangent(a, db, "v") if db is not None else None
+        ctx.pshape = p.shape
+        ctx.wshape = None if w is None else w.shape
+        need_w = ctx.needs_input_grad[3]
+        ctx.save_for_backward(a, b, du, dv, weight, scale, den, net if need_w else None,
+                              value if need_w else None)
+        result = value if weight is None else value + origin
+        return result.to(_promote_dtypes(u, v, p, w))
+
+    @staticmethod
+    def backward(ctx, grad):
+        _reject_higher_order_autograd("eval_surface_grid", "NurbsSurfaceLayer")
+        a, b, du, dv, weight, scale, den, net, value = ctx.saved_tensors
+        g = grad.double()
+        if du is not None:
+            du = (du * g).sum((-1, -2)).sum_to_size(a.shape[0])
+        if dv is not None:
+            dv = (dv * g).sum((-1, -3)).sum_to_size(b.shape[0])
+        dp = dw = None
+        if ctx.needs_input_grad[2] or net is not None:
+            seed = g if den is None else g / den
+            adjoint = _product(a.T, b.T, seed)
+            if ctx.needs_input_grad[2]:
+                dp = adjoint if weight is None else adjoint * weight
+                dp = dp.sum_to_size(ctx.pshape)
+            if net is not None:
+                scalar = (seed * value).sum(-1, keepdim=True)
+                dw = (adjoint * net).sum(-1) - _product(a.T, b.T, scalar).squeeze(-1)
+                dw = (dw / scale).sum_to_size(ctx.wshape)
+        return du, dv, dp, dw, None, None
+
+
+def _surface_trusted(up, vp, u, v, p, w, *, grid=False):
     """Prevalidated resident inputs. No host decision or sample caching."""
-    return _Scattered.apply(u, v, p, w, up, vp)
+    return (_Grid if grid else _Scattered).apply(u, v, p, w, up, vp)
 
 
-def _try_surface(u, v, p, w, ku, kv, pu, pv):
+def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
     """One checked decision. Delegate invalid and extreme data to native."""
-    if (u.ndim != 1 or v.ndim != 1 or u.numel() != v.numel()
+    if (u.ndim != 1 or v.ndim != 1 or (not grid and u.numel() != v.numel())
             or p.ndim < 3 or not p.shape[-1] or not (1 <= pu <= 8 and 1 <= pv <= 8)):
         return None
     nu, nv = p.shape[-3:-1]
     if nu <= pu or nv <= pv or ku.size != nu + pu + 1 or kv.size != nv + pv + 1:
         return None
+    if grid:
+        # Bound dense axis rows and either contraction intermediate by
+        # the combined net and output sizes for very thin grids.
+        m, n = u.numel(), v.numel()
+        if max(m, n) * max(nu, nv) > 8 * (nu*nv + m*n):
+            return None
     if w is not None:
         if w.shape[-2:] != (nu, nv):
             return None
@@ -126,4 +220,4 @@ def _try_surface(u, v, p, w, ku, kv, pu, pv):
             ok = ok & ((magnitude == 0) | (magnitude >= 2.**-988)).all()
     if not bool(ok):
         return None
-    return _surface_trusted(up, vp, u, v, p, w)
+    return _surface_trusted(up, vp, u, v, p, w, grid=grid)

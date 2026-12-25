@@ -727,13 +727,9 @@ def eval_surface_grid(
     degree_v: int,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalSurfaceGridFn.apply(
-        us,
-        vs,
-        ctrlpts,
-        weights,
-        _as_f64_1d(knots_u),
-        _as_f64_1d(knots_v),
-        int(degree_u),
-        int(degree_v),
-    )
+    args = (_as_f64_1d(knots_u), _as_f64_1d(knots_v), int(degree_u), int(degree_v))
+    if ctrlpts.is_cuda:
+        result = _try_surface(us, vs, ctrlpts, weights, *args, grid=True)
+        if result is not None:
+            return result
+    return _EvalSurfaceGridFn.apply(us, vs, ctrlpts, weights, *args)
