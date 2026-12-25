@@ -32,7 +32,7 @@ class Inputs:
     dv: np.ndarray | None
 
 
-def reference(case):
+def reference(case, *, alternate=False):
     """Dyadic data make the linear and bilinear contractions exact in FP32."""
     P = np.array([[2.0, -4.0], [6.0, 4.0]], np.float32)
     S = np.array([[2.0, -1.0], [-1.0, 4.0], [3.0, 2.0]], np.float32)
@@ -50,6 +50,10 @@ def reference(case):
         S = (np.arange(np.prod(shape) * 2).reshape(*shape, 2) % 7 - 3).astype(
             np.float32
         )
+    if alternate:
+        # A different pattern, not a scalar multiple of the first seed.
+        S = np.roll(S, 1, axis=0) + np.array([1.0, -2.0], np.float32)
+    if surface:
         Y = np.zeros_like(S)
         G = np.zeros_like(P)
         GU, GV = np.zeros_like(U), np.zeros_like(V)
@@ -260,6 +264,12 @@ def torch_probe(case, out_dir, index, data):
     )
 
 
+def pullback_reference(data, bridge):
+    if bridge and data.du is not None:
+        return data.controls, data.du, data.dv
+    return data.controls
+
+
 def jax_probe(case, out_dir, index, data):
     import jax as j
     import rtgeomdl.jax as api
@@ -268,8 +278,8 @@ def jax_probe(case, out_dir, index, data):
     gpu = index is not None
     surface = case != "curve"
     grid = case == "grid"
-    P, S, V = data.points, data.seed, data.v
-    Y, G, GU, GV = data.values, data.controls, data.du, data.dv
+    P, V, Y = data.points, data.v, data.values
+    references = (data, reference(case, alternate=True))
 
     devices = j.local_devices()
     require(not gpu or index < len(devices), "requested JAX device unavailable")
@@ -302,15 +312,16 @@ def jax_probe(case, out_dir, index, data):
         j.profiler.trace(str(out_dir)) if gpu else nullcontext()
     ):
         with j.profiler.TraceAnnotation("setup"):
-            x, u, s, vs = [j.device_put(v, device) for v in (P, U, S, V)]
+            x, u, vs = [j.device_put(v, device) for v in (P, U, V)]
+            seeds = tuple(j.device_put(r.seed, device) for r in references)
             fixed = (
                 api.make_surface_eval_fn(K, K, 1, 1, U, V, grid=grid)
                 if surface
                 else api.make_curve_eval_fn(K, 1, U)
             )
-        j.block_until_ready((x, u, s, vs))
+        j.block_until_ready((x, u, vs, *seeds))
         require(
-            all(v.devices() == {device} for v in (x, u, s, vs)),
+            all(v.devices() == {device} for v in (x, u, vs, *seeds)),
             "wrong JAX setup device",
         )
 
@@ -324,33 +335,38 @@ def jax_probe(case, out_dir, index, data):
             ("bridge", lambda z: dynamic(api, case, u, vs, z)),
             ("injected", injected),
         ]:
-            cases = [("infer", f, P if name == "injected" else Y)]
+            cases = [("infer", f)]
             if name == "bridge" and surface:
 
-                def pull(z):
+                def pull(z, seed):
                     return j.vjp(lambda b, c, d: dynamic(api, case, c, d, b), z, u, vs)[
                         1
-                    ](s)
+                    ](seed)
 
-                cases.append(("vjp", pull, (G, GU, GV)))
+                cases.append(("vjp", pull))
             elif name != "injected":
-                cases.append(("vjp", lambda z: j.vjp(f, z)[1](s)[0], G))
-            for phase, fn, ref in cases:
+                cases.append(("vjp", lambda z, seed: j.vjp(f, z)[1](seed)[0]))
+            for phase, fn in cases:
                 label = name + "/" + phase
+                vjp = phase == "vjp"
+                args = [(x, seed) if vjp else (x,) for seed in seeds]
                 with j.profiler.TraceAnnotation(label + "/trace"):
-                    graph = str(j.make_jaxpr(fn)(x))
+                    graph = str(j.make_jaxpr(fn)(*args[0]))
                     (out_dir / (name + "-" + phase + ".jaxpr")).write_text(graph)
-                    jit = j.jit(fn)
+                with j.profiler.TraceAnnotation(label + "/compile"):
+                    executable = j.jit(fn).lower(*args[0]).compile()
                 results = []
-                for rep in ("cold", "repeat1", "repeat2"):
+                for rep, seed_id in (("cold", 0), ("repeat1", 1), ("repeat2", 0)):
                     hits.clear()
+                    call_args = args[seed_id]
                     with j.profiler.TraceAnnotation(label + "/" + rep):
-                        y = jit(x)
+                        y = executable(*call_args)
                     with j.profiler.TraceAnnotation(label + "/drain"):
                         j.block_until_ready(y)
                         j.effects_barrier()
                     log(
                         label + "/" + rep,
+                        seed_id=seed_id if vjp else None,
                         runtime_callbacks=hits,
                         static_mentions=graph.count("pure_callback"),
                     )
@@ -361,13 +377,19 @@ def jax_probe(case, out_dir, index, data):
                         all(leaf.devices() == {device} for leaf in j.tree.leaves(y)),
                         "wrong result device",
                     )
-                    results.append(y)
+                    results.append((rep, seed_id, y))
                 with j.profiler.TraceAnnotation(label + "/verify"):
-                    for y in results:
+                    for rep, seed_id, y in results:
+                        if vjp:
+                            ref = pullback_reference(
+                                references[seed_id], name == "bridge"
+                            )
+                        else:
+                            ref = P if name == "injected" else Y
                         for i, (actual, target) in enumerate(
                             zip(j.tree.leaves(y), j.tree.leaves(ref), strict=True)
                         ):
-                            oracle(label + "/" + str(i), np.asarray(actual), target)
+                            oracle(f"{label}/{rep}/{i}", np.asarray(actual), target)
         with j.profiler.TraceAnnotation("explicit_get"):
             host = np.asarray(j.device_get(x))
         with j.profiler.TraceAnnotation("explicit_put"):

@@ -219,3 +219,18 @@ def test_offline_replay_preserves_other_results(tmp_path):
     assert result.returncode == 1
     first, second = map(json.loads, result.stdout.splitlines())
     assert "error" in first and "worker_events" in second
+
+
+@pytest.mark.parametrize("case", ["curve", "grid", "scattered"])
+def test_stale_cotangent_rejected(case):
+    probe = runpy.run_path(str(SCRIPT.with_name("trace_residency.py")))
+    first = probe["reference"](case)
+    second = probe["reference"](case, alternate=True)
+    for bridge in (False, True):
+        old = probe["pullback_reference"](first, bridge)
+        new = probe["pullback_reference"](second, bridge)
+        # A stale result must fail for every checked leaf, including du and dv.
+        pairs = zip(old, new, strict=True) if isinstance(old, tuple) else [(old, new)]
+        for stale, expected in pairs:
+            with pytest.raises(AssertionError, match="Arrays are not equal"):
+                probe["oracle"]("repeat1", stale, expected)

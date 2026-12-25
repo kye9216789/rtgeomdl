@@ -294,3 +294,20 @@ from setup, cold compilation, drains and verification. Require no host copies,
 callbacks or forced sync in fixed repeats. JAXPR mentions can exceed runtime
 callback counts, and the wrapper sees only `pure_callback`. A completion
 record alone cannot certify residency or cover an end-to-end training step.
+
+The fixed linear pullback can be constant-folded when both its basis and
+cotangent are closed over. A device copy of that result does not demonstrate
+a contraction. The JAX probe places two distinct FP32 cotangents in setup
+and passes them as runtime arguments for every fixed and bridge VJP. One
+executable per phase is lowered and compiled in `/compile`. Cold, repeat1
+and repeat2 call it with seed IDs 0, 1 and 0 respectively. After the drains,
+`/verify` checks each result against its own analytic NumPy reference.
+The fixed pullback can legitimately discard the control input.
+
+For fresh CUDA runs, inspect each fixed VJP JAXPR for a cotangent input after
+the semicolon. In XPlane correlate each repeat dispatch with its own GPU
+compute kernel using launch IDs or XLA operation metadata, including work
+that finishes during the drain. Reject copy-only or missing evidence.
+Exclude compilation, setup, verification and calibration activity. Check
+that no compilation or host transfer occurs in either fixed repeat. Retain
+the callback, explicit get/put and scalar controls for trace calibration.
