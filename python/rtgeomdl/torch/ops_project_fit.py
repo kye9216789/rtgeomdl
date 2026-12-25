@@ -26,8 +26,17 @@ from rtgeomdl.torch._common import (
     _promote_dtypes,
     _reject_higher_order_autograd,
     _require_same_device,
+    _snapshot_f64,
     _to_f64_numpy,
 )
+
+
+def _saved_projection_param(values: np.ndarray, device: torch.device, dtype: torch.dtype) -> np.ndarray:
+    # _from_numpy_device_dtype can expose writable batched parameters directly
+    # to the caller. Read-only native outputs and converted outputs are isolated.
+    if device.type == "cpu" and dtype == torch.float64 and values.flags.writeable:
+        return values.copy()
+    return values
 
 
 class _ProjectCurveDistanceFn(torch.autograd.Function):
@@ -73,7 +82,7 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
         )
         ctx.set_materialize_grads(False)
         ctx.curves = curves
-        ctx.t_np = t_np
+        ctx.t_np = _snapshot_f64(t_np, targets)
         ctx.p_np = p_np
         ctx.w_np = w_np
         ctx.params_np = params_np
@@ -165,7 +174,7 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
         )
         ctx.set_materialize_grads(False)
         ctx.surfs = surfs
-        ctx.t_np = t_np
+        ctx.t_np = _snapshot_f64(t_np, targets)
         ctx.p_np = p_np
         ctx.w_np = w_np
         ctx.pu_np = pu_np
@@ -263,10 +272,10 @@ class _ProjectCurveFn(torch.autograd.Function):
         )
         ctx.set_materialize_grads(False)
         ctx.curves = curves
-        ctx.t_np = t_np
+        ctx.t_np = _snapshot_f64(t_np, targets)
         ctx.p_np = p_np
         ctx.w_np = w_np
-        ctx.params_np = params_np
+        ctx.params_np = _saved_projection_param(params_np, targets.device, out_dtype)
         ctx.knots_np = knots_np
         ctx.degree = degree
         ctx.squared_dist = squared_dist
@@ -366,11 +375,11 @@ class _ProjectSurfaceFn(torch.autograd.Function):
         )
         ctx.set_materialize_grads(False)
         ctx.surfs = surfs
-        ctx.t_np = t_np
+        ctx.t_np = _snapshot_f64(t_np, targets)
         ctx.p_np = p_np
         ctx.w_np = w_np
-        ctx.pu_np = pu_np
-        ctx.pv_np = pv_np
+        ctx.pu_np = _saved_projection_param(pu_np, targets.device, out_dtype)
+        ctx.pv_np = _saved_projection_param(pv_np, targets.device, out_dtype)
         ctx.ku_np = knots_u_np
         ctx.kv_np = knots_v_np
         ctx.pu = degree_u
@@ -662,7 +671,7 @@ def fit_curve_lsq(
         custom_params=p_np,
         custom_knots=k_np,
     )
-    auto_cfg = (pts_np, str(method), p_np is not None, k_np is not None)
+    auto_cfg = (_snapshot_f64(pts_np, points), str(method), p_np is not None, k_np is not None)
     ctrlpts = _FitCurveLsqPlanFn.apply(
         points, plan, np.ascontiguousarray(curve.ctrlpts, dtype=np.float64), auto_cfg
     )
@@ -704,7 +713,7 @@ def fit_surface_lsq(
         custom_knots_v=kv_np,
     )
     auto_cfg = (
-        grid_np,
+        _snapshot_f64(grid_np, grid),
         str(method),
         pu_np is not None,
         pv_np is not None,

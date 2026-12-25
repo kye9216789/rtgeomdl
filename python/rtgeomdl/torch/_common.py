@@ -30,6 +30,18 @@ def _to_f64_numpy(tensor: Tensor) -> np.ndarray:
     return np.ascontiguousarray(tensor.detach().cpu().to(dtype=torch.float64).numpy())
 
 
+def _snapshot_f64(array: np.ndarray, source: Tensor) -> np.ndarray:
+    """Keep forward values when a contiguous conversion still borrows tensor storage."""
+    # A device/dtype conversion or a NumPy-owned contiguous buffer already
+    # isolates the values. Torch version counters miss external NumPy writes.
+    if source.dtype != torch.float64 or source.device.type != "cpu":
+        return array
+    # Batch reshaping can leave a view of a new, contiguous NumPy allocation.
+    if array.flags.owndata or (isinstance(array.base, np.ndarray) and array.base.flags.owndata):
+        return array
+    return array.copy()
+
+
 def _from_numpy_device_dtype(
     arr: np.ndarray, device: torch.device, dtype: torch.dtype
 ) -> Tensor:

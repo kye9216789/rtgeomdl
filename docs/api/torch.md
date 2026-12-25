@@ -227,6 +227,22 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 
 All Tier 2 PyTorch functions bridge to Rust `float64` VJP kernels and support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
 
+### Forward values used by backward
+
+Tier 2 pullbacks use the values from the forward call. This includes parameters
+that do not require gradients themselves, batched geometry and knots, projection
+targets and automatic fit data. A later in-place write through a tensor, a view
+or its NumPy backing array cannot change these saved numerical values. The
+bridge snapshots borrowed CPU `float64` values where needed. Native geometry
+objects and dtype or device conversions already provide independent storage.
+Retained snapshots cost eight bytes per copied scalar until the graph releases
+them. Full projection also isolates returned parameters used in backward.
+
+Avoid concurrent writes during a call, resizing storage and changing tensor
+metadata. External NumPy writes bypass Torch version checks. The snapshot
+contract covers these Tier 2 operations only. Other operations in the same
+graph and Tier 1 layers may still observe such writes.
+
 ### Dynamic Evaluation
 
 ::: rtgeomdl.torch.eval_curve

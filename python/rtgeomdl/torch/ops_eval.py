@@ -37,6 +37,7 @@ from rtgeomdl.torch._common import (
     _reject_higher_order_autograd,
     _require_same_device,
     _snap_params_to_domain,
+    _snapshot_f64,
     _to_f64_numpy,
 )
 
@@ -92,7 +93,7 @@ class _EvalCurveFn(torch.autograd.Function):
         batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 2)
         n_ctrl, dim = p_np.shape[-2], p_np.shape[-1]
 
-        ctx.u_np = u_np
+        ctx.u_np = _snapshot_f64(u_np, u)
         ctx.u_ref = u
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
@@ -135,10 +136,10 @@ class _EvalCurveFn(torch.autograd.Function):
             *batch, u_np.shape[0], dim
         )
         ctx.curve = None
-        ctx.knots_np = knots_np
+        ctx.knots_np = knots_np.copy()
         ctx.degree = degree
-        ctx.p_b = p_b
-        ctx.w_in = w_in
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
@@ -218,7 +219,7 @@ class _EvalCurveDersFn(torch.autograd.Function):
         n_ctrl, dim = p_np.shape[-2], p_np.shape[-1]
         k1 = order + 1
 
-        ctx.u_np = u_np
+        ctx.u_np = _snapshot_f64(u_np, u)
         ctx.order = order
         ctx.u_ref = u
         ctx.p_ref = ctrlpts
@@ -259,10 +260,10 @@ class _EvalCurveDersFn(torch.autograd.Function):
             )
         )
         ctx.curve = None
-        ctx.knots_np = knots_np
+        ctx.knots_np = knots_np.copy()
         ctx.degree = degree
-        ctx.p_b = p_b
-        ctx.w_in = w_in
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
         if shared_w and w_in is not None and b_size > 1 and _can_pack_channels(p_b):
             ctx.curve = NurbsCurve(degree, _pack_shared_channels(p_b), knots_np, w_in)
             raw = ctx.curve.eval_ders_batch(u_np, order)
@@ -364,8 +365,8 @@ class _EvalSurfaceFn(torch.autograd.Function):
         batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 3)
         nu, nv, dim = p_np.shape[-3], p_np.shape[-2], p_np.shape[-1]
 
-        ctx.u_np = u_np
-        ctx.v_np = v_np
+        ctx.u_np = _snapshot_f64(u_np, u)
+        ctx.v_np = _snapshot_f64(v_np, v)
         ctx.u_ref = u
         ctx.v_ref = v
         ctx.p_ref = ctrlpts
@@ -418,12 +419,12 @@ class _EvalSurfaceFn(torch.autograd.Function):
             )
         )
         ctx.surf = None
-        ctx.knots_u_np = knots_u_np
-        ctx.knots_v_np = knots_v_np
+        ctx.knots_u_np = knots_u_np.copy()
+        ctx.knots_v_np = knots_v_np.copy()
         ctx.degree_u = degree_u
         ctx.degree_v = degree_v
-        ctx.p_b = p_b
-        ctx.w_in = w_in
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
         if shared_w and w_in is not None and b_size > 1 and _can_pack_channels(p_b):
             ctx.surf = NurbsSurface(
                 degree_u, degree_v, _pack_shared_channels(p_b), knots_u_np, knots_v_np, w_in
@@ -538,8 +539,8 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
         nu, nv, dim = p_np.shape[-3], p_np.shape[-2], p_np.shape[-1]
         mu, mv = u_np.shape[0], v_np.shape[0]
 
-        ctx.u_np = u_np
-        ctx.v_np = v_np
+        ctx.u_np = _snapshot_f64(u_np, us)
+        ctx.v_np = _snapshot_f64(v_np, vs)
         ctx.u_ref = us
         ctx.v_ref = vs
         ctx.p_ref = ctrlpts
@@ -595,12 +596,12 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
             knots_u_np, knots_v_np, degree_u, degree_v, p_b, u_np, v_np, weights=w_in
         ).reshape(*batch, mu, mv, dim)
         ctx.surf = None
-        ctx.knots_u_np = knots_u_np
-        ctx.knots_v_np = knots_v_np
+        ctx.knots_u_np = knots_u_np.copy()
+        ctx.knots_v_np = knots_v_np.copy()
         ctx.degree_u = degree_u
         ctx.degree_v = degree_v
-        ctx.p_b = p_b
-        ctx.w_in = w_in
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
