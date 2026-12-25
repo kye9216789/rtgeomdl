@@ -135,3 +135,58 @@ def test_near_contact_supplied_parameter(dx):
     full = rt.project_curve_vjp(c, x, u, grad_dist=np.ones(1))
     for v in (only, full):
         np.testing.assert_allclose(v.grad_weights, ref, rtol=2e-15, atol=0.)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("seed", [1., 2.**40])
+def test_translated_solved_foot(device, seed):
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    p = torch.tensor([[16., 0.], [17., 0.]], dtype=torch.float64, device=device)
+    k = [0., 0., 1., 1.]
+    w = p.new_tensor([1., 2.], requires_grad=True)
+    for height in (1e-3, 1e-5, 1e-9, 2.**-48):
+        t = p.new_tensor([[16.5, height]])
+        u, y, d = ops.project_curve(t, p, k, 1, w)
+        only = ops.project_curve_distance(t, p, k, 1, w)
+        for value in (d, only, y[:, 0]):
+            dw = torch.autograd.grad(value.sum() * seed, w, retain_graph=True)[0]
+            torch.testing.assert_close(dw, torch.zeros_like(w), rtol=0., atol=0.)
+        dw = torch.autograd.grad((u + seed * d).sum(), w)[0]
+        torch.testing.assert_close(dw, p.new_tensor([2/9, -1/9]), rtol=2e-14, atol=0.)
+
+
+def test_translated_manual_parameter_retains_envelope():
+    c = rt.NurbsCurve(1, np.array([[16., 0.], [17., 0.]]), [0., 0., 1., 1.], np.ones(2))
+    x = np.array([[16.5 - 2.**-48, 1e-3]])
+    u = np.array([.5])
+    assert c.project_points_batch(x).params[0] != u[0]
+    ref = .25 * np.array([-1., 1.]) * (2.**-48 / np.hypot(2.**-48, 1e-3))
+    for v in (rt.project_curve_distance_vjp(c, x, u, np.ones(1)),
+              rt.project_curve_vjp(c, x, u, grad_dist=np.ones(1))):
+        np.testing.assert_allclose(v.grad_weights, ref, rtol=2e-15, atol=0.)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_translated_weight_batches(device):
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    p = torch.tensor([[16., 0.], [17., 0.]], dtype=torch.float64, device=device)
+    k = [0., 0., 1., 1.]
+    w = p.new_tensor([1., 2.]).repeat(127, 1).requires_grad_()
+    f = torch.arange(1, 128, device=device, dtype=p.dtype) / 128
+    z = f / (2 - f)
+    ref = (z * (1 - z))[:, None] * p.new_tensor([1., -.5])
+    for h in (1e-3, 1e-9):
+        x = torch.stack((16 + f, torch.full_like(f, h)), -1)[:, None]
+        u, _, d = ops.project_curve(x, p, k, 1, w)
+        only = ops.project_curve_distance(x, p, k, 1, w)
+        for loss in (d, only):
+            dw = torch.autograd.grad(loss.sum(), w, retain_graph=True)[0]
+            torch.testing.assert_close(dw, torch.zeros_like(dw), rtol=0., atol=0.)
+        dw = torch.autograd.grad((u + d * 2.**40).sum(), w)[0]
+        torch.testing.assert_close(dw, ref, rtol=0., atol=1e-12)

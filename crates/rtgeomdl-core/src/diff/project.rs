@@ -494,6 +494,7 @@ fn regular_line_foot(
     curve: &NurbsCurve,
     span: usize,
     u: f64,
+    target: &[f64],
     residual: &[f64],
     chord: &mut [f64],
 ) -> bool {
@@ -520,7 +521,16 @@ fn regular_line_foot(
     // A distant target makes the angle arbitrarily small even for a
     // quarter-chord error. Cap that allowance by the local chord as well.
     let allowance = (KKT_ACTIVE_REL_TOL * dist.min(length)).max(4.0 * f64::EPSILON * length);
-    cosine * dist <= allowance
+    let defect = cosine * dist;
+    // A translated rational evaluation can round by several chord ulps.
+    // In this narrow band on a single segment, admit only the exact default
+    // solve. A nearby caller-supplied iterate still needs its envelope term.
+    defect <= allowance
+        || (defect <= KKT_ACTIVE_REL_TOL * length
+            && curve.num_ctrlpts() == 2
+            && curve
+                .project_point(target, None, None)
+                .is_ok_and(|result| result.converged && result.u == u))
 }
 
 // At fixed Euclidean fraction the inverse rational map has derivatives
@@ -674,7 +684,7 @@ pub fn project_curve_distance_vjp(
             if gc_vec.iter().all(|&v| v == 0.0) {
                 continue;
             }
-            let invariant = p == 1 && regular_line_foot(curve, span, u, &r_vec, &mut c_alt);
+            let invariant = p == 1 && regular_line_foot(curve, span, u, target, &r_vec, &mut c_alt);
             r_vec.copy_from_slice(&gc_vec);
 
             match weights {
@@ -1286,7 +1296,7 @@ pub fn project_curve_vjp(
             let mut row_weights = grad_w.as_deref_mut();
             if p == 1 && is_rat && !is_clamped && !singular[local] {
                 let span = find_span_from_hint(num_ctrlpts - 1, p, u, curve.knots(), hint);
-                if regular_line_foot(curve, span, u, &r_vec, &mut diff_buf) {
+                if regular_line_foot(curve, span, u, target, &r_vec, &mut diff_buf) {
                     // Point and envelope seeds cannot change the line foot via
                     // weights. Separate gu before large terms can cancel it.
                     if gu != 0.0 {
