@@ -37,9 +37,32 @@ def qr_map(plan):
     return out, float(np.linalg.cond(r))
 
 
+def surface(axes):
+    u, v = axes
+    return rt.SurfaceLsqDiffPlan(
+        u.params,
+        v.params,
+        u.knots,
+        v.knots,
+        3,
+        3,
+        u.num_ctrlpts,
+        v.num_ctrlpts,
+        pin_endpoints=u.pin_endpoints,
+    )
+
+
 def transform(maps, x, adjoint):
-    (a,) = maps
-    return (a.T if adjoint else a) @ x
+    if len(maps) == 1:
+        a = maps[0]
+        return (a.T if adjoint else a) @ x
+    a, b = maps
+    # Apply U then V, reversing the order in the transpose. No Kronecker map.
+    if adjoint:
+        tmp = b.T @ x
+        return (a.T @ tmp.reshape(a.shape[0], -1)).reshape(a.shape[1], b.shape[1], -1)
+    tmp = a @ x.reshape(a.shape[1], -1)
+    return b @ tmp.reshape(a.shape[0], b.shape[1], -1)
 
 
 def scaled(maps, x, adjoint):
@@ -168,6 +191,10 @@ class Probe(torch.autograd.Function):
 
 
 def timing(name, axes, plan, shape, device, reps, plan_ms):
+    release = (
+        rtt.fit_curve_lsq_with_plan if len(axes) == 1 else rtt.fit_surface_lsq_with_plan
+    )
+
     def sync():
         if device == "mps":
             torch.mps.synchronize()
@@ -210,7 +237,7 @@ def timing(name, axes, plan, shape, device, reps, plan_ms):
             sync()
             start = time.perf_counter_ns()
             if mode == "release":
-                y = rtt.fit_curve_lsq_with_plan(x, plan)
+                y = release(x, plan)
             else:
                 y = Probe.apply(x, mode, plan, maps, rec["fallback"])
             a = time.perf_counter_ns()
@@ -268,9 +295,27 @@ def main():
                     args.reps,
                     (time.perf_counter_ns() - t) / 1e6,
                 )
+            for m in (32, 128):
+                axes = [axis(m), axis(2 * m)]
+                t = time.perf_counter_ns()
+                plan = surface(axes)
+                timing(
+                    f"surface-{m}",
+                    axes,
+                    plan,
+                    (m, 2 * m, 3),
+                    device,
+                    args.reps,
+                    (time.perf_counter_ns() - t) / 1e6,
+                )
             continue
         for name, a in [("curve", axis(256)), ("cluster", axis(32, 4, 96, False))]:
             stress(name, [a], a, device)
+        for name, axes in [
+            ("surface", [axis(64, 8, 1.25), axis(37, 6, 1.5)]),
+            ("surface-cluster", [axis(32, 4, 96, False), axis(19, 5, 1.5, False)]),
+        ]:
+            stress(name, axes, surface(axes), device)
 
 
 if __name__ == "__main__":
