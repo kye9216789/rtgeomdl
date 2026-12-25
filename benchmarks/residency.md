@@ -234,3 +234,63 @@ also returns four zero corners. The expected values are one by pinning.
 The probe prints both cases before the stress rows. Investigate loss of
 small offsets during FP64 centering separately. Falling back to the
 release implementation preserves this existing defect.
+
+## Fixed-input transfer audit
+
+Use `trace_residency.py` for event attribution. Keep profiling separate from
+the timing benchmark above. This probe runs no training or optimizer updates.
+It checks FP32 degree-one curves, grid surfaces and paired scattered surfaces
+against exact dyadic values and control pullbacks. Dynamic surfaces also check
+parameter pullbacks. Fixed paths serve as negative controls and dynamic host
+bridges as positive controls.
+
+From the checkout with its matching extension, NumPy, Torch and JAX, select
+`cpu` or `cuda:N` (an ordinal among visible local devices). For CUDA install
+CUDA-enabled builds with working CUPTI. Set `CUDA_VISIBLE_DEVICES` before
+launch if needed. Each case uses a new process and a fresh output directory.
+
+```bash
+export PYTHONPATH=python OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+device=cpu  # change to cuda:N for hardware review
+out=$(mktemp -d)
+git rev-parse HEAD > "$out/commit"
+status=0
+for backend in torch jax; do
+  for case in curve grid scattered; do
+    path="$out/$backend-$case"
+    python benchmarks/trace_residency.py "$backend" "$device" "$case" "$path" \
+      > "$path.jsonl" 2> "$path.stderr" || status=1
+  done
+done
+echo "$out"
+test "$status" = 0
+```
+
+Review the logged extension hash, device, versions and all six completion
+records. CPU checks cannot establish GPU residency. The CUDA probe requires
+the selected device and checks input and output placement. Its JAX process
+uses `JAX_PLATFORMS=cuda,cpu` with a GPU default so host callbacks can run.
+The regular required-test runner sets JAX to CPU.
+
+Replay CUDA Torch traces offline and run the synthetic checks with
+
+```bash
+python benchmarks/audit_residency.py "$out"/torch-*/torch.json
+python -m pytest -q tests/test_residency_trace.py
+```
+
+Kineto must correlate CPU launches to GPU activity IDs. A worker launch
+requires a containing autograd CPU operation inside a unique VJP range.
+Check roundtrip copies, local copy, scalar read, NumPy conversion and explicit
+sync calibration. Each repeated fixed phase needs kernels and zero host
+transfers or forced syncs. Each repeated bridge phase needs both directions,
+including inference where Torch dispatch can miss copies. Missing or
+ambiguous evidence is inconclusive and fails the audit.
+
+JAX still requires manual XPlane review. Verify GPU kernels, explicit get/put,
+scalar read and consumed callback controls. Inspect repeat launches separately
+from setup, cold compilation, drains and verification. Require no host copies,
+callbacks or forced sync in fixed repeats. JAXPR mentions can exceed runtime
+callback counts, and the wrapper sees only `pure_callback`. A completion
+record alone cannot certify residency or cover an end-to-end training step.
