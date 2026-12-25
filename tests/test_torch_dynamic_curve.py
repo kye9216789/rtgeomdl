@@ -264,3 +264,28 @@ def test_stationary_cubic_and_neighbors(device, reverse, ratio):
     gz, = torch.autograd.grad(z[0, 1, 0], u)
     torch.testing.assert_close(z[0, 1, 0], u.new_tensor(direction*.75*ratio))
     torch.testing.assert_close(gz[0], u.new_tensor(-3*ratio - 4.5*ratio*(ratio-1)))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("h", [1., 2.**-64])
+def test_contrasting_endpoint_slope_pullback(device, reverse, h):
+    # For C(t) = b*t / (a*(1-t)+b*t), C'(1)=a/b and
+    # C''(1)=-2*(1-a/b)*a/b. Mirror t for the opposite endpoint.
+    k = np.array([0., 0., h, h])
+    u = torch.tensor([0. if reverse else h], dtype=torch.double, device=device, requires_grad=True)
+    p = _leaf(u.new_tensor([[1.], [0.]] if reverse else [[0.], [1.]]))
+    for power in (32, 53, 54, 60, 64):
+        a, b = 2.**-32, 2.**(power-32)
+        w = _leaf(u.new_tensor([b, a] if reverse else [a, b]))
+        r = a/b
+        slope = (-r if reverse else r)/h
+        for sign in (1., -1.):
+            y = _try_curve(u, p, w, k, 1, 1)
+            du, dp, dw = torch.autograd.grad(sign*y[0, 1, 0], (u, p, w))
+            weight_grad = [1/(b*h), -r/(b*h)]
+            if reverse:
+                weight_grad = [-weight_grad[1], -weight_grad[0]]
+            torch.testing.assert_close(y[0, 1, 0], u.new_tensor(slope), rtol=0., atol=0.)
+            for result, expected in [(du, [-2*(1-r)*r/h**2]), (dp[:, 0], [-r/h, r/h]),
+                                     (dw, weight_grad)]:
+                torch.testing.assert_close(result, sign*u.new_tensor(expected), rtol=1e-15, atol=0.)

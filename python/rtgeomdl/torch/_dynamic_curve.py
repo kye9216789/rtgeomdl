@@ -54,13 +54,16 @@ def _curve_trusted(
     # Center on the control with largest local contribution. An inactive
     # outlier must not displace the origin at a stationary point. At an
     # interpolating endpoint this also preserves the exact endpoint value.
-    # Hold the origin fixed: translation contributes only to row zero.
+    # Differentiate the translation too. The anchor's own displacement
+    # is identically zero. Exclude that term from both sides of the
+    # subtraction so its gradient is the residual of the other controls,
+    # even when the dominant coefficient rounds to one.
     influence = row.detach() if w is None else row.detach() * w.detach()
     anchor = influence.argmax(-1, keepdim=True).unsqueeze(-1)
     _, index = torch.broadcast_tensors(points[..., :1, :], anchor)
-    fixed = points.detach().expand(*index.shape[:-2], -1, -1)
-    origin = fixed.gather(-2, index).squeeze(-2)
-    points = points - origin.unsqueeze(-2)
+    expanded = points.expand(*index.shape[:-2], -1, -1)
+    origin = expanded.gather(-2, index).squeeze(-2)
+    points = (points - origin.unsqueeze(-2)).scatter(-2, index, 0.)
     derivatives: list[Tensor] = []
     denominators: list[Tensor] = []
     for k in range((order or 0) + 1):
