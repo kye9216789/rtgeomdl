@@ -750,3 +750,33 @@ fn test_section_61_project_point_and_batch_parity() {
         assert!((batch.params_v[k] - single.v).abs() < 1e-11);
     }
 }
+
+#[test]
+fn wide_rational_batch_preserves_local_weight_scaling() {
+    // Compare the batch bounds shortcut with single-point local scans.
+    // At u=0 the far row has no support, even if it contains an extreme.
+    let params = [0.0, 0.25, 0.5, 0.75, 1.0];
+    for extreme in [2.0, 1e-250, 1e300] {
+        let mut controls: Vec<_> = (0..6 * 12).map(|i| (i as f64 - 20.0) / 8.0).collect();
+        controls[5 * 12] = extreme;
+        let surface = NurbsSurface::new(
+            1,
+            1,
+            3,
+            2,
+            12,
+            controls,
+            generate_uniform(1, 3).unwrap(),
+            generate_uniform(1, 2).unwrap(),
+            Some(vec![1.0, 0.5, 2.0, 1.25, 3.0, 1e20]),
+        )
+        .unwrap();
+        let batch = surface.eval_batch(&params, &params).unwrap();
+        for (&u, point) in params.iter().zip(batch.chunks_exact(12)) {
+            let expected = surface.eval(u, u).unwrap();
+            assert!(point.iter().all(|v| v.is_finite()));
+            // Dyadic knots and samples use the same exact basis coefficients.
+            assert_eq!(point, expected);
+        }
+    }
+}
