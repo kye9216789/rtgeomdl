@@ -402,6 +402,29 @@ fn test_curve_vjp_c0_kink_right_limit_and_error_guards() {
 }
 
 #[test]
+fn empty_grid_checks_match_vjp() {
+    let s = sample_surface(2, 1, 3, true);
+    for (us, vs) in [(&[0.5][..], &[][..]), (&[][..], &[0.5][..])] {
+        let out = s.eval_grid(us, vs).unwrap();
+        let grad = surface_eval_grid_vjp(&s, us, vs, &out).unwrap();
+        assert_eq!(grad.grad_u, vec![0.0; us.len()]);
+        assert_eq!(grad.grad_v, vec![0.0; vs.len()]);
+        assert_eq!(grad.grad_ctrlpts, vec![0.0; s.ctrlpts().len()]);
+        assert_eq!(grad.grad_weights.unwrap(), vec![0.0; s.weights().unwrap().len()]);
+    }
+    for (us, vs) in [(&[2.0][..], &[][..]), (&[][..], &[2.0][..])] {
+        assert!(matches!(
+            surface_eval_grid_vjp(&s, us, vs, &[]),
+            Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
+        assert!(matches!(
+            s.eval_grid(us, vs),
+            Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
+    }
+}
+
+#[test]
 fn test_surface_eval_batch_grid_and_ders1_vjp_jvp_fd_and_adjoint() {
     let us = [0.07, 0.34, 0.68, 0.91];
     let vs = [0.11, 0.45, 0.79];

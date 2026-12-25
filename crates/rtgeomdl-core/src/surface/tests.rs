@@ -818,27 +818,3 @@ fn empty_grid_checks_remaining_axis_after_output_length() {
         Err(NurbsError::ParameterOutOfDomain { u, start: 3.0, end: 5.0 }) if u.is_nan()
     ));
 }
-
-#[cfg(feature = "diff")]
-#[test]
-fn empty_grid_checks_match_vjp() {
-    let s = make_rational_cylinder(1.0, 2.0);
-    for (us, vs) in [(&[0.5][..], &[][..]), (&[][..], &[0.5][..])] {
-        let out = s.eval_grid(us, vs).unwrap();
-        let grad = crate::surface_eval_grid_vjp(&s, us, vs, &out).unwrap();
-        assert_eq!(grad.grad_u, vec![0.0; us.len()]);
-        assert_eq!(grad.grad_v, vec![0.0; vs.len()]);
-        assert_eq!(grad.grad_ctrlpts, vec![0.0; 9 * 2 * 3]);
-        assert_eq!(grad.grad_weights.unwrap(), vec![0.0; 9 * 2]);
-    }
-    for (us, vs) in [(&[2.0][..], &[][..]), (&[][..], &[2.0][..])] {
-        assert!(matches!(
-            crate::surface_eval_grid_vjp(&s, us, vs, &[]),
-            Err(NurbsError::ParameterOutOfDomain { .. })
-        ));
-        assert!(matches!(
-            s.eval_grid(us, vs),
-            Err(NurbsError::ParameterOutOfDomain { .. })
-        ));
-    }
-}
