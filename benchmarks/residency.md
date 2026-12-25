@@ -245,9 +245,9 @@ parameter pullbacks. Fixed paths serve as negative controls and dynamic host
 bridges as positive controls. The Torch curve control calls the explicit
 Rust bridge so that CUDA dispatch cannot remove the calibration transfers.
 It does not measure the public Torch CUDA curve dispatcher. The JAX
-curve bridge uses equal weights of 256 to force the host fallback while
+curve and paired surface bridges use equal weights of 256 to force the host fallback while
 preserving the reference polynomial. A separate dynamic case uses the
-public unweighted curve path and requires zero executed pure and validation
+public unweighted curve or paired surface path and requires zero executed pure and validation
 callbacks.
 
 From the checkout with its matching extension, NumPy, Torch and JAX, select

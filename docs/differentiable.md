@@ -39,7 +39,7 @@ Neither `torch` nor `jax` is a required dependency. The NumPy bindings include a
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | Fixed evaluation grid `(u, v)`; neural decoders, PINNs, batched GPU/MPS training, HVP/Hessians | **Tier 1:**<br>Torch: `NurbsCurveLayer`, `NurbsSurfaceLayer`<br>JAX: `make_curve_eval_fn`, `make_surface_eval_fn` | `ctrlpts`, `weights` | Native CPU, CUDA, Apple MPS; `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`; `jax.jit`, `jax.vmap`, `jax.lax.scan` | 1st & 2nd | Dtype-aware `block_basis` (Torch); `persistent=False` (`state_dict() == {}`); autocast-safe forward & backward (`v0.3.4`) |
 | Sparse B-spline linear operators (non-rational) | **Sparse Basis:**<br>SciPy: `basis_matrix`<br>Torch: `basis_matrix_torch_csr`<br>JAX: `basis_matrix_jax_bcoo` | `ctrlpts` (via sparse matmul) | Torch CPU/CUDA eager only; JAX BCOO; SciPy CSR | Framework native | `basis_matrix_torch_csr` raises `NotImplementedError` on MPS and `RuntimeError` during CUDA Graph capture |
-| Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: checked CUDA curves or host Rust `f64` VJP<br>JAX: [checked dynamic curves](api/jax.md#dynamic-evaluation) or host callbacks | 1st (`create_graph=True` raises `NotImplementedError`) | Batch dimensions broadcast, including empty batches. Shared and per-item weights are supported. |
+| Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: checked CUDA curves or host Rust `f64` VJP<br>JAX: [checked dynamic curves and paired surfaces](api/jax.md#dynamic-evaluation) or host callbacks | 1st (`create_graph=True` raises `NotImplementedError`) | Batch dimensions broadcast, including empty batches. Shared and per-item weights are supported. |
 | Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Host Rust bridge | 1st | **Broadcast batch dimensions**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
 | Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Host Rust bridge | 1st | **Broadcast batch dimensions**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
 | Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | Host Rust bridge | 1st | `fit_curve_lsq` returns `(ctrlpts, knots, params)` with exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization and knots; `*_with_plan` differentiates linearly at fixed `(params, knots)` |
@@ -78,11 +78,11 @@ require a compatible prebuilt plan and workload.
 | Capability | Tier 1 PyTorch | Tier 1 JAX | Tier 2 PyTorch | Tier 2 JAX |
 | :--- | :---: | :---: | :---: | :---: |
 | CPU `float32` / `float64` | Yes | Yes (`x32` / `x64`) | Yes | Yes (`x32` / `x64`) |
-| NVIDIA CUDA | Native | Native (`jax-cuda12`/`13`) | Host `f64` VJP | Checked curves or host `pure_callback` |
+| NVIDIA CUDA | Native | Native (`jax-cuda12`/`13`) | Host `f64` VJP | Checked curves and paired surfaces or host `pure_callback` |
 | Apple Silicon MPS | Native (`fp32`/`fp16`/`bf16`; no `fp64`) | N/A | Host bridge (no `fp64`) | N/A |
 | `torch.cuda.graph` | Yes (`validate_weights=False`) | N/A | No | N/A |
 | `torch.compile(fullgraph=True)` | Yes (`validate_weights=False`) | N/A | Graph break | N/A |
-| `torch.func.vmap` / `jax.vmap` | Yes (`validate_weights=False`) | Native | No | Mapped curves or sequential callbacks |
+| `torch.func.vmap` / `jax.vmap` | Yes (`validate_weights=False`) | Native | No | Mapped curves and paired surfaces or sequential callbacks |
 | `torch.amp.autocast` (fwd + bwd inside block) | Yes (`v0.3.4`, CPU/CUDA/MPS) | N/A | Host `f64` | N/A |
 | 2nd-order AD (`create_graph=True`, `jax.hessian`) | Yes | Yes | Raises `NotImplementedError` | No (1st-order `custom_vjp`) |
 | Arbitrary leading batch `(*batch, ...)` & `B=0` | Yes | Yes | `eval_*`: Yes<br>`project_*`: Yes, `fit_*`: No | `eval_*`: Yes (`B=0` invalid raises `JaxRuntimeError` in `jit`)<br>`project_*`: Yes, `fit_*`: No |

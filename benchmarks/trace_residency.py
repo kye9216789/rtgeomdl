@@ -352,24 +352,27 @@ def jax_probe(case, out_dir, index, data):
                 lambda q: np.asarray(q).copy(), j.ShapeDtypeStruct(z.shape, z.dtype), z
             )
 
-        def bridge(z):
+        def bridge(z, x_u=u, x_v=vs):
+            if grid:
+                return dynamic(api, case, x_u, x_v, z)
+            # Equal weights preserve the polynomial but force fallback.
             if surface:
-                return dynamic(api, case, u, vs, z)
-            # Equal weights preserve the polynomial reference. This
-            # common scale deliberately exceeds native JAX admission.
-            return api.eval_curve(u, z, K, 1, j.numpy.full((2,), 256., dtype=z.dtype))
+                weights = j.numpy.full((2, 2), 256., dtype=z.dtype)
+                return api.eval_surface(x_u, x_v, z, K, K, 1, 1, weights)
+            return api.eval_curve(x_u, z, K, 1, j.numpy.full((2,), 256., dtype=z.dtype))
 
         paths = [("fixed", fixed), ("bridge", bridge), ("injected", injected)]
-        if not surface:
-            paths.append(("dynamic", lambda z: dynamic(api, case, u, vs, z)))
+        if not grid:
+            def resident(z, x_u=u, x_v=vs):
+                return dynamic(api, case, x_u, x_v, z)
+
+            paths.append(("dynamic", resident))
         for name, f in paths:
             cases = [("infer", f)]
-            if name == "bridge" and surface:
+            if name in ("bridge", "dynamic") and surface:
 
                 def pull(z, seed):
-                    return j.vjp(lambda b, c, d: dynamic(api, case, c, d, b), z, u, vs)[
-                        1
-                    ](seed)
+                    return j.vjp(f, z, u, vs)[1](seed)
 
                 cases.append(("vjp", pull))
             elif name != "injected":
@@ -404,7 +407,7 @@ def jax_probe(case, out_dir, index, data):
                         bool(hits) == (name in ("bridge", "injected")), "callback mismatch " + label
                     )
                     require(
-                        bool(validations) == (name == "bridge" and not surface),
+                        bool(validations) == (name == "bridge" and not grid),
                         "validation mismatch " + label,
                     )
                     require(
@@ -416,7 +419,7 @@ def jax_probe(case, out_dir, index, data):
                     for rep, seed_id, y in results:
                         if vjp:
                             ref = pullback_reference(
-                                references[seed_id], name == "bridge"
+                                references[seed_id], name in ("bridge", "dynamic")
                             )
                         else:
                             ref = P if name == "injected" else Y

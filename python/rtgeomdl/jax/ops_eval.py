@@ -45,6 +45,7 @@ from rtgeomdl.jax._common import (
     _snap_params_to_domain,
 )
 from rtgeomdl.jax._dynamic_curve import _dispatch
+from rtgeomdl.jax._dynamic_surface import _paired
 
 
 def _host_eval_curve(
@@ -494,6 +495,38 @@ def eval_surface(
             u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
         )
         return jnp.empty(out_shape, dtype=out_dtype)
+
+    return _run_paired(u, v, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv)
+
+
+@partial(jax.jit, static_argnums=(4, 5, 6, 7))
+def _run_paired(u, v, ctrlpts, weights, raw_u, raw_v, pu, pv):
+    ku_np = np.frombuffer(raw_u, dtype=np.float64)
+    kv_np = np.frombuffer(raw_v, dtype=np.float64)
+
+    def native(x, y, p, w):
+        return _paired_callback(x, y, p, w, ku_np, kv_np, pu, pv)
+
+    return _paired(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv, native)
+
+
+def _paired_callback(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv):
+    m = u.shape[0]
+    p_shape = ctrlpts.shape
+    w_shape = None if weights is None else weights.shape
+    batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
+    out_shape = (*batch, m, p_shape[-1])
+    out_dtype = _promote_jax_dtype(u, v, ctrlpts, weights)
+    if m == v.shape[0]:
+        _check_empty_surface_jax(
+            u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
+        )
+    else:
+        # Keep the native nonempty mismatch error even for dead results.
+        def mismatch(x, y):
+            raise ValueError(f"expected len(u) == len(v), got {len(x)} vs {len(y)}")
+
+        jax.debug.callback(mismatch, jax.lax.stop_gradient(u), jax.lax.stop_gradient(v))
 
     if weights is None:
 

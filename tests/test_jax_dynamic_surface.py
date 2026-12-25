@@ -1,0 +1,146 @@
+"""Paired changing surface parameters and checked device dispatch."""
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jnp = jax.numpy
+from rtgeomdl.jax import eval_surface  # noqa: E402
+
+K = (0.0, 0.0, 1.0, 1.0)
+
+
+def _ready(y):
+    jax.block_until_ready(y)
+    jax.effects_barrier()
+    return y
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_scattered_execution(mapped, monkeypatch):
+    calls = []
+
+    def observe(original, kind):
+        def wrapper(fn, *args, **kw):
+            def record(*xs, **kwargs):
+                calls.append(kind)
+                return fn(*xs, **kwargs)
+
+            return original(record, *args, **kw)
+
+        return wrapper
+
+    monkeypatch.setattr(jax, "pure_callback", observe(jax.pure_callback, "pure"))
+    monkeypatch.setattr(jax.debug, "callback", observe(jax.debug.callback, "debug"))
+
+    def loss(u, v, p, w):
+        return eval_surface(u, v, p, K, K, 1, 1, w).sum()
+
+    uv = jnp.array([[0.25, 0.75], [0.5, 1.0]])
+    u, v = (uv, uv[:, ::-1]) if mapped else tuple(uv)
+    p = jnp.arange(24.0, dtype=u.dtype).reshape(2, 2, 2, 3)
+    w = jnp.ones((2, 2, 2))
+    joint = jax.value_and_grad(loss, argnums=(0, 1, 2, 3))
+    run = jax.jit(jax.vmap(joint) if mapped else joint)
+    a = _ready(run(u, v, p, w))
+    b = _ready(run(u / 2, v / 4, p + 1, w.at[:, 1].set(2)))
+    assert not np.array_equal(a[0], b[0])
+    assert calls == []
+    _ready(run(u, v, p, w.at[1].set(64)))
+    assert calls.count("pure") == (4 if mapped else 2)
+    assert calls.count("debug") == (2 if mapped else 1)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("constant", [False, True])
+def test_signed_surface_seeds(swap, constant):
+    q = 2.0 ** (1023 if jax.config.x64_enabled else 127)
+    k = [0.0, 0.0, 8.0, 8.0]
+    u, v = jnp.array([4.0]), jnp.array([0.0])
+    p = jnp.array([1.0, 1.0] if constant else [-2.0, 2.0])
+    w = jnp.array([0.0625, 0.0625] if constant else [4.0, 12.0])
+    p = jnp.broadcast_to(p[:, None, None], (2, 2, 2))
+    w = jnp.broadcast_to(w[:, None], (2, 2))
+
+    def evaluate(u, v, p, w):
+        if swap:
+            return eval_surface(v, u, p.swapaxes(0, 1), K, k, 1, 1, w.T)
+        return eval_surface(u, v, p, k, K, 1, 1, w)
+
+    y, pull = jax.vjp(evaluate, u, v, p, w)
+    np.testing.assert_array_equal(y, [[1.0, 1.0]])
+    for sign in (-1, 1):
+        seed = jnp.array([[sign * q, 2.0**-60]])
+        du, dv, dp, dw = _ready(jax.jit(pull)(seed))
+        a = 0.5 if constant else 0.25
+        np.testing.assert_array_equal(
+            dp[:, 0], np.array([[a], [1 - a]]) * np.asarray(seed)
+        )
+        np.testing.assert_array_equal(dp[:, 1], 0.0)
+        np.testing.assert_array_equal(du, [0.0 if constant else sign * q * 0.375])
+        np.testing.assert_array_equal(dv, [0.0])
+        np.testing.assert_array_equal(
+            dw[:, 0],
+            [0.0, 0.0] if constant else [-sign * q * 0.1875, sign * q * 0.0625],
+        )
+        np.testing.assert_array_equal(dw[:, 1], 0.0)
+
+
+@pytest.mark.parametrize("weight", [None, 1.0, 16.0])
+@pytest.mark.parametrize("degree", [1, 2])
+def test_paired_small_seeds_and_stationary_column(weight, degree):
+    h = 2.0**-8
+    k = (0.0,) * (degree + 1) + (h,) * (degree + 1)
+    w = None if weight is None else jnp.full((degree + 1, 2), weight)
+    y = jnp.array([0.0])
+    x = jnp.array([h / 2])
+    d = 2.0 ** (-50 if jax.config.x64_enabled else -20)
+    for sign in (-1, 1):
+        values = [0.0, 8.0] if degree == 1 else [0.0, 4096.0, d][::sign]
+        p = jnp.broadcast_to(jnp.array(values)[:, None, None], (degree + 1, 2, 1))
+        q = sign * float(np.finfo(x.dtype).tiny) if degree == 1 else h / d
+        _, pull = jax.vjp(lambda u: eval_surface(u, y, p, k, K, degree, 1, w), x)
+        (du,) = _ready(jax.jit(pull)(jnp.array([[q]])))
+        np.testing.assert_array_equal(du, [8 * q / h if degree == 1 else sign])
+
+
+def test_paired_full_break():
+    x = jnp.array([0.0, 0.5, 1.0])
+    p = jnp.array([0.0, 1.0, 4.0, 7.0])[:, None] + jnp.arange(3.0)[None, :]
+    p = jnp.stack((p, jnp.full_like(p, 1.2)), -1)
+
+    def evaluate(u, v, w):
+        return eval_surface(
+            u,
+            v,
+            p,
+            (0.0, 0.0, 0.5, 0.5, 1.0, 1.0),
+            (0.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+            1,
+            2,
+            w,
+        )
+
+    w = jnp.ones((4, 3))
+    a, pull = jax.vjp(evaluate, x, x, w)
+    np.testing.assert_array_equal(a[:, 0], [0.0, 5.0, 9.0])
+    du, dv, _ = pull(jnp.ones_like(a))
+    np.testing.assert_array_equal(du, [2.0, 6.0, 6.0])
+    np.testing.assert_array_equal(dv, [2.0, 2.0, 2.0])
+    _, pull = jax.vjp(evaluate, x, x, w + jnp.arange(12.0).reshape(4, 3))
+    for grad in pull(jnp.zeros_like(a).at[:, 1].set(1)):
+        np.testing.assert_array_equal(grad, 0.0)
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_paired_invalid_mapped_lane(index):
+    u = jnp.array([[0.25], [0.75]])
+    args = [u, u, jnp.ones((2, 2, 2, 1)), jnp.ones((2, 2, 2))]
+    args[index] = args[index].at[1].set([2.0, -1.0, jnp.nan, 0.0][index])
+
+    def discard(x, y, p, w):
+        eval_surface(x, y, p, K, K, 1, 1, w)
+        return x
+
+    with pytest.raises(Exception, match="domain|finite|weight|parameter|NaN"):
+        _ready(jax.jit(jax.vmap(discard))(*args))

@@ -109,11 +109,15 @@ unrolled recurrence and intermediate range. They do not guarantee relative
 accuracy under cancellation or for extreme cotangents. Use x64 when
 float32 derivative rounding matters.
 
-Other curves, including samples requiring endpoint snapping, use the CPU
+Paired `eval_surface` applies the same bounds to each axis (degrees 1–5).
+Each changing pair gathers its local control patch. Workspace scales with
+batch size, pair count, patch area and coordinate count.
+
+Other inputs, including samples requiring endpoint snapping, use the CPU
 float64 callback. The fallback validates even when a traced result is unused.
 One out-of-range batch or mapped lane selects the fallback for the whole
 call. Both branches can appear in a compiled graph. Check actual callback
-execution and backend transfers separately. Surfaces still use CPU callbacks.
+execution and backend transfers separately. Surface grids still use CPU callbacks.
 Dynamic evaluation supports first-order reverse AD only.
 
 **Notes**
