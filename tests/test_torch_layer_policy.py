@@ -77,6 +77,9 @@ def test_plan_roundtrip(kind, device):
 
 @pytest.mark.parametrize("kind", ["curve", "grid", "scatter"])
 def test_transformed_fixed_basis_pullbacks(kind):
+    # Other tests specialize the same forward code object for unrelated plans.
+    # Start cold, then exercise all shapes below with the default recompile limit.
+    torch.compiler.reset()
     layer = _layer(kind, block_basis=True).float()
     # FP64 inputs must select the original basis after narrowing the buffers.
     _check(kind, torch.vmap(layer, in_dims=(0, None)), "cpu", torch.float64)
