@@ -340,3 +340,19 @@ def test_midpoint_translation(device, ratio):
                     torch.testing.assert_close(y[:, 1, 0], ref, rtol=2e-15, atol=0.)
                 du, = torch.autograd.grad(y.flatten()[0], u)
                 torch.testing.assert_close(du, ref, rtol=2e-15, atol=0.)
+
+
+@pytest.mark.parametrize("rational", [False, True])
+def test_mixed_row_control_pullback(device, rational):
+    for h, g in ((2.**-64, 1.), (1., 2.**60)):
+        u = torch.tensor([h/2], device=device, dtype=torch.double)
+        p = u.new_tensor([[0.], [1.], [2.]], requires_grad=True)
+        w = u.new_ones(3) if rational else None
+        y = _try_curve(u, p, w, np.array([0.]*3 + [h]*3), 2, 1)
+        for b in (-g, g):
+            for value, slope in ((1., 0.), (0., b), (1., b)):
+                seed = u.new_tensor([value, slope]).reshape_as(y)
+                dp, = torch.autograd.grad(y, p, seed, retain_graph=True)
+                # Exact dyadic midpoint rows are (1,2,1)/4 and (-1,0,1)/h.
+                ref = u.new_tensor([value/4 - slope/h, value/2, value/4 + slope/h])
+                torch.testing.assert_close(dp[:, 0], ref, rtol=0., atol=0.)
