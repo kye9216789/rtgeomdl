@@ -644,6 +644,39 @@ class NurbsSurfaceLayer(nn.Module):
         )
         self._install_grid_plans(self.u_vals.device, buf_dtype)
 
+        self.register_buffer("_scatter_basis", None, persistent=False)
+        if not self.grid:
+            self._install_scatter_basis()
+
+    def _install_scatter_basis(self) -> None:
+        # Keep the measured 16x16, 16k FP32 case within 16 MiB. Larger
+        # nets retain local support. Rebuild from the FP64 snapshots on moves.
+        dev, dtype = self.u_vals.device, self.u_vals.dtype
+        m = self.num_samples_u
+        n = self.num_ctrlpts_u * self.num_ctrlpts_v
+        if (
+            dev.type not in ("cpu", "mps")
+            or dtype not in (torch.float32, torch.float64)
+            or m < 1024
+            or n > 256
+            or m * n * self.u_vals.element_size() > 16 * 1024**2
+        ):
+            return
+        basis = np.zeros(
+            (m, n), dtype=np.float64 if dtype == torch.float64 else np.float32
+        )
+        # Bound construction temporaries even for high degrees.
+        for start in range(0, m, 1024):
+            rows = slice(start, start + 1024)
+            cols = (
+                self._u_indices_np[rows, :, None] * self.num_ctrlpts_v
+                + self._v_indices_np[rows, None, :]
+            )
+            values = self._u_vals_f64[rows, :, None] * self._v_vals_f64[rows, None, :]
+            basis[rows][np.arange(len(cols))[:, None, None], cols] = values
+        with torch.inference_mode(False):
+            self._scatter_basis = torch.from_numpy(basis).to(device=dev)
+
     def _install_grid_plans(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
         self._plan_dtype = buf_dtype
         if self.grid:
@@ -762,6 +795,8 @@ class NurbsSurfaceLayer(nn.Module):
             self.register_buffer("v_block_inv_perm", None, persistent=False)
 
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsSurfaceLayer:
+        # Avoid casting or transferring a cache that may exceed the new budget.
+        self._scatter_basis = None
         super()._apply(fn, recurse=recurse)
         self.u_indices = _restore_int_buffer(self.u_indices, self._u_indices_np)
         self.v_indices = _restore_int_buffer(self.v_indices, self._v_indices_np)
@@ -774,6 +809,9 @@ class NurbsSurfaceLayer(nn.Module):
         if dev.type != "meta" and self.u_vals.dtype != new_plan_dtype:
             self.u_vals = _buffer_from_numpy(self._u_vals_f64, dev, new_plan_dtype)
             self.v_vals = _buffer_from_numpy(self._v_vals_f64, dev, new_plan_dtype)
+        if not self.grid:
+            self._install_scatter_basis()
+            return self
         if (
             self.grid
             and dev.type != "meta"
@@ -963,6 +1001,12 @@ class NurbsSurfaceLayer(nn.Module):
 
         if _is_mps_deterministic(dev):
             return self._contract_scattered_chunked(field, guard_autocast)
+
+        basis = self._scatter_basis
+        if basis is not None and basis.device == dev and basis.dtype == dtype:
+            return _matmul_left2d_no_autocast(
+                basis, field.flatten(-3, -2), guard_autocast
+            )
 
         u_idx = self.u_indices if self.u_indices.device == dev else self.u_indices.to(device=dev)
         v_idx = self.v_indices if self.v_indices.device == dev else self.v_indices.to(device=dev)
