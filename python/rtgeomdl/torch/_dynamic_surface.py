@@ -30,6 +30,12 @@ def _outer(a, b):
     return (a.unsqueeze(-1) * b.unsqueeze(-2)).flatten(-2)
 
 
+def _translation_error(points, origin, offset):
+    """TwoDiff low part for a slope whose dominant value has zero slope."""
+    virtual = points - offset
+    return (points - (offset + virtual)) + (virtual - origin)
+
+
 def _rational_tangent(points, weights, a, da, b, *, grid):
     """Reduce transverse strips before taking the quotient derivative.
 
@@ -65,7 +71,10 @@ def _rational_tangent(points, weights, a, da, b, *, grid):
     origin = strips.gather(-2, anchor.unsqueeze(-1).expand(*strips.shape[:-2], 1, strips.shape[-1]))
     offset = strips - origin
     value = (r.unsqueeze(-1) * offset).sum(-2, keepdim=True)
-    return ((da * normalized).unsqueeze(-1) * (offset - value)).sum(-2)
+    slope = (da * normalized).unsqueeze(-1)
+    low = _translation_error(strips, origin, offset)
+    low_value = (r.unsqueeze(-1) * low).sum(-2, keepdim=True)
+    return (slope * (offset - value)).sum(-2) + (slope * (low - low_value)).sum(-2)
 
 
 class _Scattered(torch.autograd.Function):
@@ -88,12 +97,16 @@ class _Scattered(torch.autograd.Function):
         value = (r.unsqueeze(-1) * centered).sum(-2)
         delta = centered - value.unsqueeze(-2) if w is not None else centered
 
+        low = None
+        if local is None and (da is not None or db is not None):
+            low = _translation_error(points, origin, centered)
+
         def tangent(derivative, swap):
             if derivative is None:
                 return None
             if local is None:
                 row = _outer(a, derivative) if swap else _outer(derivative, b)
-                return (row.unsqueeze(-1) * centered).sum(-2)
+                return (row.unsqueeze(-1) * centered).sum(-2) + (row.unsqueeze(-1) * low).sum(-2)
             shape = (a.shape[-1], b.shape[-1])
             net = points.unflatten(-2, shape)
             weights = local.unflatten(-1, shape)

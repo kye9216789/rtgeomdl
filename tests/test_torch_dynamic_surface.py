@@ -173,3 +173,28 @@ def test_independent_surface_channels(device, grid, swap):
                 gu, gv = torch.autograd.grad(y, (u, v), seed, retain_graph=True)
                 torch.testing.assert_close(gu, u.new_tensor([left*slope]), rtol=2e-14, atol=0.)
                 torch.testing.assert_close(gv, u.new_tensor([right]), rtol=2e-14, atol=2e-15)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("ratio", [None, 1., 2.**32])
+def test_surface_midpoint_slope(device, grid, swap, ratio):
+    h = 2.**-32
+    k, l = np.array([0.]*3 + [h]*3), np.array([0., 0., 1., 1.])
+    u = torch.tensor([h/2], device=device, dtype=torch.double, requires_grad=True)
+    v = u.new_tensor([0., .5], requires_grad=True)
+    if not grid:
+        u = u.expand(2)
+    for direction in (1, -1):
+        p = u.new_tensor([0., 2.**32, h][::direction])[:, None, None].expand(3, 2, 1)
+        w = None if ratio is None else u.new_tensor([1., ratio, 1.])[:, None].expand(3, 2)
+        args = (u, v, p, w, k, l, 2, 1)
+        if swap:
+            args = (v, u, p.transpose(0, 1), None if w is None else w.T, l, k, 1, 2)
+        y = _try_surface(*args, grid=grid)
+        assert y is not None
+        du, dv = torch.autograd.grad(y.sum(), (u, v))
+        slope = direction * 2 / (1 + (ratio or 1.))
+        torch.testing.assert_close(du, torch.full_like(u, slope * (2 if grid else 1)),
+                                   rtol=2e-15, atol=0.)
+        torch.testing.assert_close(dv, torch.zeros_like(v), atol=0., rtol=0.)
