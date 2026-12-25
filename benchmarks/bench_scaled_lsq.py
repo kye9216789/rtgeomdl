@@ -190,7 +190,7 @@ class Probe(torch.autograd.Function):
         return gx, None, None, None, None
 
 
-def timing(name, axes, plan, shape, device, reps, plan_ms):
+def timing(name, axes, plan, shape, device, reps, plan_ms, axes_ms=0):
     release = (
         rtt.fit_curve_lsq_with_plan if len(axes) == 1 else rtt.fit_surface_lsq_with_plan
     )
@@ -223,7 +223,7 @@ def timing(name, axes, plan, shape, device, reps, plan_ms):
             device=device,
             mode=mode,
             plan_ms=plan_ms,
-            extra_setup_ms=setup if mode != "release" else 0,
+            extra_setup_ms=setup + axes_ms if mode != "release" else 0,
             extra_map_bytes=sum(a.nbytes for a in maps) if mode != "release" else 0,
             samples_ms=[],
             fallback=[False, False],
@@ -265,6 +265,25 @@ def timing(name, axes, plan, shape, device, reps, plan_ms):
         print(json.dumps(rec))
 
 
+def pinned_repro():
+    """Compare corners directly with input, even if normalization loses them."""
+    a = axis(5, 4)
+    curve = np.ones((5, 1))
+    curve[1] = 2.0**100
+    grid = np.ones((5, 5, 1))
+    grid[0, 1] = 2.0**100
+    print(
+        json.dumps(
+            dict(
+                case="pinned",
+                expected=1.0,
+                curve=a.solve(curve)[::3, 0].tolist(),
+                surface=surface([a, a]).solve(grid)[::3, ::3, 0].tolist(),
+            )
+        )
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--devices", nargs="+", default=["cpu", "mps"])
@@ -281,6 +300,8 @@ def main():
             )
         )
     )
+    if not args.timing:
+        pinned_repro()
     for device in args.devices:
         if args.timing:
             for m, d in [(256, 3), (256, 384), (4096, 3), (4096, 384)]:
@@ -296,7 +317,9 @@ def main():
                     (time.perf_counter_ns() - t) / 1e6,
                 )
             for m in (32, 128):
+                t = time.perf_counter_ns()
                 axes = [axis(m), axis(2 * m)]
+                axes_ms = (time.perf_counter_ns() - t) / 1e6
                 t = time.perf_counter_ns()
                 plan = surface(axes)
                 timing(
@@ -307,6 +330,7 @@ def main():
                     device,
                     args.reps,
                     (time.perf_counter_ns() - t) / 1e6,
+                    axes_ms,
                 )
             continue
         for name, a in [("curve", axis(256)), ("cluster", axis(32, 4, 96, False))]:

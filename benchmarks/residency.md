@@ -126,3 +126,77 @@ controls remain isolated in the benchmark. Production keeps normalized
 host solves, Rust validation, first-order restrictions and JAX callbacks.
 A safe accelerated implementation still needs scale and conditioning
 guards, validation costs and independent remeasurement.
+
+## Follow-up on binary scaling (#215–216)
+
+**Defer both production changes.** With the same thread environment above,
+run `python benchmarks/bench_scaled_lsq.py` and repeat with `--timing`.
+The first run emits an endpoint check and 432 diagnostic rows. The second
+uses the actual Torch fixed-plan functions for the release comparison.
+This experiment uses the same extension hash and machine as above.
+
+For each RHS independently the probe reads the maximum absolute FP32 bit
+pattern and constructs a normal power of two with exponent in [-126,127].
+It divides before subtracting the first point and restores translation
+before multiplying back. The transpose uses its own seed scale and no
+translation. The surface uses U then V and reverses these for the VJP.
+The guarded variant checks finite input/output and bitwise recovery of
+inputs through normalization, then falls back to host solve or VJP per
+direction. One scalar check synchronizes each direction. This is an
+experimental necessary check only.
+
+Independent SciPy cubic designs and economy QR with eliminated endpoints
+provide the reference. For cancellation, take the middle row of the FP64
+plan map or its transpose, select its two largest absolute entries i,j,
+and set x[i] = float32(row[j]) × 2^40, x[j] = −float32(row[i]) × 2^40,
+all others zero. Repeat across V for surfaces. The inputs survive the
+round trip. The following MPS components pass the guard without fallback.
+
+| case | QR | release | guarded |
+|---|---:|---:|---:|
+| curve output [8,0] | −45.7831 | −45.7831 | +80.9146 |
+| curve VJP [128,0] | 32.8885 | 32.8885 | 0 |
+| surface output [4,0,0] | −543.295 | −543.295 | +2045.396 |
+| surface VJP [32,0,0] | +1087.460 | +1087.460 | −1263.280 |
+
+The curve design condition was 4.55 and surface axes 4.55 and 4.27.
+A well-conditioned design does not bound relative error in a cancelling
+output. For 32 samples raised to power 96 and four free controls (condition
+26366), QR gave +7.50548e9, release +7.50530e9 and guarded −1.95875e10.
+Scaling preserved constant maximum forward values. Opposite-sign ramps
+still triggered some fallbacks. MPS flushed the smallest subnormal during
+division. The guard caught all MPS subnormal and within-RHS 2^-100 to
+2^100 stress cases. Separate RHS magnitudes alone did not cause this loss.
+The JSON distinguishes FP32 reference overflow from finite mismatches.
+An unequal rounded component alone need not imply material error.
+
+Nine paired warm medians in ms, rotating order after each trial, two
+warmups, seed 215 for data and independent cotangents. Setup is extra
+map construction and transfer including separate surface axis plans.
+
+| shape | release CPU | release MPS | scaled MPS | guarded MPS | extra setup MPS | map KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 256×3 | .065 | 1.016 | .875 | 2.159 | .619 | 16 |
+| 256×384 | .730 | 1.860 | 1.083 | 3.102 | .294 | 16 |
+| 4096×3 | .478 | 1.576 | .968 | 2.235 | .650 | 256 |
+| 4096×384 | 8.242 | 11.149 | 2.060 | 10.716 | .772 | 256 |
+| 32×64×3 | .108 | 1.307 | 1.200 | 3.209 | .677 | 6 |
+| 128×256×3 | .796 | 1.985 | 1.289 | 3.109 | .687 | 24 |
+
+All ordinary guarded forwards fell back and all VJPs took the candidate.
+For 4096×384, release and guarded ranges overlap (9.90–11.91 and
+10.06–12.26 ms). Explicit MPS waits totaled median .008, 1.499 and
+.007 ms for release, scaled and guarded. Host transfers and scalar waits
+already block inside dispatch. Persistent map bytes exclude temporaries.
+At 4096×384 each full-size FP32 or int32 scratch array adds 6 MiB.
+Shared-process RSS peaked at 589348864 bytes. Device peak was unmeasured.
+No JAX accelerator or CUDA inference follows from these Torch results.
+
+**Separate release issue.** For five uniform parameters, clamped cubic
+knots [0,0,0,0,1,1,1,1], four controls and default pinned endpoints,
+`plan.solve(np.array([[1.], [2.**100], [1.], [1.], [1.]]))` returns
+zero at both endpoints. A 5×5×1 ones grid with [0,1,0] set to 2^100
+also returns four zero corners. The expected values are one by pinning.
+The probe prints both cases before the stress rows. Investigate loss of
+small offsets during FP64 centering separately. Falling back to the
+release implementation preserves this existing defect.
