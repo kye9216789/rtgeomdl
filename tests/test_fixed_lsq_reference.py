@@ -85,3 +85,53 @@ def test_rectangular_fixed_map(pin, lam):
     np.testing.assert_allclose(
         plan.vjp(g), np.einsum("im,jn,ijd->mnd", a, b, g), atol=2e-13, rtol=2e-12
     )
+
+
+@pytest.mark.parametrize("pin", [False, True])
+@pytest.mark.parametrize("surface", [False, True])
+def test_lsq_range_qr_and_directional_derivatives(surface, pin):
+    """Use independent QR for fixed-plan derivatives, including pinned rows."""
+    u, v = np.linspace(0, 1, 7), np.linspace(0, 1, 9)
+    k = np.repeat([0.0, 1.0], 4)
+    lam = 1e-3
+    a = qr_map(u, k, pin, lam)
+    if surface:
+        b = qr_map(v, k, pin, lam)
+        plan = rt.SurfaceLsqDiffPlan(u, v, k, k, 3, 3, 4, 4, pin, lam)
+        op = np.kron(a, b)  # small independent reference only
+        shape = (7, 9, 2)
+    else:
+        plan = rt.CurveLsqDiffPlan(u, k, 3, 4, pin_endpoints=pin, smoothing_lambda=lam)
+        op = a
+        shape = (7, 2)
+    rng = np.random.default_rng(239)
+    x = rng.normal(size=shape)
+    tangent = rng.normal(size=shape)
+    y = plan.solve(x)
+    seed = rng.normal(size=y.shape)
+    expected = (op @ tangent.reshape(-1, 2)).reshape(y.shape)
+    # Fixed plans are linear. There is no separate LSQ forward-mode binding.
+    h = 2.0**-12
+    fd = (plan.solve(x + h * tangent) - plan.solve(x - h * tangent)) / (2 * h)
+    np.testing.assert_allclose(fd, expected, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(plan.solve(tangent), expected, rtol=2e-12, atol=2e-13)
+    np.testing.assert_allclose(
+        plan.vjp(seed),
+        (op.T @ seed.reshape(-1, 2)).reshape(shape),
+        rtol=2e-12,
+        atol=2e-13,
+    )
+    x.reshape(-1, 2)[1] = [2.0**100, -(2.0**100)]
+    large = plan.solve(x)
+    # The normwise interior error budget does not apply to exact pins.
+    ref = (op @ x.reshape(-1, 2)).reshape(y.shape)
+    np.testing.assert_allclose(large / 2.0**100, ref / 2.0**100, atol=2e-13, rtol=2e-12)
+    if pin:
+        pins = (slice(None, None, 3),) * (y.ndim - 1)
+        samples = tuple(slice(None, None, n - 1) for n in shape[:-1])
+        np.testing.assert_array_equal(large[pins], x[samples])
+        g = np.zeros_like(seed)
+        g[pins] = seed[pins]
+        gx = np.zeros_like(x)
+        gx[samples] = seed[pins]
+        np.testing.assert_array_equal(plan.vjp(g), gx)
