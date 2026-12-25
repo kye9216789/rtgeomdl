@@ -20,7 +20,7 @@ Install with `pip install "rtgeomdl[jax]"` (CPU, `jax >= 0.4.25`), or `pip insta
 | :--- | :--- |
 | `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
 | `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `project_curve_distance`, `project_surface_distance` | Envelope-theorem point-to-NURBS distance for a single unbatched curve or surface. |
+| `project_curve_distance`, `project_surface_distance` | Envelope-theorem point-to-NURBS distance with broadcast target and geometry batches. |
 | `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)`. |
 | `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots. |
 | `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Differentiable linear B-spline LSQ reusing a prebuilt `CurveLsqDiffPlan` / `SurfaceLsqDiffPlan`. |
@@ -101,7 +101,7 @@ Evaluate curves or surfaces via CPU `jax.pure_callback(vmap_method="sequential")
 
 **Notes**
 
-- Accepts arbitrary leading batch dims `(*batch, ...)` and empty batches `B=0`. Shared `(M,)` and singleton `(1, M)` weights pack into one Rust call; heterogeneous `(B, M)` weights iterate in Python.
+- Accepts arbitrary leading batch dims `(*batch, ...)` and empty batches `B=0`. Shared, singleton and per-item weights use Rust batch kernels.
 - On concrete eager `B=0` inputs, invalid domains or weights raise `DomainError`/`NurbsError` directly. Inside `jax.jit`/`jax.grad`/`jax.vmap`, validation runs through `jax.debug.callback` and raises `JaxRuntimeError`.
 
 ### Projection Distance & Full KKT-IFT Projection
@@ -111,11 +111,15 @@ Evaluate curves or surfaces via CPU `jax.pure_callback(vmap_method="sequential")
 ::: rtgeomdl.jax.project_curve
 ::: rtgeomdl.jax.project_surface
 
-Project target points `(N_targets, D)` onto a **single unbatched** curve `(M, D)` or surface `(Nu, Nv, D)`.
+Targets `(..., N_targets, D)`, curve controls `(..., M, D)` or surface controls
+`(..., Nu, Nv, D)` and optional weights without the coordinate axis broadcast
+over leading dimensions, including empty batches. A host callback can flatten
+targets for shared geometry or loop over distinct geometries. Each parameter
+and distance has shape `(*batch, N_targets)` and points append the axis `D`.
 
 **Returns**
 
-- `project_curve_distance`, `project_surface_distance` — `jax.Array` of shape `(N_targets,)`.
+- `project_curve_distance`, `project_surface_distance` — `jax.Array` of shape `(*batch, N_targets)`.
 - `project_curve` — 3-tuple `(params, points, distances)`.
 - `project_surface` — 4-tuple `(params_u, params_v, points, distances)`.
 

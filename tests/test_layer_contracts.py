@@ -1,0 +1,180 @@
+"""Exercise the public CI entry point on disposable source trees."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def source_copy(tmp_path):
+    for folder in ("scripts", "crates", "python", "docs"):
+        shutil.copytree(
+            ROOT / folder,
+            tmp_path / folder,
+            ignore=shutil.ignore_patterns("*.so", "*.pyd", "__pycache__", "target"),
+        )
+    for name in ("Cargo.toml", "pyproject.toml"):
+        shutil.copy(ROOT / name, tmp_path)
+    return tmp_path
+
+
+def run_checker(root):
+    return subprocess.run(
+        [sys.executable, "scripts/check_source.py"], cwd=root, text=True, capture_output=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "addition", "diagnostic"),
+    [
+        (
+            "crates/rtgeomdl-core/Cargo.toml",
+            '\n[target.\'cfg(unix)\'.dependencies]\nffi = { package="pyo3", version="0.30" }',
+            "pyo3",
+        ),
+        (
+            "crates/rtgeomdl-core/src/basis.rs",
+            "use crate::{curve::NurbsCurve as C, error::NurbsError};",
+            "basis -> curve",
+        ),
+        ("crates/rtgeomdl-core/src/knot.rs", "use crate::NurbsSurface;", "knot -> surface"),
+        ("crates/rtgeomdl-core/src/curve/mod.rs", "use rtgeomdl_py as ffi;", "rtgeomdl_py"),
+        (
+            "python/rtgeomdl/_diff_common.py",
+            "def late():\n    from . import torch as backend",
+            "torch",
+        ),
+        ("crates/rtgeomdl-py/src/lib.rs", "use faer::Mat;", "faer"),
+        ("python/rtgeomdl/torch/extra.py", "from ..jax import eval_curve", "jax"),
+        ("python/rtgeomdl/jax/extra.py", "import torch as t", "torch"),
+        ("python/rtgeomdl/torch/extra.py", "import rtgeomdl.optim", "optim"),
+        (
+            "python/rtgeomdl/torch/__init__.py",
+            "def new_op(): pass\n__all__.append('new_op')",
+            "new_op",
+        ),
+    ],
+)
+def test_reverse_edge_or_unclassified_export(source_copy, path, addition, diagnostic):
+    with (source_copy / path).open("a") as out:
+        out.write(f"\n{addition}\n")
+    result = run_checker(source_copy)
+    assert result.returncode != 0, path
+    assert diagnostic in result.stderr, result.stderr
+
+
+def test_new_literal_export_needs_location(source_copy):
+    package = source_copy / "python/rtgeomdl/jax/__init__.py"
+    package.write_text(
+        package.read_text().replace("__all__ = [", 'def fresh(): pass\n__all__ = ["fresh",')
+    )
+    result = run_checker(source_copy)
+    assert result.returncode and "unclassified" in result.stderr and "fresh" in result.stderr
+
+
+def test_bridge_mislabeled_as_framework(source_copy):
+    index = source_copy / "docs/api/index.md"
+    index.write_text(index.read_text().replace("| Host bridge |", "| Framework |", 1))
+    result = run_checker(source_copy)
+    assert result.returncode and "requires Host bridge" in result.stderr
+
+
+def test_internal_move_and_non_dependencies(source_copy):
+    # A planner can move inside the adapter. Comments and strings are not imports.
+    helper = source_copy / "python/rtgeomdl/torch/_alternate_plan.py"
+    helper.write_text("from .. import _diff_common\n# import jax\nmessage = 'import jax'\n")
+    rust = source_copy / "crates/rtgeomdl-core/src/basis.rs"
+    with rust.open("a") as out:
+        out.write('\n/* use crate::curve; */ const NOTE: &str = r#"use pyo3::Python;"#;\n')
+    result = run_checker(source_copy)
+    assert result.returncode == 0, result.stderr
+
+
+def test_public_source_contracts():
+    subprocess.run([sys.executable, "scripts/check_source.py"], cwd=ROOT, check=True)
+
+
+def test_torch_fixed_and_dynamic_host_boundary(monkeypatch):
+    """Observe NumPy conversion after setup, without claiming GPU residency."""
+    torch = pytest.importorskip("torch")
+    import rtgeomdl.torch as api
+
+    knots = [0.0, 0.0, 1.0, 1.0]
+    layer = api.NurbsCurveLayer(knots, 1, [0.25])
+    p = torch.tensor([[0.0, 0.0], [4.0, 8.0]], dtype=torch.float64, requires_grad=True)
+    u = p.new_tensor([0.25])
+    original = torch.Tensor.numpy
+    conversions = []
+
+    def observe(tensor, *args, **kwargs):
+        conversions.append(tensor.device.type)
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "numpy", observe)
+    for dynamic in (False, True):
+        conversions.clear()
+        y = api.eval_curve(u, p, knots, 1) if dynamic else layer(p)
+        assert ("cpu" in conversions) == dynamic
+        conversions.clear()
+        (grad,) = torch.autograd.grad(y.sum(), p)
+        assert ("cpu" in conversions) == dynamic
+        torch.testing.assert_close(y, p.new_tensor([[1.0, 2.0]]))
+        torch.testing.assert_close(grad, p.new_tensor([[0.75, 0.75], [0.25, 0.25]]))
+
+
+def test_jax_fixed_and_dynamic_host_boundary():
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    import rtgeomdl.jax as api
+
+    knots = [0.0, 0.0, 1.0, 1.0]
+    fixed = api.make_curve_eval_fn(knots, 1, [0.25])
+    p = jnp.array([[0.0, 0.0], [4.0, 8.0]])
+    for dynamic in (False, True):
+
+        def loss(ctrl):
+            y = api.eval_curve(jnp.array([0.25]), ctrl, knots, 1) if dynamic else fixed(ctrl)
+            return y.sum()
+
+        value_grad = jax.value_and_grad(loss)
+        assert ("pure_callback" in str(jax.make_jaxpr(value_grad)(p))) == dynamic
+        value, grad = jax.jit(value_grad)(p)
+        assert float(value) == 3.0
+        assert grad.tolist() == [[0.75, 0.75], [0.25, 0.25]]
+
+
+@pytest.mark.parametrize("framework", ["torch", "jax"])
+def test_projection_broadcast_contract(framework):
+    import numpy as np
+
+    if framework == "torch":
+        torch = pytest.importorskip("torch")
+        import rtgeomdl.torch as api
+
+        array = torch.as_tensor
+    else:
+        pytest.importorskip("jax")
+        import jax.numpy as jnp
+        import rtgeomdl.jax as api
+
+        array = jnp.asarray
+
+    # Two target batches against three horizontal lines, each with a unique foot.
+    knots = [0.0, 0.0, 1.0, 1.0]
+    controls = np.array([[[0.0, y], [1.0, y]] for y in (0.0, 1.0, 2.0)])[None]
+    targets = np.array([[[[0.25, 3.0]]], [[[0.75, 4.0]]]])
+    for batch in (2, 0):
+        args = array(targets[:batch]), array(controls), knots, 1
+        params, points, distances = api.project_curve(*args)
+        expected = targets[:batch, :, :, 1] - controls[:, :, :1, 1]
+        np.testing.assert_allclose(distances, expected)
+        np.testing.assert_allclose(api.project_curve_distance(*args), expected)
+        np.testing.assert_allclose(
+            params, np.broadcast_to(targets[:batch, :, :, 0], expected.shape)
+        )
+        assert points.shape == (*expected.shape, 2)

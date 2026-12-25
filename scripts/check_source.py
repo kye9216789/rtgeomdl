@@ -2,6 +2,7 @@
 
 Checks release stripping, the core's unsafe-code lint, the error enum's
 attribute and ordinary qualified faer references outside the linalg module.
+The CLI also checks dependency direction and public execution contracts.
 CI also runs type-resolved Clippy checks separately. The workspace-only
 check_design_compliance.py uses DESIGN.md for DAG ranks and additionally
 checks kernel reuse, GIL boundaries and broken geomdl oracles.
@@ -29,10 +30,9 @@ RUST_TOKEN = re.compile(
 BLOCK_COMMENT_MARKER = re.compile(r"/\*|\*/")
 
 
-def qualified_faer_offset(source: str) -> int | None:
-    """Locate a faer identifier followed by ::, ignoring Rust trivia."""
+def rust_tokens(source: str):
+    """Yield tokens and offsets, skipping comments and hiding literal contents."""
     pos = 0
-    faer_offset = None
     while match := RUST_TOKEN.search(source, pos):
         token = match.group()
         pos = match.end()
@@ -51,9 +51,18 @@ def qualified_faer_offset(source: str) -> int | None:
             closing = '"' + match.group("hashes")
             end = source.find(closing, pos)
             pos = len(source) if end == -1 else end + len(closing)
+        if '"' in token or token.startswith("'"):
+            token = "<literal>"
+        yield token.removeprefix("r#"), match.start()
+
+
+def qualified_faer_offset(source: str) -> int | None:
+    """Locate a faer identifier followed by ::, ignoring Rust trivia."""
+    faer_offset = None
+    for token, offset in rust_tokens(source):
         if token == "::" and faer_offset is not None:
             return faer_offset
-        faer_offset = match.start() if token in ("faer", "r#faer") else None
+        faer_offset = offset if token == "faer" else None
     return None
 
 
@@ -85,7 +94,10 @@ def check_source():
 
 
 if __name__ == "__main__":
+    from check_layers import check_layers
+
     check_source()
+    check_layers(ROOT, rust_tokens)
     print("Public source checks passed.")
     if (ROOT / "DESIGN.md").is_file() and (
         ROOT / "scripts/check_design_compliance.py"
