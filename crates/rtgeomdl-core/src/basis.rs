@@ -980,6 +980,16 @@ fn rescale_offset(val: f64, origin: f64, scale_h: f64) -> f64 {
 }
 
 #[inline]
+fn fill_derivative_reciprocals(span: usize, degree: usize, knots: &[f64], recip: &mut [f64]) {
+    fill_span_reciprocals(span, degree, knots, recip);
+    // All denominators contain the active span. Reuse the slow-path
+    // sentinel when its reciprocal fits but the factor p/h does not.
+    if degree > 0 && (degree as f64 * recip[0]).is_infinite() {
+        recip[0] = f64::NAN;
+    }
+}
+
+#[inline]
 pub(crate) fn ders_basis_funs_with_scratch(
     span: usize,
     u: f64,
@@ -993,7 +1003,7 @@ pub(crate) fn ders_basis_funs_with_scratch(
     let required = (order + 1) * stride;
     let recip_len = span_recip_len(degree);
     if scratch.cached_span != span {
-        fill_span_reciprocals(span, degree, knots, &mut scratch.recip[..recip_len]);
+        fill_derivative_reciprocals(span, degree, knots, &mut scratch.recip[..recip_len]);
         scratch.cached_span = span;
     }
     ders_basis_funs_kernel_with_recip(
@@ -1058,7 +1068,7 @@ pub(crate) fn ders_basis_funs_rescaled_with_scratch(
     let stride = degree + 1;
     let required = (order + 1) * stride;
     let recip_len = span_recip_len(degree);
-    fill_span_reciprocals(
+    fill_derivative_reciprocals(
         degree,
         degree,
         &scratch.local_knots[..local_len],
@@ -1112,7 +1122,7 @@ pub fn ders_basis_funs_into(
         let mut left = [0.0; 4];
         let mut right = [0.0; 4];
         let mut recip = [0.0; 6];
-        fill_span_reciprocals(span, degree, knots, &mut recip[..recip_len]);
+        fill_derivative_reciprocals(span, degree, knots, &mut recip[..recip_len]);
         ders_basis_funs_kernel_with_recip(
             span,
             u,
@@ -1132,7 +1142,7 @@ pub fn ders_basis_funs_into(
         let mut left = [0.0; 8];
         let mut right = [0.0; 8];
         let mut recip = [0.0; 28];
-        fill_span_reciprocals(span, degree, knots, &mut recip[..recip_len]);
+        fill_derivative_reciprocals(span, degree, knots, &mut recip[..recip_len]);
         ders_basis_funs_kernel_with_recip(
             span,
             u,
@@ -1152,7 +1162,7 @@ pub fn ders_basis_funs_into(
         let mut left = [0.0; STACK_DEGREE_LIMIT + 1];
         let mut right = [0.0; STACK_DEGREE_LIMIT + 1];
         let mut recip = [0.0; STACK_DEGREE_LIMIT * (STACK_DEGREE_LIMIT + 1) / 2];
-        fill_span_reciprocals(span, degree, knots, &mut recip[..recip_len]);
+        fill_derivative_reciprocals(span, degree, knots, &mut recip[..recip_len]);
         ders_basis_funs_kernel_with_recip(
             span,
             u,
@@ -1172,7 +1182,7 @@ pub fn ders_basis_funs_into(
         let mut left = vec![0.0; stride];
         let mut right = vec![0.0; stride];
         let mut recip = vec![0.0; recip_len];
-        fill_span_reciprocals(span, degree, knots, &mut recip);
+        fill_derivative_reciprocals(span, degree, knots, &mut recip);
         ders_basis_funs_kernel_with_recip(
             span,
             u,
@@ -1191,6 +1201,7 @@ pub fn ders_basis_funs_into(
     Ok(())
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn ders_basis_funs_kernel_with_recip(
     span: usize,
@@ -1205,8 +1216,51 @@ fn ders_basis_funs_kernel_with_recip(
     left: &mut [f64],
     right: &mut [f64],
 ) {
+    compute_basis_jet(
+        span, u, degree, order, knots, recip, ders, ndu, a, left, right,
+    );
+    let du = order.min(degree);
+    // For orders through four, use the small-span side of the existing
+    // rescale guard. All local denominators cover the active span.
+    if du >= 2 && recip[0].is_nan() {
+        // The scaled recurrence can leave a cancellation residual whose
+        // conversion to f64 overflows. At order p the recurrence starts
+        // from a single 1 and combines alternating signs without cancellation.
+        if degree > 2 {
+            recover_higher_derivatives(span, u, knots, degree, du.min(degree - 1), ders);
+        }
+    } else if du >= 2 && (du > 4 || recip[0] > 1e30) {
+        recover_higher_derivatives(span, u, knots, degree, du, ders);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn compute_basis_jet(
+    span: usize,
+    u: f64,
+    degree: usize,
+    order: usize,
+    knots: &[f64],
+    recip: &[f64],
+    ders: &mut [f64],
+    ndu: &mut [f64],
+    a: &mut [f64],
+    left: &mut [f64],
+    right: &mut [f64],
+) {
     if degree > 0 && recip[0].is_nan() {
-        ders_basis_funs_direct(span, u, degree, order, knots, ders, ndu, a);
+        // Small basis values and cancellation can leave finite components
+        // even when p/h overflows. Round only the completed jet.
+        if order > 0 && knots[span] < knots[span + 1] {
+            let jet = scaled_basis_jet(span, u, knots, degree, order.min(degree));
+            ders[jet.len()..].fill(0.0);
+            for (dst, value) in ders.iter_mut().zip(jet) {
+                *dst = value.to_f64();
+            }
+        } else {
+            ders_basis_funs_direct(span, u, degree, order, knots, ders, ndu, a);
+        }
         return;
     }
     let stride = degree + 1;
@@ -1281,6 +1335,212 @@ fn ders_basis_funs_kernel_with_recip(
 
             ders[k * stride + r] = d;
             std::mem::swap(&mut s1, &mut s2);
+        }
+    }
+}
+
+// Outward-rounded dyadic bounds for the exceptional path only. Each
+// endpoint has a binary64 significand and an independent exponent, so a
+// true overflow can be certified before forming large common denominators.
+#[derive(Clone, Copy)]
+struct JetBounds {
+    lo: ScaledF64,
+    hi: ScaledF64,
+}
+
+impl JetBounds {
+    fn point(x: f64) -> Self {
+        let v = ScaledF64::from_f64(x);
+        Self { lo: v, hi: v }
+    }
+
+    fn certified(self) -> Option<f64> {
+        // Stay conservative at the finite/overflow rounding boundary.
+        if self.lo.m > 0. && self.lo.e > 1024 {
+            Some(f64::INFINITY)
+        } else if self.hi.m < 0. && self.hi.e > 1024 {
+            Some(f64::NEG_INFINITY)
+        } else if self.lo.m == 0. && self.hi.m == 0. {
+            Some(0.)
+        } else {
+            None
+        }
+    }
+
+    fn neg(self) -> Self {
+        let neg = |x: ScaledF64| ScaledF64 { m: -x.m, ..x };
+        Self {
+            lo: neg(self.hi),
+            hi: neg(self.lo),
+        }
+    }
+
+    fn outward(m: f64, e: i32, up: bool) -> ScaledF64 {
+        if m == 0.0 {
+            return ScaledF64::ZERO;
+        }
+        let mut x = ScaledF64::from_f64(if up { m.next_up() } else { m.next_down() });
+        x.e += e;
+        x
+    }
+
+    fn add(self, other: Self) -> Self {
+        // Both inputs have zero low parts. The normalized sum can vanish
+        // only on exact cancellation. An omitted tail beyond 110 bits is
+        // smaller than one step in either direction.
+        let sum = |x: ScaledF64, y, up| {
+            let z = x.add(y);
+            Self::outward(z.m, z.e, up)
+        };
+        Self {
+            lo: sum(self.lo, other.lo, false),
+            hi: sum(self.hi, other.hi, true),
+        }
+    }
+
+    // The multiplier and divisor are nonnegative and positive respectively.
+    fn mul(self, b: Self) -> Self {
+        let product = |x: ScaledF64, up| {
+            let y = if up == (x.m >= 0.) { b.hi } else { b.lo };
+            Self::outward(x.m * y.m, x.e + y.e, up)
+        };
+        Self {
+            lo: product(self.lo, false),
+            hi: product(self.hi, true),
+        }
+    }
+
+    fn div(self, b: Self) -> Self {
+        let quotient = |x: ScaledF64, up| {
+            let y = if up == (x.m >= 0.) { b.lo } else { b.hi };
+            Self::outward(x.m / y.m, x.e - y.e, up)
+        };
+        Self {
+            lo: quotient(self.lo, false),
+            hi: quotient(self.hi, true),
+        }
+    }
+}
+
+fn overflow_bounds(first: usize, p: usize, knots: &[f64], u: f64, du: usize) -> Vec<JetBounds> {
+    use JetBounds as B;
+    let n = p + 1;
+    let mut rows = vec![B::point(0.); (du + 1) * n];
+    rows[p] = B::point(1.);
+    let t = B::point(u);
+    for q in 1..=p {
+        for k in (0..=du.min(q)).rev() {
+            let mut left = B::point(0.);
+            for j in p - q + 1..=p {
+                let a = B::point(knots[first + j]);
+                let b = B::point(knots[first + j + q]);
+                let v = rows[k.saturating_sub(1) * n + j].div(b.add(a.neg()));
+                let (right, next) = if k == 0 {
+                    (v.mul(b.add(t.neg())), v.mul(t.add(a.neg())))
+                } else {
+                    let d = v.mul(B::point(q as f64));
+                    (d.neg(), d)
+                };
+                rows[k * n + j - 1] = left.add(right);
+                left = next;
+            }
+            rows[k * n + p] = left;
+        }
+    }
+    rows
+}
+
+// Compute one derivative on its dependency triangle. Degree q contributes
+// only order max(0, q - (p-k)). Combining denominators only inside this
+// support avoids LCMs involving unrelated knots or derivative orders.
+fn exact_component(first: usize, p: usize, knots: &[f64], u: f64, col: usize, k: usize) -> f64 {
+    use num_bigint::BigInt;
+    let (grid, unit) =
+        integer_grid(std::iter::once(u).chain(knots[first + 1..=first + 2 * p].iter().copied()));
+    let mut row = vec![BigInt::ZERO; p + 1];
+    row[p] = 1.into();
+    let mut denom = BigInt::from(1);
+    for q in 1..=p {
+        let lo = (p - q + 1).max(col);
+        let hi = p.min(col + p - q + 1);
+        let widths: Vec<_> = (lo..=hi).map(|j| &grid[j + q] - &grid[j]).collect();
+        // Prefix and suffix products give each denominator's complement
+        // without division. A shared width needs just one factor.
+        let shared = widths.iter().all(|w| w == &widths[0]);
+        let mut prefix = vec![BigInt::from(1)];
+        if shared {
+            denom *= &widths[0];
+        } else {
+            for w in &widths {
+                prefix.push(prefix.last().unwrap() * w);
+            }
+            denom *= prefix.pop().unwrap();
+        }
+        let mut suffix = BigInt::from(1);
+        let mut right = BigInt::ZERO;
+        for j in (lo..=hi).rev() {
+            let v = if shared {
+                std::mem::take(&mut row[j])
+            } else {
+                let v = &row[j] * &prefix[j - lo] * &suffix;
+                suffix *= &widths[j - lo];
+                v
+            };
+            let (left, next) = if q <= p - k {
+                ((&grid[0] - &grid[j]) * &v, (&grid[j + q] - &grid[0]) * v)
+            } else {
+                let d = v * q;
+                (d.clone(), -d)
+            };
+            row[j] = left + right;
+            right = next;
+        }
+        row[lo - 1] = right;
+    }
+    ScaledF64::from_integer(&row[col], -unit * k as i32)
+        .div(ScaledF64::from_integer(&denom, 0))
+        .to_f64()
+}
+
+// Even with finite p/h, later differences can overflow before cancellation.
+// Keep the original value and first derivative, including their rounding.
+#[cold]
+fn recover_higher_derivatives(
+    span: usize,
+    u: f64,
+    knots: &[f64],
+    degree: usize,
+    du: usize,
+    ders: &mut [f64],
+) {
+    let stride = degree + 1;
+    if ders[2 * stride..(du + 1) * stride]
+        .iter()
+        .all(|x| x.is_finite())
+    {
+        return;
+    }
+    let first = span - degree;
+    let stencil = &knots[first + 1..=span + degree];
+    if !u.is_finite()
+        || knots[span] >= knots[span + 1]
+        || !stencil.iter().all(|v| v.is_finite())
+        || !stencil.windows(2).all(|w| w[0] <= w[1])
+    {
+        return;
+    }
+    // Nonnegative value factors are guaranteed only in the selected span.
+    let bounds = (knots[span]..=knots[span + 1])
+        .contains(&u)
+        .then(|| overflow_bounds(first, degree, knots, u, du));
+    for j in 2 * stride..(du + 1) * stride {
+        if !ders[j].is_finite() {
+            ders[j] = bounds
+                .as_ref()
+                .and_then(|b| b[j].certified())
+                .unwrap_or_else(|| {
+                    exact_component(first, degree, knots, u, j % stride, j / stride)
+                });
         }
     }
 }
@@ -1451,8 +1711,20 @@ pub fn ders_one_basis_fun(
             let span = local.partition_point(|&k| k <= u) - 1;
             let jet = scaled_basis_jet(span, u, &local, degree, order.min(degree));
             let column = 2 * degree - span;
-            for (dst, row) in ders.iter_mut().zip(jet.chunks_exact(stride)) {
+            let first = span - degree;
+            let mut bounds = None;
+            for (k, (dst, row)) in ders.iter_mut().zip(jet.chunks_exact(stride)).enumerate() {
                 *dst = row[column].to_f64();
+                // As in the scaled dense path, order p has no cancellation.
+                // Keep the selected right-hand span even at a global endpoint.
+                if (2..degree).contains(&k) && !dst.is_finite() {
+                    let intervals = bounds.get_or_insert_with(|| {
+                        overflow_bounds(first, degree, &local, u, order.min(degree - 1))
+                    });
+                    *dst = intervals[k * stride + column]
+                        .certified()
+                        .unwrap_or_else(|| exact_component(first, degree, &local, u, column, k));
+                }
             }
         }
     }
@@ -2293,6 +2565,135 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_span_certifies_overflows_and_resolves_uncertain_signs() {
+        let x = f64::from_bits(1 << 43);
+        let knots: Vec<_> = (1..=25)
+            .rev()
+            .map(|i| -(i as f64))
+            .chain(std::iter::repeat_n(0., 13))
+            .chain(std::iter::repeat_n(5. * x, 13))
+            .chain((1..=25).map(f64::from))
+            .collect();
+        let bounds = overflow_bounds(13, 24, &knots, x, 23);
+        let jet = ders_basis_funs(37, x, 24, 23, &knots).unwrap();
+        // Exact rational Cox-de Boor derivatives. The change of sign
+        // pattern at column 21 falls inside an inconclusive interval.
+        assert_eq!(bounds[23 * 25 + 21].certified(), None);
+        assert_eq!(bounds[23 * 25].certified(), Some(f64::NEG_INFINITY));
+        for (i, sign) in b"-+-+-+-+-+-+-+-+-+-+--+-+".iter().enumerate() {
+            assert_eq!(
+                jet[23 * 25 + i],
+                if *sign == b'+' {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                }
+            );
+        }
+        assert_eq!(jet[10 * 25 + 3], f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn higher_cancellation_when_first_derivative_scale_overflows() {
+        // B_4^(4) = 120 (1 - 5u/h) / h^4 for the quintic Bernstein basis.
+        let x = f64::from_bits(1 << 43); // 2^-1031
+        let h = 5. * x;
+        let mut knots = [0.; 12];
+        knots[6..].fill(h);
+        let mut scratch = DersBasisScratch::new(5);
+        for (u, want) in [
+            (x.next_down(), f64::INFINITY),
+            (x, 0.),
+            (x.next_up(), f64::NEG_INFINITY),
+        ] {
+            let first = ders_basis_funs(5, u, 5, 1, &knots).unwrap();
+            for order in [4, 1, 7, 0, 4] {
+                let mut jet = vec![f64::NAN; 6 * (order + 1)];
+                ders_basis_funs_with_scratch(5, u, 5, order, &knots, &mut jet, &mut scratch);
+                if order == 0 {
+                    assert_eq!(jet, ders_basis_funs(5, u, 5, 0, &knots).unwrap());
+                } else {
+                    assert_eq!(jet[..12], first[..]);
+                }
+                if order >= 4 {
+                    assert_eq!(jet[28], want);
+                }
+            }
+            assert_eq!(basis_matrix_csr(&knots, 5, &[u], 4).unwrap().data[4], want);
+        }
+    }
+
+    #[test]
+    fn higher_derivative_overflow_preserves_cubic_zeros() {
+        let x = 2.0_f64.powi(-540);
+        let h = 3.0 * x;
+        let knots = [0., 0., 0., 0., h, h, h, h];
+        let inf = f64::INFINITY;
+        // Cubic Bernstein second derivatives, in units of 6/h²:
+        // [1-t, 3t-2, 1-3t, t]. Only the zeros fit at these samples.
+        let mut scratch = DersBasisScratch::new(3);
+        for (u, want) in [
+            (x, [inf, -inf, 0., inf]),
+            (0., [inf, -inf, inf, 0.]),
+            (2. * x, [inf, 0., -inf, inf]),
+            (h, [0., inf, -inf, inf]),
+            (x.next_down(), [inf, -inf, inf, inf]),
+            (x.next_up(), [inf, -inf, -inf, inf]),
+        ] {
+            let first = ders_basis_funs(3, u, 3, 1, &knots).unwrap();
+            assert!(first.iter().all(|v| v.is_finite()));
+            for order in [0, 1, 2, 5, 1, 2] {
+                let mut jet = vec![f64::NAN; 4 * (order + 1)];
+                ders_basis_funs_with_scratch(3, u, 3, order, &knots, &mut jet, &mut scratch);
+                assert_eq!(jet[..jet.len().min(8)], first[..jet.len().min(8)]);
+                if order >= 2 {
+                    assert_eq!(jet[8..12], want, "u={u:e}, order={order}");
+                    assert!(jet[jet.len().min(16)..].iter().all(|v| *v == 0.));
+                }
+            }
+            assert_eq!(basis_matrix_csr(&knots, 3, &[u], 2).unwrap().data, want);
+        }
+    }
+
+    #[test]
+    fn cubic_second_derivative_near_cancellation_is_representable() {
+        let x = 2.0_f64.powi(-520);
+        let h = 3. * x;
+        let knots = [0., 0., 0., 0., h, h, h, h];
+        // 6(1-u/x)/h², using the distinct spacings below and above x.
+        for (u, expected) in [
+            (x.next_down(), (2. / 3.) * 2.0_f64.powi(987)),
+            (x.next_up(), -(2. / 3.) * 2.0_f64.powi(988)),
+        ] {
+            let row = ders_basis_funs(3, u, 3, 2, &knots).unwrap();
+            assert_eq!(row[10], expected);
+        }
+    }
+
+    #[test]
+    fn quadratic_derivatives_survive_intermediate_overflow() {
+        for shift in [52, 51, 50] {
+            let h = f64::from_bits(1 << shift); // 2^-1022, 2^-1023, 2^-1024
+            let knots = [0., 0., 0., h, h, h];
+            let mid = h * 0.5;
+            // Bernstein slopes at t=1/2 are (-1, 0, 1) / h. At the
+            // smallest width only the outer slopes exceed binary64.
+            let expected = [-1.0 / h, 0., 1.0 / h];
+            let csr = basis_matrix_csr(&knots, 2, &[mid], 1).unwrap();
+            assert_eq!(csr.data, expected);
+            assert_eq!(csr.indices, [0, 1, 2]);
+            for order in [1, 2, 3] {
+                let jet = ders_basis_funs(2, mid, 2, order, &knots).unwrap();
+                assert_eq!(jet[..3], [0.25, 0.5, 0.25]);
+                assert_eq!(jet[3..6], expected);
+                if order > 2 {
+                    assert_eq!(jet[9..], [0.; 3]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn validation_195_stationary_middle_basis_on_subnormal_span() {
         let width = f64::from_bits(1 << 44); // 2^-1030
         let knots = [0.0, 0.0, 0.0, width, width, width];
@@ -2600,6 +3001,36 @@ mod tests {
         let d0 = ders_basis_funs(span, 2.5, 2, 0, &knots).unwrap();
         let bf = basis_funs(span, 2.5, 2, &knots).unwrap();
         assert_eq!(d0, bf);
+    }
+
+    #[test]
+    fn single_column_recovers_local_cancellation() {
+        for x in [2.0_f64.powi(-540), f64::from_bits(1 << 43)] {
+            let h = 5. * x;
+            // B4'''' = 120 (1 - 5u/h) / h^4 on this local support.
+            for (left, right) in [(0, 0), (0, 6), (6, 0)] {
+                let mut knots = vec![-1.; left];
+                knots.extend([0., 0., h, h, h, h, h]);
+                knots.extend(std::iter::repeat_n(1., right));
+                for (u, expected) in [
+                    (x.next_down(), f64::INFINITY),
+                    (x, 0.),
+                    (x.next_up(), f64::NEG_INFINITY),
+                ] {
+                    for order in [4, 7] {
+                        let jet = ders_one_basis_fun(5, &knots, left, u, order).unwrap();
+                        assert_eq!(jet[4], expected);
+                        assert!(jet.iter().skip(6).all(|v| *v == 0.));
+                    }
+                }
+                assert_eq!(ders_one_basis_fun(5, &knots, left, h, 4).unwrap(), [0.; 5]);
+            }
+        }
+        // Local support continues at the upper global endpoint. The
+        // single column takes the right polynomial, the dense jet the left.
+        let knots = [-1., 0., 1., 2., 3.];
+        assert_eq!(ders_one_basis_fun(1, &knots, 2, 2., 1).unwrap(), [1., -1.]);
+        assert_eq!(ders_basis_funs(2, 2., 1, 1, &knots).unwrap()[3], 1.);
     }
 
     #[test]
