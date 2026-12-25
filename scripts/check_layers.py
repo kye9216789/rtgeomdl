@@ -53,20 +53,29 @@ def cargo_dependencies(root, package):
 def use_paths(tokens, prefix=()):
     """Expand grouped Rust imports, preserving the source path before aliases."""
     path = prefix
+    alias = None
     for token in tokens:
         if token == "{":
             yield from use_paths(tokens, path)
             path = prefix
         elif token in (",", "}", ";"):
             if path != prefix:
-                yield path
+                yield path, alias or path[-1]
+                alias = None
             if token != ",":
                 return
             path = prefix
         elif token == "as":
-            next(tokens)
+            alias = next(tokens)
         elif token != "::":
             path += (token,)
+
+
+def rust_imports(tokens):
+    it = iter(tokens)
+    for token in it:
+        if token == "use":
+            yield from use_paths(it)
 
 
 def production_tokens(tokens):
@@ -121,11 +130,11 @@ def check_rust(root, rust_tokens):
 
     src = root / "crates/rtgeomdl-core/src"
     exports = {}
-    lib = iter(t for t, _ in rust_tokens((src / "lib.rs").read_text()))
-    for token in lib:
-        if token == "use":
-            for path in use_paths(lib):
-                exports[path[-1]] = owner(path)
+    lib = production_tokens(t for t, _ in rust_tokens((src / "lib.rs").read_text()))
+    for path, destination in rust_imports(lib):
+        if path[0] in {"self", "crate"}:
+            path = path[1:]
+        exports[destination] = owner(path)
 
     for file in src.rglob("*.rs"):
         if file.name == "tests.rs":
@@ -138,10 +147,12 @@ def check_rust(root, rust_tokens):
             raise ValueError(f"{file}: unranked core module")
         tokens = list(production_tokens(t for t, _ in rust_tokens(file.read_text())))
         check_external_paths(file, tokens, {"pyo3", "numpy", "rtgeomdl_py", "tch", "torch_sys"})
+        roots = {"crate"}
+        roots.update(alias for path, alias in rust_imports(tokens) if path == ("crate",))
         for i, token in enumerate(tokens):
             if (
                 not source
-                or token not in {"crate", "super", "self"}
+                or (token not in roots and token not in {"super", "self"})
                 or tokens[i + 1 : i + 2] != ["::"]
             ):
                 continue
@@ -149,7 +160,7 @@ def check_rust(root, rust_tokens):
                 continue
             # Imports may nest braces, while expression paths stop at punctuation.
             if i and tokens[i - 1] == "use":
-                paths = use_paths(iter(tokens[i : tokens.index(";", i) + 1]))
+                paths = (path for path, _ in use_paths(iter(tokens[i : tokens.index(";", i) + 1])))
             else:
                 end = i + 1
                 while end < len(tokens) and tokens[end] == "::":
@@ -157,10 +168,11 @@ def check_rust(root, rust_tokens):
                 paths = [tuple(tokens[i:end:2])]
             for path in paths:
                 base = module
-                while path and path[0] in {"crate", "super", "self"}:
-                    if path[0] == "crate":
-                        base = ()
-                    elif path[0] == "super":
+                if path and path[0] in roots:
+                    base = ()
+                    path = path[1:]
+                while path and path[0] in {"super", "self"}:
+                    if path[0] == "super":
                         base = base[:-1]
                     path = path[1:]
                 target = owner(base + path)
@@ -171,23 +183,76 @@ def check_rust(root, rust_tokens):
 
 
 def imports(tree, package):
+    loaders = {"__import__": "__import__"}
+    modules = {"importlib": "importlib", "builtins": "builtins"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            yield from (a.name for a in node.names)
+            for alias in node.names:
+                if alias.name in {"importlib", "builtins"}:
+                    modules[alias.asname or alias.name] = alias.name
+                yield alias.name
         elif isinstance(node, ast.ImportFrom):
             module = resolve_name("." * node.level + (node.module or ""), package)
             for alias in node.names:
+                if (module, alias.name) in {
+                    ("importlib", "import_module"),
+                    ("builtins", "__import__"),
+                }:
+                    loaders[alias.asname or alias.name] = alias.name
                 yield f"{module}.{alias.name}"
-        elif isinstance(node, ast.Call) and node.args:
-            func = node.func
-            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-            arg = node.args[0]
-            if (
-                name in {"__import__", "import_module"}
-                and isinstance(arg, ast.Constant)
-                and isinstance(arg.value, str)
-            ):
-                yield resolve_name(arg.value, package)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            loader = loaders.get(func.id)
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            loader = {
+                "importlib.import_module": "import_module",
+                "builtins.__import__": "__import__",
+            }.get(f"{modules.get(func.value.id)}.{func.attr}")
+        else:
+            continue
+        arg = node.args[0]
+        if not loader or not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+            continue
+        module = resolve_name(arg.value, package)
+        yield module
+        if loader == "__import__":
+            items = next(
+                (kw.value for kw in node.keywords if kw.arg == "fromlist"),
+                node.args[3] if len(node.args) > 3 else None,
+            )
+            if isinstance(items, (ast.Tuple, ast.List)):
+                for item in items.elts:
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                        yield f"{module}.{item.value}"
+
+
+def module_bindings(node):
+    """Visit package-scope bindings, including conditional imports, without entering functions."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield node.name, node.name
+    elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+        for alias in node.names:
+            yield alias.asname or alias.name, alias.name
+    elif isinstance(node, ast.Import):
+        for alias in node.names:
+            yield alias.asname or alias.name.split(".")[0], alias.name
+    elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Name) and node.value is not None:
+                value = node.value
+                source = (
+                    value.id if isinstance(value, ast.Name) else getattr(value, "attr", target.id)
+                )
+                yield target.id, source
+    else:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+                yield from module_bindings(child)
 
 
 def public_exports(tree, file):
@@ -211,17 +276,22 @@ def public_exports(tree, file):
         raise ValueError(f"{file}: expected a literal list of export names")
     if len(set(names)) != len(names):
         raise ValueError(f"{file}: duplicate public export")
-    # Catch accidental public definitions and re-exports omitted from __all__.
-    public = set()
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            public.add(node.name)
-        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
-            public.update(a.asname or a.name for a in node.names)
-    missing = {name for name in public if not name.startswith("_")} - set(names)
+    bindings = dict(module_bindings(tree))
+    missing = {name for name in bindings if not name.startswith("_")} - set(names)
     if missing:
         raise ValueError(f"{file}: unclassified public definitions {sorted(missing)}")
-    return set(names)
+    undefined = set(names) - bindings.keys()
+    if undefined:
+        raise ValueError(f"{file}: undefined exports {sorted(undefined)}")
+    # Follow simple assignment chains, including private intermediate imports.
+    for name in names:
+        seen = set()
+        source = name
+        while source in bindings and source not in seen:
+            seen.add(source)
+            source = bindings[source]
+        bindings[name] = source
+    return {name: bindings[name] for name in names}
 
 
 def check_python(root):
@@ -244,10 +314,13 @@ def check_python(root):
     return exports
 
 
-def check_layers(root: Path, rust_tokens):
-    check_rust(root, rust_tokens)
+def execution_locations(root: Path):
     exports = check_python(root)
     index = (root / "docs/api/index.md").read_text()
+    # Keep the bridge description explicit about the processor doing the solve.
+    bridge = re.search(r"^- \*\*Host bridge\*\*([^.]*)", index, re.M)
+    if not bridge or not re.search(r"\bCPU\b", bridge[1]):
+        raise ValueError("Host bridge description must identify CPU execution")
     _, begin, rest = index.partition("<!-- execution:start -->")
     table, end, _ = rest.partition("<!-- execution:end -->")
     if not begin or not end:
@@ -261,27 +334,38 @@ def check_layers(root: Path, rust_tokens):
         if location not in {"Host", "Host bridge", "Host setup", "Conditional", "Framework"}:
             raise ValueError(f"unknown execution location: {line}")
         for name in re.findall(r"`(\w+)`", symbols):
+            source = exports.get(package, {}).get(name, name)
             if package in {"rtgeomdl", "rtgeomdl.compat"} and location != "Host":
                 raise ValueError(f"{package}.{name} requires Host")
-            if package != "rtgeomdl" and name.startswith(("basis_matrix", "hodograph_matrix")):
+            if package != "rtgeomdl" and source.startswith(("basis_matrix", "hodograph_matrix")):
                 if location != "Host setup":
                     raise ValueError(f"{package}.{name} requires Host setup")
             elif package == "rtgeomdl.optim":
-                expected = "Host" if name.endswith("Config") else "Conditional"
+                expected = "Host" if source.endswith("Config") else "Conditional"
                 if location != expected:
                     raise ValueError(f"{package}.{name} requires {expected}")
             if package in {"rtgeomdl.torch", "rtgeomdl.jax"}:
-                if name.startswith(("eval_", "project_", "fit_")) and location != "Host bridge":
+                if source.startswith(("eval_", "project_", "fit_")) and location != "Host bridge":
                     raise ValueError(f"{package}.{name} requires Host bridge")
-                if name.startswith("make_") and location != "Framework":
+                if source.startswith("make_") and location != "Framework":
                     raise ValueError(f"{package}.{name} requires Framework")
-                if name.endswith("Layer") and location != "Conditional":
+                if source.endswith("Layer") and location != "Conditional":
                     raise ValueError(f"{package}.{name} requires Conditional")
-            declared = seen.setdefault(package, set())
+            declared = seen.setdefault(package, {})
             if name in declared:
                 raise ValueError(f"duplicate location: {package}.{name}")
-            declared.add(name)
+            declared[name] = location
     for package in exports.keys() | seen.keys():
-        delta = exports.get(package, set()) ^ seen.get(package, set())
+        delta = set(exports.get(package, {})) ^ set(seen.get(package, {}))
         if delta:
             raise ValueError(f"{package}: unclassified or stale public API {sorted(delta)}")
+        for name, source in exports.get(package, {}).items():
+            locations = seen[package]
+            if source in locations and locations[name] != locations[source]:
+                raise ValueError(f"{package}.{name}: location differs from {source}")
+    return seen
+
+
+def check_layers(root: Path, rust_tokens):
+    check_rust(root, rust_tokens)
+    execution_locations(root)

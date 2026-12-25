@@ -58,6 +58,23 @@ def run_checker(root):
             "def new_op(): pass\n__all__.append('new_op')",
             "new_op",
         ),
+        (
+            "crates/rtgeomdl-core/src/basis.rs",
+            "use crate as engine; fn inspect(_: &engine::NurbsSurface) {}",
+            "basis -> surface",
+        ),
+        ("python/rtgeomdl/torch/__init__.py", "another_name = eval_curve", "another_name"),
+        (
+            "python/rtgeomdl/torch/__init__.py",
+            "if True:\n    from .ops_eval import eval_curve as another_name",
+            "another_name",
+        ),
+        (
+            "python/rtgeomdl/torch/_other.py",
+            'from importlib import import_module as load\nload("rtgeomdl.jax")',
+            "jax",
+        ),
+        ("python/rtgeomdl/_other.py", '__import__("rtgeomdl", fromlist=["torch"])', "torch"),
     ],
 )
 def test_reverse_edge_or_unclassified_export(source_copy, path, addition, diagnostic):
@@ -178,3 +195,63 @@ def test_projection_broadcast_contract(framework):
             params, np.broadcast_to(targets[:batch, :, :, 0], expected.shape)
         )
         assert points.shape == (*expected.shape, 2)
+
+
+@pytest.mark.parametrize("source,valid", [("basis.rs", False), ("exchange.rs", True)])
+def test_reexport_destination(source_copy, source, valid):
+    src = source_copy / "crates/rtgeomdl-core/src"
+    with (src / "lib.rs").open("a") as out:
+        out.write("\npub use surface::{NurbsSurface as Sheet};\n")
+    with (src / source).open("a") as out:
+        out.write("\nfn consume(_: &crate::Sheet) {}\n")
+    result = run_checker(source_copy)
+    assert (result.returncode == 0) == valid, result.stderr
+    if not valid:
+        assert "basis -> surface" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "definition,location,valid",
+    [
+        ("", "Host bridge", False),
+        ("other = eval_curve", "Framework", False),
+        ("other = eval_curve", "Host bridge", True),
+        ("from .ops_eval import eval_curve as other", "Conditional", False),
+        ("from .ops_eval import eval_curve as other", "Host bridge", True),
+    ],
+)
+def test_alias_contract(source_copy, definition, location, valid):
+    package = source_copy / "python/rtgeomdl/torch/__init__.py"
+    package.write_text(
+        package.read_text().replace("__all__ = [", f'{definition}\n__all__ = ["other",')
+    )
+    index = source_copy / "docs/api/index.md"
+    marker = "<!-- execution:end -->"
+    index.write_text(
+        index.read_text().replace(marker, f"| `rtgeomdl.torch` | {location} | `other` |\n{marker}")
+    )
+    result = run_checker(source_copy)
+    assert (result.returncode == 0) == valid, result.stderr
+    if not valid:
+        assert "other" in result.stderr
+
+
+def test_runtime_exports_exist():
+    import importlib
+
+    pytest.importorskip("torch")
+    pytest.importorskip("jax")
+    import runpy
+
+    checker = runpy.run_path(str(ROOT / "scripts/check_layers.py"))
+    locations = checker["execution_locations"](ROOT)
+    for package_name, documented in locations.items():
+        package = importlib.import_module(package_name)
+        assert set(package.__all__) == set(documented)
+        aliases = {}
+        for name, location in documented.items():
+            assert hasattr(package, name), f"{package_name}.{name}"
+            value = getattr(package, name)
+            if callable(value):
+                previous = aliases.setdefault(id(value), (name, location))
+                assert previous[1] == location, f"{package_name}: {previous[0]} and {name}"
