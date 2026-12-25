@@ -174,8 +174,16 @@ def _try_curve(
     # costs at most 64 exponent bits and a weight ratio at most 64 more.
     x = u.double()
     ok = ((x >= float(knots[degree])) & (x <= float(knots[n]))).all()
-    ok = ok & (ctrlpts.double().abs() <= 2.**32).all()
+    magnitude = ctrlpts.double().abs()
+    ok = ok & (magnitude <= 2.**32).all()
     if weights is not None:
+        if weights.requires_grad and torch.is_grad_enabled() and ctrlpts.dtype == torch.float64:
+            # The unseeded midpoint weight partial can lose 32 exponent
+            # bits to the weight and two to the basis and displacement.
+            # Reserve that headroom even for normal inputs. Exact zero
+            # needs none. This does not bound arbitrary cancellation.
+            floor = torch.finfo(torch.float64).tiny * 2.**34
+            ok = ok & ((magnitude == 0) | (magnitude >= floor)).all()
         w = weights.double()
         ok = ok & ((w >= 2.**-32) & (w <= 2.**32)).all()
     if not bool(ok):

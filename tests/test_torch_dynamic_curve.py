@@ -356,3 +356,43 @@ def test_mixed_row_control_pullback(device, rational):
                 # Exact dyadic midpoint rows are (1,2,1)/4 and (-1,0,1)/h.
                 ref = u.new_tensor([value/4 - slope/h, value/2, value/4 + slope/h])
                 torch.testing.assert_close(dp[:, 0], ref, rtol=0., atol=0.)
+
+
+def test_small_weight_jacobian_dispatch(device, monkeypatch):
+    # A unit line at its midpoint has dw = +/- q*delta/(4*w).
+    # Apply q first in the reference so no coefficient is rounded away.
+    u = torch.tensor([.5], dtype=torch.double, device=device, requires_grad=True)
+    w = u.new_full((2,), 2.**32, requires_grad=True)
+    k = np.array([0., 0., 1., 1.])
+    calls = []
+
+    def observe(*args):
+        result = _try_curve(*args)
+        calls.append(result is not None)
+        return result
+
+    monkeypatch.setattr(ops_eval, "_try_curve", observe)
+    samples = [2.**e for e in (-1040, -1050, -1023, -1022, -1000, -1074)]
+    samples += [math.nextafter(2.**e, end) for e in (-1040, -1050)
+                for end in (0., math.inf)]
+    samples.extend([math.nextafter(2.**-1022, 0.), math.nextafter(2.**-1022, math.inf)])
+    samples += [math.nextafter(2.**e, end) for e in (-1000, -988)
+                for end in (0., math.inf)]
+    samples += [2.**-988, 0., 1.]
+    for delta in samples:
+        p = u.new_tensor([[0.], [delta]], requires_grad=True)
+        fast = delta == 0 or delta >= 2.**-988
+        assert (_try_curve(u, p, w, k, 1, None) is not None) == fast
+        calls.clear()
+        y = api.eval_curve(u, p, k, 1, w)
+        assert calls == ([fast] if u.is_cuda else [])
+        for q in (-2.**1023, 2.**1023):
+            dw, = torch.autograd.grad(y, w, torch.full_like(y, q), retain_graph=True)
+            ref = q * delta / 2.**34
+            torch.testing.assert_close(dw, u.new_tensor([-ref, ref]), atol=0., rtol=0.)
+
+    # This range check protects weight pullbacks only.
+    tiny = u.new_tensor([[0.], [2.**-1050]])
+    assert _try_curve(u, tiny, w.detach(), k, 1, None) is not None
+    with torch.no_grad():
+        assert _try_curve(u, tiny, w, k, 1, None) is not None
