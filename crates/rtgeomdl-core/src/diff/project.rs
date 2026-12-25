@@ -517,7 +517,10 @@ fn regular_line_foot(
     let cosine = scaled_cos_dot(chord, residual, length, dist).abs();
     // Near contact, rounding the rational point by a few ulps of the chord
     // can dominate the cosine. Bound the tangential defect in length units.
-    cosine <= KKT_ACTIVE_REL_TOL || cosine * dist <= 16.0 * f64::EPSILON * length
+    // A distant target makes the angle arbitrarily small even for a
+    // quarter-chord error. Cap that allowance by the local chord as well.
+    let allowance = (KKT_ACTIVE_REL_TOL * dist.min(length)).max(4.0 * f64::EPSILON * length);
+    cosine * dist <= allowance
 }
 
 // At fixed Euclidean fraction the inverse rational map has derivatives

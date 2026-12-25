@@ -106,3 +106,32 @@ def test_inverse_weight_range_and_true_overflow():
     c = rt.NurbsCurve(1, p, [0., 0., 1., 1.], np.full(2, 2.**-1030))
     with pytest.raises(ValueError, match="non-finite.*grad_weights"):
         rt.project_curve_vjp(c, x, np.array([.5]), grad_u=np.ones(1))
+
+
+@pytest.mark.parametrize("weights", [[1., 1.], [2., 6.]])
+@pytest.mark.parametrize("length", [.5, 1., 8.])
+def test_supplied_parameter_requires_chord_relative_stationarity(weights, length):
+    w = np.array(weights)
+    c = rt.NurbsCurve(1, np.array([[0., 0.], [length, 0.]]), [0., 0., 1., 1.], w)
+    z = w[1] / w.sum()
+    for exp in (37, 38, 40):
+        x = np.array([[length * (z - .25), length * 2.**exp]])
+        u = np.array([.5])
+        # Differentiate the supplied point at fixed u, away from the foot.
+        ref = .5 * length**2 * z * (1 - z) * np.array([-1., 1.]) / w
+        only = rt.project_curve_distance_vjp(c, x, u, np.ones(1), squared=True)
+        full = rt.project_curve_vjp(c, x, u, grad_dist=np.ones(1), squared_dist=True)
+        for v in (only, full):
+            np.testing.assert_allclose(v.grad_weights, ref, rtol=2e-15, atol=0.)
+
+
+@pytest.mark.parametrize("dx", [2.**-48, 2.**-47])
+def test_near_contact_supplied_parameter(dx):
+    c = rt.NurbsCurve(1, np.array([[0., 0.], [1., 0.]]), [0., 0., 1., 1.], np.ones(2))
+    x = np.array([[.5 - dx, 2.**-48]])
+    u = np.array([.5])
+    ref = .25 * np.array([-1., 1.]) * dx / np.hypot(dx, 2.**-48)
+    only = rt.project_curve_distance_vjp(c, x, u, np.ones(1))
+    full = rt.project_curve_vjp(c, x, u, grad_dist=np.ones(1))
+    for v in (only, full):
+        np.testing.assert_allclose(v.grad_weights, ref, rtol=2e-15, atol=0.)
