@@ -193,3 +193,68 @@ def test_grid_full_break_rectangular():
     _, pull = jax.vjp(f, u, v, w + jnp.arange(12.0).reshape(4, 3))
     for grad in pull(jnp.zeros_like(a).at[..., 1].set(1)):
         np.testing.assert_array_equal(grad, 0.0)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("weight", [None, 1.0, 16.0])
+@pytest.mark.parametrize("cross", [False, True])
+def test_paired_directional_differences(swap, weight, cross):
+    h = 2.0**-8
+    d = 2.0 ** (-50 if jax.config.x64_enabled else -20)
+    points = (
+        [[4096.0, 4096.0], [0.0, d]]
+        if cross
+        else [[0.0, 0.0], [4096.0, 4096.0], [d, d]]
+    )
+    p = jnp.array(points)[..., None]
+    w = None if weight is None else jnp.full(p.shape[:2], weight)
+    k = [0.0] * len(points) + [h] * len(points)
+    linear = [0.0, 0.0, h, h]
+
+    def f(u, v):
+        if swap:
+            return eval_surface(
+                v,
+                u,
+                p.swapaxes(0, 1),
+                linear,
+                k,
+                1,
+                len(points) - 1,
+                None if w is None else w.T,
+            )
+        return eval_surface(u, v, p, k, linear, len(points) - 1, 1, w)
+
+    x = jnp.array([h / 2])
+    _, pull = jax.vjp(f, x, x)
+    run = jax.jit(pull)
+    for sign in (-1, 1):
+        q = sign * (2 if cross else 1) * h / d
+        du, dv = _ready(run(jnp.array([[q]])))
+        np.testing.assert_array_equal(dv, [sign if cross else 0.0])
+        np.testing.assert_array_equal(
+            du, np.array([q * (d / 2 - 4096.0) / h if cross else sign], dtype=x.dtype)
+        )
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_paired_minimum_normal_weight_pullback(swap):
+    h = 2.0**-8
+    k = [0.0, 0.0, h, h]
+    p = jnp.array([[0.0, 0.0], [0.5, 0.5]])[..., None]
+    w = jnp.full((2, 2), 1 / 16)
+    u, v = jnp.array([h / 2]), jnp.array([0.0])
+
+    def f(x, y, weights):
+        if swap:
+            return eval_surface(y, x, p.swapaxes(0, 1), k, k, 1, 1, weights.T)
+        return eval_surface(x, y, p, k, k, 1, 1, weights)
+
+    _, pull = jax.vjp(f, u, v, w)
+    run = jax.jit(pull)
+    for sign in (-1, 1):
+        q = sign * float(np.finfo(u.dtype).tiny)
+        du, dv, dw = _ready(run(jnp.array([[q]])))
+        np.testing.assert_array_equal(du, [128 * q])
+        np.testing.assert_array_equal(dv, [0.0])
+        np.testing.assert_array_equal(dw, [[-2 * q, 0.0], [2 * q, 0.0]])

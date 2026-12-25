@@ -56,17 +56,36 @@ def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
         if not slopes:
             return origin + delta
 
-        def partial(r):
-            dr = r * local
-            result = contract(dr)
+        def partial(r, axis, edge):
+            # Differentiate each control line before reducing the other
+            # axis. A large offset on a neighboring line must not round
+            # away either a small displacement or a cancelling pair.
+            dr = r * local / denom
+            result = (dr[..., None] * (patch - edge)).sum(axis - 1)
             if weights is not None:
-                result = (
-                    result - delta * (dr.sum((-2, -1)) / denom[..., 0, 0])[..., None]
-                )
-            return result
+                # For each line restore its change in homogeneous mass
+                # times (line origin - surface). Center the weights too:
+                # the differentiated axis basis sums to zero.
+                dw = local - (local[..., :1, :] if axis == -2 else local[..., :1])
+                mass = (r * dw / denom).sum(axis)
+                shift = (edge.squeeze(axis - 1) - origin[..., None, :]) - delta[
+                    ..., None, :
+                ]
+                result = result + mass[..., None] * shift
+            return result.sum(-2)
 
-        return partial(ar[1][:, :, None] * b[:, None, :]), partial(
-            a[:, :, None] * br[1][:, None, :]
+        edge_u = jnp.where(
+            (a[:, 0] >= a[:, -1])[:, None, None, None],
+            patch[..., :1, :, :],
+            patch[..., -1:, :, :],
+        )
+        edge_v = jnp.where(
+            (b[:, 0] >= b[:, -1])[:, None, None, None],
+            patch[..., :1, :],
+            patch[..., -1:, :],
+        )
+        return partial(ar[1][:, :, None] * b[:, None, :], -2, edge_u), partial(
+            a[:, :, None] * br[1][:, None, :], -1, edge_v
         )
 
     return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=False)
@@ -164,13 +183,29 @@ def _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, *, grid):
         # normal after scaling. This cannot undo final cancellation.
         shift = 96 if seed.dtype == jnp.float32 else 512
         large = jnp.abs(seed) > 2.0 ** (shift // 4)
-        small = pull(jnp.where(large, 0.0, seed))
+        # Lift small normal seeds before multiplying by basis factors
+        # or displacements. Reduce each exponent band independently so
+        # neither extreme forces the other to overflow or underflow.
+        tiny = (seed != 0) & (jnp.abs(seed) < 2.0 ** -(shift // 2))
+        regular = pull(jnp.where(large | tiny, 0.0, seed))
 
-        def combine(_):
+        def combine_high(_):
             high = pull(jnp.where(large, seed * 2.0**-shift, 0.0))
-            return jax.tree_util.tree_map(lambda a, b: a + b * 2.0**shift, small, high)
+            return jax.tree_util.tree_map(
+                lambda a, b: a + b * 2.0**shift, regular, high
+            )
 
-        dp, dw = jax.lax.cond(_admit(jnp.all(~large)), lambda _: small, combine, None)
+        result = jax.lax.cond(
+            _admit(jnp.all(~large)), lambda _: regular, combine_high, None
+        )
+
+        def combine_low(_):
+            low = pull(jnp.where(tiny, seed * 2.0**shift, 0.0))
+            return jax.tree_util.tree_map(lambda a, b: a + b * 2.0**-shift, result, low)
+
+        dp, dw = jax.lax.cond(
+            _admit(jnp.all(~tiny)), lambda _: result, combine_low, None
+        )
         return du, dv, dp, dw
 
     device.defvjp(forward, backward)
