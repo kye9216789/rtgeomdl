@@ -1,4 +1,10 @@
 mod banded;
+#[cfg(feature = "diff")]
+mod banded_qr;
+#[cfg(feature = "diff")]
+pub(crate) use banded_qr::BandedQr;
+#[cfg(feature = "diff")]
+pub(crate) use bspline_systems::fairness_sqrt_bands;
 mod bspline_systems;
 mod dense_faer;
 mod sparse_faer;
