@@ -420,9 +420,14 @@ class NurbsCurveLayer(nn.Module):
                     and self._bmm_meta[0] * self._bmm_meta[1] == self.num_samples
                 ):
                     kernel = _CpuBlockBmm
-                return kernel.apply(
+                out = kernel.apply(
                     field, bb, win_flat, perm, inv_perm, self.num_samples, k1, self._bmm_meta
                 )
+                # AOT otherwise restrides cotangents with an unbatched copy_,
+                # which cannot accept is_grads_batched=True vectors.
+                if dev.type == "cpu" and torch.compiler.is_compiling():
+                    return out.contiguous()
+                return out
             if self._block_meta is not None:
                 if _is_functorch_tensor(field):
                     return _contract_block_plain(

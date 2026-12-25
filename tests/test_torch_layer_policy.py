@@ -83,8 +83,21 @@ def test_transformed_fixed_basis_pullbacks(kind):
     layer.double()
     compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
     if kind == "curve":
-        # The ordered batched CPU block kernel has a legacy vmap guard
-        # that Dynamo cannot trace. Exercise its unbatched block counterpart.
+        assert layer.dense_basis is None and layer.block_basis is not None
+        assert layer._bmm_meta is not None and layer.block_perm is None
+        _check(kind, compiled, "cpu", torch.float64)
+
+        # Batched cotangents reach AOT after it has already traced backward.
+        p = torch.linspace(-1, 1, 8, dtype=torch.float64).reshape(2, 2, 2).requires_grad_()
+        w = torch.tensor([.75, 1.5], dtype=torch.float64, requires_grad=True)
+        _, seed, gp, gw = _reference(kind, p, w)
+        factors = torch.tensor([1., 0., -2.], dtype=torch.float64)
+        vectors = factors[:, None, None, None] * torch.from_numpy(seed)
+        grads = torch.autograd.grad(compiled(p, w), (p, w), vectors, is_grads_batched=True)
+        for grad, ref in zip(grads, (gp, gw), strict=True):
+            expected = factors.reshape(-1, *([1] * ref.ndim)) * torch.from_numpy(ref)
+            torch.testing.assert_close(grad, expected, rtol=2e-13, atol=2e-13)
+
         def per_curve(p, w):
             return torch.stack([compiled(sample, w) for sample in p])
 

@@ -154,3 +154,40 @@ def test_cpu_padded_jet_vjp_without_full_padding(monkeypatch, sample_major):
     for actual, expected, axis in ((vjp, expected_vjp, -2), (jvp, expected_jvp, -3)):
         scale = expected.abs().amax(dim=axis, keepdim=True)
         torch.testing.assert_close(actual.double() / scale, expected / scale, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("controls,samples,order,dtype", [
+    (128, 256, 1, torch.float64),  # ordered, complete windows
+    (256, 263, 2, torch.float32),  # partial final window
+])
+def test_fullgraph_cpu_block_batched_cotangents(controls, samples, order, dtype):
+    from scipy.interpolate import BSpline
+
+    knots = np.r_[np.zeros(5), np.linspace(0, 1, controls - 4), np.ones(5)]
+    params = np.linspace(0, 1, samples)
+    layer = NurbsCurveLayer(knots, 5, params, deriv_order=order, dtype=dtype, block_basis=True)
+    assert layer.dense_basis is None and layer.block_basis is not None
+    assert layer.block_perm is None
+    blocks, rows, width, _ = layer._bmm_meta
+    assert blocks > 1 and width < controls
+    assert (blocks * rows > samples) == (samples == 263)
+
+    rng = torch.Generator().manual_seed(266)
+    x = torch.randn(4, controls, 5, dtype=dtype, generator=rng, requires_grad=True)
+    vectors = torch.randn(3, 4, samples, order + 1, 5, dtype=dtype, generator=rng)
+    spline = BSpline(knots, np.eye(controls), 5)
+    basis = torch.from_numpy(np.stack([spline(params, nu=k) for k in range(order + 1)], axis=1))
+    expected = torch.einsum("mkn,bnd->bmkd", basis, x.detach().double())
+    expected_vjp = torch.einsum("mkn,rbmkd->rbnd", basis, vectors.double())
+
+    # Separate scales per derivative order for outputs and per seed/channel
+    # for the transpose. The second derivatives scale as the inverse span squared.
+    tol = 16 * torch.finfo(dtype).eps
+    for call in (layer, torch.vmap(layer), torch.compile(layer, backend="aot_eager", fullgraph=True)):
+        y = call(x)
+        (single,) = torch.autograd.grad(y, x, vectors[0], retain_graph=True)
+        (batched,) = torch.autograd.grad(y, x, vectors, is_grads_batched=True)
+        for actual, ref, axis in ((y, expected, -3), (single, expected_vjp[0], -2),
+                                  (batched, expected_vjp, -2)):
+            scale = ref.abs().amax(axis, keepdim=True)
+            torch.testing.assert_close(actual.double() / scale, ref / scale, rtol=tol, atol=tol)

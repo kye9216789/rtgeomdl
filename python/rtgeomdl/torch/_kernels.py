@@ -340,6 +340,13 @@ def _scatter_bmm_grad(
     return gf
 
 
+def _needs_batch_safe_bmm(grad_out: Tensor) -> bool:
+    # AOT traces backward before the caller supplies cotangents. Keep the
+    # general packed BMM for that graph: the eager window and out= shortcuts
+    # cannot consume legacy vmap cotangents, and Dynamo cannot trace the probe.
+    return torch.compiler.is_compiling() or torch._C._functorch.is_legacy_batchedtensor(grad_out)
+
+
 def _block_bmm_bwd_impl(
     grad_out: Tensor,
     b_pack: Tensor,
@@ -381,7 +388,7 @@ def _block_bmm_bwd_impl(
         and grad_out.device.type == "cpu"
         and grad_out.dtype == torch.float32
         and grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST
-        and not torch._C._functorch.is_legacy_batchedtensor(grad_out)
+        and not _needs_batch_safe_bmm(grad_out)
         and (g_reordered.is_contiguous() or grad_out.is_contiguous())
     ):
         # Consume sample-major jets as-is. For batch-major cotangents,
@@ -530,7 +537,7 @@ class _CpuBlockBmm(_BlockBandedBmmFwd):
         if (
             # is_grads_batched uses legacy vmap, which cannot slice the
             # cotangent into windows. The original BMM supports this layout.
-            torch._C._functorch.is_legacy_batchedtensor(grad_out)
+            _needs_batch_safe_bmm(grad_out)
             or not grad_out.is_contiguous()
             or grad_out.numel() == 0
             or (
