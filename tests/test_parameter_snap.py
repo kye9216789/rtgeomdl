@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from rtgeomdl._core import DomainError
+from rtgeomdl._core import DomainError, basis_matrix_csr
 from rtgeomdl._diff_common import snap_params_to_domain
 
 MAX = float(np.finfo(np.float64).max)
@@ -74,7 +74,11 @@ def test_public_finite_snap_limit(sign, empty, backend):
     actual = _public_curve(backend, x, UNIT, empty)
     expected = np.array([[[2. if sign < 0 else 6.], [4.]]])
     np.testing.assert_array_equal(actual, expected[:0] if empty else expected)
-    _expect_domain_error(backend, [endpoint + sign * 3 * eps], UNIT, empty, "is outside")
+    bad = [endpoint + sign * 3 * eps]
+    # Pin the actual rejected endpoint, including through a JAX callback.
+    with pytest.raises(DomainError, match="is outside") as native:
+        basis_matrix_csr(np.asarray(UNIT), 1, np.asarray(bad), 0)
+    _expect_domain_error(backend, bad, UNIT, empty, str(native.value))
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
