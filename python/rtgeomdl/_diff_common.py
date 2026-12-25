@@ -489,7 +489,6 @@ def host_project_curve_backward(
     grad_dist: np.ndarray | None,
     distance_only: bool,
     default_rows: list[np.ndarray] | None = None,
-    need_weights: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     t_shape = t_np.shape
     p_shape = p_np.shape
@@ -506,16 +505,16 @@ def host_project_curve_backward(
         gd_item: np.ndarray | None,
         item: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        if default_rows or not need_weights:
-            rows = default_rows[item] if default_rows else None
+        if default_rows:
+            rows = default_rows[item]
             if distance_only:
                 assert gd_item is not None
                 vjp = _project_curve_distance_vjp_saved(
-                    curve, t_item, u_item, gd_item, squared, rows, need_weights
+                    curve, t_item, u_item, gd_item, squared, rows
                 )
             else:
                 vjp = _project_curve_vjp_saved(
-                    curve, t_item, u_item, gu_item, gp_item, gd_item, squared, rows, need_weights
+                    curve, t_item, u_item, gu_item, gp_item, gd_item, squared, rows
                 )
         elif distance_only:
             assert gd_item is not None

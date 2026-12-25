@@ -265,3 +265,75 @@ def test_default_line_backward_reuses_forward_status(monkeypatch, distance_only)
         else:
             assert len(calls) == 1
             calls.clear()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("weight_exp,seed_exp", [(-500, 600), (-1000, 50), (-1030, 20)])
+@pytest.mark.parametrize("option", ["max_iter", "init_u", "point_tol"])
+def test_translated_line_confirmation_independent_of_weight_request(
+    device, weight_exp, seed_exp, option
+):
+    """A discarded dW must not overflow when the confirmed foot has dW=0."""
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    p = np.array([[16., 0.], [17., 0.]])
+    t = np.array([[16.4921875, 1e-9]])
+    k = [0., 0., 1., 1.]
+    w = np.array([1., 2.]) * 2.**weight_exp
+    curve = rt.NurbsCurve(1, p, k, w)
+    default = curve.project_points_batch(t)
+    opts = {"max_iter": 63, "init_u": default.params, "point_tol": 1e-12}
+    kwargs = {option: opts[option]}
+    solved = curve.project_points_batch(t, **kwargs)
+    assert default.converged[0] and solved.converged[0]
+    same_foot = np.array_equal(solved.params, default.params)
+    if option != "init_u":
+        assert same_foot
+
+    x = torch.tensor(t, device=device, requires_grad=True)
+    controls = torch.tensor(p, device=device)
+    for fn in (ops.project_curve, ops.project_curve_distance):
+        # The two evaluation paths round the translated residual differently.
+        # Compare each one against its own default projection.
+        def backward(track, options):
+            weights = torch.tensor(w, device=device, requires_grad=track)
+            out = fn(x, controls, k, 1, weights, **options)
+            d = out[2] if isinstance(out, tuple) else out
+            args = (x, weights) if track else (x,)
+            return torch.autograd.grad(d.sum() * 2.**seed_exp, args)
+
+        # An explicit start at the default result can take another step
+        # on some platforms. Use that platform's supplied-u VJP, including
+        # its overflow diagnostic, when the parameters actually differ.
+        vjp = rt.project_curve_vjp if fn is ops.project_curve else rt.project_curve_distance_vjp
+        try:
+            ref = vjp(curve, t, solved.params, grad_dist=np.array([2.**seed_exp]))
+        except ValueError as error:
+            assert not same_foot and "non-finite" in str(error) and "grad_weights" in str(error)
+            for track in (False, True):
+                with pytest.raises(ValueError) as caught:
+                    backward(track, kwargs)
+                assert str(caught.value) == str(error)
+            continue
+        if same_foot:
+            np.testing.assert_array_equal(ref.grad_weights, [0., 0.])
+        assert np.isfinite(ref.grad_targets).all() and ref.grad_targets[0, 1] > 0
+        dx, dw = backward(True, kwargs)
+        torch.testing.assert_close(dw, dw.new_tensor(ref.grad_weights), rtol=0., atol=0.)
+        torch.testing.assert_close(dx, dx.new_tensor(ref.grad_targets), rtol=0., atol=0.)
+        dx_only, = backward(False, kwargs)
+        torch.testing.assert_close(dx_only, dx, rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("track_weights", [False, True])
+def test_nondefault_line_keeps_genuine_weight_overflow(track_weights):
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    p = torch.tensor([[0., 0.], [1., 0.]], dtype=torch.float64)
+    x = p.new_tensor([[.5, .25]], requires_grad=True)
+    w = p.new_full((2,), 2.**-1030, requires_grad=track_weights)
+    u, _, _ = ops.project_curve(x, p, [0., 0., 1., 1.], 1, w, max_iter=63)
+    with pytest.raises(ValueError, match="non-finite.*grad_weights"):
+        torch.autograd.grad(u.sum(), (x, w) if track_weights else (x,))

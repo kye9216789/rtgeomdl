@@ -1109,13 +1109,13 @@ fn project_curve_distance_vjp(
     squared: bool,
 ) -> PyResult<PyCurveProjectDistanceVjp> {
     _project_curve_distance_vjp_saved(
-        py, curve, targets, params, grad_dist, squared, None, true,
+        py, curve, targets, params, grad_dist, squared, None,
     )
 }
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (curve, targets, params, grad_dist, squared, default_solve, need_weights))]
+#[pyo3(signature = (curve, targets, params, grad_dist, squared, default_solve))]
 fn _project_curve_distance_vjp_saved(
     py: Python<'_>,
     curve: &PyNurbsCurve,
@@ -1124,7 +1124,6 @@ fn _project_curve_distance_vjp_saved(
     grad_dist: PyReadonlyArray1<'_, f64>,
     squared: bool,
     default_solve: Option<PyReadonlyArray1<'_, bool>>,
-    need_weights: bool,
 ) -> PyResult<PyCurveProjectDistanceVjp> {
     let rows = default_solve.as_ref().map(|a| a.as_slice()).transpose()?;
     let core = curve.as_core();
@@ -1133,7 +1132,7 @@ fn _project_curve_distance_vjp_saved(
     let gd_slice = as_c_slice_1d(&grad_dist, "grad_dist")?;
     check_shape_2d(targets.shape(), p_slice.len(), core.dim(), "targets")?;
     let res = py
-        .detach(|| core_project_curve_distance_vjp(core, t_slice, p_slice, gd_slice, squared, rows, need_weights))
+        .detach(|| core_project_curve_distance_vjp(core, t_slice, p_slice, gd_slice, squared, rows))
         .map_err(to_py_err)?;
     PyCurveProjectDistanceVjp::from_core(py, res, p_slice.len(), core.num_ctrlpts(), core.dim())
 }
@@ -1184,13 +1183,13 @@ fn project_curve_vjp(
     squared_dist: bool,
 ) -> PyResult<PyCurveProjectVjp> {
     _project_curve_vjp_saved(
-        py, curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, None, true,
+        py, curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, None,
     )
 }
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, default_solve, need_weights))]
+#[pyo3(signature = (curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, default_solve))]
 fn _project_curve_vjp_saved(
     py: Python<'_>,
     curve: &PyNurbsCurve,
@@ -1201,7 +1200,6 @@ fn _project_curve_vjp_saved(
     grad_dist: Option<PyReadonlyArray1<'_, f64>>,
     squared_dist: bool,
     default_solve: Option<PyReadonlyArray1<'_, bool>>,
-    need_weights: bool,
 ) -> PyResult<PyCurveProjectVjp> {
     let rows = default_solve.as_ref().map(|a| a.as_slice()).transpose()?;
     let core = curve.as_core();
@@ -1225,7 +1223,6 @@ fn _project_curve_vjp_saved(
                 gd_slice,
                 squared_dist,
                 rows,
-                need_weights,
             )
         })
         .map_err(to_py_err)?;

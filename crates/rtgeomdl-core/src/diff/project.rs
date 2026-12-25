@@ -487,14 +487,6 @@ fn scaled_cos_dot(a: &[f64], b: &[f64], a_norm: f64, b_norm: f64) -> f64 {
     acc
 }
 
-// Keep weight arithmetic and its non-finite diagnostics even when Torch
-// discards that output. For an alternate start without a weight request,
-// use the supplied-parameter rule in the ambiguous band, without replay.
-fn line_status(rows: Option<&[bool]>, idx: usize, need_weights: bool) -> Option<bool> {
-    rows.and_then(|r| r.get(idx).copied())
-        .or_else(|| (!need_weights).then_some(false))
-}
-
 // The low-level VJPs also accept arbitrary supplied parameters. Only use
 // line invariance for a regular interior foot, never for a knot, a collapsed
 // chord or an off-stationary iterate. Use the same relative tolerance as KKT.
@@ -534,6 +526,8 @@ fn regular_line_foot(
     // A translated rational evaluation can round by several chord ulps.
     // In this narrow band on a single segment, admit only the exact default
     // solve. A nearby caller-supplied iterate still needs its envelope term.
+    // Unknown status requires confirmation even when the caller discards
+    // weight gradients, since their finite checks are still observable.
     defect <= allowance
         || (defect <= KKT_ACTIVE_REL_TOL * length
             && curve.num_ctrlpts() == 2
@@ -582,7 +576,7 @@ pub fn project_curve_distance_vjp(
     squared: bool,
 ) -> Result<ProjectDistanceVjp, NurbsError> {
     project_curve_distance_vjp_saved(
-        curve, targets, params, grad_dist, squared, None, true,
+        curve, targets, params, grad_dist, squared, None,
     )
 }
 
@@ -597,7 +591,6 @@ pub fn project_curve_distance_vjp_saved(
     grad_dist: &[f64],
     squared: bool,
     default_solve: Option<&[bool]>,
-    need_weights: bool,
 ) -> Result<ProjectDistanceVjp, NurbsError> {
     let m = params.len();
     let dim = curve.dim();
@@ -716,7 +709,7 @@ pub fn project_curve_distance_vjp_saved(
             let invariant = p == 1
                 && regular_line_foot(
                     curve, span, u, target, &r_vec, &mut c_alt,
-                    line_status(default_solve, idx, need_weights),
+                    default_solve.and_then(|rows| rows.get(idx).copied()),
                 );
             r_vec.copy_from_slice(&gc_vec);
 
@@ -1063,7 +1056,7 @@ pub fn project_curve_vjp(
     squared_dist: bool,
 ) -> Result<CurveProjectVjp, NurbsError> {
     project_curve_vjp_saved(
-        curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, None, true,
+        curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, None,
     )
 }
 
@@ -1080,7 +1073,6 @@ pub fn project_curve_vjp_saved(
     grad_dist: Option<&[f64]>,
     squared_dist: bool,
     default_solve: Option<&[bool]>,
-    need_weights: bool,
 ) -> Result<CurveProjectVjp, NurbsError> {
     let m = params.len();
     let dim = curve.dim();
@@ -1358,7 +1350,7 @@ pub fn project_curve_vjp_saved(
                 let span = find_span_from_hint(num_ctrlpts - 1, p, u, curve.knots(), hint);
                 if regular_line_foot(
                     curve, span, u, target, &r_vec, &mut diff_buf,
-                    line_status(default_solve, idx, need_weights),
+                    default_solve.and_then(|rows| rows.get(idx).copied()),
                 ) {
                     // Point and envelope seeds cannot change the line foot via
                     // weights. Separate gu before large terms can cancel it.

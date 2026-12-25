@@ -68,7 +68,6 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
         w_np = _to_f64_numpy(weights) if weights is not None else None
         line = degree == 1 and p_np.shape[-2] == 2 and w_np is not None
         ctx.default_rows = [] if line else None
-        ctx.need_weights = not line or ctx.needs_input_grad[2]
         params_np, _, out_np, curves = _host_project_curve_forward(
             t_np,
             p_np,
@@ -118,7 +117,6 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
             ctx.shared_geom,
             ctx.curves,
             default_rows=ctx.default_rows,
-            need_weights=ctx.need_weights,
             grad_u=None,
             grad_points=None,
             grad_dist=gd_np,
@@ -264,7 +262,6 @@ class _ProjectCurveFn(torch.autograd.Function):
         w_np = _to_f64_numpy(weights) if weights is not None else None
         line = degree == 1 and p_np.shape[-2] == 2 and w_np is not None
         ctx.default_rows = [] if line else None
-        ctx.need_weights = not line or ctx.needs_input_grad[2]
         params_np, points_np, d_out_np, curves = _host_project_curve_forward(
             t_np,
             p_np,
@@ -325,7 +322,6 @@ class _ProjectCurveFn(torch.autograd.Function):
             ctx.shared_geom,
             ctx.curves,
             default_rows=ctx.default_rows,
-            need_weights=ctx.need_weights,
             grad_u=gu_np,
             grad_points=gp_np,
             grad_dist=gd_np,
