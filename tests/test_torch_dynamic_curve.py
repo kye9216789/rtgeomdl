@@ -289,3 +289,36 @@ def test_contrasting_endpoint_slope_pullback(device, reverse, h):
             for result, expected in [(du, [-2*(1-r)*r/h**2]), (dp[:, 0], [-r/h, r/h]),
                                      (dw, weight_grad)]:
                 torch.testing.assert_close(result, sign*u.new_tensor(expected), rtol=1e-15, atol=0.)
+
+
+@pytest.mark.parametrize("h,delta,unit,q", [
+    (8., 2., 8., 2.**1023),
+    (1., 2.**-32, 2.**-32, 2.**-1050),
+    (8., 2., 8., 1.),
+])
+def test_signed_rational_row_transpose(device, h, delta, unit, q):
+    from fractions import Fraction
+
+    k = np.array([0., 0., h, h])
+    u = torch.tensor([h/2], device=device, dtype=torch.double, requires_grad=True)
+    p = _leaf(u.new_tensor([[-delta], [delta]]))
+    w = _leaf(u.new_tensor([unit, 3*unit]))
+    # Differentiate R(t)=3t/(1+2t) and dR/dw1=t(1-t)/(unit*(1+2t)^2)
+    # at t=1/2 in exact arithmetic. Round once at each output component.
+    def r(i):
+        if i == 0:
+            return Fraction(3, 4)
+        return Fraction(3, 4)*(-1)**(i-1)*math.factorial(i)/Fraction(h)**i
+
+    for order in (None, 0, 1, 2, 3, 4):
+        y = _try_curve(u, p, w, k, 1, order)
+        for j in range(y.numel()):
+            for sign in (-1, 1):
+                seed = Fraction(sign*q)
+                z = seed*2*Fraction(delta)*math.factorial(j)*(-1)**j
+                z *= (Fraction(j+1, 16) - Fraction(max(j-1, 0), 4))/Fraction(unit)/Fraction(h)**j
+                ref = [seed*2*Fraction(delta)*r(j+1), seed*(int(j == 0)-r(j)), seed*r(j), -3*z, z]
+                grads = torch.autograd.grad(y.flatten()[j], (u, p, w), u.new_tensor(float(seed)),
+                                            retain_graph=True)
+                got = torch.cat([v.flatten() for v in grads])
+                torch.testing.assert_close(got, u.new_tensor(list(map(float, ref))), rtol=0., atol=0.)

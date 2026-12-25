@@ -11,18 +11,93 @@ from ._common import _promote_dtypes, _reject_higher_order_autograd
 from ._dynamic_basis import _LocalBasis
 
 
-class _FirstOrder(torch.autograd.Function):
-    """Keep the Tier 2 loss differentiation contract on the tensor path."""
+class _CurveRows(torch.autograd.Function):
+    """Form local Jacobian rows before applying the incoming cotangent."""
 
     @staticmethod
-    def forward(ctx, value, name):
-        ctx.name = name
-        return value.clone()
+    def forward(ctx, plan, u, ctrlpts, weights, order):
+        x = u.to(dtype=torch.float64, copy=True)
+        cols, row = plan.trusted(x)
+        flat = cols.flatten()
+        points = ctrlpts.double().index_select(-2, flat).unflatten(-2, cols.shape)
+        w = None if weights is None else weights.double().index_select(-1, flat).unflatten(-1, cols.shape)
+        # Freeze one homogeneous scale across all rows at this sample.
+        unit = None if w is None else w / (row * w).sum(-1, keepdim=True)
+        coeff = row if unit is None else row * unit
+        anchor = coeff.argmax(-1, keepdim=True)
+        _, index = torch.broadcast_tensors(points[..., :1, :], anchor.unsqueeze(-1))
+        origin = points.expand(*index.shape[:-2], -1, -1).gather(-2, index).squeeze(-2)
+        points = points - origin.unsqueeze(-2)
+        values, rows, den = [], [], []
+        last = order or 0
+        for k in range(last + 1 + int(ctx.needs_input_grad[1])):
+            if k:
+                _, row = plan.trusted(x, k)
+                coeff = row if unit is None else row * unit
+            value = (coeff.unsqueeze(-1) * points).sum(-2)
+            if unit is not None:
+                den.append(coeff.sum(-1, keepdim=True))
+                # Differentiate W C = A, with W/scale exactly one here.
+                for i in range(1, min(k, plan.degree) + 1):
+                    value = value - comb(k, i) * den[i] * values[k-i]
+            values.append(value)
+            if k <= last:
+                rows.append(coeff)
+        ctx.order = order
+        ctx.pshape = ctrlpts.shape
+        ctx.wshape = None if weights is None else weights.shape
+        ctx.save_for_backward(flat, points, w, anchor, *values, *rows)
+        result = values[0] + origin
+        if order is not None:
+            result = torch.stack([result, *values[1:last+1]], -2)
+        return result.to(_promote_dtypes(u, ctrlpts, weights))
 
     @staticmethod
     def backward(ctx, grad):
-        _reject_higher_order_autograd(ctx.name, "NurbsCurveLayer")
-        return grad, None
+        name = "eval_curve" if ctx.order is None else "eval_curve_ders"
+        _reject_higher_order_autograd(name, "NurbsCurveLayer")
+        flat, points, w, anchor, *saved = ctx.saved_tensors
+        count = (ctx.order or 0) + 1
+        values, rows = saved[:-count], saved[-count:]
+        seeds = grad.double().unbind(-2) if ctx.order is not None else (grad.double(),)
+        _, need_u, need_p, need_w, _ = ctx.needs_input_grad
+        du = dp = dw = None
+        rational, den = [], []
+        for k, seed in enumerate(seeds):
+            if need_u:
+                term = (seed * values[k+1]).sum(-1).sum_to_size(seed.shape[-2])
+                du = term if du is None else du + term
+            if not (need_p or need_w):
+                continue
+            # D^k R_i are the control partials. The dominant derivative
+            # is the negative sum of its siblings by partition of unity.
+            r = rows[k]
+            if w is not None:
+                den.append(r.sum(-1, keepdim=True))
+                for i in range(1, k+1):
+                    r = r - comb(k, i) * den[i] * rational[k-i]
+                if k:
+                    others = r.scatter(-1, anchor, 0.)
+                    r = others.scatter(-1, anchor, -others.sum(-1, keepdim=True))
+            rational.append(r)
+            if need_p:
+                term = r.unsqueeze(-1) * seed.unsqueeze(-2)
+                dp = term if dp is None else dp + term
+            if need_w:
+                # Differentiate w_i dC/dw_i = R_i (P_i - C). Finish
+                # the coefficient, including 1/w_i, before seeding it.
+                partial = r.unsqueeze(-1) * (points - values[0].unsqueeze(-2))
+                for i in range(1, k+1):
+                    partial = partial - comb(k, i) * rational[k-i].unsqueeze(-1) * values[i].unsqueeze(-2)
+                term = ((partial / w.unsqueeze(-1)) * seed.unsqueeze(-2)).sum(-1)
+                dw = term if dw is None else dw + term
+        if dp is not None:
+            local = dp.flatten(-3, -2).sum_to_size(*ctx.pshape[:-2], flat.numel(), ctx.pshape[-1])
+            dp = dp.new_zeros(ctx.pshape).index_add_(-2, flat, local)
+        if dw is not None:
+            local = dw.flatten(-2).sum_to_size(*ctx.wshape[:-1], flat.numel())
+            dw = dw.new_zeros(ctx.wshape).index_add_(-1, flat, local)
+        return None, du, dp, dw, None
 
 
 def _curve_trusted(
@@ -35,60 +110,8 @@ def _curve_trusted(
     order. Callers guarantee valid shapes, in-domain samples, finite controls,
     positive weights and representable intermediates. Recompute on every call.
     """
-    dtype = _promote_dtypes(u, ctrlpts, weights)
-    # Own the sample snapshot. index_select owns the gathered controls and
-    # weights, including when an input is an externally writable view.
-    x = u.to(dtype=torch.float64, copy=True)
-    cols, row = plan.trusted(x)
-    flat = cols.flatten()
-    # Promote before gathering so repeated indices also reduce in FP64.
-    points = ctrlpts.double().index_select(-2, flat).unflatten(-2, cols.shape)
-    w = None if weights is None else weights.double().index_select(-1, flat).unflatten(-1, cols.shape)
-    if w is not None:
-        # Use the same local scale for every homogeneous derivative row.
-        # The quotient is invariant to that scale, so hold it fixed for AD.
-        # This keeps the denominator near one before the incoming seed is
-        # divided by it, even when inactive controls have much larger weights.
-        scale = (row.detach() * w.detach()).sum(-1, keepdim=True)
-        w = w / scale
-    # Center on the control with largest local contribution. An inactive
-    # outlier must not displace the origin at a stationary point. At an
-    # interpolating endpoint this also preserves the exact endpoint value.
-    # Differentiate the translation too. The anchor's own displacement
-    # is identically zero. Exclude that term from both sides of the
-    # subtraction so its gradient is the residual of the other controls,
-    # even when the dominant coefficient rounds to one.
-    influence = row.detach() if w is None else row.detach() * w.detach()
-    anchor = influence.argmax(-1, keepdim=True).unsqueeze(-1)
-    _, index = torch.broadcast_tensors(points[..., :1, :], anchor)
-    expanded = points.expand(*index.shape[:-2], -1, -1)
-    origin = expanded.gather(-2, index).squeeze(-2)
-    points = (points - origin.unsqueeze(-2)).scatter(-2, index, 0.)
-    derivatives: list[Tensor] = []
-    denominators: list[Tensor] = []
-    for k in range((order or 0) + 1):
-        if k:
-            _, row = plan.trusted(x, k)
-        coeff = row if w is None else row * w
-        value = (coeff.unsqueeze(-1) * points).sum(-2)
-        if w is not None:
-            # Differentiate W C = A. Above degree A and W vanish, but
-            # quotient derivatives generally do not.
-            den = coeff.sum(-1, keepdim=True)
-            if k == 0:
-                # W / scale is exactly one at this evaluation point.
-                # Re-summing normalized terms can round below one and
-                # overflow a maximum seed. Keep the full differential.
-                den = (den - den.detach()) + 1.
-            denominators.append(den)
-            for i in range(1, min(k, plan.degree) + 1):
-                value = value - comb(k, i) * denominators[i] * derivatives[k-i]
-            value = value / denominators[0]
-        derivatives.append(value)
-    derivatives[0] = derivatives[0] + origin
-    result = derivatives[0] if order is None else torch.stack(derivatives, -2)
-    name = "eval_curve" if order is None else "eval_curve_ders"
-    return _FirstOrder.apply(result.to(dtype), name)
+    # Avoid preparing an extra derivative for inference with a tracked input.
+    return _CurveRows.apply(plan, u if torch.is_grad_enabled() else u.detach(), ctrlpts, weights, order)
 
 
 @lru_cache(maxsize=8)
