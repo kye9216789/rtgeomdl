@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from ._common import _to_f64_numpy
-from ._cubic_project import cubic_project
+from ._cubic_project import cubic_origin, cubic_project
 
 
 def _dot(a, b):
@@ -271,7 +271,10 @@ def project_pull(ctx, gu, gy, gd):
     gp = terms.sum(-3).sum_to_size(points.shape)
     gw = None
     if raw is not None:
-        delta = (points - points[..., :1, :]).unsqueeze(-3)
+        if ctx.degree == 3:
+            delta = points.unsqueeze(-3) - cubic_origin(points, row).unsqueeze(-2)
+        else:
+            delta = (points - points[..., :1, :]).unsqueeze(-3)
         delta = delta - (row.unsqueeze(-1) * delta).sum(-2, keepdim=True)
         part = _dot(terms, delta) - row * _dot(g1, tangent).unsqueeze(-1)
         gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)

@@ -57,6 +57,14 @@ def _prepare(raw, device, stream):
     )
 
 
+def cubic_origin(p, row):
+    # A maximal rational basis coefficient selects a control on the
+    # current span, including at clamped endpoints. Reuse this choice
+    # when forming the weight pullback on broadcast geometries.
+    indices = row.argmax(-1, keepdim=True).expand(*row.shape[:-1], p.shape[-1])
+    return p.expand(*row.shape[:-2], *p.shape[-2:]).gather(-2, indices)
+
+
 def _solve(x, p, w, plan):
     extract, intervals, prod5, prod8, power = plan
     # Fold geometry into affine stationarity coefficients before touching
@@ -132,15 +140,15 @@ def _solve(x, p, w, plan):
     ddr = (
         d2 - row * d2.sum(-1, keepdim=True) - 2 * dr * d1.sum(-1, keepdim=True)
     ) / mass
-    p0 = p[..., :1, :]
-    offset = p - p0
+    p0 = cubic_origin(p, row)
+    offset = p.unsqueeze(-3) - p0.unsqueeze(-2)
     y = torch.where(
         ((idx == len(extract) - 1) & (z == 1)).unsqueeze(-1),
         p[..., -1:, :],
-        p0 + row @ offset,
+        p0 + (row.unsqueeze(-1) * offset).sum(-2),
     )
-    tangent = dr @ offset
-    acc = ddr @ offset
+    tangent = (dr.unsqueeze(-1) * offset).sum(-2)
+    acc = (ddr.unsqueeze(-1) * offset).sum(-2)
     residual = y - x
     dist = torch.linalg.vector_norm(residual, dim=-1)
     speed = torch.linalg.vector_norm(tangent, dim=-1)
@@ -168,7 +176,13 @@ def _solve(x, p, w, plan):
     ok = (safe | far).all() & (
         (active | interior) & (dist > 1e-7) & (speed > 1e-5)
     ).all()
-    return ok, width, (u, y, dist, row, dr, tangent, residual, active, h)
+    # Only after checking the original residual, enforce the interior
+    # stationarity identity for the pullback. Otherwise a large distance
+    # seed magnifies the rounding error along the tangent. A constrained
+    # endpoint can have a genuine tangential residual.
+    correction = (g / speed.square()).masked_fill(active, 0.0)
+    normal = residual - correction.unsqueeze(-1) * tangent
+    return ok, width, (u, y, dist, row, dr, tangent, normal, active, h)
 
 
 def cubic_project(x, p, w, knots):
