@@ -51,12 +51,15 @@ def _curve_trusted(
         # divided by it, even when inactive controls have much larger weights.
         scale = (row.detach() * w.detach()).sum(-1, keepdim=True)
         w = w / scale
-    # A constant translation contributes only to row zero. Project zero
-    # onto each local coordinate interval so the shift never exceeds the
-    # smallest magnitude, even at an endpoint. Treat the origin as fixed:
-    # the translation identity holds for every choice of origin.
-    fixed = points.detach()
-    origin = fixed.amin(-2).clamp_min(0.) + fixed.amax(-2).clamp_max(0.)
+    # Center on the control with largest local contribution. An inactive
+    # outlier must not displace the origin at a stationary point. At an
+    # interpolating endpoint this also preserves the exact endpoint value.
+    # Hold the origin fixed: translation contributes only to row zero.
+    influence = row.detach() if w is None else row.detach() * w.detach()
+    anchor = influence.argmax(-1, keepdim=True).unsqueeze(-1)
+    _, index = torch.broadcast_tensors(points[..., :1, :], anchor)
+    fixed = points.detach().expand(*index.shape[:-2], -1, -1)
+    origin = fixed.gather(-2, index).squeeze(-2)
     points = points - origin.unsqueeze(-2)
     derivatives: list[Tensor] = []
     denominators: list[Tensor] = []

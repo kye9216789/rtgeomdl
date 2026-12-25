@@ -229,3 +229,38 @@ def test_extreme_seed_denominator_rounding(device, order):
             torch.testing.assert_close(gu, u.new_tensor([g]), rtol=0., atol=0.)
             torch.testing.assert_close(gp[:, 0], u.new_tensor([g/2]*2), rtol=0., atol=0.)
             torch.testing.assert_close(gw, u.new_tensor([-2.**1023, 2.**1023]), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("ratio", [1.e5, 2.**32])
+def test_stationary_cubic_and_neighbors(device, reverse, ratio):
+    k = np.array([0.]*4 + [1.]*4)
+    # In distance s from the endpoint, C = a + b R s^3 / W,
+    # W = 1 + (R-1)(3s-3s²+s³). The first two derivatives vanish at 0.
+    samples = [0., np.nextafter(0., 1.), 2.**-53, 2.**-32, .125]
+    points = [1-s if reverse else s for s in samples]
+    u = torch.tensor(points, device=device, dtype=torch.double, requires_grad=True)
+    direction = -1 if reverse else 1
+    w = u.new_tensor([1., ratio, ratio, ratio][::direction])
+    p = u.new_tensor([1.2, 1.2, 1.2, 0.][::direction])[:, None]
+    y = _try_curve(u, p, w, k, 3, 1)
+    gu, = torch.autograd.grad(y[:, 1].sum(), u)
+    s = np.array([1-x if reverse else x for x in points])
+    den = 1 + (ratio-1)*s*(3 - 3*s + s*s)
+    v = -1.2*ratio/den
+    log_slope = 3*(ratio-1)*(1-s)**2/den
+    slope = v*s*s*(3-s*log_slope)
+    second = v*s*(6 - 6*s*log_slope + s*s*(2*log_slope**2 + 6*(ratio-1)*(1-s)/den))
+    torch.testing.assert_close(y[:, 0, 0], u.new_tensor(1.2 + v*s**3), rtol=1e-14, atol=0.)
+    torch.testing.assert_close(y[:, 1, 0], u.new_tensor(direction*slope), rtol=2e-14, atol=0.)
+    torch.testing.assert_close(gu, u.new_tensor(second), rtol=2e-14, atol=2.**-1073)
+    assert y[0, 1, 0].item() == gu[0].item() == 0.
+
+    # Perturbing the next control gives a nonzero endpoint slope and
+    # curvature. The choice of numerical origin must not freeze those.
+    q = p.clone()
+    q[-2 if reverse else 1] += .25
+    z = _try_curve(u[:1], q, w, k, 3, 1)
+    gz, = torch.autograd.grad(z[0, 1, 0], u)
+    torch.testing.assert_close(z[0, 1, 0], u.new_tensor(direction*.75*ratio))
+    torch.testing.assert_close(gz[0], u.new_tensor(-3*ratio - 4.5*ratio*(ratio-1)))
