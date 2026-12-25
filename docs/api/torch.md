@@ -365,6 +365,12 @@ For example, targets `(4, 1, N, D)` and curves `(3, M, D)` produce distances `(4
 **Raises**
 
 - `NotImplementedError` — When backward runs with `create_graph=True`.
+- `RuntimeError` — Curve projection and curve distance backward now reject a nonzero
+  cotangent on any row where the native solve did not converge. The error gives the
+  zero-based broadcast batch index and target row. Forward still returns its last
+  estimate. Unused outputs and rows with all-zero cotangents remain valid. Try
+  omitting or changing `init_u` or increasing `max_iter`. A converged result may
+  be a local choice, including a pinned endpoint.
 
 ### Differentiable Linear Least-Squares Fitting
 

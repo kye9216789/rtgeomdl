@@ -39,6 +39,32 @@ def _saved_projection_param(values: np.ndarray, device: torch.device, dtype: tor
     return values
 
 
+def _require_converged_rows(
+    op: str,
+    converged: np.ndarray,
+    grad_u: np.ndarray | None,
+    grad_points: np.ndarray | None,
+    grad_dist: np.ndarray | None,
+) -> None:
+    # Check before reducing broadcast axes. Opposite seeds must not cancel.
+    if converged.all():
+        return
+    active = np.zeros_like(converged)
+    if grad_u is not None:
+        active |= grad_u != 0
+    if grad_points is not None:
+        active |= np.any(grad_points != 0, axis=-1)
+    if grad_dist is not None:
+        active |= grad_dist != 0
+    active &= ~converged
+    if active.any():
+        index = tuple(map(int, np.unravel_index(active.argmax(), active.shape)))
+        raise RuntimeError(
+            f"{op} backward: projection did not converge at batch {index[:-1]}, "
+            f"row {index[-1]}. Omit or change init_u or increase max_iter."
+        )
+
+
 class _ProjectCurveDistanceFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -66,6 +92,7 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
+        ctx.converged = np.empty((*batch, t_np.shape[-2]), dtype=np.bool_)
         params_np, _, out_np, curves = _host_project_curve_forward(
             t_np,
             p_np,
@@ -79,6 +106,7 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
             max_iter,
             batch,
             shared_geom,
+            converged_out=ctx.converged,
         )
         ctx.set_materialize_grads(False)
         ctx.curves = curves
@@ -102,6 +130,7 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
         if grad_dist is None:
             return (None,) * 10
         gd_np = _to_f64_numpy(grad_dist)
+        _require_converged_rows("project_curve_distance", ctx.converged, None, None, gd_np)
         gt_np, gp_np, gw_np = _host_project_curve_backward(
             ctx.t_np,
             ctx.p_np,
@@ -256,6 +285,7 @@ class _ProjectCurveFn(torch.autograd.Function):
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
+        ctx.converged = np.empty((*batch, t_np.shape[-2]), dtype=np.bool_)
         params_np, points_np, d_out_np, curves = _host_project_curve_forward(
             t_np,
             p_np,
@@ -269,6 +299,7 @@ class _ProjectCurveFn(torch.autograd.Function):
             max_iter,
             batch,
             shared_geom,
+            converged_out=ctx.converged,
         )
         ctx.set_materialize_grads(False)
         ctx.curves = curves
@@ -303,6 +334,7 @@ class _ProjectCurveFn(torch.autograd.Function):
         gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
         gp_np = _to_f64_numpy(grad_points) if grad_points is not None else None
         gd_np = _to_f64_numpy(grad_dist) if grad_dist is not None else None
+        _require_converged_rows("project_curve", ctx.converged, gu_np, gp_np, gd_np)
         gt_np, gctrl_np, gw_np = _host_project_curve_backward(
             ctx.t_np,
             ctx.p_np,

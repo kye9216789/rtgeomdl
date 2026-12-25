@@ -342,6 +342,8 @@ def host_project_curve_forward(
     max_iter: int,
     batch: tuple[int, ...],
     shared_geom: bool,
+    *,
+    converged_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[NurbsCurve]]:
     m, dim = t_np.shape[-2], t_np.shape[-1]
     n_ctrl = p_np.shape[-2]
@@ -354,6 +356,8 @@ def host_project_curve_forward(
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
+        if converged_out is not None:
+            converged_out[...] = np.asarray(proj.converged).reshape(*batch, m)
         params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
         points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
         dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
@@ -406,6 +410,8 @@ def host_project_curve_forward(
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
+        if converged_out is not None:
+            converged_out[...] = np.asarray(proj.converged).reshape(*batch, m)
         params_np = np.ascontiguousarray(proj.params, dtype=np.float64).reshape(*batch, m)
         points_np = np.ascontiguousarray(proj.points, dtype=np.float64).reshape(*batch, m, dim)
         dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64).reshape(*batch, m)
@@ -445,6 +451,8 @@ def host_project_curve_forward(
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
+        if converged_out is not None:
+            converged_out.reshape(b_size, m)[b] = proj.converged
         params_b[b] = proj.params
         points_b[b] = proj.points
         dists = np.asarray(proj.distances, dtype=np.float64)
