@@ -244,7 +244,11 @@ against exact dyadic values and control pullbacks. Dynamic surfaces also check
 parameter pullbacks. Fixed paths serve as negative controls and dynamic host
 bridges as positive controls. The Torch curve control calls the explicit
 Rust bridge so that CUDA dispatch cannot remove the calibration transfers.
-It does not measure the public CUDA curve dispatcher.
+It does not measure the public Torch CUDA curve dispatcher. The JAX
+curve bridge uses equal weights of 256 to force the host fallback while
+preserving the reference polynomial. A separate dynamic case uses the
+public unweighted curve path and requires zero executed pure and validation
+callbacks.
 
 From the checkout with its matching extension, NumPy, Torch and JAX, select
 `cpu` or `cuda:N` (an ordinal among visible local devices). For CUDA install
@@ -294,7 +298,7 @@ JAX still requires manual XPlane review. Verify GPU kernels, explicit get/put,
 scalar read and consumed callback controls. Inspect repeat launches separately
 from setup, cold compilation, drains and verification. Require no host copies,
 callbacks or forced sync in fixed repeats. JAXPR mentions can exceed runtime
-callback counts, and the wrapper sees only `pure_callback`. A completion
+callback counts. The probe records `pure_callback` and `debug.callback` separately. A completion
 record alone cannot certify residency or cover an end-to-end training step.
 
 The fixed linear pullback can be constant-folded when both its basis and

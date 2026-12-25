@@ -41,7 +41,9 @@ types. A tensor on an accelerator alone does not establish device residency.
   to NumPy and returns results on the input device. JAX uses host callbacks
   even under JIT. Empty batches can take validation-only paths. Reusing an
   LSQ plan does not move the solve to the accelerator.
-  The Torch curve entries describe the fallback. Eligible [dynamic CUDA
+  The Torch and JAX curve entries describe the fallback. Eligible
+  [dynamic JAX curves](jax.md#dynamic-evaluation) use JAX operations and
+  a conditional validation branch. Eligible [dynamic CUDA
   curves](torch.md#dynamic-evaluation) compute values and VJPs on device
   after a synchronous validation check.
 - **Host setup** builds an operator on the CPU before constructing framework

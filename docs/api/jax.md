@@ -14,7 +14,7 @@ Install with `pip install "rtgeomdl[jax]"` (CPU, `jax >= 0.4.25`), or `pip insta
 | `make_surface_eval_fn` | Build a pure-JAX callable evaluating batched grid (`grid=True`) or scattered (`grid=False`) tensor-product surfaces. |
 | `basis_matrix_jax_bcoo` | Sparse `jax.experimental.sparse.BCOO` B-spline basis matrix `(len(params), M)`. |
 
-### Tier 2 — `pure_callback` + `custom_vjp` Operators (1st-Order AD Only)
+### Tier 2 — Dynamic Operators (1st-Order AD Only)
 
 | Symbol | Description |
 | :--- | :--- |
@@ -88,7 +88,7 @@ Return a sparse `jax.experimental.sparse.BCOO` B-spline basis matrix of shape `(
 
 ---
 
-## Tier 2: `pure_callback` + `custom_vjp` Operators (1st-Order AD)
+## Tier 2: Dynamic Operators (1st-Order AD)
 
 ### Dynamic Evaluation
 
@@ -97,11 +97,28 @@ Return a sparse `jax.experimental.sparse.BCOO` B-spline basis matrix of shape `(
 ::: rtgeomdl.jax.eval_surface
 ::: rtgeomdl.jax.eval_surface_grid
 
-Evaluate curves or surfaces via CPU `jax.pure_callback(vmap_method="sequential")` and `jax.custom_vjp`.
+Curves recompute local basis rows from the current parameters using JAX
+operations for degrees 1 through 5 and derivative orders 0 through 3.
+Interior knots use the right span and the upper endpoint uses the last
+nonempty span. Rational derivatives can remain nonzero above degree.
+The fast path uses matching float32 or float64 inputs, in-domain parameters,
+control magnitudes up to 4096 and optional weights in `[1/16, 16]`. Static
+knots must be exactly representable in that dtype, have magnitude at most
+256 and have nonzero spacings of at least 1/256. These bounds limit the
+unrolled recurrence and intermediate range. They do not guarantee relative
+accuracy under cancellation or for extreme cotangents. Use x64 when
+float32 derivative rounding matters.
+
+Other curves, including samples requiring endpoint snapping, use the CPU
+float64 callback. The fallback validates even when a traced result is unused.
+One out-of-range batch or mapped lane selects the fallback for the whole
+call. Both branches can appear in a compiled graph. Check actual callback
+execution and backend transfers separately. Surfaces still use CPU callbacks.
+Dynamic evaluation supports first-order reverse AD only.
 
 **Notes**
 
-- Accepts arbitrary leading batch dims `(*batch, ...)` and empty batches `B=0`. Shared, singleton and per-item weights use Rust batch kernels.
+- Accepts arbitrary leading batch dims `(*batch, ...)` and empty batches `B=0`. Shared, singleton and per-item weights broadcast over control batches.
 - On concrete eager `B=0` inputs, invalid domains or weights raise `DomainError`/`NurbsError` directly. Inside `jax.jit`/`jax.grad`/`jax.vmap`, validation runs through `jax.debug.callback` and raises `JaxRuntimeError`.
 
 ### Projection Distance & Full KKT-IFT Projection

@@ -310,6 +310,8 @@ def jax_probe(case, out_dir, index, data):
     if gpu:
         require(bool(j.devices("cpu")), "CPU callback backend unavailable")
     hits = []
+    validations = []
+    original_debug = j.debug.callback
     original = j.pure_callback
 
     def instrument(fn, *args, **kw):
@@ -319,7 +321,16 @@ def jax_probe(case, out_dir, index, data):
 
         return original(observed, *args, **kw)
 
-    with j.default_device(device), patch.object(j, "pure_callback", instrument), (
+    def instrument_debug(fn, *args, **kw):
+        def observed(*xs, **kwargs):
+            validations.append(getattr(fn, "__name__", "unknown"))
+            return fn(*xs, **kwargs)
+
+        return original_debug(observed, *args, **kw)
+
+    with j.default_device(device), patch.object(j, "pure_callback", instrument), patch.object(
+        j.debug, "callback", instrument_debug
+    ), (
         j.profiler.trace(str(out_dir)) if gpu else nullcontext()
     ):
         with j.profiler.TraceAnnotation("setup"):
@@ -341,11 +352,17 @@ def jax_probe(case, out_dir, index, data):
                 lambda q: np.asarray(q).copy(), j.ShapeDtypeStruct(z.shape, z.dtype), z
             )
 
-        for name, f in [
-            ("fixed", fixed),
-            ("bridge", lambda z: dynamic(api, case, u, vs, z)),
-            ("injected", injected),
-        ]:
+        def bridge(z):
+            if surface:
+                return dynamic(api, case, u, vs, z)
+            # Equal weights preserve the polynomial reference. This
+            # common scale deliberately exceeds native JAX admission.
+            return api.eval_curve(u, z, K, 1, j.numpy.full((2,), 256., dtype=z.dtype))
+
+        paths = [("fixed", fixed), ("bridge", bridge), ("injected", injected)]
+        if not surface:
+            paths.append(("dynamic", lambda z: dynamic(api, case, u, vs, z)))
+        for name, f in paths:
             cases = [("infer", f)]
             if name == "bridge" and surface:
 
@@ -369,6 +386,7 @@ def jax_probe(case, out_dir, index, data):
                 results = []
                 for rep, seed_id in (("cold", 0), ("repeat1", 1), ("repeat2", 0)):
                     hits.clear()
+                    validations.clear()
                     call_args = args[seed_id]
                     with j.profiler.TraceAnnotation(label + "/" + rep):
                         y = executable(*call_args)
@@ -379,10 +397,15 @@ def jax_probe(case, out_dir, index, data):
                         label + "/" + rep,
                         seed_id=seed_id if vjp else None,
                         runtime_callbacks=hits,
+                        runtime_validations=validations,
                         static_mentions=graph.count("pure_callback"),
                     )
                     require(
-                        bool(hits) == (name != "fixed"), "callback mismatch " + label
+                        bool(hits) == (name in ("bridge", "injected")), "callback mismatch " + label
+                    )
+                    require(
+                        bool(validations) == (name == "bridge" and not surface),
+                        "validation mismatch " + label,
                     )
                     require(
                         all(leaf.devices() == {device} for leaf in j.tree.leaves(y)),
