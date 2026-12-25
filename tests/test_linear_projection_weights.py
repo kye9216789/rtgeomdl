@@ -190,3 +190,78 @@ def test_translated_weight_batches(device):
             torch.testing.assert_close(dw, torch.zeros_like(dw), rtol=0., atol=0.)
         dw = torch.autograd.grad((u + d * 2.**40).sum(), w)[0]
         torch.testing.assert_close(dw, ref, rtol=0., atol=1e-12)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("distance_only", [False, True])
+def test_saved_line_projection_matches_supplied_vjp(device, distance_only):
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    fn = ops.project_curve_distance if distance_only else ops.project_curve
+    p = np.array([[16., 0.], [17., 0.]])
+    k, w = [0., 0., 1., 1.], np.array([1., 2.])
+    x = np.array([[16.5, .001], [16.4921875, 1e-9], [16.5078125, 1e-9]])
+    curve = rt.NurbsCurve(1, p, k, w)
+    seed = np.array([0., 2.**40, -1.])
+    for options in ({}, {"init_u": np.full(3, .5)}, {"point_tol": 2.}):
+        u = curve.project_points_batch(x, **options).params
+        if distance_only:
+            ref = rt.project_curve_distance_vjp(curve, x, u, seed)
+        else:
+            ref = rt.project_curve_vjp(curve, x, u, grad_dist=seed)
+        for mask in (1, 2, 3, 4, 7):
+            args = [torch.tensor(v, device=device, requires_grad=bool(mask & (1 << j)))
+                    for j, v in enumerate((x, p, w))]
+            out = fn(*args[:2], k, 1, args[2], **options)
+            d = out if distance_only else out[2]
+            active = [a for a in args if a.requires_grad]
+            actual = torch.autograd.grad(d, active, d.new_tensor(seed), retain_graph=True)
+            expected = (ref.grad_targets, ref.grad_ctrlpts, ref.grad_weights)
+            for grad, value in zip(actual, [v for a, v in zip(args, expected) if a.requires_grad]):
+                torch.testing.assert_close(grad, grad.new_tensor(value), rtol=0., atol=0.)
+            for grad in torch.autograd.grad(d, active, torch.zeros_like(d)):
+                assert torch.count_nonzero(grad) == 0
+
+
+def test_line_target_only_preserves_weight_overflow():
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    p = torch.tensor([[0., 0.], [1., 0.]], dtype=torch.float64)
+    t = p.new_tensor([[.5, .25]], requires_grad=True)
+    w = p.new_full((2,), 2.**-1030)
+    u, _, _ = ops.project_curve(t, p, [0., 0., 1., 1.], 1, w)
+    with pytest.raises(ValueError, match="non-finite.*grad_weights"):
+        torch.autograd.grad(u.sum(), t)
+
+
+@pytest.mark.parametrize("distance_only", [False, True])
+def test_default_line_backward_reuses_forward_status(monkeypatch, distance_only):
+    torch = pytest.importorskip("torch")
+    ops = pytest.importorskip("rtgeomdl.torch")
+    import rtgeomdl._diff_common as common
+
+    name = "project_curve_distance_vjp" if distance_only else "project_curve_vjp"
+    original = getattr(common, name)
+    calls = []
+
+    def supplied(*args, **kwargs):
+        calls.append(args[2].copy())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(common, name, supplied)
+    p = torch.tensor([[16., 0.], [17., 0.]], dtype=torch.float64)
+    t = p.new_tensor([[[16.5, .001]], [[16.4921875, 1e-9]]])
+    w = p.new_tensor([1., 2.], requires_grad=True)
+    fn = ops.project_curve_distance if distance_only else ops.project_curve
+    for opts in ({}, {"init_u": np.full((2, 1), .5)}, {"max_iter": 1}):
+        out = fn(t, p, [0., 0., 1., 1.], 1, w, **opts)
+        d = out if distance_only else out[2]
+        grad, = torch.autograd.grad(d.sum(), w)
+        if not opts:
+            torch.testing.assert_close(grad, torch.zeros_like(w), rtol=0., atol=0.)
+            assert not calls
+        else:
+            assert len(calls) == 1
+            calls.clear()

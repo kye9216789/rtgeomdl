@@ -487,6 +487,14 @@ fn scaled_cos_dot(a: &[f64], b: &[f64], a_norm: f64, b_norm: f64) -> f64 {
     acc
 }
 
+// Keep weight arithmetic and its non-finite diagnostics even when Torch
+// discards that output. For an alternate start without a weight request,
+// use the supplied-parameter rule in the ambiguous band, without replay.
+fn line_status(rows: Option<&[bool]>, idx: usize, need_weights: bool) -> Option<bool> {
+    rows.and_then(|r| r.get(idx).copied())
+        .or_else(|| (!need_weights).then_some(false))
+}
+
 // The low-level VJPs also accept arbitrary supplied parameters. Only use
 // line invariance for a regular interior foot, never for a knot, a collapsed
 // chord or an off-stationary iterate. Use the same relative tolerance as KKT.
@@ -497,6 +505,7 @@ fn regular_line_foot(
     target: &[f64],
     residual: &[f64],
     chord: &mut [f64],
+    solved: Option<bool>,
 ) -> bool {
     let knots = curve.knots();
     let Some(w) = curve.weights() else {
@@ -528,9 +537,11 @@ fn regular_line_foot(
     defect <= allowance
         || (defect <= KKT_ACTIVE_REL_TOL * length
             && curve.num_ctrlpts() == 2
-            && curve
-                .project_point(target, None, None)
-                .is_ok_and(|result| result.converged && result.u == u))
+            && solved.unwrap_or_else(|| {
+                curve
+                    .project_point(target, None, None)
+                    .is_ok_and(|result| result.converged && result.u == u)
+            }))
 }
 
 // At fixed Euclidean fraction the inverse rational map has derivatives
@@ -569,6 +580,24 @@ pub fn project_curve_distance_vjp(
     params: &[f64],
     grad_dist: &[f64],
     squared: bool,
+) -> Result<ProjectDistanceVjp, NurbsError> {
+    project_curve_distance_vjp_saved(
+        curve, targets, params, grad_dist, squared, None, true,
+    )
+}
+
+/// Internal binding for immutable forward snapshots. Only default projections
+/// supply per-row convergence. Direct VJP callers have no such provenance.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_distance_vjp_saved(
+    curve: &NurbsCurve,
+    targets: &[f64],
+    params: &[f64],
+    grad_dist: &[f64],
+    squared: bool,
+    default_solve: Option<&[bool]>,
+    need_weights: bool,
 ) -> Result<ProjectDistanceVjp, NurbsError> {
     let m = params.len();
     let dim = curve.dim();
@@ -684,7 +713,11 @@ pub fn project_curve_distance_vjp(
             if gc_vec.iter().all(|&v| v == 0.0) {
                 continue;
             }
-            let invariant = p == 1 && regular_line_foot(curve, span, u, target, &r_vec, &mut c_alt);
+            let invariant = p == 1
+                && regular_line_foot(
+                    curve, span, u, target, &r_vec, &mut c_alt,
+                    line_status(default_solve, idx, need_weights),
+                );
             r_vec.copy_from_slice(&gc_vec);
 
             match weights {
@@ -1029,6 +1062,26 @@ pub fn project_curve_vjp(
     grad_dist: Option<&[f64]>,
     squared_dist: bool,
 ) -> Result<CurveProjectVjp, NurbsError> {
+    project_curve_vjp_saved(
+        curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, None, true,
+    )
+}
+
+/// Internal binding for immutable forward snapshots. Only default projections
+/// supply per-row convergence. Direct VJP callers have no such provenance.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_vjp_saved(
+    curve: &NurbsCurve,
+    targets: &[f64],
+    params: &[f64],
+    grad_u: Option<&[f64]>,
+    grad_points: Option<&[f64]>,
+    grad_dist: Option<&[f64]>,
+    squared_dist: bool,
+    default_solve: Option<&[bool]>,
+    need_weights: bool,
+) -> Result<CurveProjectVjp, NurbsError> {
     let m = params.len();
     let dim = curve.dim();
     let num_ctrlpts = curve.num_ctrlpts();
@@ -1293,10 +1346,20 @@ pub fn project_curve_vjp(
                 }
             }
 
+            // Keep clamp/singularity diagnostics even for zero cotangents.
+            let active = gc0.iter().any(|&v| v != 0.0) || gc1.iter().any(|&v| v != 0.0);
             let mut row_weights = grad_w.as_deref_mut();
-            if p == 1 && is_rat && !is_clamped && !singular[local] {
+            if p == 1
+                && is_rat
+                && (active || gu != 0.0)
+                && !is_clamped
+                && !singular[local]
+            {
                 let span = find_span_from_hint(num_ctrlpts - 1, p, u, curve.knots(), hint);
-                if regular_line_foot(curve, span, u, target, &r_vec, &mut diff_buf) {
+                if regular_line_foot(
+                    curve, span, u, target, &r_vec, &mut diff_buf,
+                    line_status(default_solve, idx, need_weights),
+                ) {
                     // Point and envelope seeds cannot change the line foot via
                     // weights. Separate gu before large terms can cancel it.
                     if gu != 0.0 {
@@ -1305,7 +1368,7 @@ pub fn project_curve_vjp(
                     row_weights = None;
                 }
             }
-            if gc0.iter().any(|&v| v != 0.0) || gc1.iter().any(|&v| v != 0.0) {
+            if active {
                 accumulate_curve_ders1_ctrl_vjp(
                     curve,
                     u,

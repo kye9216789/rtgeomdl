@@ -17,8 +17,8 @@ use rtgeomdl_core::{
     curve_eval_ders_vjp_batch as core_curve_eval_ders_vjp_batch,
     curve_eval_jvp as core_curve_eval_jvp, curve_eval_vjp as core_curve_eval_vjp,
     curve_eval_vjp_batch as core_curve_eval_vjp_batch,
-    project_curve_distance_vjp as core_project_curve_distance_vjp,
-    project_curve_vjp as core_project_curve_vjp,
+    project_curve_distance_vjp_saved as core_project_curve_distance_vjp,
+    project_curve_vjp_saved as core_project_curve_vjp,
     project_surface_distance_vjp as core_project_surface_distance_vjp,
     project_surface_vjp as core_project_surface_vjp,
     surface_eval_ders1_vjp as core_surface_eval_ders1_vjp,
@@ -1108,13 +1108,32 @@ fn project_curve_distance_vjp(
     grad_dist: PyReadonlyArray1<'_, f64>,
     squared: bool,
 ) -> PyResult<PyCurveProjectDistanceVjp> {
+    _project_curve_distance_vjp_saved(
+        py, curve, targets, params, grad_dist, squared, None, true,
+    )
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (curve, targets, params, grad_dist, squared, default_solve, need_weights))]
+fn _project_curve_distance_vjp_saved(
+    py: Python<'_>,
+    curve: &PyNurbsCurve,
+    targets: PyReadonlyArray2<'_, f64>,
+    params: PyReadonlyArray1<'_, f64>,
+    grad_dist: PyReadonlyArray1<'_, f64>,
+    squared: bool,
+    default_solve: Option<PyReadonlyArray1<'_, bool>>,
+    need_weights: bool,
+) -> PyResult<PyCurveProjectDistanceVjp> {
+    let rows = default_solve.as_ref().map(|a| a.as_slice()).transpose()?;
     let core = curve.as_core();
     let t_slice = as_c_slice_2d(&targets, "targets")?;
     let p_slice = as_c_slice_1d(&params, "params")?;
     let gd_slice = as_c_slice_1d(&grad_dist, "grad_dist")?;
     check_shape_2d(targets.shape(), p_slice.len(), core.dim(), "targets")?;
     let res = py
-        .detach(|| core_project_curve_distance_vjp(core, t_slice, p_slice, gd_slice, squared))
+        .detach(|| core_project_curve_distance_vjp(core, t_slice, p_slice, gd_slice, squared, rows, need_weights))
         .map_err(to_py_err)?;
     PyCurveProjectDistanceVjp::from_core(py, res, p_slice.len(), core.num_ctrlpts(), core.dim())
 }
@@ -1164,6 +1183,27 @@ fn project_curve_vjp(
     grad_dist: Option<PyReadonlyArray1<'_, f64>>,
     squared_dist: bool,
 ) -> PyResult<PyCurveProjectVjp> {
+    _project_curve_vjp_saved(
+        py, curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, None, true,
+    )
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, default_solve, need_weights))]
+fn _project_curve_vjp_saved(
+    py: Python<'_>,
+    curve: &PyNurbsCurve,
+    targets: PyReadonlyArray2<'_, f64>,
+    params: PyReadonlyArray1<'_, f64>,
+    grad_u: Option<PyReadonlyArray1<'_, f64>>,
+    grad_points: Option<PyReadonlyArray2<'_, f64>>,
+    grad_dist: Option<PyReadonlyArray1<'_, f64>>,
+    squared_dist: bool,
+    default_solve: Option<PyReadonlyArray1<'_, bool>>,
+    need_weights: bool,
+) -> PyResult<PyCurveProjectVjp> {
+    let rows = default_solve.as_ref().map(|a| a.as_slice()).transpose()?;
     let core = curve.as_core();
     let t_slice = as_c_slice_2d(&targets, "targets")?;
     let p_slice = as_c_slice_1d(&params, "params")?;
@@ -1184,6 +1224,8 @@ fn project_curve_vjp(
                 gp_slice,
                 gd_slice,
                 squared_dist,
+                rows,
+                need_weights,
             )
         })
         .map_err(to_py_err)?;
@@ -1724,8 +1766,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(surface_eval_grid_vjp_batch, m)?)?;
     m.add_function(wrap_pyfunction!(surface_eval_ders1_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(project_curve_distance_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(_project_curve_distance_vjp_saved, m)?)?;
     m.add_function(wrap_pyfunction!(project_surface_distance_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(project_curve_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(_project_curve_vjp_saved, m)?)?;
     m.add_function(wrap_pyfunction!(project_surface_vjp, m)?)?;
     Ok(())
 }
