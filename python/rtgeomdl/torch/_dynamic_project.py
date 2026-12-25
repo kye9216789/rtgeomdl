@@ -286,6 +286,50 @@ def project_pull(ctx, gu, gy, gd):
         ok = ok & torch.isfinite(gw).all()
     if gu is not None:
         ok = ok & torch.isfinite(gu).all()
+    if ctx.degree == 3 and raw is not None and gd is not None:
+        # Reuse the finite check synchronization. Reserve half the existing
+        # 2e-13 absolute weight budget for unit-scale FP64 dot roundoff.
+        # This is a routing estimate, not a bound for ill-conditioned data.
+        refine = gd.abs() > 1e-13 / torch.finfo(torch.float64).eps
+        large = refine.any()
+        status = int(ok.int() + large.int() * 2)
+        if status >= 2:
+            from ._cubic_envelope import distance_dot
+
+            dot, corrected = distance_dot(
+                ctx.knots_np, x, points, raw, u, tangent, h, width, active
+            )
+            direction = 2 * corrected if ctx.squared else corrected / dist.unsqueeze(-1)
+            env = torch.where(
+                refine.unsqueeze(-1), gd.double().unsqueeze(-1) * direction, env
+            )
+            local_gx = multiplier * tangent - env
+            gx = local_gx.sum_to_size(x.shape)
+            terms = row.unsqueeze(-1) * (g - local_gx).unsqueeze(-2) + dr.unsqueeze(
+                -1
+            ) * g1.unsqueeze(-2)
+            gp = terms.sum(-3).sum_to_size(points.shape)
+            explicit = g - multiplier * tangent
+            base = row * _dot(explicit.unsqueeze(-2), delta)
+            base += dr * _dot(g1.unsqueeze(-2), delta) - row * _dot(
+                g1, tangent
+            ).unsqueeze(-1)
+            normal = 2 * dot if ctx.squared else dot / dist.unsqueeze(-1)
+            part = torch.where(
+                refine.unsqueeze(-1),
+                base + (row * normal) * gd.double().unsqueeze(-1),
+                part,
+            )
+            gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
+            ok = (
+                torch.isfinite(gx).all()
+                & torch.isfinite(gp).all()
+                & torch.isfinite(gw).all()
+            )
+            if gu is not None:
+                ok = ok & torch.isfinite(gu).all()
+        else:
+            ok = bool(status)
     if not bool(ok):
         ctx.t_np = _to_f64_numpy(x)
         ctx.p_np = _to_f64_numpy(points)
