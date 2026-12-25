@@ -1107,6 +1107,7 @@ dev = [
     { name = "geomdl" },
     { name = "maturin" },
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "scipy" },
 ]
 docs = [
@@ -1145,6 +1146,7 @@ requires-dist = [
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.26" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
     { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.13" },
     { name = "scipy", marker = "extra == 'scipy'", specifier = ">=1.13" },
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.2" },

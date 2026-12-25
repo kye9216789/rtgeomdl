@@ -431,6 +431,7 @@ def test_optim_validation_errors() -> None:
 
 @pytest.mark.requires_capability("mps")
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+@pytest.mark.mps_parity
 def test_optim_mps_parity() -> None:
     knots = _clamped_uniform_knots(10, 3)
     q_lo = np.array([-1.5, -1.5])

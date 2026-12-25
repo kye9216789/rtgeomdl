@@ -1,6 +1,7 @@
 """Require complete pytest execution from the repository root."""
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -8,8 +9,25 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+from unittest.mock import patch
 
 from verify_device import check_line
+
+
+DISCOVERY = {
+    "python_files": ["test_*.py", "*_test.py"],
+    "python_classes": ["Test"],
+    "python_functions": ["test"],
+}
+
+
+def declared_tests(body, prefix):
+    """Find ordinary module functions and Test-class methods before pytest filtering."""
+    for node in body:
+        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            yield from declared_tests(node.body, f"{prefix}::{node.name}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            yield f"{prefix}::{node.name}"
 
 
 class Audit:
@@ -17,8 +35,22 @@ class Audit:
         self.unavailable = unavailable
         self.errors = []
         self.tests = {}
-        self.files = {str(p) for pattern in ("test_*.py", "*_test.py")
+        self.files = {str(p) for pattern in DISCOVERY["python_files"]
                       for p in Path("tests").rglob(pattern)}
+
+        self.declared = set()
+        for path in self.files:
+            tree = ast.parse(Path(path).read_bytes(), filename=path)
+            self.declared.update(declared_tests(tree.body, path))
+
+    def pytest_collection_finish(self, session):
+        config = session.config
+        for name, expected in DISCOVERY.items():
+            actual = config.getini(name)
+            if actual != expected:
+                self.errors.append(f"unexpected {name}: {actual}")
+        if config.getini("addopts") or config.getoption("runxfail"):
+            self.errors.append("required mode forbids addopts and --runxfail")
 
     def pytest_collectreport(self, report):
         if not report.passed:
@@ -31,12 +63,15 @@ class Audit:
         if item.nodeid in self.tests:
             self.errors.append(f"duplicate: {item.nodeid}")
         self.files.discard(str(item.path.relative_to(Path.cwd())))
+        self.declared.discard(item.nodeid.partition("[")[0])
         marker = item.get_closest_marker("requires_capability")
         params = getattr(getattr(item, "callspec", None), "params", {})
         capability = marker.args[0] if marker else str(params.get("device", "cpu"))
         if item.get_closest_marker("cuda_graph"):
             capability = "cuda_graph"
         self.tests[item.nodeid] = dict(capability=capability, phases=[])
+        if item.get_closest_marker("mps_parity") and capability == "mps":
+            self.tests[item.nodeid]["mps_parity"] = True
 
     def pytest_runtest_logreport(self, report):
         test = self.tests[report.nodeid]
@@ -56,6 +91,7 @@ class Audit:
 
     def finish(self, device):
         self.errors.extend(f"uncollected: {path}" for path in sorted(self.files))
+        self.errors.extend(f"missing definition: {node}" for node in sorted(self.declared))
         if not self.tests:
             self.errors.append("empty collection")
         passed = set()
@@ -65,12 +101,14 @@ class Audit:
             test["executed"] = bool(calls)
             if phases == [["setup", "passed"], ["call", "passed"], ["teardown", "passed"]]:
                 passed.add(test["capability"])
+                if test.get("mps_parity"):
+                    passed.add("mps_parity")
             elif phases not in (
                 [["setup", "skipped"], ["teardown", "passed"]],
                 [["setup", "passed"], ["call", "skipped"], ["teardown", "passed"]],
             ):
                 self.errors.append(f"failed or incomplete: {node}: {phases}")
-        required = "cuda_graph" if device == "cuda" else device
+        required = {"cuda": "cuda_graph", "mps": "mps_parity", "cpu": "cpu"}[device]
         if required not in passed:
             self.errors.append(f"no passing test for {required}")
         return dict(collected=len(self.tests),
@@ -127,8 +165,12 @@ def run_suite(device, unavailable, data):
     import pytest
 
     audit = Audit(unavailable)
-    status = pytest.main(["-ra", "--strict-markers", "tests"],
-                         plugins=[audit])
+    # Do not let inherited arguments load plugins, replace config or narrow discovery.
+    with patch.dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"):
+        for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+            if os.environ.pop(name, "").strip():
+                audit.errors.append(f"unset {name} for required validation")
+        status = pytest.main(["-ra", "--strict-markers", "tests"], plugins=[audit])
     data.update(pytest_exit=int(status), tests=audit.tests, errors=audit.errors,
                 counts=audit.finish(device))
     print(data["counts"], *audit.errors, sep="\n")

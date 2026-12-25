@@ -83,6 +83,8 @@ jobs:
         run: uv sync --locked --no-install-project --extra dev
       - name: Build release extension
         run: uv run --no-sync maturin develop --release
+      - name: Check required CI and release dependencies
+        run: uv run --no-sync python scripts/check_workflows.py
       - name: Run pytest
         run: uv run --no-sync pytest -v
 

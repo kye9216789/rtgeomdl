@@ -57,6 +57,7 @@ docs = [
     "mkdocstrings[python]>=0.26",
 ]
 dev = [
+    "pyyaml>=6",
     "geomdl>=5.3",
     "maturin>=1.7,<2.0",
     "pytest>=8.0",
@@ -72,4 +73,8 @@ features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["cuda_graph: CUDA and Triton graph parity", "requires_capability(name): explicit hardware or optional local tooling requirement"]
+markers = [
+    "cuda_graph: CUDA and Triton graph parity",
+    "mps_parity: numerical comparison of MPS and CPU execution",
+    "requires_capability(name): explicit hardware or optional local tooling requirement",
+]
