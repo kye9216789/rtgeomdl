@@ -10,7 +10,6 @@ from torch import Tensor, nn
 
 from rtgeomdl._diff_common import (
     DENSE_BASIS_MAX_ELEMS as _DENSE_BASIS_MAX_ELEMS,
-    build_dense_basis_chunk as _build_dense_basis_chunk,
 )
 from rtgeomdl.torch._common import (
     _extract_banded_basis,
@@ -307,9 +306,9 @@ class NurbsCurveLayer(nn.Module):
             self.block_inv_perm = _restore_int_buffer(self.block_inv_perm, self._block_inv_perm_np)
         return self
 
-    def _contract_field_chunked(self, field: Tensor, guard_autocast: bool = False) -> Tensor:
-        dev = field.device
-        acc_dtype = field.dtype
+    def _contract_field_chunked(
+        self, field: Tensor, basis: Tensor, idx: Tensor, guard_autocast: bool = False,
+    ) -> Tensor:
         m = self.num_samples
         n_ctrl = self.num_ctrlpts
         k1 = self.deriv_order + 1
@@ -324,10 +323,12 @@ class NurbsCurveLayer(nn.Module):
         chunks: list[Tensor] = []
         for s in range(0, m, chunk_m):
             e = min(m, s + chunk_m)
-            dense_np = _build_dense_basis_chunk(
-                self._col_indices_np[s:e], self._basis_vals_f64[s:e], n_ctrl
-            )
-            dense = _buffer_from_numpy(dense_np, dev, acc_dtype)
+            # Each sample has distinct local columns. Scatter assigns each
+            # coefficient once, including zeros and orders above the degree.
+            local = basis[s:e]
+            dense = local.new_zeros((e - s, k1, n_ctrl))
+            dense.scatter_(2, idx[s:e, None, :].expand_as(local), local)
+            dense = dense.flatten(0, 1)
             chunks.append(_contract_dense_1d(dense, field, n_ctrl, e - s, k1, guard_autocast))
         if len(chunks) == 1:
             return chunks[0]
@@ -454,7 +455,7 @@ class NurbsCurveLayer(nn.Module):
             dev.type == "cuda" and torch.are_deterministic_algorithms_enabled()
         ):
             backend = "dense_chunked"
-            return self._contract_field_chunked(field, guard_autocast)
+            return self._contract_field_chunked(field, basis, idx, guard_autocast)
         return _BandedCurveChunkedFwd.apply(field, basis, idx, k1)
 
     def forward(
