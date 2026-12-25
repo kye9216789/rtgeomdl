@@ -112,11 +112,13 @@ float32 derivative rounding matters.
 Both `eval_surface` and `eval_surface_grid` apply the same bounds to each axis (degrees 1–5).
 Each changing pair gathers its local control patch. Workspace scales with
 batch size, pair count, patch area and coordinate count.
-Grid evaluation contracts the U support at each V control first. It then
+Grid forward evaluation contracts the U support at each V control first. It then
 gathers the V support from those strips. For M by N samples and Q controls
 in V, temporary coordinate counts per batch and channel scale with
-`M*(degree_u+1)*Q + M*N*(degree_v+1)`. Grid parameter gradients sum
-over the opposite sample axis and all broadcast batches.
+`M*(degree_u+1)*Q + M*N*(degree_v+1)`. Grid parameter gradients differentiate
+each axis before reducing the other to preserve small directional changes.
+The reverse pass also uses the corresponding strips with U and V exchanged.
+It sums over the opposite sample axis and all broadcast batches.
 
 Other inputs, including samples requiring endpoint snapping, use the CPU
 float64 callback. The fallback validates even when a traced result is unused.

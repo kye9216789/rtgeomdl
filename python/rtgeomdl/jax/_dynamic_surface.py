@@ -95,8 +95,24 @@ def _grid(u, v, p, w, ku, kv, pu, pv, fallback):
     def evaluate(x, y, points, weights, *, slopes=False):
         i, ar = _local_rows(x, ku, pu, int(slopes))
         j, br = _local_rows(y, kv, pv, int(slopes))
-        # Reduce u first at every v control. Only the remaining v support
-        # axis survives when the two sample dimensions come together.
+        # Differentiate along each axis before averaging over the other
+        # one. Differencing already rounded strip means can erase small
+        # slopes. Neither pass gathers a Cartesian support patch.
+        first = contract(i, ar, j, br, points, weights, slopes)
+        if not slopes:
+            return first
+        other = contract(
+            j,
+            br,
+            i,
+            ar,
+            points.swapaxes(-3, -2),
+            None if weights is None else weights.swapaxes(-2, -1),
+            True,
+        )
+        return first, other.swapaxes(-3, -2)
+
+    def contract(i, ar, j, br, points, weights, slopes):
         strip = points[..., i, :, :]
         wu = 1 if weights is None else weights[..., i, :]
         a = ar[0][..., None] * wu
@@ -126,16 +142,13 @@ def _grid(u, v, p, w, ku, kv, pu, pv, fallback):
         # depends on u through both the strip points and their weights.
         da = ar[1][..., None] * wu
         dline = ((da / den)[..., None] * delta).sum(-3)
-        db = br[1] * wv
-        dv = ((db / total)[..., None] * offset).sum(-2)
         if weights is not None:
-            dden = da.sum(-2)
+            dden = (ar[1][..., None] * (wu - wu[..., :1, :])).sum(-2)
             dline = dline - mean.squeeze(-3) * (dden / den.squeeze(-2))[..., None]
         du = ((b / total)[..., None] * dline[..., j, :]).sum(-2)
         if weights is not None:
             du += ((br[0] * dden[..., j] / total)[..., None] * (offset - value)).sum(-2)
-            dv -= value.squeeze(-2) * (db.sum(-1, keepdims=True) / total)
-        return du, dv
+        return du
 
     return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=True)
 

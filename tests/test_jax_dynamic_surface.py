@@ -198,7 +198,9 @@ def test_grid_full_break_rectangular():
 @pytest.mark.parametrize("swap", [False, True])
 @pytest.mark.parametrize("weight", [None, 1.0, 16.0])
 @pytest.mark.parametrize("cross", [False, True])
-def test_paired_directional_differences(swap, weight, cross):
+@pytest.mark.parametrize("grid", [False, True])
+def test_directional_differences(swap, weight, cross, grid):
+    op = eval_surface_grid if grid else eval_surface
     h = 2.0**-8
     d = 2.0 ** (-50 if jax.config.x64_enabled else -20)
     points = (
@@ -213,7 +215,7 @@ def test_paired_directional_differences(swap, weight, cross):
 
     def f(u, v):
         if swap:
-            return eval_surface(
+            return op(
                 v,
                 u,
                 p.swapaxes(0, 1),
@@ -223,14 +225,22 @@ def test_paired_directional_differences(swap, weight, cross):
                 len(points) - 1,
                 None if w is None else w.T,
             )
-        return eval_surface(u, v, p, k, linear, len(points) - 1, 1, w)
+        return op(u, v, p, k, linear, len(points) - 1, 1, w)
 
     x = jnp.array([h / 2])
-    _, pull = jax.vjp(f, x, x)
+    y = x
+    if grid:
+        x = jnp.array([h / 2, h / 4])
+        y = jnp.array([h / 2, h / 4, h])
+    out, pull = jax.vjp(f, x, y)
     run = jax.jit(pull)
     for sign in (-1, 1):
         q = sign * (2 if cross else 1) * h / d
-        du, dv = _ready(run(jnp.array([[q]])))
+        du, dv = _ready(run(jnp.zeros_like(out).at[(0,) * out.ndim].set(q)))
+        if grid:
+            np.testing.assert_array_equal(du[1:], 0.0)
+            np.testing.assert_array_equal(dv[1:], 0.0)
+            du, dv = du[:1], dv[:1]
         np.testing.assert_array_equal(dv, [sign if cross else 0.0])
         np.testing.assert_array_equal(
             du, np.array([q * (d / 2 - 4096.0) / h if cross else sign], dtype=x.dtype)
@@ -238,7 +248,9 @@ def test_paired_directional_differences(swap, weight, cross):
 
 
 @pytest.mark.parametrize("swap", [False, True])
-def test_paired_minimum_normal_weight_pullback(swap):
+@pytest.mark.parametrize("grid", [False, True])
+def test_minimum_normal_weight_pullback(swap, grid):
+    op = eval_surface_grid if grid else eval_surface
     h = 2.0**-8
     k = [0.0, 0.0, h, h]
     p = jnp.array([[0.0, 0.0], [0.5, 0.5]])[..., None]
@@ -247,14 +259,21 @@ def test_paired_minimum_normal_weight_pullback(swap):
 
     def f(x, y, weights):
         if swap:
-            return eval_surface(y, x, p.swapaxes(0, 1), k, k, 1, 1, weights.T)
-        return eval_surface(x, y, p, k, k, 1, 1, weights)
+            return op(y, x, p.swapaxes(0, 1), k, k, 1, 1, weights.T)
+        return op(x, y, p, k, k, 1, 1, weights)
 
-    _, pull = jax.vjp(f, u, v, w)
+    if grid:
+        u = jnp.array([h / 2, h / 4])
+        v = jnp.array([0.0, h / 4, h])
+    out, pull = jax.vjp(f, u, v, w)
     run = jax.jit(pull)
     for sign in (-1, 1):
         q = sign * float(np.finfo(u.dtype).tiny)
-        du, dv, dw = _ready(run(jnp.array([[q]])))
+        du, dv, dw = _ready(run(jnp.zeros_like(out).at[(0,) * out.ndim].set(q)))
+        if grid:
+            np.testing.assert_array_equal(du[1:], 0.0)
+            np.testing.assert_array_equal(dv[1:], 0.0)
+            du, dv = du[:1], dv[:1]
         np.testing.assert_array_equal(du, [128 * q])
         np.testing.assert_array_equal(dv, [0.0])
         np.testing.assert_array_equal(dw, [[-2 * q, 0.0], [2 * q, 0.0]])
