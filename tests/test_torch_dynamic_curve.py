@@ -154,3 +154,56 @@ def test_constant_and_small_endpoint(device):
     # A fixed first-control translation could erase the opposite endpoint.
     z = _try_curve(u, u.new_tensor([[1.], [1.e-20]]), w, k, 1, None)
     torch.testing.assert_close(z[-1], u.new_tensor([1.e-20]), rtol=1e-15, atol=0.)
+
+
+@pytest.mark.parametrize("order", [None, 1])
+@pytest.mark.parametrize("layout", ["shared", "per_curve", "broadcast"])
+def test_extreme_cotangent_weight_scale(device, order, layout):
+    k = np.array([0., 0., 1., 1.])
+    # Zero slopes isolate the two control coefficients. Include both
+    # signs, equal weights and a 1:3 ratio. Equal midpoint halves are exact.
+    for exponent, power in [(-32, 1000), (-31, 1000), (31, -1050), (32, -1050)]:
+        scale = 2.**exponent
+        unit = scale if exponent < 31 else scale/4
+        pairs = [[scale, scale], [unit, 3*unit]]
+        for weights in pairs:
+            p = torch.ones((2, 1, 2, 1), device=device, dtype=torch.double, requires_grad=True)
+            w = p.new_tensor(weights)
+            if layout == "per_curve":
+                w = torch.stack((w, w.flip(0)))[:, None]
+            elif layout == "broadcast":
+                w = torch.stack((w, w.flip(0)))[None]
+            w.requires_grad_()
+            for point, sign in [(.5, 1.), (.5, -1.), (.25, 1.), (.75, -1.)]:
+                u = p.new_tensor([point], requires_grad=True)
+                y = _try_curve(u, p, w, k, 1, order)
+                g = sign * 2.**power
+                seed = torch.zeros_like(y)
+                seed.reshape(-1, (order or 0)+1)[:, 0] = g
+                gu, gp, gw = torch.autograd.grad(y, (u, p, w), seed)
+                weighted = w.detach().cpu().numpy() * np.array([1-point, point])
+                ref = weighted / weighted.sum(-1, keepdims=True)
+                batch = np.broadcast_shapes(p.shape[:-2], w.shape[:-1])
+                ref = np.broadcast_to(ref, (*batch, 2)) * g
+                ref = ref.sum(axis=1, keepdims=True)
+                torch.testing.assert_close(gp[..., 0], p.new_tensor(ref), rtol=1e-15, atol=0.)
+                for z in (gu, gw):
+                    torch.testing.assert_close(z, torch.zeros_like(z), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("power,unit,delta", [(1000, 2.**-32, 2.**-40), (-1050, 2.**30, 2.**24)])
+def test_extreme_cotangent_nonconstant(device, power, unit, delta):
+    # At the midpoint R=(1/4,3/4), dC/du=3*delta/4. Arrange products
+    # in host FP64 so even the tiny final weight derivatives are exact.
+    k = np.array([0., 0., 1., 1.])
+    u = torch.tensor([.5], device=device, dtype=torch.double, requires_grad=True)
+    p = _leaf(u.new_tensor([[0.], [delta]]))
+    w = _leaf(u.new_tensor([unit, 3*unit]))
+    for sign in (-1., 1.):
+        g = sign * 2.**power
+        y = _try_curve(u, p, w, k, 1, 1)
+        gu, gp, gw = torch.autograd.grad(y, (u, p, w), u.new_tensor([[[g], [0.]]]))
+        base = (g*delta/unit)/16
+        for actual, ref in [(gu, [.75*(g*delta)]), (gp[:, 0], [.25*g, .75*g]),
+                            (gw, [-3*base, base])]:
+            torch.testing.assert_close(actual, u.new_tensor(ref), rtol=0., atol=0.)

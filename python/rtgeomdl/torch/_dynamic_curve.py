@@ -44,6 +44,13 @@ def _curve_trusted(
     # Promote before gathering so repeated indices also reduce in FP64.
     points = ctrlpts.double().index_select(-2, flat).unflatten(-2, cols.shape)
     w = None if weights is None else weights.double().index_select(-1, flat).unflatten(-1, cols.shape)
+    if w is not None:
+        # Use the same local scale for every homogeneous derivative row.
+        # The quotient is invariant to that scale, so hold it fixed for AD.
+        # This keeps the denominator near one before the incoming seed is
+        # divided by it, even when inactive controls have much larger weights.
+        scale = (row.detach() * w.detach()).sum(-1, keepdim=True)
+        w = w / scale
     # A constant translation contributes only to row zero. Project zero
     # onto each local coordinate interval so the shift never exceeds the
     # smallest magnitude, even at an endpoint. Treat the origin as fixed:
