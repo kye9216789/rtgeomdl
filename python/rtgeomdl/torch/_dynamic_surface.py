@@ -30,6 +30,44 @@ def _outer(a, b):
     return (a.unsqueeze(-1) * b.unsqueeze(-2)).flatten(-2)
 
 
+def _rational_tangent(points, weights, a, da, b, *, grid):
+    """Reduce transverse strips before taking the quotient derivative.
+
+    Normalize each strip separately. Proportional weights then yield the
+    same conditional coordinate, independent of the strip's total mass.
+    Center across strips before dividing by a potentially tiny span.
+    """
+    scale = weights.amax(-1, keepdim=True)
+    unit = weights / scale
+    if grid:
+        # (..., U, n, D), with n the number of transverse samples.
+        mass = b @ unit.unsqueeze(-1)
+        strips = (b @ (points * unit.unsqueeze(-1))) / mass
+        mass = mass * scale.unsqueeze(-1)
+        origin = strips.amin(-3, keepdim=True).clamp_min(0) + strips.amax(
+            -3, keepdim=True).clamp_max(0)
+        offset = (strips - origin) * mass
+
+        def apply(row, data):
+            return (row @ data.flatten(-2)).unflatten(-1, data.shape[-2:])
+
+        den = apply(a, mass)
+        value = apply(a, offset) / den
+        return (apply(da, offset) - value * apply(da, mass)) / den
+
+    coeff = unit * b.unsqueeze(-2)
+    mass = coeff.sum(-1)
+    strips = (points * coeff.unsqueeze(-1)).sum(-2) / mass.unsqueeze(-1)
+    mass = mass * scale.squeeze(-1)
+    normalized = mass / (a * mass).sum(-1, keepdim=True)
+    r = a * normalized
+    anchor = r.argmax(-1, keepdim=True)
+    origin = strips.gather(-2, anchor.unsqueeze(-1).expand(*strips.shape[:-2], 1, strips.shape[-1]))
+    offset = strips - origin
+    value = (r.unsqueeze(-1) * offset).sum(-2, keepdim=True)
+    return ((da * normalized).unsqueeze(-1) * (offset - value)).sum(-2)
+
+
 class _Scattered(torch.autograd.Function):
     """Gather only active pairs. All saved arrays own their forward data."""
 
@@ -50,12 +88,22 @@ class _Scattered(torch.autograd.Function):
         value = (r.unsqueeze(-1) * centered).sum(-2)
         delta = centered - value.unsqueeze(-2) if w is not None else centered
 
-        def tangent(row):
-            coeff = row if factor is None else row * factor
-            return (coeff.unsqueeze(-1) * delta).sum(-2)
+        def tangent(derivative, swap):
+            if derivative is None:
+                return None
+            if local is None:
+                row = _outer(a, derivative) if swap else _outer(derivative, b)
+                return (row.unsqueeze(-1) * centered).sum(-2)
+            shape = (a.shape[-1], b.shape[-1])
+            net = points.unflatten(-2, shape)
+            weights = local.unflatten(-1, shape)
+            if swap:
+                return _rational_tangent(net.transpose(-3, -2), weights.transpose(-2, -1),
+                                         b, derivative, a, grid=False)
+            return _rational_tangent(net, weights, a, derivative, b, grid=False)
 
-        du = tangent(_outer(da, b)) if da is not None else None
-        dv = tangent(_outer(a, db)) if db is not None else None
+        du = tangent(da, False)
+        dv = tangent(db, True)
         dw = (r / local).unsqueeze(-1) * delta if ctx.needs_input_grad[3] else None
         ctx.pshape = p.shape
         ctx.wshape = None if w is None else w.shape
@@ -134,15 +182,20 @@ class _Grid(torch.autograd.Function):
             den = value[..., -1:]
             value = value[..., :-1] / den
 
-        def tangent(left, right, axis):
-            # Difference controls before interpolation on the other axis.
-            partial = _product(left, right, data, first=axis)
-            if den is None:
-                return partial
-            return (partial[..., :-1] - value * partial[..., -1:]) / den
+        def tangent(derivative, swap):
+            if derivative is None:
+                return None
+            if weight is None:
+                if swap:
+                    return _product(a, derivative, data, first="v")
+                return _product(derivative, b, data, first="u")
+            if swap:
+                return _rational_tangent(net.transpose(-3, -2), w.double().transpose(-2, -1),
+                                         b, derivative, a, grid=True).transpose(-3, -2)
+            return _rational_tangent(net, w.double(), a, derivative, b, grid=True)
 
-        du = tangent(da, b, "u") if da is not None else None
-        dv = tangent(a, db, "v") if db is not None else None
+        du = tangent(da, False)
+        dv = tangent(db, True)
         ctx.pshape = p.shape
         ctx.wshape = None if w is None else w.shape
         need_w = ctx.needs_input_grad[3]

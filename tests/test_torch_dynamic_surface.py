@@ -151,3 +151,25 @@ def test_public_surface_dispatch(device, grid, monkeypatch):
     with pytest.raises(DomainError):
         fn(u, v + 1., p, k, k, 1, 1)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_independent_surface_channels(device, grid, swap):
+    for h in (1., 2.**-32, 2.**-64):
+        k, l = np.array([0., 0., h, h]), np.array([0., 0., 1., 1.])
+        u = torch.tensor([h/2], device=device, dtype=torch.double, requires_grad=True)
+        v = u.new_tensor([.3], requires_grad=True)
+        p = u.new_tensor([[[0., 0.], [0., 1.]], [[h, 0.], [h, 1.]]])
+        for ratio in (1., 3., 7.):
+            w = u.new_tensor([[1., 1.], [ratio, ratio]])
+            args = (v, u, p.transpose(0, 1), w.T, l, k) if swap else (u, v, p, w, k, l)
+            y = _try_surface(*args, 1, 1, grid=grid)
+            assert y is not None
+            # C = (h*R*t/(1+(R-1)*t), v) with t=u/h.
+            slope = 4*ratio / (1+ratio)**2
+            for left, right in [(1., 0.), (0., 1.), (1., 1.)]:
+                seed = u.new_tensor([left, right]).view_as(y)
+                gu, gv = torch.autograd.grad(y, (u, v), seed, retain_graph=True)
+                torch.testing.assert_close(gu, u.new_tensor([left*slope]), rtol=2e-14, atol=0.)
+                torch.testing.assert_close(gv, u.new_tensor([right]), rtol=2e-14, atol=2e-15)
