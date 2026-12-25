@@ -232,3 +232,46 @@ def test_contrast_grid_tile_boundary(device):
     du, dv = torch.autograd.grad(y.sum(), (u, v))
     torch.testing.assert_close(du, torch.full_like(u, 65*2.**-62), rtol=0., atol=0.)
     torch.testing.assert_close(dv, torch.zeros_like(v), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("a,b,d,q,t", [
+    (2.**-32, 2.**32, 2.**-64, 2.**990, 0.),
+    (2.**-32, 2.**-32, 1., 2.**-1074, .5),
+    (8., 24., 4., 2.**1023, .5),
+])
+def test_grid_seed_exponents(device, swap, a, b, d, q, t):
+    from fractions import Fraction
+
+    k, l = np.array([0., 0., 8., 8.]), np.array([0., 0., 1., 1.])
+    u = torch.tensor([8*t], device=device, dtype=torch.double, requires_grad=True)
+    v = u.new_tensor([0.], requires_grad=True)
+    p = _leaf(u.new_tensor([0., d])[:, None, None].expand(2, 2, 1))
+    w = _leaf(u.new_tensor([a, b])[:, None].expand(2, 2))
+    args = (v, u, p.transpose(0, 1), w.T, l, k) if swap else (u, v, p, w, k, l)
+    y = _try_surface(*args, 1, 1, grid=True)
+    assert y is not None
+    a, b, d, q, t = map(Fraction, (a, b, d, q, t))
+    den = a*(1-t) + b*t
+    for sign in (-1, 1):
+        g = sign*q
+        actual = torch.autograd.grad(y, (u, v, p, w), torch.full_like(y, float(g)), retain_graph=True)
+        z = g*t*(1-t)*d/den**2
+        ref = [g*a*b*d/(8*den**2), 0, g*a*(1-t)/den, 0, g*b*t/den, 0, -b*z, 0, a*z, 0]
+        got = torch.cat([x.flatten() for x in actual])
+        torch.testing.assert_close(got, u.new_tensor(list(map(float, ref))), atol=0., rtol=0.)
+
+
+def test_grid_seed_bands_share_controls(device):
+    # A huge endpoint seed gives zero weight VJP. It must not flush the
+    # separate midpoint contribution to the same control weights.
+    k = np.array([0., 0., 1., 1.])
+    u = torch.tensor([0., .5], device=device, dtype=torch.double)
+    v = u[:1]
+    p = u.new_tensor([0., 1.])[:, None, None].expand(2, 2, 1)
+    w = u.new_full((2, 2), 2.**-32, requires_grad=True)
+    y = _try_surface(u, v, p, w, k, k, 1, 1, grid=True)
+    seed = u.new_tensor([2.**1023, 2.**-1074]).view_as(y)
+    dw, = torch.autograd.grad(y, w, seed)
+    ref = u.new_tensor([[-2.**-1044, 0.], [2.**-1044, 0.]])
+    torch.testing.assert_close(dw, ref, atol=0., rtol=0.)

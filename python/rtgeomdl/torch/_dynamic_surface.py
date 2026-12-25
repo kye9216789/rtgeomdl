@@ -228,15 +228,33 @@ class _Grid(torch.autograd.Function):
             dv = (dv * g).sum((-1, -3)).sum_to_size(b.shape[0])
         dp = dw = None
         if ctx.needs_input_grad[2] or net is not None:
+            # In a rational grid the transpose applies 1/den before
+            # summing and dividing by the weight scale. Separate large
+            # and small FP64 seeds so a large sibling cannot flush a
+            # subnormal contribution. 192 bits cover a 64-bit ratio,
+            # two 32-bit factors and the 52-bit subnormal tail.
+            split = den is not None and grad.dtype == torch.float64
+            if split:
+                large = g.abs() >= 1.
+                g = torch.stack((torch.where(large, g, 0.) * 2.**-192,
+                                 torch.where(large, 0., g) * 2.**192))
+
+            def restore(part, shape):
+                if split:
+                    high, low = part.unbind(0)
+                    return (high.sum_to_size(shape) * 2.**192 +
+                            low.sum_to_size(shape) * 2.**-192)
+                return part.sum_to_size(shape)
+
             seed = g if den is None else g / den
             adjoint = _product(a.T, b.T, seed)
             if ctx.needs_input_grad[2]:
                 dp = adjoint if weight is None else adjoint * weight
-                dp = dp.sum_to_size(ctx.pshape)
+                dp = restore(dp, ctx.pshape)
             if net is not None:
                 scalar = (seed * value).sum(-1, keepdim=True)
                 dw = (adjoint * net).sum(-1) - _product(a.T, b.T, scalar).squeeze(-1)
-                dw = (dw / scale).sum_to_size(ctx.wshape)
+                dw = restore(dw / scale, ctx.wshape)
         return du, dv, dp, dw, None, None
 
 

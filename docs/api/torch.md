@@ -305,7 +305,13 @@ Paired evaluation gathers the active control patch per sample. Grids expand
 the two one-dimensional basis matrices and contract one axis at a time.
 A grid with sample counts `m,n` and net shape `U,V` uses axis matrices of
 size `m*U + n*V`, plus intermediates of size `m*V` or `n*U` per batch and
-channel. It avoids an active patch for every grid point. Scattered work
+channel. For rational UV derivatives, each transverse strip is normalized
+before differentiation. FP64 rational grid pullbacks separate small and
+large seeds into two scaled contractions to protect intermediate range.
+When any net's smallest weight is at most FP64 epsilon times its largest,
+the checked grid call uses local origins in tiles of up to 4096 pairs.
+This bounds temporary gathers, but tracked calls can retain coefficients
+for all pairs until backward. Other grids avoid per-point patches. Scattered work
 scales with the number of pairs times `(degree_u+1)*(degree_v+1)` per
 batch and channel. Tracked inputs retain local coefficients or evaluated
 partials for backward. Each call recomputes both axes from the supplied UVs.
