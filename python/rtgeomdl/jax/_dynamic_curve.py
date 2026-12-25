@@ -124,13 +124,21 @@ def _dispatch(u, p, w, knots, degree, order, fallback):
         # normal after scaling. This cannot undo final cancellation.
         shift = 96 if seed.dtype == jnp.float32 else 512
         large = jnp.abs(seed) > 2.0 ** (shift // 4)
-        small = pull(jnp.where(large, 0.0, seed))
+        # A normal cotangent can flush when multiplied by a displacement
+        # or divided by a weight. Lift tiny lanes separately so their
+        # scaled magnitude stays below one without shifting ordinary lanes.
+        tiny = (seed != 0) & (jnp.abs(seed) < 2.0**-shift)
+        ordinary = ~(large | tiny)
+        base = pull(jnp.where(ordinary, seed, 0.0))
 
         def combine(_):
-            high = pull(jnp.where(large, seed * 2.0**-shift, 0.0))
-            return jax.tree_util.tree_map(lambda a, b: a + b * 2.0**shift, small, high)
+            high = pull(jnp.where(large, seed, 0.0) * 2.0**-shift)
+            low = pull(jnp.where(tiny, seed, 0.0) * 2.0**shift)
+            return jax.tree_util.tree_map(
+                lambda a, b, c: a + b * 2.0**shift + c * 2.0**-shift, base, high, low
+            )
 
-        return jax.lax.cond(_admit(jnp.all(~large)), lambda _: small, combine, None)
+        return jax.lax.cond(_admit(jnp.all(ordinary)), lambda _: base, combine, None)
 
     device.defvjp(forward, backward)
     return jax.lax.cond(_admit(jax.lax.stop_gradient(ok)), device, fallback, u, p, w)
