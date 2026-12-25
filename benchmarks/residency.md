@@ -70,3 +70,59 @@ Device availability, unsupported dtype errors, input validation and existing
 deterministic routing remain framework/API specific. No automatic retry on
 allocator failure. Reduce the workload or select CPU explicitly. This probe
 does not qualify CUDA, JAX accelerators, low precision or all weight regimes.
+
+## Fixed scattered selection (#213–214)
+
+CPU and MPS layers with matching FP32/FP64 accumulation buffers, at least
+1024 samples, at most 256 controls and at most 16 MiB of dense coefficients
+cache a nonpersistent matrix. The size is checked before allocation. Host
+construction and device storage can coexist. Moving the module regenerates
+coefficients from FP64 data. Other sizes and mismatched fields retain the
+local path. Deterministic MPS retains chunked dense evaluation. The bounds
+are conservative sample-based choices, not universal crossovers.
+
+| samples | CPU before → after ms | MPS before → after ms | CPU setup before → after ms | MPS setup before → after ms |
+|---|---|---|---|---|
+| 1024 | 3.683 → 0.075 | 7.373 → 0.608 | 0.29 → 1.11 | 1.85 → 84.73 |
+| 16384 | 51.553 → 1.753 | 55.010 → 1.115 | 2.12 → 5.84 | 3.68 → 216.94 |
+
+Before used the full matrix, after used --filter scatter --devices cpu mps.
+MPS setup includes lazy initialization and varied substantially (1024 took
+2.36 ms after grid warmup). At these observed costs CPU recovered setup
+in one step, MPS in 13 and 4 respectively. Device live storage rose by
+1 and 16 MiB. Full baseline process peak RSS was 951140352 bytes. The
+128² fixed grid step on MPS was 1.38 then 0.97 ms in full Torch runs,
+with high variance and unchanged grid contraction. No grid speedup claim.
+Tests compare batched rational and plain values and gradients to the local
+path, including repeated coordinates and endpoints.
+
+## Fixed LSQ promotion decision (#215–216)
+
+Run the same command with --stress-lsq for adversarial forward checks.
+The experimental matrix is plan.vjp(I).T for one fixed set of parameters,
+knots, weights, endpoint flags and smoothing. Regenerate on any change.
+For m samples and n controls the FP32 map costs 4mn bytes, plus the FP64
+identity and VJP during setup. The largest curve here needs 256 KiB for
+the map. SurfaceLsqDiffPlan uses two unweighted axis plans, U then V,
+with common flags. The 128×256 case needs 24 KiB for two maps. No full
+Kronecker matrix is built. Auto-parameter derivatives, scattered fits and
+nonseparable weights are outside this experiment.
+
+Independent augmented QR in tests/test_fixed_lsq_reference.py covers
+pinned and free endpoints, zero weights, integrated smoothness penalty
+(second parameter derivative squared), clustered data, rectangular grids
+and transpose application. At design condition ~1106 the curve map differed
+by at most 1.57e-12 in FP64. Across ordinary FP32 resident controls relative
+to Torch CPU, observed absolute maxima (output, input VJP) were
+(5.01e-6, 1.87e-8) for curves and (2.87e-6, 9.32e-9) for surfaces.
+
+On MPS the 4096×384 and 128×256×3 maps moved constant 1e8 by 104 and
+64 respectively. At constant FP32 max, 4992 and 756 outputs became
+nonfinite versus zero in the normalized plans. Subtracting the first point
+fixes constants but overflows for opposite signs (6144 and 768 nonfinite,
+versus 2688 and 336 including actual FP32 output overflow in the plans).
+A raw matmul also bypasses finite input and gradient rejection. These
+controls remain isolated in the benchmark. Production keeps normalized
+host solves, Rust validation, first-order restrictions and JAX callbacks.
+A safe accelerated implementation still needs scale and conditioning
+guards, validation costs and independent remeasurement.

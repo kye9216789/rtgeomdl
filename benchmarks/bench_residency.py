@@ -204,11 +204,45 @@ def measure(name, x, args, mode, device, reps):
     return rec, out
 
 
+def stress_lsq(name, x, args, device):
+    """Check raw and translated FP32 maps without overflowing a loss seed."""
+    fixed = build(name, x, args, "fixed", device)
+    resident = build(name, x, args, "resident", device)
+    limit = np.finfo("f").max
+    for case, value in (("translated", 1e8), ("constant", limit), ("opposite", limit)):
+        data = np.full(x.shape, value, dtype="f")
+        if case == "opposite":
+            data[0] *= -1
+        z = jnp.asarray(data) if device == "jax" else torch.tensor(data, device=device)
+        origin = z.reshape(-1, z.shape[-1])[0]
+        for mode, y in (
+            ("fixed", fixed(z)),
+            ("resident", resident(z)),
+            ("centered", origin + resident(z - origin)),
+        ):
+            host = np.asarray(y if device == "jax" else y.cpu(), dtype=np.float64)
+            print(
+                json.dumps(
+                    dict(
+                        name=name,
+                        device=device,
+                        case=case,
+                        mode=mode,
+                        nonfinite=int(np.count_nonzero(~np.isfinite(host))),
+                        constant_error=float(np.max(abs(host - float(value))))
+                        if case != "opposite" and np.isfinite(host).all()
+                        else None,
+                    )
+                )
+            )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reps", type=int, default=7)
     parser.add_argument("--filter", default="")
     parser.add_argument("--devices", nargs="+", default=["cpu", "mps", "jax"])
+    parser.add_argument("--stress-lsq", action="store_true")
     opt = parser.parse_args()
     torch.set_num_threads(4)
     print(
@@ -232,6 +266,11 @@ def main():
     )
     for name, x, args in cases():
         if opt.filter not in name:
+            continue
+        if opt.stress_lsq:
+            if len(args) == 1:
+                for dev in opt.devices:
+                    stress_lsq(name, x, args, dev)
             continue
         ref = None
         for dev in opt.devices:
