@@ -283,7 +283,7 @@ def eval_curve(
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 2)
     n_ctrl, dim = p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
-    if batch and math.prod(batch) == 0:
+    if m == 0 or math.prod(batch) == 0:
         _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg)
         return jnp.empty(out_shape, dtype=out_dtype)
 
@@ -425,7 +425,7 @@ def eval_curve_ders(
     if k_order < 0:
         raise ValueError(f"order must be non-negative, got {k_order}")
     out_shape = (*batch, m, k_order + 1, dim)
-    if batch and math.prod(batch) == 0:
+    if m == 0 or math.prod(batch) == 0:
         _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg, k_order)
         return jnp.empty(out_shape, dtype=out_dtype)
 
@@ -569,7 +569,7 @@ def eval_surface(
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
     nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
-    if batch and math.prod(batch) == 0:
+    if m == 0 or v.shape[0] == 0 or math.prod(batch) == 0:
         _check_empty_surface_jax(
             u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
         )
