@@ -595,6 +595,12 @@ pub fn project_curve_distance_vjp(
             }
 
             let gx_slot = &mut grad_x[local * dim..(local + 1) * dim];
+            if let Some(env) =
+                super::cubic_envelope::refined(curve, u, target, grad_dist[idx], squared)
+            {
+                env.accumulate(gx_slot, &mut grad_p, grad_w.as_deref_mut());
+                continue;
+            }
             let mut gc_vec = vec![0.0_f64; dim];
             accumulate_envelope_distance(
                 grad_dist[idx],
@@ -1044,15 +1050,22 @@ pub fn project_curve_vjp(
             let gx_slot = &mut grad_x[local * dim..(local + 1) * dim];
 
             if let Some(gd_slice) = grad_dist {
-                accumulate_envelope_distance(
-                    gd_slice[idx],
-                    &r_vec,
-                    target,
-                    &c0,
-                    squared_dist,
-                    &mut gc0,
-                    gx_slot,
-                );
+                if let Some(env) =
+                    super::cubic_envelope::refined(curve, u, target, gd_slice[idx], squared_dist)
+                {
+                    // Complete the envelope before adding point and IFT terms.
+                    env.accumulate(gx_slot, &mut grad_p, grad_w.as_deref_mut());
+                } else {
+                    accumulate_envelope_distance(
+                        gd_slice[idx],
+                        &r_vec,
+                        target,
+                        &c0,
+                        squared_dist,
+                        &mut gc0,
+                        gx_slot,
+                    );
+                }
             }
 
             let mut bar_u_tot = grad_u.map_or(0.0, |gu| gu[idx]);

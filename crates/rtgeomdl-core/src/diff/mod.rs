@@ -1,3 +1,4 @@
+mod cubic_envelope;
 mod curve_eval;
 mod fit;
 mod project;
