@@ -638,6 +638,33 @@ fn project_single_global(
     Ok(best)
 }
 
+// A seeded foot can continue across a simple knot only when both
+// nonzero chords have the same direction. Compare scaled cross products
+// without an angular tolerance that could bridge a genuine kink.
+fn straight_join(curve: &NurbsCurve, join: usize) -> bool {
+    let k = curve.knots();
+    if !(k[join] < k[join + 1] && k[join + 1] < k[join + 2]) {
+        return false;
+    }
+    let dim = curve.dim();
+    let p = curve.ctrlpts();
+    let delta = |i: usize, d: usize| {
+        ScaledF64::from_f64(p[i * dim + d]).sub(ScaledF64::from_f64(p[(i - 1) * dim + d]))
+    };
+    let Some(axis) = (0..dim).find(|&d| delta(join, d).larger_abs(ScaledF64::ZERO)) else {
+        return false;
+    };
+    let a = delta(join, axis);
+    let b = delta(join + 1, axis);
+    b.larger_abs(ScaledF64::ZERO)
+        && a.to_f64().is_sign_positive() == b.to_f64().is_sign_positive()
+        && (0..dim).all(|d| {
+            !a.mul(delta(join + 1, d))
+                .sub(b.mul(delta(join, d)))
+                .larger_abs(ScaledF64::ZERO)
+        })
+}
+
 // Far from a line, different feet can have identical rounded distances and a
 // poor initial guess can pass the cosine test. Project onto the chord directly.
 // Compare squared distances relative to the first control to cancel the common
@@ -658,16 +685,17 @@ fn distant_line_foot(
     let mut best_score = ScaledF64::ZERO;
     // Magnitudes may round to zero before division on very short chords.
     let positive = |x: ScaledF64| x.larger_abs(ScaledF64::ZERO) && x.to_f64().is_sign_positive();
-    // A seeded solve chooses a local branch. Do not jump across a join.
-    let spans = if seeded {
-        let span = find_span_side(n, 1, result.u, knots, result.side).ok()?;
-        span..=span
+    let mut span = if seeded {
+        find_span_side(n, 1, result.u, knots, result.side).ok()?
     } else {
-        1..=n
+        1
     };
-    for span in spans {
+    // Walk only toward the seeded foot. Bound the walk even if rounded
+    // projections disagree on the side of a join.
+    for _ in 0..n {
         let (a, b) = (knots[span], knots[span + 1]);
         if a == b {
+            span += 1;
             continue;
         }
         let (wl, wr) = curve.weights().map_or((1.0, 1.0), |w| (w[span - 1], w[span]));
@@ -697,7 +725,18 @@ fn distant_line_foot(
             (u.clamp(a, b), from_left.div(from_left.add(from_right)))
         };
         if seeded && ((u == a && a > cache.dom_a) || (u == b && b < cache.dom_b)) {
-            return None;
+            let join = if u == a { span - 1 } else { span };
+            if !straight_join(curve, join) {
+                return None;
+            }
+            if !positive(from_left) && from_left.larger_abs(ScaledF64::ZERO) {
+                span -= 1;
+                continue;
+            }
+            if !positive(from_right) && from_right.larger_abs(ScaledF64::ZERO) {
+                span += 1;
+                continue;
+            }
         }
         let mut score = ScaledF64::ZERO;
         for d in 0..dim {
@@ -720,6 +759,10 @@ fn distant_line_foot(
                 ..result
             });
         }
+        if seeded {
+            break;
+        }
+        span += 1;
     }
     best
 }
