@@ -21,28 +21,60 @@ def test_snap_preserves_invalid_entries(sign):
     assert snap_params_to_domain(raw, k, 1, None) is raw
 
 
+def _public_curve(backend, x, knots, empty):
+    controls = np.array([[[2.], [6.]]], dtype=np.float32)
+    if empty:
+        controls = controls[:0]
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        from rtgeomdl import torch as rt_torch
+
+        return rt_torch.eval_curve(
+            torch.tensor(x, dtype=torch.float32), torch.from_numpy(controls), knots, 1
+        ).numpy()
+
+    jnp = pytest.importorskip("jax.numpy")
+    from rtgeomdl import jax as rt_jax
+
+    result = rt_jax.eval_curve(jnp.array(x, dtype=jnp.float32), jnp.asarray(controls), knots, 1)
+    return np.asarray(result.block_until_ready())
+
+
+def _expect_domain_error(backend, x, knots, empty, detail):
+    # JAX may wrap Rust errors in a callback exception. Require both the
+    # exception identity and the offending value, even through that wrapper.
+    errors = (DomainError, RuntimeError, ValueError) if backend == "jax" else DomainError
+    with pytest.raises(errors) as caught:
+        _public_curve(backend, x, knots, empty)
+    message = str(caught.value)
+    assert isinstance(caught.value, DomainError) or "DomainError" in message
+    assert detail in message
+
+
 @pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("backend", ["torch", "jax"])
 def test_public_curve_snap(sign, empty, backend):
     k = [0., 0., MAX, MAX] if sign > 0 else [-MAX, -MAX, 0., 0.]
-    batch = 0 if empty else 1
     x = [-sign * 1., sign * np.inf, 0.]
-    if backend == "torch":
-        torch = pytest.importorskip("torch")
-        from rtgeomdl import torch as rt_torch
+    _expect_domain_error(backend, x, k, empty, f" = {sign * np.inf} is outside")
+    # The first sample alone must snap to zero, never cause the mixed error.
+    actual = _public_curve(backend, [x[0], 0.], k, empty)
+    expected = np.full((0 if empty else 1, 2, 1), 2. if sign > 0 else 6.)
+    np.testing.assert_array_equal(actual, expected)
 
-        with pytest.raises(DomainError, match="outside"):
-            rt_torch.eval_curve(torch.tensor(x, dtype=torch.float32),
-                                torch.zeros(batch, 2, 1, dtype=torch.float32), k, 1)
-    else:
-        jnp = pytest.importorskip("jax.numpy")
-        from rtgeomdl import jax as rt_jax
 
-        # Nonempty JAX wraps Rust errors in a callback exception.
-        with pytest.raises((DomainError, RuntimeError, ValueError), match="DomainError|outside"):
-            rt_jax.eval_curve(jnp.array(x, dtype=jnp.float32),
-                              jnp.zeros((batch, 2, 1), dtype=jnp.float32), k, 1).block_until_ready()
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_public_finite_snap_limit(sign, empty, backend):
+    eps = float(np.finfo(np.float32).eps)
+    endpoint = 0. if sign < 0 else 1.
+    x = [endpoint + sign * 2 * eps, .5]
+    actual = _public_curve(backend, x, UNIT, empty)
+    expected = np.array([[[2. if sign < 0 else 6.], [4.]]])
+    np.testing.assert_array_equal(actual, expected[:0] if empty else expected)
+    _expect_domain_error(backend, [endpoint + sign * 3 * eps], UNIT, empty, "is outside")
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
