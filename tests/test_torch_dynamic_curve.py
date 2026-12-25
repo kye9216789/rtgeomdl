@@ -381,18 +381,75 @@ def test_small_weight_jacobian_dispatch(device, monkeypatch):
     samples += [2.**-988, 0., 1.]
     for delta in samples:
         p = u.new_tensor([[0.], [delta]], requires_grad=True)
-        fast = delta == 0 or delta >= 2.**-988
-        assert (_try_curve(u, p, w, k, 1, None) is not None) == fast
+        local = _try_curve(u, p, w, k, 1, None)
+        assert local is not None
+        assert local.grad_fn.scale_weights == (0. < delta < 2.**-988)
         calls.clear()
         y = api.eval_curve(u, p, k, 1, w)
-        assert calls == ([fast] if u.is_cuda else [])
+        assert calls == ([True] if u.is_cuda else [])
         for q in (-2.**1023, 2.**1023):
-            dw, = torch.autograd.grad(y, w, torch.full_like(y, q), retain_graph=True)
             ref = q * delta / 2.**34
-            torch.testing.assert_close(dw, u.new_tensor([-ref, ref]), atol=0., rtol=0.)
+            for result in (local, y):
+                dw, = torch.autograd.grad(result, w, torch.full_like(result, q), retain_graph=True)
+                torch.testing.assert_close(dw, u.new_tensor([-ref, ref]), atol=0., rtol=0.)
 
     # This range check protects weight pullbacks only.
     tiny = u.new_tensor([[0.], [2.**-1050]])
     assert _try_curve(u, tiny, w.detach(), k, 1, None) is not None
     with torch.no_grad():
         assert _try_curve(u, tiny, w, k, 1, None) is not None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tiny_coordinate_preserves_slope(device, reverse):
+    h = 2.**-64
+    k = np.array([0., 0., h, h])
+    u = torch.tensor([0. if reverse else h], dtype=torch.double, device=device, requires_grad=True)
+    direction = -1 if reverse else 1
+    w = _leaf(u.new_tensor([2.**-32, 2.**28][::direction]))
+    for d in (0., 2.**-1050, -2.**-1074):
+        p = _leaf(u.new_tensor([[0., d], [1., d]][::direction]))
+        with torch.no_grad():
+            expected = _try_curve(u, p, w, k, 1, 1)
+        y = _try_curve(u, p, w, k, 1, 1)
+        assert y is not None
+        torch.testing.assert_close(y, expected, atol=0., rtol=0.)
+        torch.testing.assert_close(y, u.new_tensor([[[1., d], [16.*direction, 0.]]]),
+                                   atol=0., rtol=0.)
+        du, dp, dw = torch.autograd.grad(y[0, 1, 0], (u, p, w))
+        torch.testing.assert_close(du, u.new_tensor([-2.**69]), atol=0., rtol=0.)
+        torch.testing.assert_close(dp, u.new_tensor([[-16., 0.], [16., 0.]]),
+                                   atol=0., rtol=0.)
+        ref = [direction * a for a in [2.**36, -2.**-24][::direction]]
+        torch.testing.assert_close(dw, u.new_tensor(ref), atol=0., rtol=0.)
+
+
+def test_mixed_weight_seed_range(device):
+    u = torch.tensor([.5], device=device, dtype=torch.double)
+    k = np.array([0., 0., 1., 1.])
+    w = u.new_full((2,), 2.**32, requires_grad=True)
+    p = u.new_tensor([[0., 0.], [2.**-1074, 2.**32]])
+    y = _try_curve(u, p, w, k, 1, None)
+    for seed, value in [([2.**1023, 0.], 2.**-85), ([0., -2.**-1050], -2.**-1052)]:
+        dw, = torch.autograd.grad(y, w, u.new_tensor([seed]), retain_graph=True)
+        torch.testing.assert_close(dw, u.new_tensor([-value, value]), atol=0., rtol=0.)
+
+
+def test_small_normal_forward_and_value_pullback(device):
+    d = 2.**-989
+    for controls in ([[d], [1.]], [[0., d], [1., 0.]], [[0., d], [2.**32, 0.], [2.**-32, 0.]]):
+        degree = len(controls) - 1
+        h = 2.**-64 if degree == 1 else 2.**-32
+        u = torch.tensor([h/degree], device=device, dtype=torch.double, requires_grad=True)
+        k = np.array([0., h]).repeat(degree + 1)
+        p = u.new_tensor(controls)
+        w = _leaf(u.new_tensor([2.**-32, 2.**28] if degree == 1 else [1.]*3))
+        ref = u.new_tensor(16. if degree == 1 else 1.)
+        with torch.no_grad():
+            baseline = _try_curve(u, p, w, k, degree, 1)
+        y = _try_curve(u, p, w, k, degree, 1)
+        torch.testing.assert_close(y, baseline, atol=0., rtol=0.)
+        torch.testing.assert_close(y[0, 1, 0], ref, atol=0., rtol=0.)
+        value = _try_curve(u, p, w, k, degree, None)
+        du, = torch.autograd.grad(value[0, 0], u)
+        torch.testing.assert_close(du[0], ref, atol=0., rtol=0.)
