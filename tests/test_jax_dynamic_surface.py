@@ -1,11 +1,11 @@
-"""Paired changing surface parameters and checked device dispatch."""
+"""Paired and grid changing surface parameters and checked device dispatch."""
 
 import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
-from rtgeomdl.jax import eval_surface  # noqa: E402
+from rtgeomdl.jax import eval_surface, eval_surface_grid  # noqa: E402
 
 K = (0.0, 0.0, 1.0, 1.0)
 
@@ -17,7 +17,8 @@ def _ready(y):
 
 
 @pytest.mark.parametrize("mapped", [False, True])
-def test_scattered_execution(mapped, monkeypatch):
+@pytest.mark.parametrize("grid", [False, True])
+def test_surface_execution(grid, mapped, monkeypatch):
     calls = []
 
     def observe(original, kind):
@@ -34,10 +35,14 @@ def test_scattered_execution(mapped, monkeypatch):
     monkeypatch.setattr(jax.debug, "callback", observe(jax.debug.callback, "debug"))
 
     def loss(u, v, p, w):
-        return eval_surface(u, v, p, K, K, 1, 1, w).sum()
+        return (eval_surface_grid if grid else eval_surface)(
+            u, v, p, K, K, 1, 1, w
+        ).sum()
 
     uv = jnp.array([[0.25, 0.75], [0.5, 1.0]])
     u, v = (uv, uv[:, ::-1]) if mapped else tuple(uv)
+    if grid:
+        v = v[..., :1]
     p = jnp.arange(24.0, dtype=u.dtype).reshape(2, 2, 2, 3)
     w = jnp.ones((2, 2, 2))
     joint = jax.value_and_grad(loss, argnums=(0, 1, 2, 3))
@@ -53,7 +58,8 @@ def test_scattered_execution(mapped, monkeypatch):
 
 @pytest.mark.parametrize("swap", [False, True])
 @pytest.mark.parametrize("constant", [False, True])
-def test_signed_surface_seeds(swap, constant):
+@pytest.mark.parametrize("grid", [False, True])
+def test_signed_surface_seeds(grid, swap, constant):
     q = 2.0 ** (1023 if jax.config.x64_enabled else 127)
     k = [0.0, 0.0, 8.0, 8.0]
     u, v = jnp.array([4.0]), jnp.array([0.0])
@@ -64,8 +70,16 @@ def test_signed_surface_seeds(swap, constant):
 
     def evaluate(u, v, p, w):
         if swap:
-            return eval_surface(v, u, p.swapaxes(0, 1), K, k, 1, 1, w.T)
-        return eval_surface(u, v, p, k, K, 1, 1, w)
+            return (eval_surface_grid if grid else eval_surface)(
+                v, u, p.swapaxes(0, 1), K, k, 1, 1, w.T
+            )
+        return (eval_surface_grid if grid else eval_surface)(u, v, p, k, K, 1, 1, w)
+
+    if grid:
+        raw = evaluate
+
+        def evaluate(*args):
+            return raw(*args)[0]
 
     y, pull = jax.vjp(evaluate, u, v, p, w)
     np.testing.assert_array_equal(y, [[1.0, 1.0]])
@@ -88,7 +102,8 @@ def test_signed_surface_seeds(swap, constant):
 
 @pytest.mark.parametrize("weight", [None, 1.0, 16.0])
 @pytest.mark.parametrize("degree", [1, 2])
-def test_paired_small_seeds_and_stationary_column(weight, degree):
+@pytest.mark.parametrize("grid", [False, True])
+def test_surface_small_seeds_and_stationary_column(grid, weight, degree):
     h = 2.0**-8
     k = (0.0,) * (degree + 1) + (h,) * (degree + 1)
     w = None if weight is None else jnp.full((degree + 1, 2), weight)
@@ -99,8 +114,13 @@ def test_paired_small_seeds_and_stationary_column(weight, degree):
         values = [0.0, 8.0] if degree == 1 else [0.0, 4096.0, d][::sign]
         p = jnp.broadcast_to(jnp.array(values)[:, None, None], (degree + 1, 2, 1))
         q = sign * float(np.finfo(x.dtype).tiny) if degree == 1 else h / d
-        _, pull = jax.vjp(lambda u: eval_surface(u, y, p, k, K, degree, 1, w), x)
-        (du,) = _ready(jax.jit(pull)(jnp.array([[q]])))
+        _, pull = jax.vjp(
+            lambda u: (eval_surface_grid if grid else eval_surface)(
+                u, y, p, k, K, degree, 1, w
+            ),
+            x,
+        )
+        (du,) = _ready(jax.jit(pull)(jnp.array([[[q]]] if grid else [[q]])))
         np.testing.assert_array_equal(du, [8 * q / h if degree == 1 else sign])
 
 
@@ -133,14 +153,43 @@ def test_paired_full_break():
 
 
 @pytest.mark.parametrize("index", range(4))
-def test_paired_invalid_mapped_lane(index):
+@pytest.mark.parametrize("grid", [False, True])
+def test_surface_invalid_mapped_lane(grid, index):
     u = jnp.array([[0.25], [0.75]])
     args = [u, u, jnp.ones((2, 2, 2, 1)), jnp.ones((2, 2, 2))]
     args[index] = args[index].at[1].set([2.0, -1.0, jnp.nan, 0.0][index])
 
     def discard(x, y, p, w):
-        eval_surface(x, y, p, K, K, 1, 1, w)
+        (eval_surface_grid if grid else eval_surface)(x, y, p, K, K, 1, 1, w)
         return x
 
     with pytest.raises(Exception, match="domain|finite|weight|parameter|NaN"):
         _ready(jax.jit(jax.vmap(discard))(*args))
+
+
+def test_grid_full_break_rectangular():
+    u, v = jnp.array([0.0, 0.5, 1.0]), jnp.array([0.25, 0.75])
+    p = jnp.array([0.0, 1.0, 4.0, 7.0])[:, None] + jnp.arange(3.0)[None, :]
+    p = jnp.stack((p, jnp.full_like(p, 1.2)), -1)
+
+    def f(x, y, w):
+        return eval_surface_grid(
+            x,
+            y,
+            p,
+            (0.0, 0.0, 0.5, 0.5, 1.0, 1.0),
+            (0.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+            1,
+            2,
+            w,
+        )
+
+    w = jnp.ones((4, 3))
+    a, pull = jax.vjp(f, u, v, w)
+    np.testing.assert_array_equal(a[..., 0], [[0.5, 1.5], [4.5, 5.5], [7.5, 8.5]])
+    du, dv, _ = pull(jnp.ones_like(a))
+    np.testing.assert_array_equal(du, [4.0, 12.0, 12.0])
+    np.testing.assert_array_equal(dv, [6.0, 6.0])
+    _, pull = jax.vjp(f, u, v, w + jnp.arange(12.0).reshape(4, 3))
+    for grad in pull(jnp.zeros_like(a).at[..., 1].set(1)):
+        np.testing.assert_array_equal(grad, 0.0)

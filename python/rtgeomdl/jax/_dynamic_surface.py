@@ -1,4 +1,4 @@
-"""Changing paired parameters. Each sample gathers only its active patch."""
+"""Changing paired and grid parameters with local B-spline support."""
 
 import jax
 import jax.numpy as jnp
@@ -33,15 +33,6 @@ def _in_domain(x, knots, degree):
 
 
 def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
-    if (
-        u.shape != v.shape
-        or not p.shape[-1]
-        or any(t.dtype != u.dtype for t in (v, p, w) if t is not None)
-        or not _supported_axis(ku, pu, p.shape[-3], u.dtype)
-        or not _supported_axis(kv, pv, p.shape[-2], u.dtype)
-    ):
-        return fallback(u, v, p, w)
-
     def evaluate(x, y, points, weights, *, slopes=False):
         i, ar = _local_rows(x, ku, pu, int(slopes))
         j, br = _local_rows(y, kv, pv, int(slopes))
@@ -78,6 +69,68 @@ def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
             a[:, :, None] * br[1][:, None, :]
         )
 
+    return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=False)
+
+
+def _grid(u, v, p, w, ku, kv, pu, pv, fallback):
+    def evaluate(x, y, points, weights, *, slopes=False):
+        i, ar = _local_rows(x, ku, pu, int(slopes))
+        j, br = _local_rows(y, kv, pv, int(slopes))
+        # Reduce u first at every v control. Only the remaining v support
+        # axis survives when the two sample dimensions come together.
+        strip = points[..., i, :, :]
+        wu = 1 if weights is None else weights[..., i, :]
+        a = ar[0][..., None] * wu
+        den = 1 if weights is None else a.sum(-2, keepdims=True)
+        # Favor the nearer edge so endpoint values do not require
+        # subtracting and then restoring a much larger opposite edge.
+        left = (ar[0][:, 0] >= ar[0][:, -1])[:, None, None, None]
+        origin = jax.lax.stop_gradient(
+            jnp.where(left, strip[..., :1, :, :], strip[..., -1:, :, :])
+        )
+        delta = strip - origin
+        mean = ((a / den)[..., None] * delta).sum(-3, keepdims=True)
+        line = (origin + mean).squeeze(-3)
+        patch = line[..., j, :]
+        wv = 1 if weights is None else den.squeeze(-2)[..., j]
+        b = br[0] * wv
+        total = 1 if weights is None else b.sum(-1, keepdims=True)
+        low = (br[0][:, 0] >= br[0][:, -1])[:, None, None]
+        base = jax.lax.stop_gradient(
+            jnp.where(low, patch[..., :1, :], patch[..., -1:, :])
+        )
+        offset = patch - base
+        value = ((b / total)[..., None] * offset).sum(-2, keepdims=True)
+        if not slopes:
+            return (base + value).squeeze(-2)
+        # Differentiate the two normalized means. The second stage
+        # depends on u through both the strip points and their weights.
+        da = ar[1][..., None] * wu
+        dline = ((da / den)[..., None] * delta).sum(-3)
+        db = br[1] * wv
+        dv = ((db / total)[..., None] * offset).sum(-2)
+        if weights is not None:
+            dden = da.sum(-2)
+            dline = dline - mean.squeeze(-3) * (dden / den.squeeze(-2))[..., None]
+        du = ((b / total)[..., None] * dline[..., j, :]).sum(-2)
+        if weights is not None:
+            du += ((br[0] * dden[..., j] / total)[..., None] * (offset - value)).sum(-2)
+            dv -= value.squeeze(-2) * (db.sum(-1, keepdims=True) / total)
+        return du, dv
+
+    return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=True)
+
+
+def _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, *, grid):
+    if (
+        (not grid and u.shape != v.shape)
+        or not p.shape[-1]
+        or any(t.dtype != u.dtype for t in (v, p, w) if t is not None)
+        or not _supported_axis(ku, pu, p.shape[-3], u.dtype)
+        or not _supported_axis(kv, pv, p.shape[-2], u.dtype)
+    ):
+        return fallback(u, v, p, w)
+
     ok = _in_domain(u, ku, pu) & _in_domain(v, kv, pv)
     ok = ok & jnp.all(jnp.abs(p) <= 2.0**12)
     if w is not None:
@@ -96,8 +149,13 @@ def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
         # recurrence backwards can lose a stationary column or a tiny seed.
         dx, dy = evaluate(*args, slopes=True)
         reduce_axes = (*range(seed.ndim - 2), -1)
-        du = (seed * dx).sum(reduce_axes)
-        dv = (seed * dy).sum(reduce_axes)
+        if grid:
+            batch_axes = tuple(range(seed.ndim - 3))
+            du = (seed * dx).sum((*batch_axes, -2, -1))
+            dv = (seed * dy).sum((*batch_axes, -3, -1))
+        else:
+            du = (seed * dx).sum(reduce_axes)
+            dv = (seed * dy).sum(reduce_axes)
         _, pull = jax.vjp(lambda p, w: evaluate(x, y, p, w), points, weights)
         # Separate extreme seeds before contracting with displacements.
         # Scaling an entire array could erase an unrelated small channel.

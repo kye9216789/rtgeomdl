@@ -45,7 +45,7 @@ from rtgeomdl.jax._common import (
     _snap_params_to_domain,
 )
 from rtgeomdl.jax._dynamic_curve import _dispatch
-from rtgeomdl.jax._dynamic_surface import _paired
+from rtgeomdl.jax._dynamic_surface import _grid, _paired
 
 
 def _host_eval_curve(
@@ -722,6 +722,31 @@ def eval_surface_grid(
             us, vs, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
         )
         return jnp.empty(out_shape, dtype=out_dtype)
+
+    return _run_grid(us, vs, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv)
+
+
+@partial(jax.jit, static_argnums=(4, 5, 6, 7))
+def _run_grid(us, vs, ctrlpts, weights, raw_u, raw_v, pu, pv):
+    ku_np = np.frombuffer(raw_u, dtype=np.float64)
+    kv_np = np.frombuffer(raw_v, dtype=np.float64)
+
+    def native(x, y, p, w):
+        return _grid_callback(x, y, p, w, ku_np, kv_np, pu, pv)
+
+    return _grid(us, vs, ctrlpts, weights, ku_np, kv_np, pu, pv, native)
+
+
+def _grid_callback(us, vs, ctrlpts, weights, ku_np, kv_np, pu, pv):
+    mu, mv = us.shape[0], vs.shape[0]
+    p_shape = ctrlpts.shape
+    w_shape = None if weights is None else weights.shape
+    batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
+    out_shape = (*batch, mu, mv, p_shape[-1])
+    out_dtype = _promote_jax_dtype(us, vs, ctrlpts, weights)
+    _check_empty_surface_jax(
+        us, vs, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
+    )
 
     if weights is None:
 

@@ -353,20 +353,19 @@ def jax_probe(case, out_dir, index, data):
             )
 
         def bridge(z, x_u=u, x_v=vs):
-            if grid:
-                return dynamic(api, case, x_u, x_v, z)
             # Equal weights preserve the polynomial but force fallback.
             if surface:
                 weights = j.numpy.full((2, 2), 256., dtype=z.dtype)
-                return api.eval_surface(x_u, x_v, z, K, K, 1, 1, weights)
+                op = api.eval_surface_grid if grid else api.eval_surface
+                return op(x_u, x_v, z, K, K, 1, 1, weights)
             return api.eval_curve(x_u, z, K, 1, j.numpy.full((2,), 256., dtype=z.dtype))
 
         paths = [("fixed", fixed), ("bridge", bridge), ("injected", injected)]
-        if not grid:
-            def resident(z, x_u=u, x_v=vs):
-                return dynamic(api, case, x_u, x_v, z)
 
-            paths.append(("dynamic", resident))
+        def resident(z, x_u=u, x_v=vs):
+            return dynamic(api, case, x_u, x_v, z)
+
+        paths.append(("dynamic", resident))
         for name, f in paths:
             cases = [("infer", f)]
             if name in ("bridge", "dynamic") and surface:
@@ -407,7 +406,7 @@ def jax_probe(case, out_dir, index, data):
                         bool(hits) == (name in ("bridge", "injected")), "callback mismatch " + label
                     )
                     require(
-                        bool(validations) == (name == "bridge" and not grid),
+                        bool(validations) == (name == "bridge"),
                         "validation mismatch " + label,
                     )
                     require(
