@@ -281,7 +281,7 @@ Fit control points to data points with exact analytic backpropagation through th
 
 - `points : Tensor, shape (N, D)` / `grid : Tensor, shape (Nu_pts, Nv_pts, D)` — Unbatched target points.
 - `method : {'chord', 'centripetal', 'uniform'}, default 'chord'` — Parameterization method when `params` is `None`.
-- `pin_endpoints : bool, default True` — Pin boundary control points to boundary data points.
+- `pin_endpoints : bool, default True` — Interpolate the first and last samples along each fitted axis. At exact clamped boundaries this pins the corresponding control points directly.
 - `smoothing_lambda : float, default 0.0` — Second-derivative fairness regularization weight.
 
 **Returns**
