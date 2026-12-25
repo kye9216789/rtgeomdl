@@ -780,3 +780,65 @@ fn wide_rational_batch_preserves_local_weight_scaling() {
         }
     }
 }
+
+#[test]
+fn empty_grid_checks_remaining_axis_after_output_length() {
+    let s = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        1,
+        vec![0.0; 4],
+        vec![-2.0, -2.0, -1.0, -1.0],
+        vec![3.0, 3.0, 5.0, 5.0],
+        None,
+    )
+    .unwrap();
+    assert!(s.eval_grid(&[], &[]).unwrap().is_empty());
+    assert!(s.eval_grid(&[-2.0, -1.0], &[]).unwrap().is_empty());
+    assert!(s.eval_grid(&[], &[3.0, 5.0]).unwrap().is_empty());
+    assert!(matches!(
+        s.eval_grid_into(&[0.0], &[], &mut [0.0]),
+        Err(NurbsError::OutputBufferMismatch {
+            expected: 0,
+            actual: 1
+        })
+    ));
+    assert!(matches!(
+        s.eval_grid(&[-1.5, 0.0, 1.0], &[]),
+        Err(NurbsError::ParameterOutOfDomain {
+            u: 0.0,
+            start: -2.0,
+            end: -1.0
+        })
+    ));
+    assert!(matches!(
+        s.eval_grid(&[], &[4.0, f64::NAN, 6.0]),
+        Err(NurbsError::ParameterOutOfDomain { u, start: 3.0, end: 5.0 }) if u.is_nan()
+    ));
+}
+
+#[cfg(feature = "diff")]
+#[test]
+fn empty_grid_checks_match_vjp() {
+    let s = make_rational_cylinder(1.0, 2.0);
+    for (us, vs) in [(&[0.5][..], &[][..]), (&[][..], &[0.5][..])] {
+        let out = s.eval_grid(us, vs).unwrap();
+        let grad = crate::surface_eval_grid_vjp(&s, us, vs, &out).unwrap();
+        assert_eq!(grad.grad_u, vec![0.0; us.len()]);
+        assert_eq!(grad.grad_v, vec![0.0; vs.len()]);
+        assert_eq!(grad.grad_ctrlpts, vec![0.0; 9 * 2 * 3]);
+        assert_eq!(grad.grad_weights.unwrap(), vec![0.0; 9 * 2]);
+    }
+    for (us, vs) in [(&[2.0][..], &[][..]), (&[][..], &[2.0][..])] {
+        assert!(matches!(
+            crate::surface_eval_grid_vjp(&s, us, vs, &[]),
+            Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
+        assert!(matches!(
+            s.eval_grid(us, vs),
+            Err(NurbsError::ParameterOutOfDomain { .. })
+        ));
+    }
+}

@@ -1193,7 +1193,9 @@ impl NurbsSurface {
             });
         }
         if total_pts == 0 {
-            return Ok(());
+            // Match batch and VJP validation without building unused basis tables.
+            validate_grid_axis(us, self.domain_u())?;
+            return validate_grid_axis(vs, self.domain_v());
         }
 
         let (spans_u, nu_vals) =
@@ -2305,6 +2307,15 @@ impl<'a> SurfaceBatchWeights<'a> {
     }
 }
 
+fn validate_grid_axis(params: &[f64], (start, end): (f64, f64)) -> Result<(), NurbsError> {
+    for &u in params {
+        if !(u >= start && u <= end) {
+            return Err(NurbsError::ParameterOutOfDomain { u, start, end });
+        }
+    }
+    Ok(())
+}
+
 struct ValidatedSurfaceBatch<'a> {
     n_ctrl: usize,
     surf_cp_len: usize,
@@ -2424,24 +2435,8 @@ fn validate_surface_batch_inputs<'a>(
         *slot = (max_v, min_nz);
     }
 
-    for &u in us {
-        if !(u >= u_min && u <= u_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u,
-                start: u_min,
-                end: u_max,
-            });
-        }
-    }
-    for &v in vs {
-        if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
-                start: v_min,
-                end: v_max,
-            });
-        }
-    }
+    validate_grid_axis(us, (u_min, u_max))?;
+    validate_grid_axis(vs, (v_min, v_max))?;
 
     Ok(ValidatedSurfaceBatch {
         n_ctrl,
