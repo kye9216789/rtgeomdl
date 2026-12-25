@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import numpy.typing as npt
 
 from rtgeomdl._diff_common import build_dense_basis as _build_dense_basis
@@ -14,6 +16,45 @@ from rtgeomdl.jax._common import (
     _promote_jax_dtype,
     _validate_out_dtype_jax,
 )
+
+
+@jax.jit
+def _gather_pairs(field: jax.Array, u: jax.Array, v: jax.Array) -> jax.Array:
+    # Gather only the local tensor-product support. A flattened offset can
+    # overflow even when both valid axis indices fit comfortably in int32.
+    return field[..., u[:, :, None], v[:, None, :], :]
+
+
+def _fixed_array(
+    source: np.ndarray, *, axis_size: int | None = None
+) -> Callable[[jax.Array], jax.Array]:
+    """Keep at most two concrete device/dtype copies per builder constant."""
+    if axis_size is not None:
+        if source.size and (source.min() < 0 or source.max() >= axis_size):
+            raise ValueError("basis index outside control axis")
+        if axis_size <= np.iinfo(np.int32).max:
+            source = source.astype(np.int32, copy=False)
+
+    @lru_cache(maxsize=2)
+    def placed(device: jax.Device, dtype: Any) -> jax.Array:
+        # Even a concrete closed-over field can be used inside a trace.
+        with jax.ensure_compile_time_eval(), jax.default_device(device):
+            return jnp.asarray(source, dtype=dtype)
+
+    def get(field: jax.Array) -> jax.Array:
+        dtype = source.dtype if axis_size is not None else field.dtype
+        if dtype == np.int64 and not jax.config.jax_enable_x64:
+            raise OverflowError("control axis requires 64-bit JAX indexing")
+        # Eager AD exposes the concrete primal. Never retain a tracer or
+        # impose a single device on staged, batched or sharded inputs.
+        primal = jax.lax.stop_gradient(field) if isinstance(field, jax.core.Tracer) else field
+        if isinstance(primal, jax.Array) and not isinstance(primal, jax.core.Tracer):
+            devices = primal.devices()
+            if len(devices) == 1:
+                return placed(next(iter(devices)), dtype)
+        return jnp.asarray(source, dtype=dtype)
+
+    return get
 
 
 def _normalize_weights_jax(w_w: jax.Array, axis: int | tuple[int, ...]) -> jax.Array:
@@ -68,23 +109,23 @@ def make_curve_eval_fn(
 ) -> Callable[..., jax.Array]:
     validated_out = _validate_out_dtype_jax(out_dtype)
     col_idx_np, basis_np, n_ctrl = _extract_banded_basis(knots, int(degree), params, int(deriv_order))
-    col_idx = jnp.asarray(col_idx_np, dtype=jnp.int32)
-    basis_f64 = basis_np
     dense_f64 = _build_dense_basis(col_idx_np, basis_np, n_ctrl)
+    coefficients = _fixed_array(basis_np if dense_f64 is None else dense_f64)
+    indices = _fixed_array(col_idx_np, axis_size=n_ctrl) if dense_f64 is None else None
     k_order = int(deriv_order)
     m_samples = int(col_idx_np.shape[0])
 
     def _contract(field: jax.Array) -> jax.Array:
-        if dense_f64 is not None:
-            dense = jnp.asarray(dense_f64, dtype=field.dtype)
+        if indices is None:
+            dense = coefficients(field)
             out = jnp.matmul(dense, field)
             if k_order == 0:
                 return out
             batch = field.shape[:-2]
             dim = field.shape[-1]
             return out.reshape(*batch, m_samples, k_order + 1, dim)
-        basis = jnp.asarray(basis_f64, dtype=field.dtype)
-        gathered = field[..., col_idx, :]
+        basis = coefficients(field)
+        gathered = jnp.take(field, indices(field), axis=-2)
         if k_order == 0:
             return jnp.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
         return jnp.einsum("mkj,...mjd->...mkd", basis, gathered)
@@ -144,45 +185,36 @@ def make_surface_eval_fn(
         )
     mu = int(u_idx_np.shape[0])
     mv = int(v_idx_np.shape[0])
-    u_idx = jnp.asarray(u_idx_np, dtype=jnp.int32)
-    v_idx = jnp.asarray(v_idx_np, dtype=jnp.int32)
-    u_vals_f64 = u_vals_np[:, 0, :]
-    v_vals_f64 = v_vals_np[:, 0, :]
     is_grid = bool(grid)
     u_dense_f64 = _build_dense_basis(u_idx_np, u_vals_np, nu) if is_grid else None
     v_dense_f64 = _build_dense_basis(v_idx_np, v_vals_np, nv) if is_grid else None
-    if u_dense_f64 is None or v_dense_f64 is None:
-        u_dense_f64 = None
-        v_dense_f64 = None
-    flat_idx = None if is_grid else (u_idx[:, :, None] * nv + v_idx[:, None, :])
+    dense = u_dense_f64 is not None and v_dense_f64 is not None
+    u_basis = _fixed_array(u_dense_f64 if dense else u_vals_np[:, 0, :])
+    v_basis = _fixed_array(v_dense_f64 if dense else v_vals_np[:, 0, :])
+    if not dense:
+        u_indices = _fixed_array(u_idx_np, axis_size=nu)
+        v_indices = _fixed_array(v_idx_np, axis_size=nv)
 
     def _contract(field: jax.Array) -> jax.Array:
-        if is_grid and u_dense_f64 is not None and v_dense_f64 is not None:
-            u_mat = jnp.asarray(u_dense_f64, dtype=field.dtype)
-            v_mat = jnp.asarray(v_dense_f64, dtype=field.dtype)
+        u_val, v_val = u_basis(field), v_basis(field)
+        if dense:
             batch_shape = field.shape[:-3]
             dim = field.shape[-1]
             if nu * mv <= mu * nv:
-                tmp = jnp.matmul(v_mat, field)
-                return jnp.matmul(u_mat, tmp.reshape(*batch_shape, nu, mv * dim)).reshape(
+                tmp = jnp.matmul(v_val, field)
+                return jnp.matmul(u_val, tmp.reshape(*batch_shape, nu, mv * dim)).reshape(
                     *batch_shape, mu, mv, dim
                 )
-            tmp = jnp.matmul(u_mat, field.reshape(*batch_shape, nu, nv * dim)).reshape(
+            tmp = jnp.matmul(u_val, field.reshape(*batch_shape, nu, nv * dim)).reshape(
                 *batch_shape, mu, nv, dim
             )
-            return jnp.matmul(v_mat, tmp)
-        u_val = jnp.asarray(u_vals_f64, dtype=field.dtype)
-        v_val = jnp.asarray(v_vals_f64, dtype=field.dtype)
+            return jnp.matmul(v_val, tmp)
         if is_grid:
-            u_gath = field[..., u_idx, :, :]
+            u_gath = jnp.take(field, u_indices(field), axis=-3)
             u_red = jnp.einsum("ra,...ravd->...rvd", u_val, u_gath)
-            v_gath = u_red[..., v_idx, :]
+            v_gath = jnp.take(u_red, v_indices(field), axis=-2)
             return jnp.einsum("cb,...rcbd->...rcd", v_val, v_gath)
-        assert flat_idx is not None
-        batch_shape = field.shape[:-3]
-        dim = field.shape[-1]
-        flat_field = field.reshape(*batch_shape, nu * nv, dim)
-        gath = flat_field[..., flat_idx, :]
+        gath = _gather_pairs(field, u_indices(field), v_indices(field))
         return jnp.einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
 
     def eval_fn(ctrlpts: jax.Array, weights: jax.Array | None = None) -> jax.Array:
