@@ -73,6 +73,40 @@ does not qualify CUDA, JAX accelerators, low precision or all weight regimes.
 
 ## Fixed scattered selection (#213–214)
 
+The current implementation groups identical local control windows in blocks
+of 16 samples and caches the local products, control indices and output
+permutation. It retains the original size range and checks the actual
+packed buffers against 16 MiB before allocating. Larger gathered windows
+plus padded products (over 16 MiB) fall back to the existing local path.
+No input scan or scalar host decision is needed. This avoids multiplying
+structural zeros by NaN or infinity outside a sample's local window.
+The old dense candidate spread one NaN to 1073 samples instead of 16.
+The packed path and release both affected 16 on that input. Weighted and
+plain mixed-batch tests also compare nonfinite transpose seeds. Existing
+deterministic MPS routing is unchanged. On this Torch build, use
+`.cpu().double()` when moving from Metal to CPU FP64. A single combined
+conversion also fails on native `nn.Linear`.
+
+A rotating comparison with seed 2148, random FP32 cotangents and 11
+synchronized repetitions on the same machine gave these medians in ms.
+Release uses the existing local path with the cache disabled. Dense is
+the unsafe unshipped matrix control. Setup is the median of four builds
+after the first. Packed bytes include both index arrays.
+
+| device | samples | release | packed | dense | packed setup | packed bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU | 1024 | 2.867 | .268 | .076 | .320 | 202880 |
+| CPU | 16384 | 44.250 | 1.513 | 1.794 | 3.777 | 1399424 |
+| MPS | 1024 | 3.689 | .629 | .443 | 2.217 | 202880 |
+| MPS | 16384 | 48.957 | 1.314 | .793 | 5.413 | 1401728 |
+
+First MPS setup took 87 ms at 1024 and 7.25 ms at 16384. Relative to
+local evaluation the largest observed absolute differences were 4.77e-7
+for values and 1.48e-5 for control VJPs. The standard mean-square probe
+reported zero explicit cross-device copies on both cached MPS sizes.
+
+### Historical dense candidate (superseded)
+
 CPU and MPS layers with matching FP32/FP64 accumulation buffers, at least
 1024 samples, at most 256 controls and at most 16 MiB of dense coefficients
 cache a nonpersistent matrix. The size is checked before allocation. Host

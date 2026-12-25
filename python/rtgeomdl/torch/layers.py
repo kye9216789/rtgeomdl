@@ -563,6 +563,8 @@ class NurbsCurveLayer(nn.Module):
 
 class NurbsSurfaceLayer(nn.Module):
     _scatter_basis: Tensor | None
+    _scatter_windows: Tensor | None
+    _scatter_order: Tensor | None
     u_indices: Tensor
     u_vals: Tensor
     v_indices: Tensor
@@ -646,12 +648,14 @@ class NurbsSurfaceLayer(nn.Module):
         self._install_grid_plans(self.u_vals.device, buf_dtype)
 
         self.register_buffer("_scatter_basis", None, persistent=False)
+        self.register_buffer("_scatter_windows", None, persistent=False)
+        self.register_buffer("_scatter_order", None, persistent=False)
         if not self.grid:
             self._install_scatter_basis()
 
     def _install_scatter_basis(self) -> None:
-        # Keep the measured 16x16, 16k FP32 case within 16 MiB. Larger
-        # nets retain local support. Rebuild from the FP64 snapshots on moves.
+        # Keep the original workload bounds and rebuild from FP64 on moves.
+        # Check the actual packed storage separately before allocating it.
         dev, dtype = self.u_vals.device, self.u_vals.dtype
         m = self.num_samples_u
         n = self.num_ctrlpts_u * self.num_ctrlpts_v
@@ -663,14 +667,41 @@ class NurbsSurfaceLayer(nn.Module):
             or m * n * self.u_vals.element_size() > 16 * 1024**2
         ):
             return
-        basis = self._scatter_rows(0, m, np.float64 if dtype == torch.float64 else np.float32)
+        # Group only identical support windows. Dense zeros outside a window
+        # would spread NaN/Inf to unrelated samples and transpose gradients.
+        first = self._u_indices_np[:, 0] * self.num_ctrlpts_v + self._v_indices_np[:, 0]
+        counts = np.bincount(first, minlength=n)
+        # A small fixed tile bounds padding for sparse and skewed windows.
+        height = 16
+        width = (self.degree_u + 1) * (self.degree_v + 1)
+        blocks = (counts + height - 1) // height
+        total = int(blocks.sum())
+        size = total * height * width * self.u_vals.element_size() + 8 * (total * width + m)
+        if size > 16 * 1024**2:
+            return
+        order = np.argsort(first, kind="stable")
+        padding = blocks * height - counts
+        slots = np.arange(m) + np.repeat(np.cumsum(padding) - padding, counts)
+        inverse = np.empty_like(order)
+        inverse[order] = slots
+        starts = np.repeat(np.arange(n), blocks)
+        offsets = (
+            np.arange(self.degree_u + 1)[:, None] * self.num_ctrlpts_v
+            + np.arange(self.degree_v + 1)
+        )
+        indices = starts[:, None] + offsets.reshape(1, -1)
+        basis = np.zeros(
+            (total * height, width), dtype=np.float64 if dtype == torch.float64 else np.float32
+        )
+        basis[inverse] = (self._u_vals_f64[:, :, None] * self._v_vals_f64[:, None, :]).reshape(m, width)
         with torch.inference_mode(False):
-            self._scatter_basis = torch.from_numpy(basis).to(device=dev)
+            self._scatter_basis = torch.from_numpy(basis.reshape(total, height, width)).to(device=dev)
+            self._scatter_windows = torch.from_numpy(indices.ravel()).to(device=dev)
+            self._scatter_order = torch.from_numpy(inverse).to(device=dev)
 
     def _scatter_rows(self, start: int, end: int, dtype: npt.DTypeLike) -> np.ndarray:
         basis = np.zeros((end - start, self.num_ctrlpts_u * self.num_ctrlpts_v), dtype=dtype)
-        # Each band contains distinct control indices. Limit temporary products
-        # to one block even when caching all rows.
+        # Limit temporary products for deterministic MPS chunks.
         for offset in range(start, end, 1024):
             rows = slice(offset, min(offset + 1024, end))
             cols = (
@@ -801,6 +832,8 @@ class NurbsSurfaceLayer(nn.Module):
     def _apply(self, fn: Any, recurse: bool = True) -> NurbsSurfaceLayer:
         # Avoid casting or transferring a cache that may exceed the new budget.
         self._scatter_basis = None
+        self._scatter_windows = None
+        self._scatter_order = None
         super()._apply(fn, recurse=recurse)
         self.u_indices = _restore_int_buffer(self.u_indices, self._u_indices_np)
         self.v_indices = _restore_int_buffer(self.v_indices, self._v_indices_np)
@@ -998,10 +1031,26 @@ class NurbsSurfaceLayer(nn.Module):
             return self._contract_scattered_chunked(field, guard_autocast)
 
         basis = self._scatter_basis
-        if basis is not None and basis.device == dev and basis.dtype == dtype:
-            return _matmul_left2d_no_autocast(
-                basis, field.flatten(-3, -2), guard_autocast
-            )
+        if (
+            basis is not None
+            and basis.device == dev
+            and basis.dtype == dtype
+            and not guard_autocast
+            and field.numel()
+            # Bound the gathered windows and padded product for large batches.
+            and (
+                basis.shape[0] * (basis.shape[1] + basis.shape[2])
+                * (field.numel() // (self.num_ctrlpts_u * self.num_ctrlpts_v))
+                * field.element_size()
+            ) <= 16 * 1024**2
+        ):
+            assert self._scatter_windows is not None and self._scatter_order is not None
+            # Fold batch and coordinates into columns so each window is read once.
+            flat = field.flatten(-3, -2).movedim(-2, 0)
+            gathered = flat.reshape(flat.shape[0], -1).index_select(0, self._scatter_windows)
+            blocks = gathered.view(basis.shape[0], basis.shape[2], -1)
+            out = torch.bmm(basis, blocks).flatten(0, 1).index_select(0, self._scatter_order)
+            return out.reshape(self.num_samples_u, *flat.shape[1:]).movedim(0, -2)
 
         u_idx = self.u_indices if self.u_indices.device == dev else self.u_indices.to(device=dev)
         v_idx = self.v_indices if self.v_indices.device == dev else self.v_indices.to(device=dev)
