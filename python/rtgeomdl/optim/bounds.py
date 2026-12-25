@@ -226,14 +226,18 @@ def _center_for_derivatives(cp: Tensor) -> Tensor:
 def _safe_mul(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
     a_b, b_b = torch.broadcast_tensors(a, b)
     prod = a_b * b_b
-    ok = torch.isfinite(prod) & torch.isfinite(a_b) & torch.isfinite(b_b)
+    # A nonfinite factor cannot produce a finite IEEE product (even with zero).
+    # Still mask both operands before recomputing for safe backward.
+    ok = torch.isfinite(prod)
     return torch.where(ok, a_b, 0.0) * torch.where(ok, b_b, 0.0), ok
 
 
 def _safe_pos_div(num: Tensor, denom: Tensor) -> tuple[Tensor, Tensor]:
     num_b, den_b = torch.broadcast_tensors(num, denom)
     ratio = num_b / den_b
-    ok = torch.isfinite(ratio) & torch.isfinite(num_b) & torch.isfinite(den_b) & (den_b > 0.0)
+    # A finite quotient excludes nonfinite numerators, but division by +inf
+    # can yield zero. Keep the finite, positive denominator check.
+    ok = torch.isfinite(ratio) & torch.isfinite(den_b) & (den_b > 0.0)
     return torch.where(ok, num_b, 0.0) / torch.where(ok, den_b, 1.0), ok
 
 
@@ -906,7 +910,8 @@ class ConvexHullBounds(nn.Module):
                 b1_fl_j, ok_b1f = _safe_mul(r_loc2, dq1.abs())
                 b1_fl = b1_fl_j.amax(dim=-2, keepdim=True)
 
-                ok_leib_1 = ok_da1.all(dim=-2, keepdim=True) & ok_dw1.all(dim=-2, keepdim=True) & ok_w1r.all(dim=-2, keepdim=True) & ok_b1l.all(dim=-2, keepdim=True)
+                ok_deriv_1 = ok_da1.all(dim=-2, keepdim=True) & ok_dw1.all(dim=-2, keepdim=True)
+                ok_leib_1 = ok_deriv_1 & ok_w1r.all(dim=-2, keepdim=True) & ok_b1l.all(dim=-2, keepdim=True)
                 ok_fl_1 = ok_dq1.all(dim=-2, keepdim=True) & ok_rloc & ok_rloc2 & ok_b1f.all(dim=-2, keepdim=True)
                 use_fl = ok_fl_1 & ((~ok_leib_1) | (b1_fl < b1_leib))
                 b1_j = torch.where(use_fl, b1_fl_j, b1_leib_j)
@@ -915,21 +920,22 @@ class ConvexHullBounds(nn.Module):
 
                 da2, ok_da2 = _safe_mul(float(p - 1) * (da1[..., 1:, :] - da1[..., :-1, :]), inv_h)
                 dw2, ok_dw2 = _safe_mul(float(p - 1) * (dw1[..., 1:, :] - dw1[..., :-1, :]), inv_h)
-                w2_bar = dw2.abs().amax(dim=-2, keepdim=True)
+                if d3 is not None and j_lim is not None:
+                    w2_bar = dw2.abs().amax(dim=-2, keepdim=True)
                 dw2_rq, ok_w2r = _safe_mul(dw2.abs(), r_q)
                 t2_w1b1, ok_2w1 = _safe_mul(2.0 * w1_bar, b1)
                 b2_j, ok_b2 = _safe_pos_div(da2.abs() + dw2_rq + t2_w1b1, w_min)
                 ok2 = (
                     ok1
-                    & ok_da1.all(dim=-2, keepdim=True)
-                    & ok_dw1.all(dim=-2, keepdim=True)
+                    & ok_deriv_1
                     & ok_da2
                     & ok_dw2
                     & ok_w2r
                     & ok_2w1
                     & ok_b2
                 )
-                b2 = torch.where(ok2, b2_j, 0.0).amax(dim=-2, keepdim=True)
+                if d3 is not None and j_lim is not None:
+                    b2 = torch.where(ok2, b2_j, 0.0).amax(dim=-2, keepdim=True)
 
                 b1_m = _merge_span_junctions(torch.where(ok1, b1_j, float("inf")))
                 b2_m = _merge_span_junctions(torch.where(ok2, b2_j, float("inf")))

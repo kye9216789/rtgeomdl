@@ -1081,3 +1081,53 @@ def test_alm_diagnostics_fp32_threshold(device, tol) -> None:
         alm_cfg=ropt.ALMConfig(outer_iters=1, inner_iters=0), feasibility_tol=tol,
     )
     assert info["diagnostics"]["feasible"].tolist() == [r <= tol for r in residuals]
+
+
+@pytest.mark.parametrize("jerk", [False, True])
+def test_rational_repeated_knot_directional_derivatives(jerk: bool) -> None:
+    knots = [0.0] * 4 + [0.375] * 3 + [1.0] * 4
+    bounds = ropt.ConvexHullBounds(
+        knots, 3, [-3.0], [3.0], [1.0], [2.0],
+        j_max=[4.0] if jerk else None, dtype=torch.float64,
+    )
+    rng = np.random.default_rng(237)
+    cp = torch.from_numpy(rng.normal(size=(7, 1))).requires_grad_()
+    log_w = torch.from_numpy(rng.uniform(-0.4, 0.4, 7)).requires_grad_()
+    duration = torch.tensor(1.7, dtype=torch.float64, requires_grad=True)
+    inputs = (cp, log_w, duration)
+
+    def evaluate(c, u, t):
+        g = bounds.violations(c, t, u.exp())
+        return torch.cat([g[k] for k in ("vel", "acc", "jerk") if k in g])
+
+    values = evaluate(*inputs)
+    cot = torch.from_numpy(rng.normal(size=values.shape))
+    grads = torch.autograd.grad(values @ cot, inputs)
+    for arg, grad in zip(inputs, grads, strict=True):
+        direction = torch.as_tensor(rng.standard_normal(arg.shape))
+        # Central difference near eps**(1/3) on this untied fixture.
+        h = 6e-6
+        plus, minus = [
+            evaluate(*(x + step * direction if x is arg else x for x in inputs))
+            for step in (h, -h)
+        ]
+        fd = ((plus - minus) @ cot) / (2 * h)
+        torch.testing.assert_close((grad * direction).sum(), fd, rtol=2e-8, atol=2e-8)
+
+
+def test_rational_arithmetic_masks_nonfinite_operands_and_overflow() -> None:
+    from rtgeomdl.optim.bounds import _safe_mul, _safe_pos_div
+
+    inf = float("inf")
+    largest = torch.finfo(torch.float64).max
+    for op, rhs in [
+        (_safe_mul, [0.0, inf, 2.0, 3.0]),
+        (_safe_pos_div, [1.0, inf, 0.5, 3.0]),
+    ]:
+        a = torch.tensor([inf, 1.0, largest, 6.0], dtype=torch.float64, requires_grad=True)
+        b = torch.tensor(rhs, dtype=torch.float64, requires_grad=True)
+        result, valid = op(a, b)
+        assert valid.tolist() == [False, False, False, True]
+        assert result.tolist() == [0.0, 0.0, 0.0, 18.0 if op is _safe_mul else 2.0]
+        for grad in torch.autograd.grad(result.sum(), (a, b)):
+            assert grad[:3].tolist() == [0.0] * 3
