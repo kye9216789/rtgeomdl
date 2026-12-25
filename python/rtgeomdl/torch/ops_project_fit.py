@@ -29,6 +29,12 @@ from rtgeomdl.torch._common import (
     _snapshot_f64,
     _to_f64_numpy,
 )
+from rtgeomdl.torch._dynamic_project import project_pull, try_project
+from rtgeomdl.torch._layer_policy import _is_compiling
+
+
+def _projection_device(targets: Tensor) -> bool:
+    return targets.is_cuda and not _is_compiling()
 
 
 def _saved_projection_param(values: np.ndarray, device: torch.device, dtype: torch.dtype) -> np.ndarray:
@@ -89,6 +95,13 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
             2,
             None if init_u_np is None else init_u_np.shape,
         )
+        if _projection_device(targets):
+            result = try_project(
+                ctx, targets, ctrlpts, weights, knots_np, degree, init_u_np,
+                point_tol, cosine_tol, max_iter, batch, squared, out_dtype,
+            )
+            if result is not None:
+                return result[2]
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
@@ -129,8 +142,15 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
         _reject_higher_order_autograd("project_curve_distance")
         if grad_dist is None:
             return (None,) * 10
+        device_solve = hasattr(ctx, "project_state")
+        if device_solve:
+            result = project_pull(ctx, None, None, grad_dist)
+            if result is not None:
+                return result
         gd_np = _to_f64_numpy(grad_dist)
-        _require_converged_rows("project_curve_distance", ctx.converged, None, None, gd_np)
+        # Only a native forward produces per-row convergence flags.
+        if not device_solve:
+            _require_converged_rows("project_curve_distance", ctx.converged, None, None, gd_np)
         gt_np, gp_np, gw_np = _host_project_curve_backward(
             ctx.t_np,
             ctx.p_np,
@@ -282,6 +302,13 @@ class _ProjectCurveFn(torch.autograd.Function):
             2,
             None if init_u_np is None else init_u_np.shape,
         )
+        if _projection_device(targets):
+            result = try_project(
+                ctx, targets, ctrlpts, weights, knots_np, degree, init_u_np,
+                point_tol, cosine_tol, max_iter, batch, squared_dist, out_dtype,
+            )
+            if result is not None:
+                return result
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
@@ -331,10 +358,17 @@ class _ProjectCurveFn(torch.autograd.Function):
         _reject_higher_order_autograd("project_curve")
         if grad_u is None and grad_points is None and grad_dist is None:
             return (None,) * 10
+        device_solve = hasattr(ctx, "project_state")
+        if device_solve:
+            result = project_pull(ctx, grad_u, grad_points, grad_dist)
+            if result is not None:
+                return result
         gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
         gp_np = _to_f64_numpy(grad_points) if grad_points is not None else None
         gd_np = _to_f64_numpy(grad_dist) if grad_dist is not None else None
-        _require_converged_rows("project_curve", ctx.converged, gu_np, gp_np, gd_np)
+        # Only a native forward produces per-row convergence flags.
+        if not device_solve:
+            _require_converged_rows("project_curve", ctx.converged, gu_np, gp_np, gd_np)
         gt_np, gctrl_np, gw_np = _host_project_curve_backward(
             ctx.t_np,
             ctx.p_np,
