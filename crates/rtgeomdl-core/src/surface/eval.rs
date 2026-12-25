@@ -677,13 +677,28 @@ impl NurbsSurface {
             }
         }
 
+        // For wide rational fields (including packed shared weights), a
+        // single scan can prove that no active patch needs control scaling.
+        // Only scan when the sampled supports cover at least as many entries
+        // as the full net. An extreme elsewhere must not force local scaling.
+        let patch_size = (self.degree_u + 1) * (self.degree_v + 1);
+        let controls_safe = self.dim != 3
+            && self.weights.is_some()
+            && us.len().saturating_mul(patch_size) >= self.num_ctrlpts_u * self.num_ctrlpts_v
+            && {
+                let (max, min) = cp_scale_bounds(&self.ctrlpts);
+                !cp_needs_weight_norm(max, min)
+            };
+
         try_for_each_chunk_2(
             us,
             vs,
             out,
             self.dim,
             self.eval_work_per_item(),
-            |u_chunk, v_chunk, out_chunk| self.eval_batch_chunk(u_chunk, v_chunk, out_chunk),
+            |u_chunk, v_chunk, out_chunk| {
+                self.eval_batch_chunk(u_chunk, v_chunk, out_chunk, controls_safe)
+            },
         )
     }
 
@@ -1025,7 +1040,13 @@ impl NurbsSurface {
         Ok(())
     }
 
-    fn eval_batch_chunk(&self, us: &[f64], vs: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
+    fn eval_batch_chunk(
+        &self,
+        us: &[f64],
+        vs: &[f64],
+        out: &mut [f64],
+        controls_safe: bool,
+    ) -> Result<(), NurbsError> {
         let mut hint_u = self.degree_u;
         let mut hint_v = self.degree_v;
         let mut cached_span_u = usize::MAX;
@@ -1045,6 +1066,7 @@ impl NurbsSurface {
                 .zip(out.chunks_exact_mut(self.dim))
             {
                 self.eval_with_cached_recip(
+                    controls_safe,
                     u,
                     v,
                     pt_out,
@@ -1077,6 +1099,7 @@ impl NurbsSurface {
                 .zip(out.chunks_exact_mut(self.dim))
             {
                 self.eval_with_cached_recip(
+                    controls_safe,
                     u,
                     v,
                     pt_out,
@@ -1111,6 +1134,7 @@ impl NurbsSurface {
                 .zip(out.chunks_exact_mut(self.dim))
             {
                 self.eval_with_cached_recip(
+                    controls_safe,
                     u,
                     v,
                     pt_out,
@@ -1809,6 +1833,7 @@ impl NurbsSurface {
     #[inline]
     fn eval_with_cached_recip(
         &self,
+        controls_safe: bool,
         u: f64,
         v: f64,
         out: &mut [f64],
@@ -1872,7 +1897,7 @@ impl NurbsSurface {
             cached_span_v,
         );
 
-        self.contract_point(span_u, &bu[..=p], span_v, &bv[..=q], u, out)
+        self.contract_point_with_bounds(span_u, &bu[..=p], span_v, &bv[..=q], u, out, controls_safe)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1930,6 +1955,21 @@ impl NurbsSurface {
         bv: &[f64],
         u: f64,
         out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        self.contract_point_with_bounds(span_u, bu, span_v, bv, u, out, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn contract_point_with_bounds(
+        &self,
+        span_u: usize,
+        bu: &[f64],
+        span_v: usize,
+        bv: &[f64],
+        u: f64,
+        out: &mut [f64],
+        controls_safe: bool,
     ) -> Result<(), NurbsError> {
         let first_u = span_u - self.degree_u;
         let first_v = span_v - self.degree_v;
@@ -2053,30 +2093,32 @@ impl NurbsSurface {
                 Ok(())
             }
             (Some(weights), _) => {
-                let mut cp_max = 0.0_f64;
-                let mut cp_min_nz = f64::INFINITY;
-                for (l, &nu_l) in bu.iter().enumerate() {
-                    if nu_l == 0.0 {
-                        continue;
-                    }
-                    let row_base = (first_u + l) * nv + first_v;
-                    for (k, &nv_k) in bv.iter().enumerate() {
-                        if nv_k == 0.0 {
+                let force = !controls_safe && {
+                    let mut cp_max = 0.0_f64;
+                    let mut cp_min_nz = f64::INFINITY;
+                    for (l, &nu_l) in bu.iter().enumerate() {
+                        if nu_l == 0.0 {
                             continue;
                         }
-                        let off = (row_base + k) * dim;
-                        for &c in &self.ctrlpts[off..off + dim] {
-                            let ac = c.abs();
-                            if ac > cp_max {
-                                cp_max = ac;
+                        let row_base = (first_u + l) * nv + first_v;
+                        for (k, &nv_k) in bv.iter().enumerate() {
+                            if nv_k == 0.0 {
+                                continue;
                             }
-                            if ac > 0.0 && ac < cp_min_nz {
-                                cp_min_nz = ac;
+                            let off = (row_base + k) * dim;
+                            for &c in &self.ctrlpts[off..off + dim] {
+                                let ac = c.abs();
+                                if ac > cp_max {
+                                    cp_max = ac;
+                                }
+                                if ac > 0.0 && ac < cp_min_nz {
+                                    cp_min_nz = ac;
+                                }
                             }
                         }
                     }
-                }
-                let force = cp_needs_weight_norm(cp_max, cp_min_nz);
+                    cp_needs_weight_norm(cp_max, cp_min_nz)
+                };
                 let Some((ws, extra_half)) =
                     active_patch_weight_scale_opt(bu, bv, weights, first_u, first_v, nv, force)
                 else {
