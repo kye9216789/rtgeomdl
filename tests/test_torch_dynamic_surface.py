@@ -515,3 +515,36 @@ def test_scattered_chunk_boundary(device, monkeypatch):
         torch.testing.assert_close(y[:, 0], u + 2*v[:n], rtol=0., atol=0.)
         du, = torch.autograd.grad(y.sum(), u)
         torch.testing.assert_close(du, torch.ones_like(u), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_subnormal_surface_basis_weight_partial(device, grid, swap):
+    h = 2.**32
+    k = np.array([0., 0., h, h])
+    l = np.array([0., 0., 1., 1.])
+    for n in (1, 4096):
+        u = torch.full((n,), 2.**-1011, device=device, dtype=torch.double, requires_grad=True)
+        v = u.new_zeros(1 if grid else n, requires_grad=True)
+        w = u.new_full((2, 2), h, requires_grad=True)
+        for d in (0., np.nextafter(2.**-511, np.inf), 2.**-511, np.nextafter(2.**-511, 0.), 2.**-980):
+            p = u.new_tensor([[0., h], [d, d]])[:, :, None, None].expand(2, 2, 2, 1)
+            p.requires_grad_(n == 1)
+            args = (v, u, p.transpose(-3, -2), w.T, l, k) if swap else (u, v, p, w, k, l)
+            y = _try_surface(*args, 1, 1, grid=grid)
+            assert y is not None
+            for q in (2.**1023, -2.**1023):
+                inputs = (u, v, w, p) if n == 1 else (u, v, w)
+                du, dv, dw, *dp = torch.autograd.grad(y[0].sum(), inputs, u.new_tensor(q),
+                                                       retain_graph=True)
+                if dp:
+                    ref = torch.zeros_like(p)
+                    ref[0, 0, 0] = q
+                    ref[0, 1, 0] = q * 2.**-1043
+                    torch.testing.assert_close(dp[0], ref, rtol=0., atol=0.)
+                # t=2^-1043. The correction q*t*t is below rounding.
+                slope = q * 2.**-1043 * n
+                torch.testing.assert_close(du, torch.full_like(u, q), rtol=0., atol=0.)
+                torch.testing.assert_close(dv, torch.zeros_like(v), rtol=0., atol=0.)
+                torch.testing.assert_close(dw, u.new_tensor([[-slope, 0.], [slope, 0.]]),
+                                           rtol=0., atol=0.)

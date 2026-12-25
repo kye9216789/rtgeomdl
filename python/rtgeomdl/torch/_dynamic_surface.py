@@ -117,7 +117,8 @@ class _Scattered(torch.autograd.Function):
         h = _outer(a, b)
         points = p.double().flatten(-3, -2).index_select(-2, ids).unflatten(-2, h.shape)
         local = None if w is None else w.double().flatten(-2).index_select(-1, ids).unflatten(-1, h.shape)
-        factor = None if local is None else local / (h * local).sum(-1, keepdim=True)
+        den = None if local is None else (h * local).sum(-1, keepdim=True)
+        factor = None if local is None else local / den
         r = h if factor is None else h * factor
         anchor = r.argmax(-1, keepdim=True)
         points, index = torch.broadcast_tensors(points, anchor.unsqueeze(-1))
@@ -161,7 +162,15 @@ class _Scattered(torch.autograd.Function):
                 mean = (r.unsqueeze(-1) * centered).sum(-2)
             else:
                 mean = value
-            dw = (r / local).unsqueeze(-1) * (centered - mean.unsqueeze(-2))
+            # h / den can round to zero before the displacement restores
+            # its range. Normalize by the checked upper weight bound so
+            # den is at most one (up to basis rounding). Use h directly
+            # to avoid rounding through the local rational coefficient.
+            unit = 2.**-32
+            basis = h / (den * unit)
+            # basis <= 2**64 and lifted displacement <= 2**930.
+            # Restore after multiplication to retain small displacements.
+            dw = (basis.unsqueeze(-1) * (centered - mean.unsqueeze(-2))).mul_(unit)
         output = (value + origin.squeeze(-2)).to(_promote_dtypes(u, v, p, w))
         return output, ids, r, du, dv, dw
 
