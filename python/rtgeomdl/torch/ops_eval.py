@@ -41,6 +41,21 @@ from rtgeomdl.torch._common import (
 )
 
 
+def _pack_shared_channels(values: np.ndarray) -> np.ndarray:
+    # One rational basis for every batch member. Keep the coordinate
+    # channels adjacent so the scalar evaluator also sums shared VJPs.
+    return np.ascontiguousarray(
+        np.moveaxis(values, 0, -2).reshape(*values.shape[1:-1], values.shape[0] * values.shape[-1])
+    )
+
+
+def _unpack_shared_channels(values: np.ndarray, batch: tuple[int, ...], dim: int) -> np.ndarray:
+    expanded = values.reshape(*values.shape[:-1], math.prod(batch), dim)
+    return np.ascontiguousarray(
+        np.moveaxis(expanded, -2, 0).reshape(*batch, *values.shape[:-1], dim)
+    )
+
+
 class _EvalCurveFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -231,6 +246,12 @@ class _EvalCurveDersFn(torch.autograd.Function):
                 )
             )
         )
+        if shared_w and w_in is not None and b_size > 1:
+            ctx.curve = NurbsCurve(degree, _pack_shared_channels(p_b), knots_np, w_in)
+            raw = ctx.curve.eval_ders_batch(u_np, order)
+            return _from_numpy_device_dtype(
+                _unpack_shared_channels(raw, batch, dim), ctrlpts.device, out_dtype
+            )
         out_np = eval_ders_curves_batch(knots_np, degree, p_b, u_np, order, weights=w_in).reshape(
             *batch, u_np.shape[0], k1, dim
         )
@@ -273,13 +294,20 @@ class _EvalCurveDersFn(torch.autograd.Function):
         k1 = ctx.order + 1
         n_ctrl, dim = ctx.p_shape[-2], ctx.p_shape[-1]
         g_b = np.ascontiguousarray(g_np.reshape(b_size, m, k1, dim))
-        vjp = curve_eval_ders_vjp_batch(
-            ctx.knots_np, ctx.degree, ctx.p_b, ctx.u_np, ctx.order, g_b, weights=ctx.w_in
-        )
+        if ctx.curve is not None:
+            vjp = curve_eval_ders_vjp(ctx.curve, ctx.u_np, ctx.order, _pack_shared_channels(g_b))
+        else:
+            vjp = curve_eval_ders_vjp_batch(
+                ctx.knots_np, ctx.degree, ctx.p_b, ctx.u_np, ctx.order, g_b, weights=ctx.w_in
+            )
         grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
         grad_p = None
         if ctx.needs_input_grad[1]:
-            gp_full = vjp.grad_ctrlpts.reshape(*batch, n_ctrl, dim)
+            gp_full = (
+                _unpack_shared_channels(vjp.grad_ctrlpts, batch, dim)
+                if ctx.curve is not None
+                else vjp.grad_ctrlpts.reshape(*batch, n_ctrl, dim)
+            )
             grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
         if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
@@ -376,6 +404,14 @@ class _EvalSurfaceFn(torch.autograd.Function):
                 )
             )
         )
+        if shared_w and w_in is not None and b_size > 1:
+            ctx.surf = NurbsSurface(
+                degree_u, degree_v, _pack_shared_channels(p_b), knots_u_np, knots_v_np, w_in
+            )
+            raw = ctx.surf.eval_batch(u_np, v_np)
+            return _from_numpy_device_dtype(
+                _unpack_shared_channels(raw, batch, dim), ctrlpts.device, out_dtype
+            )
         out_np = eval_surfaces_batch(
             knots_u_np, knots_v_np, degree_u, degree_v, p_b, u_np, v_np, weights=w_in
         ).reshape(*batch, u_np.shape[0], dim)
@@ -421,22 +457,29 @@ class _EvalSurfaceFn(torch.autograd.Function):
         m = ctx.u_np.shape[0]
         nu, nv, dim = ctx.p_shape[-3], ctx.p_shape[-2], ctx.p_shape[-1]
         g_b = np.ascontiguousarray(g_np.reshape(b_size, m, dim))
-        vjp = surface_eval_vjp_batch(
-            ctx.knots_u_np,
-            ctx.knots_v_np,
-            ctx.degree_u,
-            ctx.degree_v,
-            ctx.p_b,
-            ctx.u_np,
-            ctx.v_np,
-            g_b,
-            weights=ctx.w_in,
-        )
+        if ctx.surf is not None:
+            vjp = surface_eval_vjp(ctx.surf, ctx.u_np, ctx.v_np, _pack_shared_channels(g_b))
+        else:
+            vjp = surface_eval_vjp_batch(
+                ctx.knots_u_np,
+                ctx.knots_v_np,
+                ctx.degree_u,
+                ctx.degree_v,
+                ctx.p_b,
+                ctx.u_np,
+                ctx.v_np,
+                g_b,
+                weights=ctx.w_in,
+            )
         grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
         grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
         grad_p = None
         if ctx.needs_input_grad[2]:
-            gp_full = vjp.grad_ctrlpts.reshape(*batch, nu, nv, dim)
+            gp_full = (
+                _unpack_shared_channels(vjp.grad_ctrlpts, batch, dim)
+                if ctx.surf is not None
+                else vjp.grad_ctrlpts.reshape(*batch, nu, nv, dim)
+            )
             grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
         if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
