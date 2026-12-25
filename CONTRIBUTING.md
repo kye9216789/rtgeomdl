@@ -96,6 +96,11 @@ controls, weights, parameters and output cotangent. Pass the cotangent directly
 to `autograd.grad` to avoid another rounded reduction. Only dynamic evaluation
 has a parameter leaf. Check output and individual gradient dtypes even under AMP.
 
+Add `--log-file=precision.log --log-file-level=INFO` to record the component
+with the highest budget fraction per case and operation. The log includes its
+index, absolute term scale and cancellation factor (undefined at zero).
+Only the displayed numbers are rounded. Comparisons and peak selection are exact.
+
 The prospective #252 policy uses the following componentwise screen for
 ordinary, finite, normal arithmetic. For degree `p`, `n=p+1` controls, `m`
 samples and `d` coordinates, charge two operations per dot-product term.

@@ -2,11 +2,16 @@
 
 from contextlib import nullcontext
 from fractions import Fraction
+import logging
 
 import numpy as np
 import pytest
 
 from bernstein_reference import check_component, component_budget, curve_reference
+
+from rtgeomdl import DomainError, NurbsError
+
+logger = logging.getLogger(__name__)
 
 torch = pytest.importorskip("torch")
 api = pytest.importorskip("rtgeomdl.torch")
@@ -64,12 +69,19 @@ def _check_curve(
     reference = curve_reference(
         _host(x), None if w is None else _host(w), _host(u), _host(g), dynamic=dynamic
     )
+    log_peaks = logger.isEnabledFor(logging.INFO)
+    case_id = (
+        f"degree={p} samples={len(u)} dynamic={dynamic} device={device} "
+        f"controls={control_dtype} weights={weight_dtype} output={result_dtype} "
+        f"acc={acc} amp={amp}"
+    )
     for (op, ref, scale, depth), actual in zip(reference, (y, *grads), strict=True):
         assert actual.shape == ref.shape
         values = _host(actual)
+        peak = None
         for index in np.ndindex(ref.shape):
             try:
-                check_component(
+                result = check_component(
                     values[index],
                     ref[index],
                     scale[index],
@@ -79,8 +91,29 @@ def _check_curve(
                 )
             except AssertionError as exc:
                 raise AssertionError(
-                    f"{op}{index}, degree={p}, samples={len(u)}, {acc=}: {exc}"
+                    f"{case_id} {op}{index} scale={float(scale[index]):.17g}: {exc}"
                 ) from exc
+            if not log_peaks:
+                continue
+            error, tolerance = result
+            ratio = error / tolerance if tolerance else Fraction(0)
+            if peak is None or ratio > peak[0]:
+                peak = (ratio, index, error)
+        if log_peaks:
+            ratio, index, error = peak
+            factor = f"{float(scale[index] / abs(ref[index])):.17g}" if ref[index] else "undefined"
+            logger.info(
+                "%s op=%s index=%s budget_fraction=%.17g error=%.17g scale=%.17g "
+                "cancellation=%s depth=%d",
+                case_id,
+                op,
+                index,
+                ratio,
+                error,
+                scale[index],
+                factor,
+                depth,
+            )
 
 
 @pytest.fixture(params=["cpu", "mps"])
@@ -200,7 +233,15 @@ def test_neighbors_and_invalid_inputs(device, dtype):
             torch.tensor(value, dtype=dtype), torch.tensor(toward, dtype=dtype)
         ).item()
 
-    params = [0.0, adjacent(0, 1), adjacent(0.5, 0), 0.5, adjacent(0.5, 1), adjacent(1, 0), 1.0]
+    params = [
+        0.0,
+        adjacent(0, 1),
+        adjacent(0.5, 0),
+        0.5,
+        adjacent(0.5, 1),
+        adjacent(1, 0),
+        1.0,
+    ]
     case = ([[-1.0, 1.0], [1.0, 1.0]], [1.0, 1.0], params, [[1.0, -1.0]] * len(params))
     for dynamic in (False, True):
         _check_curve(device, case, dtype, dtype, dynamic=dynamic)
@@ -208,8 +249,64 @@ def test_neighbors_and_invalid_inputs(device, dtype):
     layer = api.NurbsCurveLayer(knots, 1, [0.5], dtype=dtype, device=device, validate_weights=True)
     x = torch.ones((2, 2), dtype=dtype, device=device)
     for invalid in (0.0, -1.0, np.nan, np.inf, -np.inf):
+        weights = torch.tensor([1.0, invalid], dtype=dtype, device=device)
         with pytest.raises(ValueError, match="strictly positive and finite"):
-            layer(x, torch.tensor([1.0, invalid], dtype=dtype, device=device))
+            layer(x, weights)
+        with pytest.raises(NurbsError):
+            api.eval_curve(x.new_tensor([0.5]), x, knots, 1, weights)
     for invalid in (-0.25, 1.25, np.inf, np.nan):
+        with pytest.raises(DomainError):
+            api.NurbsCurveLayer(knots, 1, [invalid], dtype=dtype, device=device)
         with pytest.raises(ValueError):
             api.eval_curve(torch.tensor([invalid], dtype=dtype, device=device), x, knots, 1)
+
+
+def test_frozen_term_scales_and_depths():
+    # At the midpoint R=(1/3,2/3), H=(8/3,5/3). Each weight scale is
+    # (sum |P_i| + 13/3)/3. The derivative envelope is (2/3,4/3).
+    rational = curve_reference(
+        [[0.0, 1.0], [4.0, 2.0]], [1.0, 2.0], [0.5], [[1.0, 1.0]], dynamic=True
+    )
+    expected = {
+        "value": ([[Fraction(8, 3), Fraction(5, 3)]], 30),
+        "controls": ([[Fraction(1, 3)] * 2, [Fraction(2, 3)] * 2], 27),
+        "weights": ([Fraction(16, 9), Fraction(31, 9)], 63),
+        "params": ([Fraction(52, 3)], 65),
+    }
+    for op, _, scale, depth in rational:
+        assert (scale.tolist(), depth) == expected.pop(op)
+    assert not expected
+
+    # Two opposite seeds cancel the control pullback. Neither its absolute
+    # sum nor that of the zero midpoint value vanishes.
+    polynomial = curve_reference([[-1.0], [1.0]], None, [0.5, 0.5], [[1.0], [-1.0]], dynamic=True)
+    expected = {
+        "value": ([[0], [0]], [[1], [1]], 9),
+        "controls": ([[0], [0]], [[1], [1]], 9),
+        "params": ([2, -2], [2, 2], 14),
+    }
+    for op, ref, scale, depth in polynomial:
+        assert (ref.tolist(), scale.tolist(), depth) == expected.pop(op)
+    assert not expected
+
+
+def test_frozen_cast_budgets():
+    # First weight at the rational midpoint above. FP32 gamma_63 = 63/(2^24-63).
+    ref, scale = Fraction(-10, 9), Fraction(16, 9)
+    arithmetic = Fraction(112, 2**24 - 63)
+    base = arithmetic + Fraction(10, 9 * 2**53)
+    for target, cast in [
+        (single, 0),
+        (half, (Fraction(10, 9) + arithmetic) / 2**11 + Fraction(1, 2**25)),
+        (bf16, (Fraction(10, 9) + arithmetic) / 2**8 + Fraction(1, 2**134)),
+    ]:
+        assert component_budget(ref, scale, 63, torch.finfo(single), torch.finfo(target)) == (
+            base + cast,
+            "normal",
+        )
+    # Exact cancellation still pays for nine FP64 operations at unit scale.
+    info = torch.finfo(double)
+    assert component_budget(Fraction(0), Fraction(1), 9, info, info) == (
+        Fraction(9, 2**53 - 9),
+        "cancel-zero",
+    )

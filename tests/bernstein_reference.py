@@ -97,9 +97,13 @@ def component_budget(ref, scale, depth, acc, target):
 
 
 def check_component(actual, ref, scale, depth, acc, target):
-    """Check a normal-range component without narrowing the reference or its scale."""
+    """Check a normal-range component and return exact error and tolerance for diagnostics."""
     tolerance, status = component_budget(ref, scale, depth, acc, target)
     assert isfinite(actual), f"nonfinite result {actual} ({status})"
     assert status not in {"overflow", "tiny"}, f"range-sensitive reference ({status})"
     error = abs(Fraction(actual) - ref)
-    assert error <= tolerance, f"{status}: {error=} > {tolerance=}, {actual=}, {ref=}, {depth=}"
+    assert error <= tolerance, (
+        f"{status}: error={float(error):.17g} > tolerance={float(tolerance):.17g}, "
+        f"{actual=}, ref={float(ref):.17g}, {depth=}"
+    )
+    return error, tolerance
