@@ -91,7 +91,7 @@ def _check_curve(
                 )
             except AssertionError as exc:
                 raise AssertionError(
-                    f"{case_id} {op}{index} scale={float(scale[index]):.17g}: {exc}"
+                    f"{case_id} {op}{index} scale={scale[index]:.17g}: {exc}"
                 ) from exc
             if not log_peaks:
                 continue
@@ -193,6 +193,9 @@ def test_signed_and_nonfinite_errors(dtype):
 def test_exact_range_and_cancellation():
     info = torch.finfo(double)
     maximum = Fraction(info.max)
+    # The exact error is twice max64. Formatting it must not overflow.
+    with pytest.raises(AssertionError, match=r"error=3[.]595.*e[+]308 > tolerance="):
+        check_component(-info.max, maximum, maximum, 9, info, info)
     least = Fraction(info.tiny) * Fraction(info.eps)
     for ref, scale, expected in [
         (maximum + 1, maximum + 1, "overflow"),
@@ -277,6 +280,18 @@ def test_frozen_term_scales_and_depths():
         assert (scale.tolist(), depth) == expected.pop(op)
     assert not expected
 
+    # p=2, n=m=3, d=1 gives b=9, h=9+6+5=20 and q=42.
+    # Control depth is 20+9+6+6. Both other VJPs cost 42+20+9+6+2+8.
+    quadratic = curve_reference(
+        [[0.0], [1.0], [2.0]], [1.0, 2.0, 1.0], [0.0, 0.5, 1.0], [[1.0]] * 3, dynamic=True
+    )
+    assert [(op, depth) for op, _, _, depth in quadratic] == [
+        ("value", 42),
+        ("controls", 41),
+        ("weights", 87),
+        ("params", 87),
+    ]
+
     # Two opposite seeds cancel the control pullback. Neither its absolute
     # sum nor that of the zero midpoint value vanishes.
     polynomial = curve_reference([[-1.0], [1.0]], None, [0.5, 0.5], [[1.0], [-1.0]], dynamic=True)
@@ -310,3 +325,15 @@ def test_frozen_cast_budgets():
         Fraction(9, 2**53 - 9),
         "cancel-zero",
     )
+
+    # At 9u one FP64 spacing is 16u². The excess of gamma_9 over 9u
+    # is 81u²/(1-9u), strictly between five and six spacings.
+    u = 2.0**-53
+    inside = 9 * u + 80 * u**2
+    outside = 9 * u + 96 * u**2
+    args = Fraction(0), Fraction(1), 9, info, info
+    for sign in (-1, 1):
+        check_component(sign * inside, *args)
+        for magnitude in (outside, 12 * u):
+            with pytest.raises(AssertionError, match="cancel-zero"):
+                check_component(sign * magnitude, *args)
