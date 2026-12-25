@@ -98,7 +98,7 @@ class _Scattered(torch.autograd.Function):
         delta = centered - value.unsqueeze(-2) if w is not None else centered
 
         low = None
-        if local is None and (da is not None or db is not None):
+        if da is not None or db is not None:
             low = _translation_error(points, origin, centered)
 
         def tangent(derivative, swap):
@@ -108,12 +108,19 @@ class _Scattered(torch.autograd.Function):
                 row = _outer(a, derivative) if swap else _outer(derivative, b)
                 return (row.unsqueeze(-1) * centered).sum(-2) + (row.unsqueeze(-1) * low).sum(-2)
             shape = (a.shape[-1], b.shape[-1])
-            net = points.unflatten(-2, shape)
+            # Translate before weighting: interpolating a nonzero constant
+            # independently on each strip can introduce an ulp divided
+            # by the span. Keep the translation residual as extra channels
+            # until after differentiation (a large anchor can hide a slope).
+            net = torch.cat((centered, low), -1).unflatten(-2, shape)
             weights = local.unflatten(-1, shape)
             if swap:
-                return _rational_tangent(net.transpose(-3, -2), weights.transpose(-2, -1),
-                                         b, derivative, a, grid=False)
-            return _rational_tangent(net, weights, a, derivative, b, grid=False)
+                result = _rational_tangent(net.transpose(-3, -2), weights.transpose(-2, -1),
+                                           b, derivative, a, grid=False)
+            else:
+                result = _rational_tangent(net, weights, a, derivative, b, grid=False)
+            high, correction = result.chunk(2, -1)
+            return high + correction
 
         du = tangent(da, False)
         dv = tangent(db, True)

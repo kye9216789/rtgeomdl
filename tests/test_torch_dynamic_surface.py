@@ -333,3 +333,61 @@ def test_grid_contrast_dispatch(device, monkeypatch):
         den = (1-u)*low + u
         torch.testing.assert_close(y[..., 0], (u/den)[:, None].expand(2, 2),
                                    atol=0., rtol=2e-15)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_constant_channel_on_regular_patch(device, grid, swap):
+    h = 2.**-64
+    k, l = np.array([0., 0., h, h]), np.array([0., 0., 1., 1.])
+    u = torch.tensor([h/2], device=device, dtype=torch.double, requires_grad=True)
+    v = u.new_tensor([.3], requires_grad=True)
+    for c in (.3, -.3):
+        p = _leaf(u.new_tensor([[[0., c, 0.], [0., c, 1.]], [[h, c, 0.], [h, c, 1.]]]))
+        for ratio in (3., 7., 13.):
+            w = _leaf(u.new_tensor([[1., 1.], [1., ratio]]))
+            args = (v, u, p.transpose(0, 1), w.T, l, k) if swap else (u, v, p, w, k, l)
+            y = _try_surface(*args, 1, 1, grid=grid)
+            assert y is not None
+            gu, gv, gw = torch.autograd.grad(y[..., 1].sum(), (u, v, w), retain_graph=True)
+            for g in (gu, gv, gw):
+                torch.testing.assert_close(g, torch.zeros_like(g), atol=0., rtol=0.)
+            # Nonconstant channels still span the tangent plane.
+            a = 1 + .3*(ratio-1)
+            du, = torch.autograd.grad(y[..., :2].sum(), u)
+            torch.testing.assert_close(du, u.new_tensor([4*a/(1+a)**2]), rtol=2e-15, atol=0.)
+
+
+def test_grid_inactive_sibling_constant_channel(device):
+    h = 2.**-64
+    k, l = np.array([0., 0., h, h]), np.array([0., 0., 1., 1.])
+    p = torch.tensor([[[0., .3], [0., .3]], [[h, .3], [h, .3]]], device=device, dtype=torch.double)
+    for m, n in [(1, 1), (63, 65), (64, 64), (65, 64)]:
+        u = p.new_full((m,), h/2, requires_grad=True)
+        v = p.new_full((n,), .3, requires_grad=True)
+        for low, high in ((1., 1.), (2.**-32, 1.), (2.**-32, 2.**32)):
+            w = _leaf(p.new_tensor([[[1., 1.], [1., 3.]], [[low, 1.], [1., high]]]))
+            y = _try_surface(u, v, p, w, k, l, 1, 1, grid=True)
+            assert y is not None
+            for g in torch.autograd.grad(y[0, -1, -1, 1], (u, v, w)):
+                torch.testing.assert_close(g, torch.zeros_like(g), atol=0., rtol=0.)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("grid", [False, True])
+def test_repeated_cubic_control_strips(device, swap, grid):
+    k, l = np.array([0.]*4 + [1.]*4), np.array([0., 0., 1., 1.])
+    for step in (1, -1):
+        x = 0. if step == 1 else 1.
+        u = torch.tensor([x], device=device, dtype=torch.double, requires_grad=True)
+        v = u.new_tensor([0., .125, .3, .5], requires_grad=True)
+        if not grid:
+            u = u.expand_as(v)
+        p = u.new_tensor(([[1.2, 1.7]]*3 + [[0., 0.]])[::step])[..., None]
+        w = u.new_tensor(([[1., 1.]] + [[2.**32]*2]*3)[::step])
+        args = (v, u, p.transpose(0, 1), w.T, l, k, 1, 3) if swap else (u, v, p, w, k, l, 3, 1)
+        y = _try_surface(*args, grid=grid)
+        assert y is not None
+        du, dv = torch.autograd.grad(y.sum(), (u, v))
+        torch.testing.assert_close(du, torch.zeros_like(u), atol=0., rtol=0.)
+        torch.testing.assert_close(dv, torch.full_like(v, .5), atol=0., rtol=2e-15)
