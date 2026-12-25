@@ -391,3 +391,47 @@ def test_repeated_cubic_control_strips(device, swap, grid):
         du, dv = torch.autograd.grad(y.sum(), (u, v))
         torch.testing.assert_close(du, torch.zeros_like(u), atol=0., rtol=0.)
         torch.testing.assert_close(dv, torch.full_like(v, .5), atol=0., rtol=2e-15)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_tiny_surface_weight_partials(device, grid, swap):
+    from fractions import Fraction
+
+    k = np.array([0., 0., 1., 1.])
+    x = 2.**-100
+    for b in (np.nextafter(2.**26, 0.), 2.**26, np.nextafter(2.**26, np.inf), 2.**27):
+        for d, t in [(2.**-980, x), (2.**-981, np.nextafter(x, 0.)),
+                     (2.**-979, np.nextafter(x, np.inf)), (2.**-988, 2.**-140)]:
+            u = torch.tensor([t], dtype=torch.double, device=device, requires_grad=True)
+            v = u.new_zeros(1, requires_grad=True)
+            p = _leaf(u.new_tensor([0., d])[:, None, None].expand(2, 2, 1))
+            w = _leaf(u.new_tensor([1., b])[:, None].expand(2, 2))
+            args = (v, u, p.transpose(0, 1), w.T) if swap else (u, v, p, w)
+            y = _try_surface(*args, k, k, 1, 1, grid=grid)
+            assert y is not None
+            T, B, D = map(Fraction, (float(t), float(b), d))
+            z = 1 - T + B*T
+            for q in (2.**1023, -2.**1023):
+                grads = torch.autograd.grad(y, (u, v, p, w), torch.full_like(y, q), retain_graph=True)
+                g = Fraction(q)
+                partial = g*D*T*(1-T)/z**2
+                ref = [g*D*B/z**2, 0, g*(1-T)/z, 0, g*B*T/z, 0, -B*partial, 0, partial, 0]
+                got = torch.cat([a.flatten() for a in grads])
+                torch.testing.assert_close(got, u.new_tensor(list(map(float, ref))), rtol=2e-15, atol=0.)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+def test_tiny_surface_mixed_seeds(device, grid):
+    k = np.array([0., 0., 1., 1.])
+    u = torch.tensor([2.**-100, .5], device=device, dtype=torch.double)
+    v = u.new_zeros(1 if grid else 2)
+    p = u.new_tensor([[0., 0.], [2.**-980, 1.]])[:, None, :].expand(2, 2, 2)
+    w = u.new_full((2, 2), 2.**-32, requires_grad=True)
+    y = _try_surface(u, v, p, w, k, k, 1, 1, grid=grid)
+    assert y is not None
+    for first, second, ref in [(2.**1023, 0., 2.**-25), (0., -2.**-1074, -2.**-1044),
+                               (2.**1023, -2.**-54, -2.**-25)]:
+        seed = u.new_tensor([[first, 0.], [0., second]]).view_as(y)
+        dw, = torch.autograd.grad(y, w, seed, retain_graph=True)
+        torch.testing.assert_close(dw, u.new_tensor([[-ref, 0.], [ref, 0.]]), atol=0., rtol=0.)

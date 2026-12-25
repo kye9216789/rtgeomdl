@@ -311,7 +311,11 @@ large seeds into two scaled contractions to protect intermediate range.
 When any net's smallest weight is at most `sqrt(eps64) = 2^-26` times its largest,
 the checked grid call uses local origins in tiles of up to 4096 pairs.
 This screens ratios that can cost at least half the FP64 significand in
-quotient subtraction. Tiling bounds temporary gathers, but tracked calls can retain coefficients
+quotient subtraction. Checked rational surfaces also use local patches
+when a nonzero FP64 control magnitude lies in `[2^-988, 2^-511)`.
+This reserves exponent range for small basis factors by scaling weight
+partials before contraction. A single such coordinate can trigger tiling
+for the entire grid batch. Tiling bounds temporary gathers, but tracked calls can retain coefficients
 for all pairs until backward. Other grids avoid per-point patches. Scattered work
 scales with the number of pairs times `(degree_u+1)*(degree_v+1)` per
 batch and channel. Tracked inputs retain local coefficients or evaluated

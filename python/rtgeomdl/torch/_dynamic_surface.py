@@ -77,11 +77,17 @@ def _rational_tangent(points, weights, a, da, b, *, grid):
     return (slope * (offset - value)).sum(-2) + (slope * (low - low_value)).sum(-2)
 
 
+# With checked magnitudes <= 2**32 and reciprocal weights <= 2**32,
+# lifting by 896 leaves over 60 exponent bits even after subtraction
+# and forming a weight partial. This is a finite range extension.
+_LIFT = 2.**896
+
+
 class _Scattered(torch.autograd.Function):
     """Gather only active pairs. All saved arrays own their forward data."""
 
     @staticmethod
-    def forward(ctx, u, v, p, w, up, vp):
+    def forward(ctx, u, v, p, w, up, vp, lift):
         i, a, da = _axis(up, u, ctx.needs_input_grad[0])
         j, b, db = _axis(vp, v, ctx.needs_input_grad[1])
         ids = (i.unsqueeze(-1) * vp.n_ctrl + j.unsqueeze(-2)).flatten()
@@ -95,7 +101,6 @@ class _Scattered(torch.autograd.Function):
         origin = points.gather(-2, index[..., :1, :])
         centered = points - origin
         value = (r.unsqueeze(-1) * centered).sum(-2)
-        delta = centered - value.unsqueeze(-2) if w is not None else centered
 
         low = None
         if da is not None or db is not None:
@@ -124,7 +129,17 @@ class _Scattered(torch.autograd.Function):
 
         du = tangent(da, False)
         dv = tangent(db, True)
-        dw = (r / local).unsqueeze(-1) * delta if ctx.needs_input_grad[3] else None
+        ctx.lift = lift
+        dw = None
+        if ctx.needs_input_grad[3]:
+            # Recompute only the weight partial in lifted units. Scaling
+            # the rounded output would not recover a lost small mean.
+            if lift:
+                centered = centered * _LIFT
+                mean = (r.unsqueeze(-1) * centered).sum(-2)
+            else:
+                mean = value
+            dw = (r / local).unsqueeze(-1) * (centered - mean.unsqueeze(-2))
         ctx.pshape = p.shape
         ctx.wshape = None if w is None else w.shape
         ctx.save_for_backward(ids, r, du, dv, dw)
@@ -149,9 +164,19 @@ class _Scattered(torch.autograd.Function):
         if dw is not None:
             shape = ctx.wshape
             net = g.new_zeros(shape).flatten(-2)
-            part = (dw * g.unsqueeze(-2)).sum(-1).flatten(-2)
+            if ctx.lift:
+                # Restore each channel independently. Downscale large
+                # seeds first, but keep subnormal seeds intact until
+                # after the product with the lifted Jacobian.
+                large = g.abs() >= 1.
+                seed = torch.where(large, g * (1 / _LIFT), g)
+                product = dw * seed.unsqueeze(-2)
+                product = torch.where(large.unsqueeze(-2), product, product * (1 / _LIFT))
+            else:
+                product = dw * g.unsqueeze(-2)
+            part = product.sum(-1).flatten(-2)
             dw = net.index_add_(-1, ids, part.sum_to_size(*shape[:-2], ids.numel())).view(shape)
-        return axis(du), axis(dv), dp, dw, None, None
+        return axis(du), axis(dv), dp, dw, None, None, None
 
 
 def _dense_axis(plan, x, differentiate):
@@ -265,7 +290,7 @@ class _Grid(torch.autograd.Function):
         return du, dv, dp, dw, None, None
 
 
-def _contrast_grid(up, vp, u, v, p, w):
+def _contrast_grid(up, vp, u, v, p, w, *, lift=False):
     """Use local origins when a grid quotient can round to a single control.
 
     Bound each temporary gather to 4096 pairs. When tracking gradients the
@@ -277,13 +302,15 @@ def _contrast_grid(up, vp, u, v, p, w):
         ids = torch.arange(start, min(start + 4096, size), device=u.device)
         x = u.index_select(0, ids // v.numel())
         y = v.index_select(0, ids % v.numel())
-        tiles.append(_Scattered.apply(x, y, p, w, up, vp))
+        tiles.append(_Scattered.apply(x, y, p, w, up, vp, lift))
     return torch.cat(tiles, -2).unflatten(-2, (u.numel(), v.numel()))
 
 
 def _surface_trusted(up, vp, u, v, p, w, *, grid=False):
     """Prevalidated resident inputs. No host decision or sample caching."""
-    return (_Grid if grid else _Scattered).apply(u, v, p, w, up, vp)
+    if grid:
+        return _Grid.apply(u, v, p, w, up, vp)
+    return _Scattered.apply(u, v, p, w, up, vp, False)
 
 
 def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
@@ -319,7 +346,7 @@ def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
     ok = _in_domain(u, up) & _in_domain(v, vp)
     magnitude = p.double().abs()
     ok = ok & (magnitude <= 2.**32).all()
-    contrast = None
+    contrast = tiny = None
     if w is not None:
         weight = w.double()
         ok = ok & ((weight >= 2.**-32) & (weight <= 2.**32)).all()
@@ -333,10 +360,21 @@ def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
         # Keep extreme coordinates on native for all grad modes.
         if p.dtype == torch.float64:
             ok = ok & ((magnitude == 0) | (magnitude >= 2.**-988)).all()
-    # Encode eligibility and the local-origin route in the same read.
-    mode = int(ok) if contrast is None else int(ok.to(torch.int8) + (ok & contrast))
+            # If controls alone consume half the negative exponent
+            # range, reserve room for small basis factors as well.
+            tiny = ((magnitude > 0) & (magnitude < torch.finfo(torch.float64).tiny ** .5)).any()
+    # Pack the exceptional routes into the existing single host read.
+    decision = ok if contrast is None else ok.to(torch.int8) + (ok & contrast)
+    if tiny is not None:
+        decision = decision + 2 * (ok & tiny).to(torch.int8)
+    mode = int(decision)
     if not mode:
         return None
+    if mode >= 3:
+        if not grid:
+            return _Scattered.apply(u, v, p, w, up, vp, True)
+        if u.numel() and v.numel():
+            return _contrast_grid(up, vp, u, v, p, w, lift=True)
     if mode == 2:
         return _contrast_grid(up, vp, u, v, p, w)
     return _surface_trusted(up, vp, u, v, p, w, grid=grid)
