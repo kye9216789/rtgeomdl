@@ -322,3 +322,21 @@ def test_signed_rational_row_transpose(device, h, delta, unit, q):
                                             retain_graph=True)
                 got = torch.cat([v.flatten() for v in grads])
                 torch.testing.assert_close(got, u.new_tensor(list(map(float, ref))), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("ratio", [None, 1., 2.**32])
+def test_midpoint_translation(device, ratio):
+    # The middle control dominates the value but has zero slope here.
+    for h in (1., 2.**-32):
+        u = torch.tensor([h/2], device=device, dtype=torch.double, requires_grad=True)
+        w = None if ratio is None else u.new_tensor([1., ratio, 1.])
+        k = np.array([0.]*3 + [h]*3)
+        for sign in (1, -1):
+            p = u.new_tensor([0., 2.**32, 2.**-32][::sign])[:, None]
+            ref = u.new_tensor([sign * 2.**-32 / h * 2 / (1 + (ratio or 1))])
+            for order in (None, 1):
+                y = _try_curve(u, p, w, k, 2, order)
+                if order is not None:
+                    torch.testing.assert_close(y[:, 1, 0], ref, rtol=2e-15, atol=0.)
+                du, = torch.autograd.grad(y.flatten()[0], u)
+                torch.testing.assert_close(du, ref, rtol=2e-15, atol=0.)

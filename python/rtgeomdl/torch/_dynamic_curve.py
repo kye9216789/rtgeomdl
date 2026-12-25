@@ -27,6 +27,7 @@ class _CurveRows(torch.autograd.Function):
         anchor = coeff.argmax(-1, keepdim=True)
         _, index = torch.broadcast_tensors(points[..., :1, :], anchor.unsqueeze(-1))
         origin = points.expand(*index.shape[:-2], -1, -1).gather(-2, index).squeeze(-2)
+        original = points
         points = points - origin.unsqueeze(-2)
         values, rows, den = [], [], []
         last = order or 0
@@ -35,6 +36,12 @@ class _CurveRows(torch.autograd.Function):
                 _, row = plan.trusted(x, k)
                 coeff = row if unit is None else row * unit
             value = (coeff.unsqueeze(-1) * points).sum(-2)
+            if k == 1:
+                # Error-free TwoDiff recovers low parts of P-origin when
+                # a large value anchor contributes little to the slope.
+                virtual = original - points
+                residual = (original - (points + virtual)) + (virtual - origin.unsqueeze(-2))
+                value = value + (coeff.unsqueeze(-1) * residual).sum(-2)
             if unit is not None:
                 den.append(coeff.sum(-1, keepdim=True))
                 # Differentiate W C = A, with W/scale exactly one here.
