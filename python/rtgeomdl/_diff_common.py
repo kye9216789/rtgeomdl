@@ -117,8 +117,11 @@ def snap_params_to_domain(
     span_f = span if math.isfinite(span) else 0.0
     tol_lo = tol_scale * max(abs(u_min), span_f)
     tol_hi = tol_scale * max(abs(u_max), span_f)
-    lo_mask = (u_f64 < u_min) & (u_f64 >= u_min - tol_lo)
-    hi_mask = (u_f64 > u_max) & (u_f64 <= u_max + tol_hi)
+    # The expanded bounds can overflow to infinity. Leave nonfinite
+    # samples untouched for the caller's canonical domain validation.
+    finite = np.isfinite(u_f64)
+    lo_mask = finite & (u_f64 < u_min) & (u_f64 >= u_min - tol_lo)
+    hi_mask = finite & (u_f64 > u_max) & (u_f64 <= u_max + tol_hi)
     if not (np.any(lo_mask) or np.any(hi_mask)):
         return u_f64
     out = u_f64.copy()
