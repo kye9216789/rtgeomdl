@@ -255,3 +255,47 @@ def test_runtime_exports_exist():
             if callable(value):
                 previous = aliases.setdefault(id(value), (name, location))
                 assert previous[1] == location, f"{package_name}: {previous[0]} and {name}"
+
+
+@pytest.mark.parametrize("source,valid", [("basis.rs", False), ("exchange.rs", True)])
+@pytest.mark.parametrize("root", ["crate", "super"])
+def test_multihop_root_reexport(source_copy, source, valid, root):
+    src = source_copy / "crates/rtgeomdl-core/src"
+    with (src / "lib.rs").open("a") as out:
+        # Reverse declaration order so lookup cannot rely on a single forward pass.
+        out.write(
+            "\npub use self::Intermediate as Sheet;\npub use crate::NurbsSurface as Intermediate;\n"
+        )
+    with (src / source).open("a") as out:
+        out.write(f"\nuse {root} as geometry;\nfn inspect(_: &geometry::Sheet) {{}}\n")
+    result = run_checker(source_copy)
+    assert (result.returncode == 0) == valid, result.stderr
+    if not valid:
+        assert "basis -> surface" in result.stderr
+
+
+def test_root_reexport_cycle_is_reported(source_copy):
+    lib = source_copy / "crates/rtgeomdl-core/src/lib.rs"
+    with lib.open("a") as out:
+        out.write("\npub use crate::Second as First;\npub use crate::First as Second;\n")
+    result = run_checker(source_copy)
+    assert result.returncode and "re-export cycle" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "call,valid",
+    [
+        ('il.import_module(".jax", "rtgeomdl")', False),
+        ('il.import_module(name=".jax", package="rtgeomdl")', False),
+        ('il.import_module("..jax", package="rtgeomdl.torch")', False),
+        ('il.import_module(".torch", package="rtgeomdl")', True),
+        ('il.import_module("._diff_common", "rtgeomdl")', True),
+    ],
+)
+def test_explicit_import_package(source_copy, call, valid):
+    helper = source_copy / "python/rtgeomdl/torch/_alternate.py"
+    helper.write_text(f"import importlib as il\nbackend = {call}\n")
+    result = run_checker(source_copy)
+    assert (result.returncode == 0) == valid, result.stderr
+    if not valid:
+        assert "torch -> rtgeomdl.jax" in result.stderr

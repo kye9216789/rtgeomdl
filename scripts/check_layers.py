@@ -105,6 +105,27 @@ def owner(path):
     return None
 
 
+def root_exports(tokens):
+    """Resolve crate-root use destinations independently of declaration order."""
+    paths = {}
+    for path, destination in rust_imports(tokens):
+        if path[0] in {"self", "crate"}:
+            path = path[1:]
+        paths[destination] = path
+
+    resolved = {}
+    for name, path in paths.items():
+        visited = {name}
+        while path and path[0] not in RANKS and path[0] in paths:
+            alias = path[0]
+            if alias in visited:
+                raise ValueError(f"crate-root re-export cycle at {alias}")
+            visited.add(alias)
+            path = paths[alias] + path[1:]
+        resolved[name] = path
+    return resolved
+
+
 def check_external_paths(file, tokens, forbidden):
     for i, token in enumerate(tokens):
         if token in forbidden and (
@@ -129,12 +150,8 @@ def check_rust(root, rust_tokens):
         check_external_paths(file, tokens, {"faer", "tch", "torch_sys"})
 
     src = root / "crates/rtgeomdl-core/src"
-    exports = {}
     lib = production_tokens(t for t, _ in rust_tokens((src / "lib.rs").read_text()))
-    for path, destination in rust_imports(lib):
-        if path[0] in {"self", "crate"}:
-            path = path[1:]
-        exports[destination] = owner(path)
+    exports = root_exports(lib)
 
     for file in src.rglob("*.rs"):
         if file.name == "tests.rs":
@@ -147,14 +164,12 @@ def check_rust(root, rust_tokens):
             raise ValueError(f"{file}: unranked core module")
         tokens = list(production_tokens(t for t, _ in rust_tokens(file.read_text())))
         check_external_paths(file, tokens, {"pyo3", "numpy", "rtgeomdl_py", "tch", "torch_sys"})
-        roots = {"crate"}
-        roots.update(alias for path, alias in rust_imports(tokens) if path == ("crate",))
+        roots = {"crate": (), "self": module, "super": module[:-1]}
+        for path, alias in rust_imports(tokens):
+            if len(path) == 1 and path[0] in roots:
+                roots[alias] = roots[path[0]]
         for i, token in enumerate(tokens):
-            if (
-                not source
-                or (token not in roots and token not in {"super", "self"})
-                or tokens[i + 1 : i + 2] != ["::"]
-            ):
+            if not source or token not in roots or tokens[i + 1 : i + 2] != ["::"]:
                 continue
             if i and tokens[i - 1] == "::":
                 continue
@@ -169,15 +184,15 @@ def check_rust(root, rust_tokens):
             for path in paths:
                 base = module
                 if path and path[0] in roots:
-                    base = ()
+                    base = roots[path[0]]
                     path = path[1:]
                 while path and path[0] in {"super", "self"}:
                     if path[0] == "super":
                         base = base[:-1]
                     path = path[1:]
+                if not base and path and path[0] in exports:
+                    path = exports[path[0]] + path[1:]
                 target = owner(base + path)
-                if not base and path and not target:
-                    target = exports.get(path[0])
                 if target and target != source and RANKS[target] >= RANKS[source]:
                     raise ValueError(f"{file}: {source} -> {target}")
 
@@ -202,7 +217,7 @@ def imports(tree, package):
                 yield f"{module}.{alias.name}"
 
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args:
+        if not isinstance(node, ast.Call):
             continue
         func = node.func
         if isinstance(func, ast.Name):
@@ -214,10 +229,18 @@ def imports(tree, package):
             }.get(f"{modules.get(func.value.id)}.{func.attr}")
         else:
             continue
-        arg = node.args[0]
-        if not loader or not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+        if not loader:
             continue
-        module = resolve_name(arg.value, package)
+        keywords = {kw.arg: kw.value for kw in node.keywords}
+        arg = node.args[0] if node.args else keywords.get("name")
+        if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+            continue
+        anchor = package
+        if loader == "import_module" and arg.value.startswith("."):
+            explicit = node.args[1] if len(node.args) > 1 else keywords.get("package")
+            if isinstance(explicit, ast.Constant) and isinstance(explicit.value, str):
+                anchor = explicit.value
+        module = resolve_name(arg.value, anchor)
         yield module
         if loader == "__import__":
             items = next(
