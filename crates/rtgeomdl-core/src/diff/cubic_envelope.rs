@@ -75,6 +75,7 @@ pub(super) struct Envelope {
     first: usize,
     row: [f64; 4],
     normal: [f64; 4],
+    combined: [f64; 4],
     weights: [f64; 4],
 }
 impl Envelope {
@@ -83,7 +84,7 @@ impl Envelope {
         for (d, g) in x.iter_mut().enumerate() {
             *g -= self.normal[d];
             for i in 0..4 {
-                p[(self.first + i) * dim + d] += self.row[i] * self.normal[d];
+                p[(self.first + i) * dim + d] += self.row[i] * self.combined[d];
             }
         }
         if let Some(w) = w {
@@ -100,6 +101,7 @@ pub(super) fn refined(
     x: &[f64],
     seed: f64,
     squared: bool,
+    point: Option<&[f64]>,
 ) -> Option<Envelope> {
     // Budget 32 unit-scale roundoffs for four cubic terms, up to four
     // coordinates and the two reductions. This only selects arithmetic.
@@ -176,20 +178,47 @@ pub(super) fn refined(
         first,
         row: [0.; 4],
         normal: [0.; 4],
+        combined: [0.; 4],
         weights: [0.; 4],
     };
+    let mut norm2 = Pair::default();
     for d in 0..x.len() {
         r[d] = r[d] - step * vel[d];
         out.normal[d] = seed * if squared { 2. * r[d].0 } else { r[d].0 / dist };
+        out.combined[d] = out.normal[d] + point.map_or(0., |v| v[d]);
+        norm2 = norm2 + r[d] * r[d];
     }
+    // Keep the normalization residual when the two explicit seeds oppose.
+    // A rounded unit vector can otherwise leave a gain-sized ulp after cancellation.
+    let length = Pair(dist, 0.);
+    let norm = length + (norm2 - length * length) / Pair(2. * dist, 0.);
+    let point = point.filter(|v| v.iter().any(|&g| g != 0.));
     for i in 0..4 {
         let mut dot = Pair::default();
+        let mut explicit = Pair::default();
         for (d, &t) in x.iter().enumerate() {
-            dot = dot + r[d] * (Pair(p[i * x.len() + d], 0.) - Pair(t, 0.) - r[d]);
+            let delta = Pair(p[i * x.len() + d], 0.) - Pair(t, 0.) - r[d];
+            dot = dot + r[d] * delta;
+            if let Some(gy) = point {
+                explicit = explicit + Pair(gy[d], 0.) * delta;
+            }
         }
         let basis = (b[i][0] / mass[0]).0;
         out.row[i] = basis * w[i];
-        out.weights[i] = seed * (basis * if squared { 2. * dot.0 } else { dot.0 / dist });
+        out.weights[i] = if point.is_some() {
+            let distance = if squared {
+                Pair(2., 0.) * dot
+            } else {
+                dot / norm
+            };
+            let combined = explicit + Pair(seed, 0.) * distance;
+            if !combined.0.is_finite() {
+                return None;
+            }
+            basis * combined.0
+        } else {
+            seed * (basis * if squared { 2. * dot.0 } else { dot.0 / dist })
+        };
     }
     Some(out)
 }

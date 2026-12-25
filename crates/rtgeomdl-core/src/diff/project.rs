@@ -596,7 +596,7 @@ pub fn project_curve_distance_vjp(
 
             let gx_slot = &mut grad_x[local * dim..(local + 1) * dim];
             if let Some(env) =
-                super::cubic_envelope::refined(curve, u, target, grad_dist[idx], squared)
+                super::cubic_envelope::refined(curve, u, target, grad_dist[idx], squared, None)
             {
                 env.accumulate(gx_slot, &mut grad_p, grad_w.as_deref_mut());
                 continue;
@@ -1049,12 +1049,17 @@ pub fn project_curve_vjp(
             gc1.fill(0.0);
             let gx_slot = &mut grad_x[local * dim..(local + 1) * dim];
 
+            let gy = grad_points.map(|gp| &gp[idx * dim..(idx + 1) * dim]);
+            let mut point_accumulated = false;
             if let Some(gd_slice) = grad_dist {
-                if let Some(env) =
-                    super::cubic_envelope::refined(curve, u, target, gd_slice[idx], squared_dist)
-                {
-                    // Complete the envelope before adding point and IFT terms.
+                // Combine only normal point seeds with the envelope. A
+                // tangential seed needs the original joint IFT transpose.
+                let normal = gy.filter(|v| dot(v, &c1) == 0.0);
+                if let Some(env) = super::cubic_envelope::refined(
+                    curve, u, target, gd_slice[idx], squared_dist, normal,
+                ) {
                     env.accumulate(gx_slot, &mut grad_p, grad_w.as_deref_mut());
+                    point_accumulated = normal.is_some();
                 } else {
                     accumulate_envelope_distance(
                         gd_slice[idx],
@@ -1069,10 +1074,11 @@ pub fn project_curve_vjp(
             }
 
             let mut bar_u_tot = grad_u.map_or(0.0, |gu| gu[idx]);
-            if let Some(gp_slice) = grad_points {
-                let gy = &gp_slice[idx * dim..(idx + 1) * dim];
+            if let Some(gy) = gy {
                 for d in 0..dim {
-                    gc0[d] += gy[d];
+                    if !point_accumulated {
+                        gc0[d] += gy[d];
+                    }
                     bar_u_tot += gy[d] * c1[d];
                 }
             }
