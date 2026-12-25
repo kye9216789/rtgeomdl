@@ -555,3 +555,18 @@ def test_phase6_review_regressions_and_edge_cases():
     a_zero = rg.approx_local_cubic(pts_2d, max_error=0.0)
     assert float(np.max(a_zero.curve.project_points_batch(pts_2d).distances)) < 1e-11
 
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_approximate_curve_pin_inside_tiny_end_span(reverse):
+    # The endpoint parameter lies halfway across a tiny span. Its basis row
+    # has two equal entries even though it is close to the domain boundary.
+    u = np.array([5e-13, 2e-12, .5, 1.])
+    k = np.array([0., 0., 1e-12, .5, 1., 1.])
+    if reverse:
+        u, k = 1 - u[::-1], 1 - k[::-1]
+    x = np.arange(4.)[:, None]
+    design = BSpline.design_matrix(u, k, 1).toarray()
+    fit = rg.approximate_curve(x, 1, 4, params=u, knots=k)
+    np.testing.assert_allclose(fit.curve.ctrlpts, np.linalg.solve(design, x), atol=2e-14, rtol=2e-14)
+    np.testing.assert_allclose(fit.curve.eval_batch(u), x, atol=2e-14, rtol=2e-14)

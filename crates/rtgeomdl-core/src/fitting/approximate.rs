@@ -223,11 +223,11 @@ pub fn approximate_curve(
         None => approx_knots(degree, num_ctrlpts, &params)?,
     };
 
-    let half_dom = (0.5 * knots[num_ctrlpts] - 0.5 * knots[degree]).abs();
-    let dom_tol = 2e-12 * half_dom;
+    // Domain-relative proximity does not imply an identity basis row on
+    // a tiny end span. Interior parameters require actual point constraints.
     let can_direct_pin = is_clamped(&knots, degree)
-        && (params[0] - knots[degree]).abs() <= dom_tol
-        && (params[num_pts - 1] - knots[num_ctrlpts]).abs() <= dom_tol;
+        && params[0] == knots[degree]
+        && params[num_pts - 1] == knots[num_ctrlpts];
     if opts.pin_endpoints && !can_direct_pin {
         let constraints = vec![
             CurveConstraint::Point {
