@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from ._common import _to_f64_numpy
+from ._cubic_project import cubic_project
 
 
 def _dot(a, b):
@@ -123,20 +124,24 @@ def try_project(
 ):
     # The two-span layout has one C0 join. Bound FP64 intermediates
     # by the broadcast target count, rather than the input storage.
-    if degree not in (1, 2):
+    if degree not in (1, 2, 3):
         return None
-    split = controls.shape[-2] == 2 * degree + 1
-    if split:
-        if len(knots) != 3 * degree + 2 or not 0.125 <= knots[degree + 1] <= 0.875:
-            return None
-        internal = [knots[degree + 1]] * degree
-    else:
+    split = degree != 3 and controls.shape[-2] == 2 * degree + 1
+    if degree != 3:
         internal = []
-    if (
-        controls.shape[-2] != degree + 1 + len(internal)
-        or not 1 <= controls.shape[-1] <= 4
-        or not np.array_equal(
+        if split:
+            if len(knots) != 3 * degree + 2 or not 0.125 <= knots[degree + 1] <= 0.875:
+                return None
+            internal = [knots[degree + 1]] * degree
+        if controls.shape[-2] != degree + 1 + len(internal) or not np.array_equal(
             knots, [0.0] * (degree + 1) + internal + [1.0] * (degree + 1)
+        ):
+            return None
+    if (
+        not 1 <= controls.shape[-1] <= 4
+        or (
+            degree == 3
+            and (math.prod(batch) * targets.shape[-2] > 8192 or math.prod(batch) > 64)
         )
         or init is not None
         or tol is not None
@@ -167,7 +172,18 @@ def try_project(
     ok = open_curve.all() & (
         (x.abs() <= 256).all() & (p.abs() <= 256).all() & ((w >= 0.25) & (w <= 4)).all()
     )
-    if split:
+    if degree == 3:
+        result = cubic_project(
+            x,
+            points.expand(*batch, *points.shape[-2:]),
+            w.squeeze(-2).expand(*batch, points.shape[-2]),
+            knots,
+        )
+        if result is None:
+            return None
+        valid, width, (u, y, dist, row, dr, tangent, residual, active, h) = result
+        ok = ok & valid
+    elif split:
         mid = float(knots[degree + 1])
         first, left = _span(x, p[..., : degree + 1, :], w[..., : degree + 1], degree)
         second, right = _span(x, p[..., degree:, :], w[..., degree:], degree)
