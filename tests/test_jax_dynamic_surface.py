@@ -277,3 +277,63 @@ def test_minimum_normal_weight_pullback(swap, grid):
         np.testing.assert_array_equal(du, [128 * q])
         np.testing.assert_array_equal(dv, [0.0])
         np.testing.assert_array_equal(dw, [[-2 * q, 0.0], [2 * q, 0.0]])
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("ratio", [1.0, 2.0, 3.0])
+def test_separable_mass_slope(grid, swap, ratio):
+    h = 2.0**-8
+    d = 2.0 ** (-50 if jax.config.x64_enabled else -20)
+    k = [0.0, 0.0, h, h]
+    p = jnp.array([[4096.0, 4096.0], [0.0, d]])[..., None]
+    w = jnp.array([[1.0, ratio], [2.0, 2 * ratio]])
+    op = eval_surface_grid if grid else eval_surface
+
+    def f(u, v):
+        if swap:
+            return op(v, u, p.swapaxes(0, 1), k, k, 1, 1, w.T)
+        return op(u, v, p, k, k, 1, 1, w)
+
+    for t in (0.5, 0.625):
+        x = jnp.array([t * h, h / 4])
+        y = jnp.array([h / 2, h / 4, h] if grid else [h / 2, h / 4])
+        out, pull = jax.vjp(f, x, y)
+        # Row 1's rational mass times the column derivative at 1/2.
+        expected = 2 * t / (1 + t) * 4 * ratio / (1 + ratio) ** 2
+        for sign in (-1, 1):
+            q = sign * 2 * h / d
+            _, dv = _ready(pull(jnp.zeros_like(out).at[(0,) * out.ndim].set(q)))
+            np.testing.assert_allclose(
+                dv[0], 2 * sign * expected, rtol=8 * np.finfo(x.dtype).eps, atol=0.0
+            )
+            np.testing.assert_array_equal(dv[1:], 0.0)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+def test_relative_mass_controls(grid, swap):
+    h = 2.0**-8
+    k = [0.0, 0.0, h, h]
+    d = 2.0 ** (-50 if jax.config.x64_enabled else -20)
+    x = jnp.array([h / 2])
+    p = jnp.array([[1.0, 1.0], [3.0, 3.0]])[..., None]
+    op = eval_surface_grid if grid else eval_surface
+    for w11 in (6.0, 4.0):
+        w = jnp.array([[1.0, 3.0], [2.0, w11]])
+
+        def f(u, v):
+            if swap:
+                return op(v, u, p.swapaxes(0, 1), k, k, 1, 1, w.T)
+            return op(u, v, p, k, k, 1, 1, w)
+
+        out, pull = jax.vjp(f, x, x)
+        for sign in (-1, 1):
+            q = sign * 2 * h / d
+            du, dv = _ready(pull(jnp.full_like(out, q)))
+            # At midpoint the line masses are 4 and 2+w11.
+            den = 6 + w11
+            expected = np.array([8 * 4 * (2 + w11), 8 * (w11 - 6)]) * q / (h * den**2)
+            np.testing.assert_allclose(
+                [du[0], dv[0]], expected, atol=0.0, rtol=16 * np.finfo(x.dtype).eps
+            )

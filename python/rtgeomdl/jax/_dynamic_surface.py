@@ -32,6 +32,14 @@ def _in_domain(x, knots, degree):
     return jnp.all((x >= knots[degree]) & (x <= knots[-degree - 1]))
 
 
+def _mass_rate(weights, basis, derivative, axis):
+    """Log derivative of each line denominator, invariant to line scale."""
+    pivot = weights[..., :1, :] if axis == -2 else weights[..., :1]
+    relative = weights / pivot
+    # Sum of basis derivatives is zero. Equal weights give exact zero.
+    return (derivative * (relative - 1)).sum(axis) / (basis * relative).sum(axis)
+
+
 def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
     def evaluate(x, y, points, weights, *, slopes=False):
         i, ar = _local_rows(x, ku, pu, int(slopes))
@@ -56,22 +64,23 @@ def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
         if not slopes:
             return origin + delta
 
-        def partial(r, axis, edge):
-            # Differentiate each control line before reducing the other
-            # axis. A large offset on a neighboring line must not round
-            # away either a small displacement or a cancelling pair.
-            dr = r * local / denom
-            result = (dr[..., None] * (patch - edge)).sum(axis - 1)
+        def partial(r, axis, edge, basis, derivative):
+            # Split the quotient derivative into motion within each line
+            # and the changing normalized mass of the lines. Subtract a
+            # common log rate before multiplying by large line offsets:
+            # for separable weights the normalized masses are stationary.
+            diff = patch - edge
+            result = ((r * local / denom)[..., None] * diff).sum(axis - 1)
             if weights is not None:
-                # For each line restore its change in homogeneous mass
-                # times (line origin - surface). Center the weights too:
-                # the differentiated axis basis sums to zero.
-                dw = local - (local[..., :1, :] if axis == -2 else local[..., :1])
-                mass = (r * dw / denom).sum(axis)
+                rate = _mass_rate(local, basis, derivative, axis)
+                normalized = row / denom
+                within = (normalized[..., None] * diff).sum(axis - 1)
+                result -= within * rate[..., :1, None]
                 shift = (edge.squeeze(axis - 1) - origin[..., None, :]) - delta[
                     ..., None, :
                 ]
-                result = result + mass[..., None] * shift
+                mass = normalized.sum(axis) * (rate - rate[..., :1])
+                result += mass[..., None] * shift
             return result.sum(-2)
 
         edge_u = jnp.where(
@@ -84,8 +93,18 @@ def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
             patch[..., :1, :],
             patch[..., -1:, :],
         )
-        return partial(ar[1][:, :, None] * b[:, None, :], -2, edge_u), partial(
-            a[:, :, None] * br[1][:, None, :], -1, edge_v
+        return partial(
+            ar[1][:, :, None] * b[:, None, :],
+            -2,
+            edge_u,
+            a[:, :, None],
+            ar[1][:, :, None],
+        ), partial(
+            a[:, :, None] * br[1][:, None, :],
+            -1,
+            edge_v,
+            b[:, None, :],
+            br[1][:, None, :],
         )
 
     return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=False)
@@ -143,11 +162,13 @@ def _grid(u, v, p, w, ku, kv, pu, pv, fallback):
         da = ar[1][..., None] * wu
         dline = ((da / den)[..., None] * delta).sum(-3)
         if weights is not None:
-            dden = (ar[1][..., None] * (wu - wu[..., :1, :])).sum(-2)
-            dline = dline - mean.squeeze(-3) * (dden / den.squeeze(-2))[..., None]
+            rate = _mass_rate(wu, ar[0][..., None], ar[1][..., None], -2)
+            dline = dline - mean.squeeze(-3) * rate[..., None]
         du = ((b / total)[..., None] * dline[..., j, :]).sum(-2)
         if weights is not None:
-            du += ((br[0] * dden[..., j] / total)[..., None] * (offset - value)).sum(-2)
+            active = rate[..., j]
+            mass = (b / total) * (active - active[..., :1])
+            du += (mass[..., None] * (offset - value)).sum(-2)
         return du
 
     return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=True)
