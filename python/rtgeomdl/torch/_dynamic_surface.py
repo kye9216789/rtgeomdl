@@ -317,10 +317,12 @@ def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
         weight = w.double()
         ok = ok & ((weight >= 2.**-32) & (weight <= 2.**32)).all()
         if grid and u.numel() and v.numel():
-            # Below one relative ulp, subtracting the rounded value from
-            # the dominant control can erase the entire weight partial.
-            contrast = (weight.amin((-2, -1)) <=
-                        torch.finfo(torch.float64).eps * weight.amax((-2, -1))).any()
+            # Quotient subtraction can amplify FP64 roundoff by w_max/w_min
+            # even at interior samples. Switch to local origins when this
+            # factor alone can consume half the significand. This screens
+            # weight contrast, not arbitrary geometric cancellation.
+            limit = torch.finfo(torch.float64).eps ** 0.5
+            contrast = (weight.amin((-2, -1)) <= limit * weight.amax((-2, -1))).any()
         # Keep extreme coordinates on native for all grad modes.
         if p.dtype == torch.float64:
             ok = ok & ((magnitude == 0) | (magnitude >= 2.**-988)).all()

@@ -275,3 +275,61 @@ def test_grid_seed_bands_share_controls(device):
     dw, = torch.autograd.grad(y, w, seed)
     ref = u.new_tensor([[-2.**-1044, 0.], [2.**-1044, 0.]])
     torch.testing.assert_close(dw, ref, atol=0., rtol=0.)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_grid_quotient_conditioning(device, swap, reverse):
+    from fractions import Fraction
+
+    h = 2.**-30
+    k, l = np.array([0., 0., h, h]), np.array([0., 0., 1., 1.])
+    step = -1 if reverse else 1
+    v = torch.tensor([0.], device=device, dtype=torch.double, requires_grad=True)
+    # Differentiate C = D*b*t / (a*(1-t) + b*t) at the rounded inputs.
+    for e in (48, 49, 50, 51, 52, 53, 26, 27):
+        a, b, d = 2.**(32-e), 2.**32, h*2.**e
+        p = _leaf(v.new_tensor([0., d][::step])[:, None, None].expand(2, 2, 1))
+        w = _leaf(v.new_tensor([a, b][::step])[:, None].expand(2, 2))
+        for t in (.125, .5, np.nextafter(.875, 0.), .875, np.nextafter(.875, 1.), .9375):
+            u = v.new_tensor([h*(1-t if reverse else t)], requires_grad=True)
+            args = (v, u, p.transpose(0, 1), w.T, l, k) if swap else (u, v, p, w, k, l)
+            y = _try_surface(*args, 1, 1, grid=True)
+            assert y is not None
+            du, dv, dp, dw = torch.autograd.grad(y.sum(), (u, v, p, w))
+            x = Fraction(float(t))
+            A, B, D, H = map(Fraction, (a, b, d, h))
+            den = (1-x)*A + x*B
+            z = x*(1-x)*D/den**2
+            ref = [x*B*D/den, step*A*B*D/H/den**2, 0]
+            for pair in ([(1-x)*A/den, x*B/den], [-B*z, A*z]):
+                for value in pair[::step]:
+                    ref.extend([value, 0])
+            got = torch.cat([g.flatten() for g in (y, du, dv, dp, dw)])
+            torch.testing.assert_close(got, v.new_tensor(list(map(float, ref))), atol=0., rtol=2e-15)
+
+
+def test_grid_contrast_dispatch(device, monkeypatch):
+    from rtgeomdl.torch import _dynamic_surface as surface
+
+    calls = []
+    tiled = surface._contrast_grid
+
+    def observe(*args):
+        calls.append(True)
+        return tiled(*args)
+
+    monkeypatch.setattr(surface, "_contrast_grid", observe)
+    k = np.array([0., 0., 1., 1.])
+    u = torch.tensor([.125, .875], device=device, dtype=torch.double, requires_grad=True)
+    p = u.new_tensor([0., 1.])[:, None, None].expand(2, 2, 1)
+    boundary = 2.**-26
+    for low in (1., .5, np.nextafter(boundary, 1.), boundary, np.nextafter(boundary, 0.)):
+        calls.clear()
+        w = u.new_tensor([low, 1.])[:, None].expand(2, 2)
+        y = _try_surface(u, u, p, w, k, k, 1, 1, grid=True)
+        assert y is not None
+        assert len(calls) == int(low <= boundary)
+        den = (1-u)*low + u
+        torch.testing.assert_close(y[..., 0], (u/den)[:, None].expand(2, 2),
+                                   atol=0., rtol=2e-15)
