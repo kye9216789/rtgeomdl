@@ -45,7 +45,8 @@ types. A tensor on an accelerator alone does not establish device residency.
   [dynamic JAX curves and surfaces](jax.md#dynamic-evaluation) use JAX operations and
   a conditional validation branch. Eligible [dynamic CUDA
   curves](torch.md#dynamic-evaluation) compute values and VJPs on device
-  after a synchronous validation check.
+  after a synchronous validation check. Eligible [CUDA curve projections](torch.md#cuda-curve-projection)
+  also run on device with a scalar decision per pass.
 - **Host setup** builds an operator on the CPU before constructing framework
   tensors. Subsequent multiplies follow framework device and sparse support.
 - **Framework** describes the callable returned after JAX host basis setup.

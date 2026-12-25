@@ -366,6 +366,29 @@ For example, targets `(4, 1, N, D)` and curves `(3, M, D)` produce distances `(4
 
 - `NotImplementedError` — When backward runs with `create_graph=True`.
 
+#### CUDA curve projection
+
+With default tolerances, 64 iterations allowed and no initial guess, eager
+`project_curve` and `project_curve_distance` can solve changing target batches
+on CUDA in float64. The bounded path accepts float32 or float64 open, clamped
+linear and quadratic Bézier curves on [0, 1], including two pieces joined at
+a knot of multiplicity equal to the degree in [0.125, 0.875]. It screens
+dimensions 1–4, up to 262144 broadcast targets, coordinates of magnitude at
+most 256, weights in [0.25, 4] and span chords of length at least 0.25.
+
+The linear solve is analytic. Quadratics use a Bernstein sign or monotonicity
+check and eight safeguarded-by-clamping Newton steps followed by a stationarity
+or strict endpoint check. A failed check, near contact, a winning join or a
+near tie sends the whole call to the native solver. Each accepted forward
+and first-order backward reads one scalar decision on the host. Nonfinite
+pullbacks delegate to native diagnostics.
+
+Explicit starts, custom settings and other layouts retain the native search.
+A local stationary point need not minimize distance globally. The Torch
+tuple omits native convergence flags. When the iteration budget runs out,
+the native stationary-point derivative can differ from differentiating the
+finite sequence of iterations.
+
 ### Differentiable Linear Least-Squares Fitting
 
 ::: rtgeomdl.torch.fit_curve_lsq
