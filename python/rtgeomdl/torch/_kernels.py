@@ -412,6 +412,31 @@ def _block_bmm_bwd_impl(
     b_total = math.prod(batch)
     bd = b_total * dim
     g_reordered = grad_out.movedim(-2, 0) if k1 == 1 else grad_out.movedim((-3, -2), (0, 1))
+    if (
+        pad
+        and perm is None
+        and k1 > 1
+        and b_total > 1
+        and grad_out.device.type == "cpu"
+        and grad_out.dtype == torch.float32
+        and grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST
+        and not torch._C._functorch.is_legacy_batchedtensor(grad_out)
+        and (g_reordered.is_contiguous() or grad_out.is_contiguous())
+    ):
+        # Consume sample-major jets as-is. For batch-major cotangents,
+        # group samples within channels before the transposed product.
+        if g_reordered.is_contiguous():
+            g = g_reordered.view(n_samples * k1, bd)
+        else:
+            g = grad_out.movedim(-1, -3).contiguous().view(bd, n_samples * k1).T
+        # A short final product avoids padding the entire cotangent.
+        full = k_blk - 1
+        stop = full * cm * k1
+        dx = g.new_empty((k_blk, w_max, bd))
+        torch.bmm(bt[:full], g[:stop].view(full, cm * k1, bd), out=dx[:full])
+        torch.mm(bt[-1, :, : (cm - pad) * k1], g[stop:], out=dx[-1])
+        gf = _scatter_bmm_grad(dx, win_flat, win_starts, n_ctrl, k_blk, w_max, bd, grad_out)
+        return gf.view(n_ctrl, *batch, dim).movedim(0, -2).contiguous()
     if perm is None and pad == 0 and g_reordered.is_contiguous():
         dx = torch.bmm(bt, g_reordered.view(k_blk, cm * k1, bd))
         gf = _scatter_bmm_grad(dx, win_flat, win_starts, n_ctrl, k_blk, w_max, bd, grad_out)

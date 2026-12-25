@@ -112,3 +112,45 @@ def test_unbind_benchmark_preserves_weighted_loss_and_control_gradient(dtype):
         torch.testing.assert_close(loss, expected_loss, rtol=tol, atol=0)
         scale = expected_grad.abs().amax(dim=1, keepdim=True)
         torch.testing.assert_close(grad / scale, expected_grad / scale, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("sample_major", [False, True])
+def test_cpu_padded_jet_vjp_without_full_padding(monkeypatch, sample_major):
+    """A partial final window must consume only the available cotangent rows."""
+    from scipy.interpolate import BSpline
+
+    m, n = 256, 263
+    knots = np.r_[np.zeros(5), np.linspace(0, 1, m - 4), np.ones(5)]
+    params = np.linspace(0, 1, n)
+    layer = NurbsCurveLayer(
+        knots, 5, params, deriv_order=2, dtype=torch.float32, block_basis=True
+    )
+    count, rows, _, _ = layer._bmm_meta
+    assert (count - 1) * rows < n < count * rows
+    rng = torch.Generator().manual_seed(234)
+    x = torch.randn(2, 3, m, 7, generator=rng, requires_grad=True)
+    y = layer(x)
+    seed = torch.randn(y.shape, generator=rng)
+    if sample_major:
+        seed = seed.movedim((2, 3), (0, 1)).contiguous().movedim((0, 1), (2, 3))
+    seed.requires_grad_()
+
+    def reject_padding(*args, **kwargs):
+        pytest.fail("padded CPU jet materialized a full padded cotangent")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.nn.functional, "pad", reject_padding)
+        (vjp,) = torch.autograd.grad(y, x, seed, create_graph=True)
+    direction = torch.randn(x.shape, generator=rng)
+    (jvp,) = torch.autograd.grad(vjp, seed, direction)
+
+    spline = BSpline(knots, np.eye(m), 5)
+    basis = torch.from_numpy(np.stack([spline(params, nu=k) for k in range(3)], axis=1))
+    expected_vjp = torch.einsum("nkm,abnkd->abmd", basis, seed.double())
+    expected_jvp = torch.einsum("nkm,abmd->abnkd", basis, direction.double())
+    # Allow FP32 rounding across overlapping windows without mixing channels
+    # or derivative orders when scaling near-zero entries.
+    tol = 16 * torch.finfo(torch.float32).eps
+    for actual, expected, axis in ((vjp, expected_vjp, -2), (jvp, expected_jvp, -3)):
+        scale = expected.abs().amax(dim=axis, keepdim=True)
+        torch.testing.assert_close(actual.double() / scale, expected / scale, rtol=tol, atol=tol)
