@@ -337,3 +337,28 @@ def test_relative_mass_controls(grid, swap):
             np.testing.assert_allclose(
                 [du[0], dv[0]], expected, atol=0.0, rtol=16 * np.finfo(x.dtype).eps
             )
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("ratio", [1.0, 3.0])
+def test_small_channel_sum(grid, swap, ratio):
+    h = 2.0**-8
+    k = [0.0, 0.0, h, h]
+    p = jnp.broadcast_to(jnp.array([0.0, h / 2])[:, None, None], (2, 2, 2))
+    w = jnp.array([[1.0, ratio], [1.0, ratio]])
+    op = eval_surface_grid if grid else eval_surface
+
+    def f(u, v):
+        if swap:
+            return op(v, u, p.swapaxes(0, 1), k, k, 1, 1, w.T)
+        return op(u, v, p, k, k, 1, 1, w)
+
+    x = jnp.array([h / 2, h / 4])
+    y = jnp.array([0.0, h / 4, h] if grid else [0.0, h / 4])
+    out, pull = jax.vjp(f, x, y)
+    for sign in (-1, 1):
+        q = sign * float(np.finfo(x.dtype).tiny)
+        du, dv = _ready(pull(jnp.zeros_like(out).at[(0,) * (out.ndim - 1)].set(q)))
+        np.testing.assert_array_equal(du, [q, 0.0])
+        np.testing.assert_array_equal(dv, 0.0)

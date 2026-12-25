@@ -201,14 +201,16 @@ def _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, *, grid):
         # Form UV partials before the seed. Differentiating the basis
         # recurrence backwards can lose a stationary column or a tiny seed.
         dx, dy = evaluate(*args, slopes=True)
-        reduce_axes = (*range(seed.ndim - 2), -1)
-        if grid:
-            batch_axes = tuple(range(seed.ndim - 3))
-            du = (seed * dx).sum((*batch_axes, -2, -1))
-            dv = (seed * dy).sum((*batch_axes, -3, -1))
-        else:
-            du = (seed * dx).sum(reduce_axes)
-            dv = (seed * dy).sum(reduce_axes)
+
+        def parameter_pull(g):
+            if grid:
+                batch_axes = tuple(range(g.ndim - 3))
+                return (g * dx).sum((*batch_axes, -2, -1)), (g * dy).sum(
+                    (*batch_axes, -3, -1)
+                )
+            axes = (*range(g.ndim - 2), -1)
+            return (g * dx).sum(axes), (g * dy).sum(axes)
+
         _, pull = jax.vjp(lambda p, w: evaluate(x, y, p, w), points, weights)
         # Separate extreme seeds before contracting with displacements.
         # Scaling an entire array could erase an unrelated small channel.
@@ -233,14 +235,16 @@ def _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, *, grid):
             _admit(jnp.all(~large)), lambda _: regular, combine_high, None
         )
 
-        def combine_low(_):
-            low = pull(jnp.where(tiny, seed * 2.0**shift, 0.0))
-            return jax.tree_util.tree_map(lambda a, b: a + b * 2.0**-shift, result, low)
+        # Preserve the lift through every channel and sample reduction:
+        # individually subnormal terms can have a normal aggregate.
+        normal = (*parameter_pull(jnp.where(tiny, 0.0, seed)), *result)
 
-        dp, dw = jax.lax.cond(
-            _admit(jnp.all(~tiny)), lambda _: result, combine_low, None
-        )
-        return du, dv, dp, dw
+        def combine_low(_):
+            lifted = jnp.where(tiny, seed * 2.0**shift, 0.0)
+            low = (*parameter_pull(lifted), *pull(lifted))
+            return jax.tree_util.tree_map(lambda a, b: a + b * 2.0**-shift, normal, low)
+
+        return jax.lax.cond(_admit(jnp.all(~tiny)), lambda _: normal, combine_low, None)
 
     device.defvjp(forward, backward)
     return jax.lax.cond(_admit(jax.lax.stop_gradient(ok)), device, fallback, u, v, p, w)
