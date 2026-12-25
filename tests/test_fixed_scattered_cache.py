@@ -67,3 +67,20 @@ def test_cache_limit_and_determinism():
         assert torch.equal(a, b)
     finally:
         torch.use_deterministic_algorithms(old, warn_only=warn)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Metal unavailable")
+def test_deterministic_mps_keeps_chunked_path():
+    model = layer(device="mps")
+    p = torch.ones(16, 16, 3, device="mps", requires_grad=True)
+    old = torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        model._scatter_basis.fill_(float("nan"))
+        y = model(p)
+        torch.testing.assert_close(y, torch.ones_like(y))
+        a, b = [torch.autograd.grad(model(p).sum(), p)[0] for _ in range(2)]
+        assert torch.equal(a, b)
+    finally:
+        torch.use_deterministic_algorithms(old, warn_only=warn)

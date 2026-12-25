@@ -562,6 +562,7 @@ class NurbsCurveLayer(nn.Module):
 
 
 class NurbsSurfaceLayer(nn.Module):
+    _scatter_basis: Tensor | None
     u_indices: Tensor
     u_vals: Tensor
     v_indices: Tensor
@@ -662,20 +663,23 @@ class NurbsSurfaceLayer(nn.Module):
             or m * n * self.u_vals.element_size() > 16 * 1024**2
         ):
             return
-        basis = np.zeros(
-            (m, n), dtype=np.float64 if dtype == torch.float64 else np.float32
-        )
-        # Bound construction temporaries even for high degrees.
-        for start in range(0, m, 1024):
-            rows = slice(start, start + 1024)
+        basis = self._scatter_rows(0, m, np.float64 if dtype == torch.float64 else np.float32)
+        with torch.inference_mode(False):
+            self._scatter_basis = torch.from_numpy(basis).to(device=dev)
+
+    def _scatter_rows(self, start: int, end: int, dtype: npt.DTypeLike) -> np.ndarray:
+        basis = np.zeros((end - start, self.num_ctrlpts_u * self.num_ctrlpts_v), dtype=dtype)
+        # Each band contains distinct control indices. Limit temporary products
+        # to one block even when caching all rows.
+        for offset in range(start, end, 1024):
+            rows = slice(offset, min(offset + 1024, end))
             cols = (
                 self._u_indices_np[rows, :, None] * self.num_ctrlpts_v
                 + self._v_indices_np[rows, None, :]
             )
             values = self._u_vals_f64[rows, :, None] * self._v_vals_f64[rows, None, :]
-            basis[rows][np.arange(len(cols))[:, None, None], cols] = values
-        with torch.inference_mode(False):
-            self._scatter_basis = torch.from_numpy(basis).to(device=dev)
+            basis[np.arange(offset - start, rows.stop - start)[:, None, None], cols] = values
+        return basis
 
     def _install_grid_plans(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
         self._plan_dtype = buf_dtype
@@ -936,16 +940,7 @@ class NurbsSurfaceLayer(nn.Module):
         chunks: list[Tensor] = []
         for s in range(0, m, chunk_m):
             e = min(m, s + chunk_m)
-            cm = e - s
-            u_i = self._u_indices_np[s:e]
-            v_i = self._v_indices_np[s:e]
-            u_v = self._u_vals_f64[s:e]
-            v_v = self._v_vals_f64[s:e]
-            flat_i = (u_i[:, :, None] * nv + v_i[:, None, :]).reshape(cm, -1)
-            outer_w = (u_v[:, :, None] * v_v[:, None, :]).reshape(cm, -1)
-            dense_np = np.zeros((cm, n_flat), dtype=np.float64)
-            rows = np.arange(cm, dtype=np.int64)[:, None]
-            np.add.at(dense_np, (rows, flat_i), outer_w)
+            dense_np = self._scatter_rows(s, e, np.float64)
             dense = _buffer_from_numpy(dense_np, dev, dtype)
             chunks.append(_matmul_left2d_no_autocast(dense, flat_field, guard_autocast))
         return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-2)
