@@ -1398,15 +1398,24 @@ impl JetBounds {
         }
     }
 
-    // The multiplier and divisor are nonnegative and positive respectively.
     fn mul(self, b: Self) -> Self {
+        // A factor is a positive degree or a difference of point inputs.
+        // Such a difference has a fixed sign (equal inputs give exact zero).
+        // Outside the selected span, negate both operands for a negative
+        // factor so endpoint selection still uses a nonnegative multiplier.
+        let (a, b) = if b.hi.m < 0. {
+            (self.neg(), b.neg())
+        } else {
+            (self, b)
+        };
+        debug_assert!(b.lo.m >= 0.);
         let product = |x: ScaledF64, up| {
             let y = if up == (x.m >= 0.) { b.hi } else { b.lo };
             Self::outward(x.m * y.m, x.e + y.e, up)
         };
         Self {
-            lo: product(self.lo, false),
-            hi: product(self.hi, true),
+            lo: product(a.lo, false),
+            hi: product(a.hi, true),
         }
     }
 
@@ -1529,18 +1538,12 @@ fn recover_higher_derivatives(
     {
         return;
     }
-    // Nonnegative value factors are guaranteed only in the selected span.
-    let bounds = (knots[span]..=knots[span + 1])
-        .contains(&u)
-        .then(|| overflow_bounds(first, degree, knots, u, du));
+    let bounds = overflow_bounds(first, degree, knots, u, du);
     for j in 2 * stride..(du + 1) * stride {
         if !ders[j].is_finite() {
-            ders[j] = bounds
-                .as_ref()
-                .and_then(|b| b[j].certified())
-                .unwrap_or_else(|| {
-                    exact_component(first, degree, knots, u, j % stride, j / stride)
-                });
+            ders[j] = bounds[j].certified().unwrap_or_else(|| {
+                exact_component(first, degree, knots, u, j % stride, j / stride)
+            });
         }
     }
 }
@@ -2563,6 +2566,49 @@ pub fn hodograph_matrix_csr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_knot_factor_reverses_interval_order() {
+        let factor = JetBounds {
+            lo: ScaledF64::from_f64(-4.),
+            hi: ScaledF64::from_f64(-2.),
+        };
+        for (lo, hi, min, max) in [
+            (2., 3., -12., -4.),
+            (-3., -2., 4., 12.),
+            (-3., 2., -8., 12.),
+        ] {
+            let product = JetBounds {
+                lo: ScaledF64::from_f64(lo),
+                hi: ScaledF64::from_f64(hi),
+            }
+            .mul(factor);
+            assert!(product.lo.to_f64() <= min);
+            assert!(product.hi.to_f64() >= max);
+        }
+    }
+
+    #[test]
+    fn extrapolated_bernstein_bounds_preserve_signed_factors() {
+        // For a cubic on [0, 3x], B'' in units of 6/(3x)^2 is
+        // [1-t, 3t-2, 1-3t, t]. Evaluate the same polynomial on both sides.
+        for x in [2.0_f64.powi(-540), f64::from_bits(1 << 43)] {
+            let h = 3. * x;
+            let knots = [0., 0., 0., 0., h, h, h, h];
+            for (u, sign) in [(-x, 1.), (h + x, -1.)] {
+                let bounds = overflow_bounds(0, 3, &knots, u, 2);
+                let jet = ders_basis_funs(3, u, 3, 2, &knots).unwrap();
+                for (j, s) in [sign, -sign, sign, -sign].into_iter().enumerate() {
+                    let expected = s * f64::INFINITY;
+                    assert_eq!(bounds[8 + j].certified(), Some(expected));
+                    assert_eq!(jet[8 + j], expected);
+                    let b = bounds[8 + j];
+                    assert!(!b.lo.larger_abs(b.hi) || s < 0.);
+                    assert!(!b.hi.larger_abs(b.lo) || s > 0.);
+                }
+            }
+        }
+    }
 
     #[test]
     fn mixed_span_certifies_overflows_and_resolves_uncertain_signs() {
