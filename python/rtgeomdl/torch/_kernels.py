@@ -387,8 +387,9 @@ def _block_bmm_bwd_impl(
         and b_total > 1
         and grad_out.device.type == "cpu"
         and grad_out.dtype == torch.float32
-        and grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST
+        # Reject tracing before reading nbytes, which needs concrete sizes.
         and not _needs_batch_safe_bmm(grad_out)
+        and grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST
         and (g_reordered.is_contiguous() or grad_out.is_contiguous())
     ):
         # Consume sample-major jets as-is. For batch-major cotangents,

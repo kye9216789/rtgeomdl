@@ -183,7 +183,9 @@ def test_fullgraph_cpu_block_batched_cotangents(controls, samples, order, dtype)
     # Separate scales per derivative order for outputs and per seed/channel
     # for the transpose. The second derivatives scale as the inverse span squared.
     tol = 16 * torch.finfo(dtype).eps
-    for call in (layer, torch.vmap(layer), torch.compile(layer, backend="aot_eager", fullgraph=True)):
+    # Symbolic batch and channel sizes must also work with the partial window.
+    compiled = torch.compile(layer, backend="aot_eager", fullgraph=True, dynamic=True)
+    for call in (layer, torch.vmap(layer), compiled):
         y = call(x)
         (single,) = torch.autograd.grad(y, x, vectors[0], retain_graph=True)
         (batched,) = torch.autograd.grad(y, x, vectors, is_grads_batched=True)
