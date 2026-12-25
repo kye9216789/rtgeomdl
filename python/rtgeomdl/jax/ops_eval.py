@@ -10,6 +10,7 @@ import numpy.typing as npt
 
 from rtgeomdl._core import (
     NurbsCurve,
+    NurbsError,
     NurbsSurface,
     curve_eval_ders_vjp,
     curve_eval_ders_vjp_batch,
@@ -758,8 +759,12 @@ def eval_surface_grid(
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
     nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
+    if dim == 0:
+        raise NurbsError("spatial dimension must be at least 1, got 0")
     out_shape = (*batch, mu, mv, dim)
-    if batch and math.prod(batch) == 0:
+    # A zero-sized pure_callback result can be elided even when the other
+    # axis still has parameters to validate.
+    if mu == 0 or mv == 0 or math.prod(batch) == 0:
         _check_empty_surface_jax(
             us, vs, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
         )
