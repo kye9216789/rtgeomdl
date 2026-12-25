@@ -337,6 +337,21 @@ pub(crate) fn fairness_sqrt_rows(
     degree: usize,
     num_ctrlpts: usize,
 ) -> Result<(Vec<f64>, usize), NurbsError> {
+    let (bands, starts) = fairness_sqrt_bands(knots, degree, num_ctrlpts)?;
+    let mut rows = vec![0.0; starts.len() * num_ctrlpts];
+    for (r, &first) in starts.iter().enumerate() {
+        let start = r * num_ctrlpts + first;
+        let src = r * (degree + 1);
+        rows[start..start + degree + 1].copy_from_slice(&bands[src..src + degree + 1]);
+    }
+    Ok((rows, starts.len()))
+}
+
+pub(crate) fn fairness_sqrt_bands(
+    knots: &[f64],
+    degree: usize,
+    num_ctrlpts: usize,
+) -> Result<(Vec<f64>, Vec<usize>), NurbsError> {
     if num_ctrlpts == 0 {
         return Err(NurbsError::EmptyControlPoints);
     }
@@ -348,7 +363,7 @@ pub(crate) fn fairness_sqrt_rows(
         });
     }
     if degree <= 1 {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let req_order = degree - 1;
@@ -359,19 +374,15 @@ pub(crate) fn fairness_sqrt_rows(
     let mut basis_scratch = DersBasisScratch::new(degree);
     let d2_off = 2 * (degree + 1);
     let mut rows: Vec<f64> = Vec::new();
-    let mut n_rows = 0usize;
+    let mut starts = Vec::new();
 
     let mut push_node = |span: usize, u: f64, w_quad: f64| {
         let sqrt_w = w_quad.sqrt();
         let col_start = span - degree;
         ders_basis_funs_with_scratch(span, u, degree, 2, knots, &mut ders, &mut basis_scratch);
         let d2 = &ders[d2_off..d2_off + degree + 1];
-        let base = rows.len();
-        rows.resize(base + num_ctrlpts, 0.0);
-        for (i, &di) in d2.iter().enumerate() {
-            rows[base + col_start + i] = sqrt_w * di;
-        }
-        n_rows += 1;
+        starts.push(col_start);
+        rows.extend(d2.iter().map(|&di| sqrt_w * di));
     };
 
     for span in degree..num_ctrlpts {
@@ -403,7 +414,7 @@ pub(crate) fn fairness_sqrt_rows(
         }
     }
 
-    Ok((rows, n_rows))
+    Ok((rows, starts))
 }
 
 /// A run of short supports of the second derivative basis. On its

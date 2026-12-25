@@ -8,7 +8,8 @@ use crate::error::NurbsError;
 use crate::fitting::normalize_data;
 use crate::knot::{approx_knots, average_knots, is_clamped, validate_knot_vector};
 use crate::linalg::{
-    check_schoenberg_whitney, collocation_banded, fairness_matrix_banded, fairness_sqrt_rows,
+    check_schoenberg_whitney, collocation_banded, fairness_matrix_banded,
+    fairness_sqrt_bands, BandedQr,
     normal_equations_banded, BandedCholesky, BandedLu, LinalgPar, SymBandedMatrix, ThinQrPlan,
 };
 use crate::param::{
@@ -17,6 +18,35 @@ use crate::param::{
 };
 use crate::quad::gauss_legendre_half_rule;
 use crate::surface::NurbsSurface;
+
+#[derive(Debug, Clone)]
+enum PinnedFactor {
+    Dense(ThinQrPlan),
+    Local(BandedQr),
+}
+
+impl PinnedFactor {
+    fn solve_lstsq(&self, rhs: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
+        match self {
+            Self::Dense(qr) => qr.solve_lstsq(rhs, dim),
+            Self::Local(qr) => Ok(qr.solve_lstsq(rhs, dim)),
+        }
+    }
+
+    fn apply_q_inv_rt(&self, seed: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
+        match self {
+            Self::Dense(qr) => qr.apply_q_inv_rt(seed, dim),
+            Self::Local(qr) => Ok(qr.transpose(seed, dim)),
+        }
+    }
+
+    fn solve_normal_multi(&self, seed: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
+        match self {
+            Self::Dense(qr) => qr.solve_normal_multi(seed, dim),
+            Self::Local(qr) => Ok(qr.solve_normal(seed, dim)),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum CurveLsqSolver {
@@ -33,7 +63,7 @@ enum CurveLsqSolver {
     },
     PinnedQr {
         pivots: Vec<EndpointPivot>,
-        qr: Option<ThinQrPlan>,
+        qr: Option<PinnedFactor>,
         total_rows: usize,
         col0: Vec<f64>,
         col_last: Vec<f64>,
@@ -275,11 +305,12 @@ fn build_stacked_qr_solver(
     let m = params.len();
     let n = num_ctrlpts - 1;
     let p1 = degree + 1;
-    let (f_rows_data, f_nrows) = if smoothing_lambda > 0.0 {
-        fairness_sqrt_rows(knots, degree, num_ctrlpts)?
+    let (f_rows_data, starts) = if smoothing_lambda > 0.0 {
+        fairness_sqrt_bands(knots, degree, num_ctrlpts)?
     } else {
-        (Vec::new(), 0)
+        (Vec::new(), Vec::new())
     };
+    let f_nrows = starts.len();
     let sqrt_lam = smoothing_lambda.sqrt();
     let total_rows = m + f_nrows;
 
@@ -296,7 +327,13 @@ fn build_stacked_qr_solver(
         }
         let n_int = num_ctrlpts - 2;
         let last_cp = num_ctrlpts - 1;
-        let mut a_int = vec![0.0_f64; total_rows * n_int];
+        let mut a_int = Vec::new();
+        let mut bands = Vec::new();
+        if pivots.is_empty() {
+            a_int.resize(total_rows * n_int, 0.0);
+        } else {
+            bands.reserve(total_rows);
+        }
         let mut col0 = vec![0.0_f64; total_rows];
         let mut col_last = vec![0.0_f64; total_rows];
         let mut row = vec![0.0; num_ctrlpts];
@@ -304,34 +341,54 @@ fn build_stacked_qr_solver(
         let mut right = vec![0.0_f64; p1];
         let mut hint = degree;
         for k in 0..total_rows {
-            let scale = if k < m {
-                if point_weights.is_some_and(|w| w[k] == 0.0) {
-                    continue;
-                }
+            let (first, scale) = if k < m {
                 let u = params[k];
                 let span = find_span_from_hint(n, degree, u, knots, hint);
                 hint = span;
-                row.fill(0.0);
                 basis_funs_unchecked(
                     span, u, degree, knots, &mut row[span - degree..=span], &mut left, &mut right,
                 );
-                point_weights.map_or(1.0, |ws| ws[k].sqrt())
+                (span - degree, point_weights.map_or(1.0, |ws| ws[k].sqrt()))
             } else {
-                let start = (k - m) * num_ctrlpts;
-                row.copy_from_slice(&f_rows_data[start..start + num_ctrlpts]);
-                sqrt_lam
+                let first = starts[k - m];
+                let src = (k - m) * p1;
+                row[first..first + p1].copy_from_slice(&f_rows_data[src..src + p1]);
+                (first, sqrt_lam)
             };
+            let mut lo = first;
+            let mut hi = first + p1;
             for pivot in &pivots {
-                pivot.transpose(&mut row, 1);
+                if row[pivot.pivot] != 0.0 || row[pivot.boundary] != 0.0 {
+                    pivot.transpose(&mut row, 1);
+                    lo = lo.min(pivot.pivot).min(pivot.boundary);
+                    hi = hi.max(pivot.pivot + 1).max(pivot.boundary + 1);
+                    for (j, &v) in pivot.row.iter().enumerate() {
+                        if v != 0.0 {
+                            lo = lo.min(j);
+                            hi = hi.max(j + 1);
+                        }
+                    }
+                }
             }
             col0[k] = scale * row[0];
             col_last[k] = scale * row[last_cp];
-            let dst = &mut a_int[k * n_int..(k + 1) * n_int];
-            for (out, &a) in dst.iter_mut().zip(&row[1..last_cp]) {
-                *out = scale * a;
+            let free = &row[lo.max(1)..hi.min(last_cp)];
+            let start = lo.max(1) - 1;
+            if pivots.is_empty() {
+                let base = k * n_int + start;
+                for (out, &a) in a_int[base..base + free.len()].iter_mut().zip(free) {
+                    *out = scale * a;
+                }
+            } else {
+                bands.push((k, start, free.iter().map(|a| a * scale).collect()));
             }
+            row[lo..hi].fill(0.0);
         }
-        let qr = ThinQrPlan::factor(&a_int, total_rows, n_int, LinalgPar::Seq)?;
+        let qr = if pivots.is_empty() {
+            PinnedFactor::Dense(ThinQrPlan::factor(&a_int, total_rows, n_int, LinalgPar::Seq)?)
+        } else {
+            PinnedFactor::Local(BandedQr::factor(bands, n_int)?)
+        };
         Ok(CurveLsqSolver::PinnedQr {
             pivots,
             qr: Some(qr),
@@ -359,8 +416,9 @@ fn build_stacked_qr_solver(
             }
         }
         for r in 0..f_nrows {
-            let f_row = &f_rows_data[r * num_ctrlpts..(r + 1) * num_ctrlpts];
-            let dst = &mut a_mat[(m + r) * num_ctrlpts..(m + r + 1) * num_ctrlpts];
+            let f_row = &f_rows_data[r * p1..(r + 1) * p1];
+            let base = (m + r) * num_ctrlpts + starts[r];
+            let dst = &mut a_mat[base..base + p1];
             for (d_slot, &fv) in dst.iter_mut().zip(f_row.iter()) {
                 *d_slot = sqrt_lam * fv;
             }
