@@ -534,7 +534,13 @@ pub fn approximate_surface(
         options.smoothing_lambda,
     )?;
     let mut ctrlpts = transpose_uv(&p_transposed, num_ctrlpts_v, num_ctrlpts_u, dim);
-    norm.unscale_ctrlpts(&mut ctrlpts);
+    norm.unscale_lsq_surface(
+        &mut ctrlpts,
+        grid,
+        num_ctrlpts_v,
+        nv_pts,
+        [[options.pin_endpoints; 2]; 2],
+    );
 
     let surface = NurbsSurface::new(
         degree_u,

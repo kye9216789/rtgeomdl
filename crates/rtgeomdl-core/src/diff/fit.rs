@@ -866,7 +866,7 @@ impl CurveLsqDiffPlan {
             smoothing_lambda,
         )?;
         let mut ctrlpts = plan.solve_raw(&norm.points, dim)?;
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_curve(&mut ctrlpts, points, plan.pinned_rows());
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
         let curve = NurbsCurve::new(degree, dim, ctrlpts, knots, None)?;
         Ok((plan, curve))
@@ -905,6 +905,18 @@ impl CurveLsqDiffPlan {
     #[inline]
     pub fn smoothing_lambda(&self) -> f64 {
         self.smoothing_lambda
+    }
+
+    fn pinned_rows(&self) -> [bool; 2] {
+        // A square interpolation plan accepts parameters within a domain
+        // tolerance. Only an exact boundary row is an identity constraint.
+        if self.pin_endpoints && matches!(self.solver, CurveLsqSolver::DirectInterpolate(_)) {
+            return [
+                self.params[0] == self.knots[self.degree],
+                self.params[self.num_points - 1] == self.knots[self.num_ctrlpts],
+            ];
+        }
+        [self.pin_endpoints; 2]
     }
 
     pub(crate) fn solve_raw(&self, points: &[f64], n_rhs: usize) -> Result<Vec<f64>, NurbsError> {
@@ -1042,7 +1054,7 @@ impl CurveLsqDiffPlan {
             });
         }
         let mut ctrlpts = self.solve_raw(&norm.points, dim)?;
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_curve(&mut ctrlpts, points, self.pinned_rows());
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
         Ok(ctrlpts)
     }
@@ -1705,7 +1717,13 @@ impl SurfaceLsqDiffPlan {
         let r_t = transpose_uv(&r_buf, num_ctrlpts_u, nv_pts, dim);
         let p_t = plan.plan_v.solve_raw(&r_t, num_ctrlpts_u * dim)?;
         let mut ctrlpts = transpose_uv(&p_t, num_ctrlpts_v, num_ctrlpts_u, dim);
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_surface(
+            &mut ctrlpts,
+            grid,
+            num_ctrlpts_v,
+            nv_pts,
+            [plan.plan_u.pinned_rows(), plan.plan_v.pinned_rows()],
+        );
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
 
         let surface = NurbsSurface::new(
@@ -1803,7 +1821,13 @@ impl SurfaceLsqDiffPlan {
         let r_t = transpose_uv(&r_buf, nu_ctrl, nv_pts, dim);
         let p_t = self.plan_v.solve_raw(&r_t, nu_ctrl * dim)?;
         let mut ctrlpts = transpose_uv(&p_t, nv_ctrl, nu_ctrl, dim);
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_surface(
+            &mut ctrlpts,
+            grid,
+            nv_ctrl,
+            nv_pts,
+            [self.plan_u.pinned_rows(), self.plan_v.pinned_rows()],
+        );
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
         Ok(ctrlpts)
     }

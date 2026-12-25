@@ -1,7 +1,7 @@
 use crate::basis::{basis_funs_into, ders_basis_funs_into, find_span};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
-use crate::fitting::interpolate::interpolate_curve;
+use crate::fitting::interpolate::{interpolate_curve, interpolate_multi};
 use crate::fitting::reduce::remove_knots_bounded_with_errors;
 use crate::fitting::{compute_eval_errors, normalize_data, scaled_max_rms, FitOptions, FitResult};
 use crate::knot::{approx_knots, is_clamped, unique_knots_and_mults, validate_knot_vector};
@@ -199,15 +199,11 @@ pub fn approximate_curve(
     };
 
     if num_pts == num_ctrlpts && opts.smoothing_lambda == 0.0 && custom_knots.is_none() {
-        let curve = interpolate_curve(
-            points,
-            dim,
-            degree,
-            opts.param_method,
-            opts.periodic,
-            Some(&params),
-            None,
-        )?;
+        crate::param::validate_params_strict(&params, num_pts)?;
+        let knots = crate::knot::average_knots(degree, &params)?;
+        let mut ctrlpts = interpolate_multi(&params, &knots, degree, &norm.points, dim)?;
+        norm.unscale_lsq_curve(&mut ctrlpts, points, [opts.pin_endpoints; 2]);
+        let curve = NurbsCurve::new(degree, dim, ctrlpts, knots, None)?;
         let (max_error, rms_error) = compute_eval_errors(&curve, &params, points)?;
         return Ok(FitResult {
             curve,
@@ -357,7 +353,7 @@ pub fn approximate_curve(
         };
     }
 
-    norm.unscale_ctrlpts(&mut ctrlpts);
+    norm.unscale_lsq_curve(&mut ctrlpts, points, [opts.pin_endpoints; 2]);
     let curve = NurbsCurve::new(degree, dim, ctrlpts, knots, None)?;
     let (max_error, rms_error) = compute_eval_errors(&curve, &params, points)?;
 
