@@ -701,3 +701,22 @@ fn projection_independent_limits_contact_and_equal_distance() {
     assert!((result.u - expected_u).abs() < 1e-13);
     assert!((result.point[1].abs() - 1.).abs() < 1e-13);
 }
+
+#[test]
+fn distant_rational_line_uses_projected_fraction() {
+    let c = NurbsCurve::from_points(
+        1,
+        &[[1., 0.], [0., 0.]],
+        vec![2., 2., 6., 6.],
+        Some(vec![2., 6.]),
+    )
+    .unwrap();
+    for initial in [None, Some(4.)] {
+        for (x, expected) in [(0.75, 2.4), (1.25, 2.), (-0.25, 6.)] {
+            let a = c.project_point(&[x, 2f64.powi(42)], initial, None).unwrap();
+            assert!(a.converged);
+            assert!((a.u - expected).abs() < 1e-14);
+            assert!((a.point[0] - x.clamp(0., 1.)).abs() < 1e-14);
+        }
+    }
+}

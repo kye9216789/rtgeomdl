@@ -4,7 +4,7 @@ use super::candidates::{
     SpanCandidate,
 };
 use super::{BatchProjection, ProjectionOptions, ProjectionResult};
-use crate::basis::Side;
+use crate::basis::{find_span_side, ScaledF64, Side};
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
 #[cfg(feature = "parallel")]
@@ -638,6 +638,92 @@ fn project_single_global(
     Ok(best)
 }
 
+// Far from a line, different feet can have identical rounded distances and a
+// poor initial guess can pass the cosine test. Project onto the chord directly.
+// Compare squared distances relative to the first control to cancel the common
+// target norm before rounding. Keep the first span on an exact tie.
+fn distant_line_foot(
+    cache: &CurveProjectionCache<'_>,
+    target: &[f64],
+    seeded: bool,
+    result: LocalResult,
+) -> Option<LocalResult> {
+    let curve = cache.curve;
+    let dim = curve.dim();
+    let knots = curve.knots();
+    let points = curve.ctrlpts();
+    let n = curve.num_ctrlpts() - 1;
+    let s = ScaledF64::from_f64;
+    let mut best = None;
+    let mut best_score = ScaledF64::ZERO;
+    // Magnitudes may round to zero before division on very short chords.
+    let positive = |x: ScaledF64| x.larger_abs(ScaledF64::ZERO) && x.to_f64().is_sign_positive();
+    // A seeded solve chooses a local branch. Do not jump across a join.
+    let spans = if seeded {
+        let span = find_span_side(n, 1, result.u, knots, result.side).ok()?;
+        span..=span
+    } else {
+        1..=n
+    };
+    for span in spans {
+        let (a, b) = (knots[span], knots[span + 1]);
+        if a == b {
+            continue;
+        }
+        let (wl, wr) = curve.weights().map_or((1.0, 1.0), |w| (w[span - 1], w[span]));
+        if wl <= 0.0 || wr <= 0.0 {
+            return None;
+        }
+        let left = &points[(span - 1) * dim..span * dim];
+        let right = &points[span * dim..(span + 1) * dim];
+        let mut from_left = ScaledF64::ZERO;
+        let mut from_right = ScaledF64::ZERO;
+        for d in 0..dim {
+            let delta = s(right[d]).sub(s(left[d]));
+            from_left = from_left.add(s(target[d]).sub(s(left[d])).mul(delta));
+            from_right = from_right.add(s(right[d]).sub(s(target[d])).mul(delta));
+        }
+        let (u, fraction) = if !positive(from_left) {
+            if !positive(from_right) {
+                return None;
+            }
+            (a, ScaledF64::ZERO)
+        } else if !positive(from_right) {
+            (b, s(1.0))
+        } else {
+            let l = from_left.mul(s(wl));
+            let r = from_right.mul(s(wr));
+            let u = s(a).mul(r).add(s(b).mul(l)).div(l.add(r)).to_f64();
+            (u.clamp(a, b), from_left.div(from_left.add(from_right)))
+        };
+        if seeded && ((u == a && a > cache.dom_a) || (u == b && b < cache.dom_b)) {
+            return None;
+        }
+        let mut score = ScaledF64::ZERO;
+        for d in 0..dim {
+            let offset = s(left[d]).sub(s(points[d]))
+                .add(fraction.mul(s(right[d]).sub(s(left[d]))));
+            let delta = s(target[d]).sub(s(points[d]));
+            score = score.add(offset.mul(offset.sub(delta).sub(delta)));
+        }
+        if best.is_none() || positive(best_score.sub(score)) {
+            // A narrow parameter interval can round an interior foot onto
+            // a different point. Check the fraction actually representable.
+            let numerator = s(u).sub(s(a)).mul(s(wr));
+            let denominator = numerator.add(s(b).sub(s(u)).mul(s(wl)));
+            let defect = numerator.div(denominator).sub(fraction).to_f64().abs();
+            best_score = score;
+            best = Some(LocalResult {
+                u,
+                side: side_in_span(u, a, b),
+                converged: defect <= cache.options.cosine_tol.max(4.0 * f64::EPSILON),
+                ..result
+            });
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_chunk(
     cache: &CurveProjectionCache<'_>,
@@ -682,6 +768,15 @@ fn project_chunk(
             None => project_single_global(cache, target, &mut ws)?,
         };
 
+        let res = if curve.degree() == 1
+            && !cache.is_closed
+            && res.dist.is_finite()
+            && res.dist > cache.geom_scale.max(cache.eff_point_tol)
+        {
+            distant_line_foot(cache, target, init_u.is_some(), res).unwrap_or(res)
+        } else {
+            res
+        };
         let side = res.side;
         match &cache.prepared {
             Some(prep) => {
