@@ -28,6 +28,14 @@ def constrained_map(t, k, degree, pin, w, lam):
             spline((knots[:-1] + knots[1:]) / 2, nu=2)
             * np.sqrt(lam * np.diff(knots))[:, None]
         )
+    elif lam and degree == 3:
+        # On simple cubic spans the second derivative is linear. Integrate
+        # its constant and centered linear components without sampling nodes.
+        knots = np.unique(k)
+        left, right = spline(knots[:-1], 2), spline(knots[1:], 2)
+        scale = np.sqrt(lam * np.diff(knots))[:, None]
+        penalty = np.vstack((scale * (left + right) / 2, scale * (left - right) / np.sqrt(12)))
+    if lam and degree in (2, 3):
         design = np.vstack((design, penalty))
         rhs = np.pad(rhs, ((0, len(penalty)), (0, 0)))
     q, r = np.linalg.qr(design @ z)
@@ -137,3 +145,19 @@ def test_offset_auto_parameters_directional_derivative():
     h = 2.0**-17
     fd = (loss(x + h * tangent) - loss(x - h * tangent)) / (2 * h)
     np.testing.assert_allclose(np.sum(grad * tangent), fd, rtol=2e-8, atol=2e-9)
+
+
+@pytest.mark.parametrize("shift", [0.0, 32.0, 256.0])
+@pytest.mark.parametrize("offset", [False, True])
+def test_cubic_fairness_on_translated_short_spans(shift, offset):
+    h = 2.0**-40
+    k = shift + np.r_[np.zeros(4), h, 0.25, 0.75, 1 - h, np.ones(4)]
+    edge = np.linspace(h / 2, h, 5)
+    t = shift + np.r_[edge, np.arange(1, 16) / 16, 1 - edge[::-1]]
+    if not offset:
+        t[0], t[-1] = shift, shift + 1
+    lam = 0.13 * h**3
+    ref = constrained_map(t, k, 3, True, np.ones(len(t)), lam)
+    plan = rt.CurveLsqDiffPlan(t, k, 3, 8, None, True, lam)
+    np.testing.assert_allclose(plan.solve(np.eye(len(t))), ref, rtol=0, atol=5e-14)
+    np.testing.assert_allclose(plan.vjp(np.eye(8)), ref.T, rtol=0, atol=5e-14)
