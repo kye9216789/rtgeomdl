@@ -167,6 +167,7 @@ def try_project(
     ok = open_curve.all() & (
         (x.abs() <= 256).all() & (p.abs() <= 256).all() & ((w >= 0.25) & (w <= 4)).all()
     )
+    local = None
     if split:
         mid = float(knots[degree + 1])
         first, left = _span(x, p[..., : degree + 1, :], w[..., : degree + 1], degree)
@@ -185,6 +186,8 @@ def try_project(
             ).all()
         )
         u = torch.where(choose, left[0] * mid, mid + right[0] * (1 - mid))
+        if degree == 1 and raw is not None:
+            local = torch.where(choose, left[0], right[0])
         width = torch.full_like(u, mid).masked_fill(~choose, 1 - mid)
 
         def pick(a, b):
@@ -214,6 +217,7 @@ def try_project(
     ctx.project_state = True
     ctx.save_for_backward(
         width,
+        local,
         x,
         points,
         raw,
@@ -236,7 +240,9 @@ def try_project(
 
 
 def project_pull(ctx, gu, gy, gd):
-    width, x, points, raw, u, row, dr, tangent, r, dist, active, h = ctx.saved_tensors
+    width, local, x, points, raw, u, row, dr, tangent, r, dist, active, h = (
+        ctx.saved_tensors
+    )
     # The distance envelope has no implicit contribution. The active
     # endpoint is fixed for both the point and parameter pullbacks.
     g = torch.zeros_like(r) if gy is None else gy.double()
@@ -255,10 +261,35 @@ def project_pull(ctx, gu, gy, gd):
     gp = terms.sum(-3).sum_to_size(points.shape)
     gw = None
     if raw is not None:
-        delta = (points - points[..., :1, :]).unsqueeze(-3)
-        delta = delta - (row.unsqueeze(-1) * delta).sum(-2, keepdim=True)
-        part = _dot(terms, delta) - row * _dot(g1, tangent).unsqueeze(-1)
-        gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
+        if ctx.degree == 1:
+            # A positive weight change only reparameterizes a line. The
+            # point and distance are invariant. Differentiate the inverse
+            # rational map at fixed Euclidean fraction, including du/dz.
+            if gu is None:
+                gw = torch.zeros_like(raw)
+            else:
+                z = u if local is None else local
+                slope = z * (1 - z)
+                if width is not None:
+                    slope = slope * width
+                # -sign(dr) is +1 at the left control, -1 at the right
+                # and zero off support. Endpoints have zero slope.
+                part = -(gu.double() * slope).unsqueeze(-1) * dr.sign()
+                gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
+        else:
+            origin = points[..., :1, :]
+            if width is not None:
+                # Start at the chosen piece's first control. A global
+                # offset can erase small differences on the second span.
+                origin = torch.where(
+                    (u < ctx.knots_np[ctx.degree + 1]).unsqueeze(-1),
+                    origin,
+                    points[..., ctx.degree : ctx.degree + 1, :],
+                )
+            delta = points.unsqueeze(-3) - origin.unsqueeze(-2)
+            delta = delta - (row.unsqueeze(-1) * delta).sum(-2, keepdim=True)
+            part = _dot(terms, delta) - row * _dot(g1, tangent).unsqueeze(-1)
+            gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
     gx = gx.sum_to_size(x.shape)
     # Match the bridge's rejection of nonfinite cotangents and gradients.
     # Only exceptional values need native diagnostics.
