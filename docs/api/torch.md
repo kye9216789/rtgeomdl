@@ -318,7 +318,10 @@ partials before contraction. A single such coordinate can trigger tiling
 for the entire grid batch. Tiling bounds temporary gathers, but tracked calls can retain coefficients
 for all pairs until backward. Other grids avoid per-point patches. Scattered work
 scales with the number of pairs times `(degree_u+1)*(degree_v+1)` per
-batch and channel. Tracked inputs retain local coefficients or evaluated
+batch and channel. Scattered forward gathers process at most 32768 pairs
+at once. Saved coefficients are joined in sample order for one backward
+reduction, so retained storage and backward work still grow with sample
+count. Tracked inputs retain local coefficients or evaluated
 partials for backward. Each call recomputes both axes from the supplied UVs.
 
 Both modes reuse the curve knot plans, degree and magnitude bounds, and

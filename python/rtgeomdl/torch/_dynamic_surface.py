@@ -83,11 +83,34 @@ def _rational_tangent(points, weights, a, da, b, *, grid):
 _LIFT = 2.**896
 
 
+# Bound temporary patch gathers along the sample axis. At 4 nets,
+# 12 active controls and 3 channels this is 36 MiB per FP64 patch array.
+_SCATTERED_CHUNK = 32768
+
+
 class _Scattered(torch.autograd.Function):
     """Gather only active pairs. All saved arrays own their forward data."""
 
     @staticmethod
     def forward(ctx, u, v, p, w, up, vp, lift):
+        ctx.lift = lift
+        ctx.pshape = p.shape
+        ctx.wshape = None if w is None else w.shape
+        if u.numel() <= _SCATTERED_CHUNK:
+            result = _Scattered._patch(ctx, u, v, p, w, up, vp)
+        else:
+            # Reassemble coefficients in input order for one global
+            # transpose. Reducing per chunk would regroup repeated IDs.
+            pieces = [_Scattered._patch(ctx, x, y, p, w, up, vp)
+                      for x, y in zip(u.split(_SCATTERED_CHUNK), v.split(_SCATTERED_CHUNK))]
+            result = tuple(None if parts[0] is None else torch.cat(parts, dim)
+                           for parts, dim in zip(zip(*pieces), (-2, 0, -2, -2, -2, -3)))
+        value, ids, r, du, dv, dw = result
+        ctx.save_for_backward(ids, r, du, dv, dw)
+        return value
+
+    @staticmethod
+    def _patch(ctx, u, v, p, w, up, vp):
         i, a, da = _axis(up, u, ctx.needs_input_grad[0])
         j, b, db = _axis(vp, v, ctx.needs_input_grad[1])
         ids = (i.unsqueeze(-1) * vp.n_ctrl + j.unsqueeze(-2)).flatten()
@@ -129,21 +152,18 @@ class _Scattered(torch.autograd.Function):
 
         du = tangent(da, False)
         dv = tangent(db, True)
-        ctx.lift = lift
         dw = None
         if ctx.needs_input_grad[3]:
             # Recompute only the weight partial in lifted units. Scaling
             # the rounded output would not recover a lost small mean.
-            if lift:
+            if ctx.lift:
                 centered = centered * _LIFT
                 mean = (r.unsqueeze(-1) * centered).sum(-2)
             else:
                 mean = value
             dw = (r / local).unsqueeze(-1) * (centered - mean.unsqueeze(-2))
-        ctx.pshape = p.shape
-        ctx.wshape = None if w is None else w.shape
-        ctx.save_for_backward(ids, r, du, dv, dw)
-        return (value + origin.squeeze(-2)).to(_promote_dtypes(u, v, p, w))
+        output = (value + origin.squeeze(-2)).to(_promote_dtypes(u, v, p, w))
+        return output, ids, r, du, dv, dw
 
     @staticmethod
     def backward(ctx, grad):

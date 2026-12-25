@@ -435,3 +435,83 @@ def test_tiny_surface_mixed_seeds(device, grid):
         seed = u.new_tensor([[first, 0.], [0., second]]).view_as(y)
         dw, = torch.autograd.grad(y, w, seed, retain_graph=True)
         torch.testing.assert_close(dw, u.new_tensor([[-ref, 0.], [ref, 0.]]), atol=0., rtol=0.)
+
+
+@pytest.mark.parametrize("uv", [False, True])
+@pytest.mark.parametrize("layout", ["poly", "shared", "per_net", "tiny"])
+def test_scattered_chunk_transpose(device, uv, layout, monkeypatch, request):
+    import rtgeomdl.torch._dynamic_surface as surface
+
+    k = np.array([0., 0., 1., 1.])
+    u = torch.tensor([.25, .5, .75, .5, .5, 1., 0., .5, .25], device=device,
+                     dtype=torch.double, requires_grad=uv)
+    v = u.detach().flip(0).requires_grad_(uv)
+    p = torch.arange(16, device=device, dtype=u.dtype).reshape(2, 2, 2, 2)
+    if layout == "tiny":
+        p[..., 0] *= 2.**-980
+    p.requires_grad_()
+    w = None
+    if layout != "poly":
+        w = u.new_tensor([[1., 2.], [4., 8.]]) * 2.**-32
+        if layout == "per_net":
+            w = torch.stack((w, w.T))
+        w.requires_grad_()
+    inputs = tuple(x for x in (u, v, p, w) if x is not None and x.requires_grad)
+    seed = u.new_tensor([1., 0., 0., 2.**40, -2.**40, 0., 0., 0., -1.])
+
+    def run():
+        y = _try_surface(u, v, p, w, k, k, 1, 1)
+        assert y is not None
+        return (y, *torch.autograd.grad(y, inputs, seed[:, None].expand_as(y)))
+
+    # Repeated CUDA index additions can otherwise use unordered atomics.
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    request.addfinalizer(lambda: torch.use_deterministic_algorithms(deterministic, warn_only=warn))
+    torch.use_deterministic_algorithms(True)
+    expected = run()
+    lengths = []
+    validations = []
+    axis, domain = surface._axis, surface._in_domain
+
+    def observe(plan, x, grad):
+        lengths.append(x.numel())
+        return axis(plan, x, grad)
+
+    def check(x, plan):
+        validations.append(x.numel())
+        return domain(x, plan)
+
+    monkeypatch.setattr(surface, "_SCATTERED_CHUNK", 4, raising=False)
+    monkeypatch.setattr(surface, "_axis", observe)
+    monkeypatch.setattr(surface, "_in_domain", check)
+    actual = run()
+    assert validations == [9, 9]
+    assert lengths == [4, 4, 4, 4, 1, 1]
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got, ref, rtol=0., atol=0.)
+
+
+def test_scattered_chunk_boundary(device, monkeypatch):
+    import rtgeomdl.torch._dynamic_surface as surface
+
+    k = np.array([0., 0., 1., 1.])
+    x = torch.linspace(0., 1., 32769, dtype=torch.double, device=device, requires_grad=True)
+    v = x.detach().flip(0)
+    p = x.new_tensor([[0., 2.], [1., 3.]])[..., None]
+    lengths = []
+    axis = surface._axis
+
+    def observe(plan, samples, grad):
+        lengths.append(samples.numel())
+        return axis(plan, samples, grad)
+
+    monkeypatch.setattr(surface, "_axis", observe)
+    for n, sizes in [(32768, [32768, 32768]), (32769, [32768, 32768, 1, 1])]:
+        lengths.clear()
+        u = x[:n]
+        y = _try_surface(u, v[:n], p, None, k, k, 1, 1)
+        assert lengths == sizes
+        torch.testing.assert_close(y[:, 0], u + 2*v[:n], rtol=0., atol=0.)
+        du, = torch.autograd.grad(y.sum(), u)
+        torch.testing.assert_close(du, torch.ones_like(u), rtol=0., atol=0.)
