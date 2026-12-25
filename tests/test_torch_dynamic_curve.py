@@ -1,0 +1,156 @@
+"""Dynamic samples and VJPs against independent spline and quotient formulas."""
+
+import math
+
+import numpy as np
+import pytest
+from scipy.interpolate import BSpline
+
+torch = pytest.importorskip("torch")
+from rtgeomdl import DomainError, NurbsError
+from rtgeomdl import torch as api
+from rtgeomdl.torch import ops_eval
+from rtgeomdl.torch._dynamic_basis import _LocalBasis
+from rtgeomdl.torch._dynamic_curve import _curve_trusted, _try_curve
+
+
+@pytest.fixture(params=["cpu", "cuda"])
+def device(request):
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    return request.param
+
+
+def _leaf(x):
+    return torch.stack((x, x), -1)[..., 0].requires_grad_()
+
+
+def _compare(y, ref, inputs):
+    assert y.dtype == ref.dtype and y.device == ref.device
+    seed = torch.arange(y.numel(), device=y.device, dtype=y.dtype).cos().reshape(y.shape)
+    actual = torch.autograd.grad(y, inputs, seed)
+    expected = torch.autograd.grad(ref, inputs, seed)
+    for a, b in zip((y, *actual), (ref, *expected), strict=True):
+        torch.testing.assert_close(a, b, rtol=2e-12, atol=2e-12)
+
+
+@pytest.mark.parametrize("mode", ["poly", "shared", "broadcast"])
+@pytest.mark.parametrize("order", [None, 0, 1])
+def test_changing_curve(device, mode, order, monkeypatch):
+    k = np.array([0.]*3 + [.25, .5, .5, .5] + [1.]*3)
+    plan = _LocalBasis(k, 2, device)
+    spline = BSpline(k, np.eye(7), 2)
+    p = _leaf(torch.arange(28, device=device, dtype=torch.double).sin().view(2, 1, 7, 2))
+    w = None
+    if mode != "poly":
+        base = torch.arange(21, device=device, dtype=torch.double).view(1, 3, 7)
+        w = _leaf(1.5 + (base[0, 0] if mode == "shared" else base).cos())
+    if device == "cuda":
+        def unexpected(*args):
+            pytest.fail("valid dynamic CUDA call fell back to the host")
+        monkeypatch.setattr(ops_eval, "_to_f64_numpy", unexpected)
+    for points in ([0., .5, 1.], [.13, np.nextafter(.5, 0.), .25], [.93, .125, .7]):
+        u = _leaf(p.new_tensor(points))
+        # Attach the next SciPy derivative at each selected one-sided span.
+        def basis(r):
+            b = p.new_tensor(spline(points, nu=r))
+            return b + (u-u.detach())[:, None] * p.new_tensor(spline(points, nu=r+1))
+
+        b, d = basis(0), basis(1)
+        if w is None:
+            value, slope = b @ p, d @ p
+        else:
+            weighted = w[..., None] * p
+            den = b @ w[..., None]
+            value = (b @ weighted) / den
+            slope = (d @ weighted - value * (d @ w[..., None])) / den
+        ref = value if order is None else torch.stack([value, slope][:order+1], -2)
+        if device == "cuda":
+            y = (api.eval_curve(u, p, k, 2, w) if order is None
+                 else api.eval_curve_ders(u, p, k, 2, order, w))
+        else:
+            y = _try_curve(u, p, w, k, 2, order)
+        torch.testing.assert_close(y, _curve_trusted(plan, u, p, w, order))
+        _compare(y, ref, (u, p) if w is None else (u, p, w))
+
+
+def test_rational_above_degree(device):
+    k = np.array([0., 0., 1., 1.])
+    x = torch.tensor([0., .375, 1.], device=device, dtype=torch.double, requires_grad=True)
+    p = _leaf(x.new_tensor([[2.], [5.]]))
+    w = _leaf(x.new_tensor([[1., 2.], [2., 1.]]))
+    a, b = w[:, :1], w[:, 1:]
+    den = a + (b-a)*x
+    rows = [(a*(1-x)*p[0] + b*x*p[1])/den]
+    for r in range(1, 5):
+        rows.append(math.factorial(r)*(p[1]-p[0])*a*b*(a-b)**(r-1)/den**(r+1))
+    y = _try_curve(x, p, w, k, 1, 4)
+    _compare(y, torch.stack(rows, -1).unsqueeze(-1), (x, p, w))
+    assert _try_curve(x, p, w, k, 1, 5) is None
+    assert api.eval_curve_ders(x, p, k, 1, 5, w).shape == (2, 3, 6, 1)
+
+
+@pytest.mark.parametrize("batch,count", [(0, 3), (2, 0), (0, 0)])
+def test_empty_curve_and_validation(device, batch, count):
+    k = np.array([0., 0., 1., 1.])
+    u = torch.zeros(count, device=device, requires_grad=True)
+    p = torch.ones(batch, 2, 1, device=device, requires_grad=True)
+    w = torch.ones(2, device=device, dtype=torch.double, requires_grad=True)
+    y = _try_curve(u, p, w, k, 1, 1)
+    assert y.shape == (batch, count, 2, 1) and y.dtype == torch.double
+    for g in torch.autograd.grad(y.sum(), (u, p, w)):
+        assert not g.count_nonzero()
+    with pytest.raises(DomainError):
+        api.eval_curve(u.new_tensor([float("inf")]), p, k, 1, w)
+    with pytest.raises(NurbsError, match="weight"):
+        api.eval_curve(u, p, k, 1, -w)
+
+
+def test_curve_accumulation_and_snap(device):
+    u = torch.full((1024,), .5, dtype=torch.float16, device=device, requires_grad=True)
+    p = _leaf(u.new_tensor([[2.], [6.]]))
+    k = np.array([0., 0., 1., 1.])
+    y = _try_curve(u, p, None, k, 1, None)
+    seed = torch.ones_like(y)
+    seed[0], seed[-1] = 4096., -4096.
+    gp, = torch.autograd.grad(y, p, seed)
+    torch.testing.assert_close(gp, torch.full_like(p, 511.), rtol=0., atol=0.)
+    x = u.new_tensor([-torch.finfo(u.dtype).eps], requires_grad=True)
+    value = api.eval_curve(x, p, k, 1)
+    assert value.item() == 2. and torch.autograd.grad(value.sum(), x)[0].item() == 4.
+    with pytest.raises(NotImplementedError, match="create_graph"):
+        torch.autograd.grad(_try_curve(u, p, None, k, 1, None).sum(), u, create_graph=True)
+
+
+def test_plan_ownership_and_forward_snapshots(device):
+    knots = np.array([0., 0., .5-2.**-28, .5+2.**-28, 1., 1.])
+    u = torch.tensor([.5], device=device, dtype=torch.float32, requires_grad=True)
+    p = _leaf(u.new_tensor([[0.], [2.], [6.], [8.]]))
+    w = _leaf(u.new_ones(4))
+    with torch.inference_mode():
+        assert _try_curve(u, p, w, knots, 1, None).item() == 4.
+    y = _try_curve(u, p, w, knots, 1, None)
+    knots[2:4] = .5
+    assert _try_curve(u, p, w, knots, 1, None).item() == 6.
+    with torch.no_grad():
+        u.fill_(.25)
+        p.zero_()
+        w.fill_(3.)
+    gu, gp, gw = torch.autograd.grad(y.sum(), (u, p, w))
+    torch.testing.assert_close(gu, u.new_tensor([2.**29]), rtol=0., atol=0.)
+    torch.testing.assert_close(gp[:, 0], u.new_tensor([0., .5, .5, 0.]))
+    torch.testing.assert_close(gw, u.new_tensor([0., -1., 1., 0.]))
+
+
+def test_constant_and_small_endpoint(device):
+    k = np.array([0., 0., 1., 1.])
+    u = torch.tensor([0., .5, 1.], device=device, dtype=torch.double, requires_grad=True)
+    w = _leaf(u.new_tensor([1., 1.e7]))
+    p = _leaf(u.new_full((2, 1), 1.2))
+    y = _try_curve(u, p, w, k, 1, 2)
+    gu, gw = torch.autograd.grad(y.sum(), (u, w))
+    for z in (gu, gw, y[:, 1:]):
+        torch.testing.assert_close(z, torch.zeros_like(z), rtol=0., atol=0.)
+    # A fixed first-control translation could erase the opposite endpoint.
+    z = _try_curve(u, u.new_tensor([[1.], [1.e-20]]), w, k, 1, None)
+    torch.testing.assert_close(z[-1], u.new_tensor([1.e-20]), rtol=1e-15, atol=0.)

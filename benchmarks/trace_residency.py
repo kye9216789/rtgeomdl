@@ -170,6 +170,14 @@ def torch_probe(case, out_dir, index, data):
             else api.NurbsCurveLayer(K, 1, U, device=device, dtype=t.float32),
         )
 
+    def bridge(z):
+        if not surface:
+            # Keep the transfer calibration independent of CUDA dispatch.
+            from rtgeomdl.torch.ops_eval import _EvalCurveFn
+
+            return _EvalCurveFn.apply(u, z, None, K, 1)
+        return dynamic(api, case, u, vs, z)
+
     counts = Counter()
     records = {}
     checks = []
@@ -184,7 +192,7 @@ def torch_probe(case, out_dir, index, data):
         )
         for name, fn in [
             ("fixed", fixed),
-            ("bridge", lambda z: dynamic(api, case, u, vs, z)),
+            ("bridge", bridge),
         ]:
             for rep in ("cold", "repeat1", "repeat2"):
                 prefix = name + "/" + rep + "/"

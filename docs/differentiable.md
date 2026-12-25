@@ -4,7 +4,8 @@
 
 This guide covers rtgeomdl 0.4.1. For fixed grids, Tier 1 supports
 higher-order differentiation. For variable sample locations, projection and
-linear least squares, Tier 2 provides first-order derivatives on the host.
+linear least squares, Tier 2 provides first-order derivatives, usually on the host.
+Eligible [dynamic Torch CUDA curves](api/torch.md#dynamic-evaluation) use device computation after synchronous validation.
 At a projection tie or a change of active constraints, the selected branch
 can change and a classical derivative need not exist.
 
@@ -38,10 +39,10 @@ Neither `torch` nor `jax` is a required dependency. The NumPy bindings include a
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | Fixed evaluation grid `(u, v)`; neural decoders, PINNs, batched GPU/MPS training, HVP/Hessians | **Tier 1:**<br>Torch: `NurbsCurveLayer`, `NurbsSurfaceLayer`<br>JAX: `make_curve_eval_fn`, `make_surface_eval_fn` | `ctrlpts`, `weights` | Native CPU, CUDA, Apple MPS; `torch.cuda.graph`, `torch.compile(fullgraph=True)`, `torch.func.vmap`; `jax.jit`, `jax.vmap`, `jax.lax.scan` | 1st & 2nd | Dtype-aware `block_basis` (Torch); `persistent=False` (`state_dict() == {}`); autocast-safe forward & backward (`v0.3.4`) |
 | Sparse B-spline linear operators (non-rational) | **Sparse Basis:**<br>SciPy: `basis_matrix`<br>Torch: `basis_matrix_torch_csr`<br>JAX: `basis_matrix_jax_bcoo` | `ctrlpts` (via sparse matmul) | Torch CPU/CUDA eager only; JAX BCOO; SciPy CSR | Framework native | `basis_matrix_torch_csr` raises `NotImplementedError` on MPS and `RuntimeError` during CUDA Graph capture |
-| Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: host Rust `f64` VJP<br>JAX: `pure_callback(vmap_method="sequential")` + `custom_vjp` | 1st (`create_graph=True` raises `NotImplementedError`) | Batch dimensions broadcast, including empty batches. Shared and per-item weights use Rust kernels. |
-| Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Broadcast batch dimensions**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
-| Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Same as Tier 2 Eval | 1st | **Broadcast batch dimensions**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
-| Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | Same as Tier 2 Eval | 1st | `fit_curve_lsq` returns `(ctrlpts, knots, params)` with exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization and knots; `*_with_plan` differentiates linearly at fixed `(params, knots)` |
+| Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: checked CUDA curves or host Rust `f64` VJP<br>JAX: `pure_callback(vmap_method="sequential")` + `custom_vjp` | 1st (`create_graph=True` raises `NotImplementedError`) | Batch dimensions broadcast, including empty batches. Shared and per-item weights are supported. |
+| Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Host Rust bridge | 1st | **Broadcast batch dimensions**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
+| Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Host Rust bridge | 1st | **Broadcast batch dimensions**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
+| Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | Host Rust bridge | 1st | `fit_curve_lsq` returns `(ctrlpts, knots, params)` with exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization and knots; `*_with_plan` differentiates linearly at fixed `(params, knots)` |
 | Framework-free optimization (SciPy `L-BFGS-B`, IPOPT, Rust) | **Core VJP/JVP:**<br>`curve_eval_vjp`, `project_curve_distance_vjp`, `CurveLsqDiffPlan`, etc. | `u`, `v`, `ctrlpts`, `weights`, `targets`, `points` | Pure Rust / NumPy CPU `float64` | 1st (JVP + VJP) | No PyTorch or JAX dependency |
 
 ---
@@ -148,7 +149,7 @@ Every rational weight must satisfy $0 < w_i < \infty$.
 
 ### 5. Tier 2 Batching, Return Order, and Platform Limits
 
-- **Tier 2 `eval_*` weights:** Curve weights end in `(M,)` and surface weights in `(Nu, Nv)`. Leading dimensions broadcast with the control batch. Shared and singleton weights retain a packed path. Distinct per-item weights use batched Rust evaluation and VJPs. Gradients sum over broadcast axes back to each input shape. Evaluation parameters are shared across the batch. For fixed samples and higher derivatives of the loss, choose Tier 1.
+- **Tier 2 `eval_*` weights:** Curve weights end in `(M,)` and surface weights in `(Nu, Nv)`. Leading dimensions broadcast with the control batch. The host path can pack shared weights and uses batched Rust evaluation for distinct weights. Gradients sum over broadcast axes back to each input shape. Evaluation parameters are shared across the batch. For fixed samples and higher derivatives of the loss, choose Tier 1.
 - **Tier 2 `project_*` batching** broadcasts leading dimensions of targets `(..., N_targets, D)`, controls `(..., M, D)` or `(..., Nu, Nv, D)`, and optional weights `(..., M)` or `(..., Nu, Nv)`. All four projection and distance functions can share one geometry across target batches.
 - **Tier 2 `fit_*_lsq` return order:**
   - `fit_curve_lsq` returns `(ctrlpts, knots, params)`.

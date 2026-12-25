@@ -28,6 +28,7 @@ from rtgeomdl._diff_common import (
     validate_empty_curve_batch as _validate_empty_curve_batch,
     validate_empty_surface_batch as _validate_empty_surface_batch,
 )
+from rtgeomdl.torch._dynamic_curve import _try_curve
 from rtgeomdl.torch._common import (
     _as_f64_1d,
     _broadcast_np_batch,
@@ -673,7 +674,12 @@ def eval_curve(
     degree: int,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalCurveFn.apply(u, ctrlpts, weights, _as_f64_1d(knots), int(degree))
+    k, p = _as_f64_1d(knots), int(degree)
+    if ctrlpts.is_cuda:
+        result = _try_curve(u, ctrlpts, weights, k, p, None)
+        if result is not None:
+            return result
+    return _EvalCurveFn.apply(u, ctrlpts, weights, k, p)
 
 
 def eval_curve_ders(
@@ -684,9 +690,12 @@ def eval_curve_ders(
     order: int = 1,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalCurveDersFn.apply(
-        u, ctrlpts, weights, _as_f64_1d(knots), int(degree), int(order)
-    )
+    k, p, d = _as_f64_1d(knots), int(degree), int(order)
+    if ctrlpts.is_cuda:
+        result = _try_curve(u, ctrlpts, weights, k, p, d)
+        if result is not None:
+            return result
+    return _EvalCurveDersFn.apply(u, ctrlpts, weights, k, p, d)
 
 
 def eval_surface(

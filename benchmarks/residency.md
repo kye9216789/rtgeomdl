@@ -242,7 +242,9 @@ the timing benchmark above. This probe runs no training or optimizer updates.
 It checks FP32 degree-one curves, grid surfaces and paired scattered surfaces
 against exact dyadic values and control pullbacks. Dynamic surfaces also check
 parameter pullbacks. Fixed paths serve as negative controls and dynamic host
-bridges as positive controls.
+bridges as positive controls. The Torch curve control calls the explicit
+Rust bridge so that CUDA dispatch cannot remove the calibration transfers.
+It does not measure the public CUDA curve dispatcher.
 
 From the checkout with its matching extension, NumPy, Torch and JAX, select
 `cpu` or `cuda:N` (an ordinal among visible local devices). For CUDA install

@@ -68,7 +68,7 @@ Non-goals (not in `rtgeomdl`):
   - Pure JAX (`jax.jit`, `jax.vmap`, `jax.hessian`, no host callbacks).
 - **Tier 2 Dynamic Eval (`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`)**:
   - 1st-order AD only (`create_graph=True` in PyTorch raises `NotImplementedError`).
-  - Controls and weights broadcast over leading dimensions, including empty batches. Shared, singleton and per-item curve or surface weights use Rust batch kernels for evaluation and VJPs.
+  - Controls and weights broadcast over leading dimensions, including empty batches. Eligible Torch CUDA curves use device evaluation and VJPs after synchronous validation. Other dynamic calls retain the host bridge.
 - **Tier 2 Projection (`project_curve_distance`, `project_surface_distance`, `project_curve`, `project_surface`)**:
   - Broadcast targets `(..., N_targets, D)` with controls `(..., M, D)` or `(..., Nu, Nv, D)` and optional weights shaped like controls without the coordinate axis.
   - `project_curve` returns `(params, points, distances)`; `project_surface` returns `(params_u, params_v, points, distances)`.

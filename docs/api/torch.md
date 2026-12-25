@@ -282,11 +282,28 @@ graph and Tier 1 layers may still observe such writes.
 
 Evaluate curves or surfaces with differentiable evaluation parameters `(u, v)`, control points, and optional weights.
 
+On CUDA, eligible floating-point curves use local FP64 basis rows for each
+new parameter vector and accumulate gradients in FP64 before the leaf cast.
+The checked call reads one device predicate synchronously. Use host knots
+to avoid copying a CUDA knot tensor to the host on every call. The cache
+holds up to eight static knot plans keyed by contents, degree, device and
+stream. It never stores sample points.
+
+The device path covers degrees 1–8 and derivative orders 0–4, including
+rational derivatives above degree. It requires knot magnitudes at most
+`2^64`, positive spacings at least `2^-64`, control magnitudes at most
+`2^32`, and weights in `[2^-32, 2^32]`. These are dispatch bounds only.
+Other cases, including endpoint snapping, retain the host Rust path.
+Both paths support first-order loss differentiation only. Interior ties
+use the right span and the upper endpoint uses the last nonempty left
+span. A jump has no two-sided derivative. Extreme seeds, intermediate
+overflow, cancellation and leaf rounding can still limit accuracy.
+
 **Parameters & Returns**
 
 - `u, v : Tensor, shape (N,)` (`eval_curve`, `eval_curve_ders`, `eval_surface`) or `us : Tensor, shape (Nu,)`, `vs : Tensor, shape (Nv,)` (`eval_surface_grid`) — Evaluation parameters (differentiable).
 - `ctrlpts : Tensor, shape (*batch, M, D)` or `(*batch, Nu, Nv, D)` — Supports arbitrary leading batch dims, including empty batches `B=0`.
-- `weights : Tensor, optional` — Shape `(*batch, M)` for curves or `(*batch, Nu, Nv)` for surfaces. Leading dimensions broadcast with those of `ctrlpts`. Shared, singleton and distinct per-item weights use Rust evaluation and backward kernels.
+- `weights : Tensor, optional` — Shape `(*batch, M)` for curves or `(*batch, Nu, Nv)` for surfaces. Leading dimensions broadcast with those of `ctrlpts`. Shared, singleton and distinct per-item weights are supported.
 - **Returns:** `Tensor` with the broadcast batch dimensions. The VJP reduces each gradient to its original input shape.
 
 **Raises**
