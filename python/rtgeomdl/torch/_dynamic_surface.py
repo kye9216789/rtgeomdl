@@ -240,6 +240,22 @@ class _Grid(torch.autograd.Function):
         return du, dv, dp, dw, None, None
 
 
+def _contrast_grid(up, vp, u, v, p, w):
+    """Use local origins when a grid quotient can round to a single control.
+
+    Bound each temporary gather to 4096 pairs. When tracking gradients the
+    graph still retains the local coefficients across all tiles.
+    """
+    size = u.numel() * v.numel()
+    tiles = []
+    for start in range(0, size, 4096):
+        ids = torch.arange(start, min(start + 4096, size), device=u.device)
+        x = u.index_select(0, ids // v.numel())
+        y = v.index_select(0, ids % v.numel())
+        tiles.append(_Scattered.apply(x, y, p, w, up, vp))
+    return torch.cat(tiles, -2).unflatten(-2, (u.numel(), v.numel()))
+
+
 def _surface_trusted(up, vp, u, v, p, w, *, grid=False):
     """Prevalidated resident inputs. No host decision or sample caching."""
     return (_Grid if grid else _Scattered).apply(u, v, p, w, up, vp)
@@ -278,12 +294,22 @@ def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
     ok = _in_domain(u, up) & _in_domain(v, vp)
     magnitude = p.double().abs()
     ok = ok & (magnitude <= 2.**32).all()
+    contrast = None
     if w is not None:
         weight = w.double()
         ok = ok & ((weight >= 2.**-32) & (weight <= 2.**32)).all()
+        if grid and u.numel() and v.numel():
+            # Below one relative ulp, subtracting the rounded value from
+            # the dominant control can erase the entire weight partial.
+            contrast = (weight.amin((-2, -1)) <=
+                        torch.finfo(torch.float64).eps * weight.amax((-2, -1))).any()
         # Keep extreme coordinates on native for all grad modes.
         if p.dtype == torch.float64:
             ok = ok & ((magnitude == 0) | (magnitude >= 2.**-988)).all()
-    if not bool(ok):
+    # Encode eligibility and the local-origin route in the same read.
+    mode = int(ok) if contrast is None else int(ok.to(torch.int8) + (ok & contrast))
+    if not mode:
         return None
+    if mode == 2:
+        return _contrast_grid(up, vp, u, v, p, w)
     return _surface_trusted(up, vp, u, v, p, w, grid=grid)

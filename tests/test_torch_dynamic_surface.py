@@ -198,3 +198,37 @@ def test_surface_midpoint_slope(device, grid, swap, ratio):
         torch.testing.assert_close(du, torch.full_like(u, slope * (2 if grid else 1)),
                                    rtol=2e-15, atol=0.)
         torch.testing.assert_close(dv, torch.zeros_like(v), atol=0., rtol=0.)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_dominant_grid_weight(device, swap, reverse):
+    # Exact midpoint partials rounded once, even when C rounds to D.
+    h, d = 2.**-30, 2.**32
+    k, l = np.array([0., 0., h, h]), np.array([0., 0., 1., 1.])
+    u = torch.tensor([h/2], device=device, dtype=torch.double, requires_grad=True)
+    v = u.new_tensor([0.], requires_grad=True)
+    step = -1 if reverse else 1
+    p = _leaf(u.new_tensor([0., d][::step])[:, None, None].expand(2, 2, 1))
+    w = _leaf(u.new_tensor([2.**-32, 2.**32][::step])[:, None].expand(2, 2))
+    args = (v, u, p.transpose(0, 1), w.T, l, k) if swap else (u, v, p, w, k, l)
+    y = _try_surface(*args, 1, 1, grid=True)
+    assert y is not None and y.shape == (1, 1, 1)
+    for q in (1., -1., 2.**64, -2.**64):
+        grads = torch.autograd.grad(y, (u, v, p, w), torch.full_like(y, q), retain_graph=True)
+        for actual, ref in zip(grads, ([step*q], [0.], [[[q*2.**-64], [0.]], [[q], [0.]]][::step],
+                                       [[-q, 0.], [q*2.**-64, 0.]][::step])):
+            torch.testing.assert_close(actual, u.new_tensor(ref), rtol=0., atol=0.)
+
+
+def test_contrast_grid_tile_boundary(device):
+    k = np.array([0., 0., 1., 1.])
+    u = torch.full((65,), .5, device=device, dtype=torch.double, requires_grad=True)
+    v = torch.linspace(0., 1., 65, device=device, dtype=torch.double, requires_grad=True)
+    p = u.new_tensor([0., 1.])[:, None, None].expand(2, 2, 1)
+    w = u.new_tensor([2.**-32, 2.**32])[:, None].expand(2, 2)
+    y = _try_surface(u, v, p, w, k, k, 1, 1, grid=True)
+    assert y.shape == (65, 65, 1)
+    du, dv = torch.autograd.grad(y.sum(), (u, v))
+    torch.testing.assert_close(du, torch.full_like(u, 65*2.**-62), rtol=0., atol=0.)
+    torch.testing.assert_close(dv, torch.zeros_like(v), rtol=0., atol=0.)
