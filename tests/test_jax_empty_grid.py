@@ -7,6 +7,7 @@ from rtgeomdl import DomainError, NurbsError
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
+from jax_test_ready import ready as _ready  # noqa: E402
 from rtgeomdl.jax import eval_surface_grid  # noqa: E402
 
 KNOTS = [0.0, 0.0, 1.0, 1.0]
@@ -15,13 +16,6 @@ EPS = np.finfo(np.float32).eps
 
 def _grid(u, v, p, w=None):
     return eval_surface_grid(u, v, p, KNOTS, KNOTS, 1, 1, w)
-
-
-def _ready(result):
-    # An empty device result need not synchronize a pending validation effect.
-    jax.block_until_ready(result)
-    jax.effects_barrier()
-    return result
 
 
 @pytest.mark.parametrize("compiled", [False, True])

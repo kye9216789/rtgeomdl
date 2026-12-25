@@ -7,15 +7,10 @@ from rtgeomdl import NurbsError
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
+from jax_test_ready import ready as _ready  # noqa: E402
 from rtgeomdl.jax import eval_curve, eval_curve_ders, eval_surface  # noqa: E402
 
 K = [0., 0., 1., 1.]
-
-
-def _ready(result):
-    jax.block_until_ready(result)
-    jax.effects_barrier()
-    return result
 
 
 @pytest.mark.parametrize("compiled", [False, True])
