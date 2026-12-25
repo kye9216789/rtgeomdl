@@ -23,25 +23,39 @@ DISCOVERY = {
 
 def declared_tests(body, prefix):
     """Find ordinary module functions and Test-class methods before pytest filtering."""
+    seen = {}
     for node in body:
-        if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            yield from declared_tests(node.body, f"{prefix}::{node.name}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
-            yield f"{prefix}::{node.name}"
+        is_class = isinstance(node, ast.ClassDef) and node.name.startswith("Test")
+        is_test = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+        if not (is_class or is_test):
+            continue
+        qualified = f"{prefix}::{node.name}"
+        if node.name in seen:
+            raise ValueError(f"duplicate test definition {qualified} at lines "
+                             f"{seen[node.name]} and {node.lineno}")
+        seen[node.name] = node.lineno
+        if is_class:
+            yield from declared_tests(node.body, qualified)
+        else:
+            yield qualified
+
+
+def inventory():
+    files = {str(p) for pattern in DISCOVERY["python_files"]
+             for p in Path("tests").rglob(pattern)}
+    declared = set()
+    for path in sorted(files):
+        tree = ast.parse(Path(path).read_bytes(), filename=path)
+        declared.update(declared_tests(tree.body, path))
+    return files, declared
 
 
 class Audit:
-    def __init__(self, unavailable):
+    def __init__(self, unavailable, definitions):
         self.unavailable = unavailable
         self.errors = []
         self.tests = {}
-        self.files = {str(p) for pattern in DISCOVERY["python_files"]
-                      for p in Path("tests").rglob(pattern)}
-
-        self.declared = set()
-        for path in self.files:
-            tree = ast.parse(Path(path).read_bytes(), filename=path)
-            self.declared.update(declared_tests(tree.body, path))
+        self.files, self.declared = definitions
 
     def pytest_collection_finish(self, session):
         config = session.config
@@ -118,6 +132,7 @@ class Audit:
 
 
 def run(device, data):
+    definitions = inventory()
     os.environ["JAX_PLATFORMS"] = "cpu"
     os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
     import pytest
@@ -158,13 +173,13 @@ def run(device, data):
     if jax.default_backend() != "cpu" or float(jax.jit(lambda x: x + 1)(1.0)) != 2:
         raise RuntimeError("JAX CPU execution failed")
 
-    return run_suite(device, unavailable, data)
+    return run_suite(device, unavailable, data, definitions=definitions)
 
 
-def run_suite(device, unavailable, data):
+def run_suite(device, unavailable, data, *, definitions=None):
     import pytest
 
-    audit = Audit(unavailable)
+    audit = Audit(unavailable, definitions or inventory())
     # Do not let inherited arguments load plugins, replace config or narrow discovery.
     with patch.dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"):
         for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):

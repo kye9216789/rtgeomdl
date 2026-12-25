@@ -1,5 +1,6 @@
 """Exercise the required runner in isolated, temporary pytest projects."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,8 +8,45 @@ import sys
 import tempfile
 
 
+def check_definitions(scripts):
+    """Exercise the CLI inside the checkout so it can record Git provenance."""
+    cases = {
+        "function": "def test_same(): assert False\ndef test_same(): pass",
+        "method": "class TestGroup:\n    def test_same(self): assert False\n    def test_same(self): pass",
+        "async method": "class TestGroup:\n    async def test_x(self): pass\n    def test_x(self): pass",
+        "async": "async def test_same(): assert False\ndef test_same(): pass",
+        "class": "class TestGroup:\n    def test_first(self): assert False\n"
+                 "class TestGroup:\n    def test_second(self): pass",
+        "nested class": "class TestOuter:\n    class TestInner: pass\n"
+                        "    class TestInner:\n        def test_ok(self): pass",
+        "valid": "import pytest\nclass TestA:\n    @pytest.mark.parametrize('x', [1, 2])\n"
+                 "    def test_same(self, x): assert x > 0\n"
+                 "class TestB:\n    def test_same(self): pass\ndef test_same(): pass",
+    }
+    target = scripts.parent / "target"
+    target.mkdir(exist_ok=True)
+    for label, source in cases.items():
+        with tempfile.TemporaryDirectory(dir=target) as root:
+            Path(root, "pytest.ini").write_text("[pytest]\n")
+            path = Path(root, "tests/nested/test_scope.py")
+            path.parent.mkdir(parents=True)
+            path.write_text("from pathlib import Path\nPath('imported').touch()\n" + source)
+            result = subprocess.run([sys.executable, str(scripts / "require_tests.py"), "cpu"],
+                                    cwd=root, capture_output=True, text=True)
+            data = json.loads(Path(root, "target/required-cpu.json").read_text())
+            if label == "valid":
+                ok = result.returncode == 0 and data["counts"]["executed"] == 4
+            else:
+                ok = (result.returncode == 1 and "duplicate test definition" in data.get("error", "")
+                      and not Path(root, "imported").exists())
+            if not ok:
+                raise RuntimeError(f"{label}: {result.stdout} {result.stderr}")
+            print(label, result.returncode)
+
+
 def main():
     scripts = Path(__file__).resolve().parent
+    check_definitions(scripts)
     probe = "from require_tests import run_suite; raise SystemExit(run_suite('cpu', {}, {}))"
     siblings = "def test_ok(): pass\ndef test_broken(): assert False"
     xpass = "@pytest.mark.xfail\ndef test_new(): pass"

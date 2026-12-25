@@ -34,23 +34,40 @@ def command(job, expected, condition=None):
     raise ValueError(f"missing required command: {expected}")
 
 
-def action(job, prefix):
+def action(job, prefix, condition=None):
     for step in job["steps"]:
         if step.get("uses", "").startswith(prefix + "@"):
-            blocking(step, prefix)
+            blocking(step, prefix, condition)
             return step.get("with", {})
     raise ValueError(f"missing action: {prefix}")
 
 
+def publishes(job):
+    """Recognize the two release actions and direct Cargo publish commands we use."""
+    for step in job.get("steps", []):
+        action_name = step.get("uses", "").partition("@")[0].lower()
+        if action_name in {"pypa/gh-action-pypi-publish", "softprops/action-gh-release"}:
+            return True
+        if any(line.split()[:2] == ["cargo", "publish"]
+               for line in step.get("run", "").splitlines()):
+            return True
+    return False
+
+
 def check(ci, release):
     # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
-    require("workflow_call" in ci.get("on", ci.get(True, {})), "CI must be reusable")
+    events = ci.get("on", ci.get(True, {}))
+    require("workflow_call" in events, "CI must be reusable")
+    require("pull_request" in events and events["pull_request"] in (None, {}),
+            "CI must run on unfiltered pull requests")
     require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
     jobs = ci["jobs"]
+    require(not any(publishes(job) for job in jobs.values()), "CI cannot publish")
     for name in ("rust", "audit", "python", "python-ml"):
         blocking(jobs[name], name)
         require("needs" not in jobs[name], f"unexpected prerequisite for {name}")
     for name in ("rust", "python"):
+        require(jobs[name]["runs-on"] == "${{ matrix.os }}", f"{name} must run on matrix.os")
         matrix = jobs[name]["strategy"]["matrix"]
         require({"ubuntu-latest", "macos-latest"} <= set(matrix["os"]) and "exclude" not in matrix,
                 f"incomplete {name} matrix")
@@ -81,6 +98,10 @@ uv pip install "jax[cpu]>=0.4.25"''')
     for step in (BUILD, "uv run --no-sync python scripts/check_required_runner.py",
                  "uv run --no-sync python -I scripts/verify_device.py cpu", ML):
         command(ml, step)
+
+    report = action(ml, "actions/upload-artifact", "always()")
+    require(report.get("path") == "target/required-cpu.json"
+            and report.get("if-no-files-found") == "error", "required CPU report must be retained")
 
     jobs = release["jobs"]
     for name in (*GATES, "verify"):
@@ -116,7 +137,9 @@ python scripts/check_release.py --dist dist --rebuilt rebuilt "${args[@]}"''')
     command(verify, '''python -m venv "$RUNNER_TEMP/sdist-smoke"
 "$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install rebuilt/*.whl
 "$RUNNER_TEMP/sdist-smoke/bin/python" -I scripts/smoke_release.py''')
-    for name in PUBLISHERS:
+    publishers = {name for name, job in jobs.items() if publishes(job)}
+    require(set(PUBLISHERS) <= publishers, "missing publication step")
+    for name in publishers:
         job = jobs[name]
         blocking(job, name, "startsWith(github.ref, 'refs/tags/v')")
         needs = job.get("needs", [])
@@ -132,6 +155,55 @@ class WorkflowTests(unittest.TestCase):
 
     def test_current(self):
         check(self.ci, self.release)
+
+    def test_pull_request_and_runner_binding(self):
+        for trigger in ("missing", {"paths": ["docs/**"]}, {"types": ["closed"]}):
+            with self.subTest(trigger=trigger):
+                ci = deepcopy(self.ci)
+                events = ci.get("on", ci.get(True))
+                if trigger == "missing":
+                    del events["pull_request"]
+                else:
+                    events["pull_request"] = trigger
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+        for runner in ("macos-latest", "ubuntu-latest", "${{ matrix.other }}"):
+            with self.subTest(runner=runner):
+                ci = deepcopy(self.ci)
+                ci["jobs"]["rust"]["runs-on"] = runner
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+        for missing in ("ubuntu-latest", "macos-latest"):
+            with self.subTest(missing=missing):
+                ci = deepcopy(self.ci)
+                ci["jobs"]["rust"]["strategy"]["matrix"]["os"].remove(missing)
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+
+    def test_additional_publishers(self):
+        for name in PUBLISHERS:
+            with self.subTest(publisher=name):
+                release = deepcopy(self.release)
+                extra = release["jobs"]["extra"] = deepcopy(release["jobs"][name])
+                check(self.ci, release)
+                del extra["needs"]
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
+                extra["needs"] = "verify"
+                extra["if"] = "always()"
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
+                ci = deepcopy(self.ci)
+                ci["jobs"]["extra"] = deepcopy(self.release["jobs"][name])
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+
+    def test_required_report(self):
+        ci = deepcopy(self.ci)
+        report = action(ci["jobs"]["python-ml"], "actions/upload-artifact", "always()")
+        report["if-no-files-found"] = "ignore"
+        with self.assertRaises(ValueError):
+            check(ci, self.release)
 
     def test_ml_invocation(self):
         for changes in ({"run": "echo " + ML}, {"run": ML + " || true"}, {"run": "true"},

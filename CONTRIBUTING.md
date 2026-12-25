@@ -70,7 +70,9 @@ Required runs reject inherited `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, configured
 `addopts`, discovery overrides and `--runxfail`. Third-party plugin autoload is
 disabled. Use ordinary pytest for developer selections. The runner also checks
 directly declared test functions and Test-class methods against collection,
-including definitions hidden with `__test__ = False`. Keep helper names outside
+including definitions hidden with `__test__ = False`. Duplicate test functions,
+async tests, methods and Test classes in one scope fail before module import.
+Separate classes may reuse method names and one test may have many parameters. Keep helper names outside
 these conventions. Generated cases are audited from collection onwards.
 MPS validation requires a passing MPS case marked `mps_parity` that compares
 device results with CPU results.
@@ -78,5 +80,8 @@ device results with CPU results.
 Run `uv run --no-sync python scripts/check_workflows.py` in the dev environment
 to check the reusable CI and release jobs and exercise negative mutations.
 The checker matches complete required commands and the supported conditions.
+It checks unfiltered PRs, matrix runner binding and the verification dependency
+of release jobs using the PyPI or GitHub release actions or direct `cargo publish`
+lines. Extend the recognizer when introducing a different publication mechanism.
 Update it alongside intentional workflow changes. It does not execute Actions
 or establish hosted runner availability.
