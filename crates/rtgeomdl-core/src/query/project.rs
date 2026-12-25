@@ -229,59 +229,39 @@ fn refine_damped_newton(
 
     let (mut ev, mut active_side, mut ev_left_opt) = eval_at(u, ws)?;
 
-    for iter in 0..options.max_iter {
+    // Classify the last accepted step too, without taking another Newton step.
+    // A crossed knot can already have selected the left point for the output.
+    let mut iter = 0;
+    loop {
+        let exhausted = iter == options.max_iter;
+        let mut corner = false;
+        let mut prefer_left = false;
         if let Some(ev_l) = ev_left_opt {
             let jump_tol = 16.0 * f64::EPSILON * (ev.dist.max(ev_l.dist) + cache.geom_scale);
-            if ev_l.dist + jump_tol < ev.dist {
+            let tied = (ev_l.dist - ev.dist).abs() <= jump_tol;
+            corner = tied && ev_l.f <= 0.0 && ev.f >= 0.0;
+            prefer_left = ev_l.dist + jump_tol < ev.dist || (tied && ev_l.f > 0.0 && ev.f >= 0.0);
+            // Preserve the returned side at exhaustion, even at a full break.
+            if (exhausted && active_side == Side::Left) || (!exhausted && prefer_left) {
                 ev = ev_l;
                 active_side = Side::Left;
-            } else if (ev_l.dist - ev.dist).abs() <= jump_tol {
-                if ev_l.f <= 0.0 && ev.f >= 0.0 && ev.dist.is_finite() {
-                    return Ok(LocalResult {
-                        u,
-                        side: active_side,
-                        dist: ev.dist,
-                        iterations: iter,
-                        converged: true,
-                    });
-                }
-                if ev_l.f > 0.0 && ev.f >= 0.0 {
-                    ev = ev_l;
-                    active_side = Side::Left;
-                }
             }
         }
 
-        if ev.dist.is_finite() && ev.dist <= cache.eff_point_tol {
+        let pinned = !domain.allow_wrap
+            && ((u <= domain.bound_a && ev.f > 0.0) || (u >= domain.bound_b && ev.f < 0.0));
+        let converged = ev.dist.is_finite()
+            && (corner
+                || ev.dist <= cache.eff_point_tol
+                || pinned
+                || ((!prefer_left || active_side == Side::Left) && is_stationary_minimum(&ev, cache)));
+        if converged || exhausted {
             return Ok(LocalResult {
                 u,
                 side: active_side,
                 dist: ev.dist,
                 iterations: iter,
-                converged: true,
-            });
-        }
-
-        if is_stationary_minimum(&ev, cache) {
-            return Ok(LocalResult {
-                u,
-                side: active_side,
-                dist: ev.dist,
-                iterations: iter,
-                converged: true,
-            });
-        }
-
-        if !domain.allow_wrap
-            && ev.dist.is_finite()
-            && ((u <= domain.bound_a && ev.f > 0.0) || (u >= domain.bound_b && ev.f < 0.0))
-        {
-            return Ok(LocalResult {
-                u,
-                side: active_side,
-                dist: ev.dist,
-                iterations: iter,
-                converged: true,
+                converged,
             });
         }
 
@@ -513,15 +493,8 @@ fn refine_damped_newton(
                 converged: true,
             });
         }
+        iter += 1;
     }
-
-    Ok(LocalResult {
-        u,
-        side: active_side,
-        dist: ev.dist,
-        iterations: options.max_iter,
-        converged: is_stationary_minimum(&ev, cache),
-    })
 }
 
 fn refine_span_candidate(
