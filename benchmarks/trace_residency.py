@@ -176,7 +176,10 @@ def torch_probe(case, out_dir, index, data):
             from rtgeomdl.torch.ops_eval import _EvalCurveFn
 
             return _EvalCurveFn.apply(u, z, None, K, 1)
-        return dynamic(api, case, u, vs, z)
+        from rtgeomdl.torch.ops_eval import _EvalSurfaceFn, _EvalSurfaceGridFn
+
+        native = _EvalSurfaceGridFn if grid else _EvalSurfaceFn
+        return native.apply(u, vs, z, None, K, K, 1, 1)
 
     counts = Counter()
     records = {}

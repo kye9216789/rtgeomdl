@@ -29,6 +29,7 @@ from rtgeomdl._diff_common import (
     validate_empty_surface_batch as _validate_empty_surface_batch,
 )
 from rtgeomdl.torch._dynamic_curve import _try_curve
+from rtgeomdl.torch._dynamic_surface import _try_surface
 from rtgeomdl.torch._common import (
     _as_f64_1d,
     _broadcast_np_batch,
@@ -708,16 +709,12 @@ def eval_surface(
     degree_v: int,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalSurfaceFn.apply(
-        u,
-        v,
-        ctrlpts,
-        weights,
-        _as_f64_1d(knots_u),
-        _as_f64_1d(knots_v),
-        int(degree_u),
-        int(degree_v),
-    )
+    args = (_as_f64_1d(knots_u), _as_f64_1d(knots_v), int(degree_u), int(degree_v))
+    if ctrlpts.is_cuda:
+        result = _try_surface(u, v, ctrlpts, weights, *args)
+        if result is not None:
+            return result
+    return _EvalSurfaceFn.apply(u, v, ctrlpts, weights, *args)
 
 
 def eval_surface_grid(
