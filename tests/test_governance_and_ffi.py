@@ -277,6 +277,7 @@ def test_stub_runtime_and_all_ast_parity():
     }.issubset(stub_private)
 
 
+@pytest.mark.requires_capability("local_checker")
 def test_compliance_script_on_synthetic_fixtures(tmp_path: Path):
     if not (REPO_ROOT / "scripts" / "check_design_compliance.py").exists():
         pytest.skip("local design compliance checker not present")

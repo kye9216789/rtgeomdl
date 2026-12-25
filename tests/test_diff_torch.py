@@ -897,6 +897,7 @@ def test_torch_tier1_broadcast_and_rank_validation() -> None:
         ls_g(torch.randn(4, 4, 3, dtype=torch.float64), torch.ones(4, dtype=torch.float64))
 
 
+@pytest.mark.requires_capability("mps")
 def test_torch_mps_deterministic_all_tier1_paths() -> None:
     if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
         pytest.skip("MPS not available")
@@ -2299,6 +2300,7 @@ def test_triton_csr_transpose_builder_invariants() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.cuda_graph
 def test_torch_triton_curve_layer_parity_autograd_compile_and_cudagraph() -> None:
     from rtgeomdl.torch import _triton_kernels as tk
 

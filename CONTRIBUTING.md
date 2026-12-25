@@ -15,18 +15,53 @@ Thank you for contributing to `rtgeomdl`!
 ## Local Verification Checklist
 
 ```bash
-python3 scripts/check_design_compliance.py
+python3 scripts/check_source.py
 cargo clippy -p rtgeomdl-core --no-default-features --all-targets -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p rtgeomdl-core
 cargo test -p rtgeomdl-core --no-default-features
+cargo test -p rtgeomdl-core --no-default-features --features diff
+cargo test -p rtgeomdl-core --no-default-features --features parallel
 cargo test -p rtgeomdl-core
 uv run --no-sync maturin develop --release
 uv run --no-sync pytest -v
 ```
 
-For changes to the PyTorch bridge or optimization, run the following in a development environment with PyTorch installed. Check the skip summary to distinguish unavailable devices from a missing dependency.
+## Required Python validation
+
+The lightweight dev environment can still run pytest with optional bridges absent.
+For the full gate from the checkout root, use Python 3.12 and a matching Torch build.
 
 ```bash
-uv run --no-sync pytest -v -rs tests/test_diff_torch.py tests/test_optim.py
+uv sync --locked --no-install-project --extra dev --extra torch --extra jax
+uv run --no-sync maturin develop --release
+uv run --no-sync python scripts/check_required_runner.py
+uv run --no-sync python scripts/require_tests.py cpu
 ```
+
+CI installs CPU Torch from its CPU index. The runner checks JAX CPU JIT and
+Torch compiled forward/backward, then runs the entire tests tree. Use unique
+module names matching `test_*.py` or `*_test.py` at any depth. Every matching
+file must produce items. Helpers should use other names. Collection skips,
+deselection, missing phases, unexpected skips and xfail/xpass fail the gate.
+Keep optional imports for developer runs. Required dependencies must import
+before collection. The x32 JAX fixture sets and restores precision per test.
+
+Use a `device` parameter or `@pytest.mark.requires_capability("mps")` or
+`"cuda"` for hardware cases. Use `@pytest.mark.cuda_graph` for actual Triton
+graph parity. A skip must match the unavailable capability and its documented
+reason in `scripts/require_tests.py`. The local design checker is optional
+only when absent. Available devices run even during CPU validation.
+
+Run the same command with `mps` or `cuda` on the corresponding hardware.
+These modes additionally require device forward/backward and a passing MPS
+case or CUDA/Triton graph case. Missing hardware fails explicitly. MPS fallback
+is disabled. Hosted CPU CI does not certify accelerators.
+
+Archive `target/required-<device>.json` before rerunning. It records revision,
+dirty state, extension hash, versions and per-node outcomes. Executed counts
+include call-phase skips. Failed counts include setup and teardown failures.
+Collection errors are separate. CI uploads the CPU report even on test failure.
+Release verification depends on reusable CI, strict docs, Linux and macOS
+wheels and the sdist rebuild. All three publication jobs require verification.
+Nightly fuzz campaigns and device runs remain separate.

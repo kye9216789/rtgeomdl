@@ -72,3 +72,4 @@ features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["cuda_graph: CUDA and Triton graph parity", "requires_capability(name): explicit hardware or optional local tooling requirement"]

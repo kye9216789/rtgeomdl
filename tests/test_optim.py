@@ -429,6 +429,7 @@ def test_optim_validation_errors() -> None:
         ropt.solve_batched_alm(torch.zeros(4), lambda x: x, None)
 
 
+@pytest.mark.requires_capability("mps")
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
 def test_optim_mps_parity() -> None:
     knots = _clamped_uniform_knots(10, 3)
@@ -475,6 +476,7 @@ def test_optim_mps_parity() -> None:
     torch.testing.assert_close(out_mps.cpu(), out_cpu, atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.requires_capability("cuda")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_optim_cuda_graph_bit_exact_with_out_of_box_project() -> None:
     knots = _clamped_uniform_knots(10, 3)

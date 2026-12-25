@@ -77,6 +77,7 @@ def test_cache_limit_and_determinism():
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Metal unavailable")
+@pytest.mark.requires_capability("mps")
 def test_deterministic_mps_keeps_chunked_path():
     model = layer(device="mps")
     p = torch.ones(16, 16, 3, device="mps", requires_grad=True)

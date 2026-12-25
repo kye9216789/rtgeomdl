@@ -43,6 +43,8 @@ jobs:
         run: cargo test -p rtgeomdl-core --no-default-features
       - name: Cargo test (diff only)
         run: cargo test -p rtgeomdl-core --no-default-features --features diff
+      - name: Cargo test (parallel only)
+        run: cargo test -p rtgeomdl-core --no-default-features --features parallel
       - name: Cargo test
         run: cargo test -p rtgeomdl-core
       - name: Replay valid fuzz cases against independent references
@@ -59,7 +61,7 @@ jobs:
           arguments: --all-features
       - uses: dtolnay/rust-toolchain@1.90.0
       - name: Verify crates.io package
-        run: cargo package --list -p rtgeomdl-core
+        run: cargo package -p rtgeomdl-core
 
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
@@ -98,19 +100,20 @@ jobs:
       - name: Create venv and install CPU PyTorch + JAX
         run: |
           uv venv --clear --python 3.12
-          uv pip install numpy pytest "maturin>=1.7,<2.0" "scipy>=1.13"
+          uv sync --locked --no-install-project --extra dev
           uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
           uv pip install "jax[cpu]>=0.4.25"
       - name: Build release extension
         run: uv run --no-sync maturin develop --release
-      - name: Run differentiable core, PyTorch, and JAX tests
-        run: |
-          uv run --no-sync pytest -v tests/test_diff_jax_x32.py
-          uv run --no-sync pytest -v tests/test_diff_core.py tests/test_diff_torch.py tests/test_diff_jax.py tests/test_dl_training_integration.py
-      - name: Check CPU full-graph forward and backward against an analytic reference
+      - name: Exercise required runner failure modes
+        run: uv run --no-sync python scripts/check_required_runner.py
+      - name: Verify isolated CPU full-graph forward and backward
         run: uv run --no-sync python -I scripts/verify_device.py cpu
-      - name: Run optimizer CPU tests and report CUDA skips
-        run: |
-          uv run --no-sync pytest -v -rs \
-            tests/test_optim.py tests/test_trajectory_retry.py tests/test_cpu_backward_perf_parity.py \
-            tests/test_validation_199.py::test_short_rational_span_bounds_at_axis_extrema
+      - name: Require recursive CPU suite
+        run: uv run --no-sync python scripts/require_tests.py cpu
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: required-cpu-results
+          path: target/required-cpu.json
+          if-no-files-found: error
