@@ -122,6 +122,8 @@ def _deterministic_transpose(grad, shape, rows):
 
 def _deterministic_rational_backward(field, weights, rows, grad):
     a, b, i, j = rows
+    if any(t.dtype != torch.float64 for t in (field, weights, a, b, grad)):
+        raise TypeError("Deterministic rational backward requires float64 inputs")
     points = field.flatten(-3, -2)
     flat_weights = weights.flatten(-2)
     dp = torch.zeros_like(points)

@@ -788,6 +788,7 @@ def test_capture_failed_candidate_and_singular_pull(monkeypatch):
 
 def test_cross_stream_projection_cache(monkeypatch):
     from collections import OrderedDict
+    import weakref
     from unittest.mock import Mock
 
     from rtgeomdl.torch import _surface_project as sp
@@ -841,10 +842,34 @@ def test_cross_stream_projection_cache(monkeypatch):
         ready.synchronize.assert_called_once_with()
         record.assert_called_once_with(other)
 
+    pinned = weakref.ref(warm)
+    del warm
+    capturing = False
+    for knot in np.linspace(.25, .45, sp._MAX_GRID_CACHE + 1):
+        knots[4] = knot
+        get()
+    assert len(sp._GRID_CACHE) == sp._MAX_GRID_CACHE
+    assert len(sp._CAPTURED_GRIDS) == 1
+    knots[4] = .5
+    capturing = True
+    assert get() is pinned() is not None
+    with pytest.raises(RuntimeError, match="capture"):
+        sp.clear_surface_projection_cache()
+    capturing = False
+    sp.clear_surface_projection_cache()
+    assert not sp._CAPTURED_GRIDS and not sp._GRID_CACHE
+    assert pinned() is None
+
 
 @pytest.mark.requires_capability("cuda")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
-def test_cuda_cross_stream_projection_capture():
+def test_cuda_cross_stream_projection_capture(monkeypatch):
+    from collections import OrderedDict
+    from rtgeomdl.torch import _surface_project as sp
+
+    monkeypatch.setattr(sp, "_GRID_CACHE", OrderedDict())
+    monkeypatch.setattr(sp, "_CAPTURED_GRIDS", {})
+    monkeypatch.setattr(sp, "_MAX_GRID_CACHE", 1)
     ku, kv, ctrl, w = _build_surface(2, 3, 4, 5, rational=True, dtype=F64)
     targets = _region_targets(F64)["interior"]
     args = tuple(t.detach().cuda().requires_grad_() for t in (targets, ctrl, w))
@@ -864,9 +889,120 @@ def test_cuda_cross_stream_projection_capture():
     ):
         actual = run()
     torch.cuda.current_stream().wait_stream(capture)
+    for size in (5, 6):
+        knots = _clamped_uniform_knots(size, 2)
+        sp._prepare_grid_cache(knots, kv, 2, 3, size, 5, args[0].device, F64, False)
+    assert len(sp._GRID_CACHE) == len(sp._CAPTURED_GRIDS) == 1
     graph.replay()
     torch.testing.assert_close(actual, expected, atol=1e-9, rtol=1e-9)
     with torch.no_grad():
         args[0].add_(.001)
     graph.replay()
     torch.testing.assert_close(actual, run(), atol=1e-9, rtol=1e-9)
+    del graph
+    torch.cuda.synchronize()
+    sp.clear_surface_projection_cache()
+    assert not sp._GRID_CACHE and not sp._CAPTURED_GRIDS
+
+
+def test_f32_grid_records_both_axes(monkeypatch):
+    from rtgeomdl.torch import _surface_project as sp
+
+    grid = sp._build_grid_cache(
+        _clamped_uniform_knots(4, 2), _clamped_uniform_knots(5, 3),
+        2, 3, 4, 5, 2048, torch.device("cpu"), F32, 0,
+    )
+    stream = object()
+    recorded = []
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda t, s: recorded.append((id(t), s)))
+    grid.record_stream(stream)
+    for axis in (grid.u_axis, grid.v_axis):
+        assert (id(axis.f32_knots), stream) in recorded
+        assert (id(axis.f32_offsets), stream) in recorded
+
+
+@pytest.mark.parametrize("distance_only", [False, True])
+@pytest.mark.parametrize("rational", [False, True])
+def test_deterministic_projection_backward(distance_only, rational, monkeypatch):
+    _check_deterministic_projection("cpu", distance_only, rational, monkeypatch)
+
+
+@pytest.mark.requires_capability("cuda")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cuda_deterministic_projection_backward():
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, CUBLAS_WORKSPACE_CONFIG=":4096:8")
+    env.pop("PYTHONOPTIMIZE", None)
+    subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys; runpy.run_path(sys.argv[1])['_cuda_deterministic_projection']()",
+         __file__],
+        env=env, check=True,
+    )
+
+
+def _cuda_deterministic_projection():
+    for distance_only in (False, True):
+        for rational in (False, True):
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                _check_deterministic_projection("cuda", distance_only, rational, monkeypatch)
+
+
+def _check_deterministic_projection(device, distance_only, rational, monkeypatch):
+    from rtgeomdl.torch import _triton_surface_project as fused
+
+    knots = _clamped_uniform_knots(2, 1)
+    ctrl = torch.tensor([[[0., 0., 0.], [0., 1., 0.]], [[1., 0., 0.], [1., 1., 0.]]],
+                        dtype=F64, device=device)
+    if not distance_only:
+        ctrl = torch.stack((ctrl, ctrl))
+    ctrl.requires_grad_()
+    w = torch.ones((2, 2), dtype=F64, device=device, requires_grad=True) if rational else None
+    x = torch.tensor([[.5, .5, .25]], dtype=F64, device=device).repeat(65, 1).requires_grad_()
+    inputs = (x, ctrl, w) if rational else (x, ctrl)
+    args = (x, ctrl, knots, knots, 1, 1, w)
+    if device == "cpu":
+        monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+        supported = fused.supported
+        monkeypatch.setattr(fused, "_is_triton_available", lambda: True)
+        monkeypatch.setattr(fused, "tl", SimpleNamespace(gather=object()))
+        monkeypatch.setattr(fused, "supported", lambda _, *a: supported(torch.device("cuda"), *a))
+
+        def project(targets, *unused):
+            points = targets.reshape(-1, 3).clone()
+            points[:, 2] = 0.
+            u = points[:, 0]
+            return u, points[:, 1], torch.full_like(u, .25), torch.ones_like(u, dtype=torch.bool), points
+
+        monkeypatch.setattr(fused, "project", project)
+    monkeypatch.setattr(fused, "pull", lambda *a: pytest.fail("atomic pull"))
+    monkeypatch.setattr(ops, "_host_project_surface_forward", lambda *a: pytest.fail("host solve"))
+    monkeypatch.setattr(ops, "_host_project_surface_backward", lambda *a: pytest.fail("host pull"))
+
+    def forward():
+        if distance_only:
+            return (ops.project_surface_distance(*args, squared=True),)
+        return ops.project_surface(*args)
+
+    previous = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(True)
+        with patch.object(fused, "supported", return_value=False):
+            reference = forward()
+        seeds = tuple(torch.linspace(.3, 1.1, t.numel(), device=device, dtype=F64).view_as(t)
+                      for t in reference)
+        expected = torch.autograd.grad(reference, inputs, seeds)
+        for midflight in (False, True):
+            torch.use_deterministic_algorithms(not midflight)
+            result = forward()
+            assert result[0].grad_fn.fused_surface is midflight
+            torch.use_deterministic_algorithms(True, warn_only=device == "cpu" and midflight)
+            for retain in (True, False):
+                actual = torch.autograd.grad(result, inputs, seeds, retain_graph=retain)
+                for got, want in zip(actual, expected, strict=True):
+                    assert torch.equal(got.contiguous().view(torch.int64), want.contiguous().view(torch.int64))
+    finally:
+        torch.set_deterministic_debug_mode(previous)

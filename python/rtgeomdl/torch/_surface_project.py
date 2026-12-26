@@ -42,9 +42,13 @@ class _GridCache:
             tensor.record_stream(stream)
         for axis in (self.u_axis, self.v_axis):
             plan = axis.f64_plan
-            assert plan is not None
-            plan._knots.record_stream(stream)
-            plan._offsets.record_stream(stream)
+            if plan is not None:
+                plan._knots.record_stream(stream)
+                plan._offsets.record_stream(stream)
+            else:
+                assert axis.f32_knots is not None and axis.f32_offsets is not None
+                axis.f32_knots.record_stream(stream)
+                axis.f32_offsets.record_stream(stream)
 
 
 _GRID_CACHE_LOCK = threading.Lock()
@@ -58,6 +62,23 @@ def _is_stream_capturing(device: torch.device) -> bool:
         return False
     with torch.cuda.device(device):
         return torch.cuda.is_current_stream_capturing()
+
+
+def clear_surface_projection_cache() -> None:
+    """Release all warmed and captured surface projection grids on all devices.
+
+    Stop concurrent projections, destroy every CUDA graph using these grids
+    and synchronize outstanding work on each affected device before calling.
+    Live graphs retain raw pointers that cannot be detected here. Warm up
+    again before capturing a new graph.
+    """
+    with _GRID_CACHE_LOCK:
+        devices = {key[-2] for cache in (_GRID_CACHE, _CAPTURED_GRIDS) for key in cache}
+        if any(_is_stream_capturing(device) for device in devices):
+            raise RuntimeError("Cannot clear surface projection cache during CUDA graph capture")
+        _CAPTURED_GRIDS.clear()
+        _GRID_CACHE.clear()
+        _prepare_f32_basis_cached.cache_clear()
 
 
 def _check_device_ok(ok: Tensor, device: torch.device) -> bool:
@@ -1002,6 +1023,14 @@ def _is_periodic_surface(p_b: Tensor, geom_scale: Tensor, tol: float) -> Tensor:
     return ((u_seam <= thresh) | (v_seam <= thresh)).any()
 
 
+def _projection_batch_ids(
+    batch_size: int, targets_per_batch: int, shared_geom: bool, device: torch.device
+) -> Tensor:
+    if shared_geom:
+        return torch.zeros(batch_size * targets_per_batch, device=device, dtype=torch.int64)
+    return torch.arange(batch_size, device=device, dtype=torch.int64).repeat_interleave(targets_per_batch)
+
+
 def try_project_surface(
     ctx: Any,
     targets: Tensor,
@@ -1128,12 +1157,7 @@ def try_project_surface(
 
         p_flat = safe_p_b.reshape(g_b * nu * nv, dim)
         w_flat = None if safe_w_b is None else safe_w_b.reshape(g_b * nu * nv)
-        all_batch_ids = (
-            torch.arange(b_size, device=device, dtype=torch.int64)
-            .repeat_interleave(m * top_k)
-            if not shared_geom
-            else torch.zeros(total * top_k, device=device, dtype=torch.int64)
-        )
+        all_batch_ids = _projection_batch_ids(b_size, m * top_k, shared_geom, device)
         x_k = safe_x_flat.reshape(total, dim).repeat_interleave(top_k, dim=0)
         u_k = u_init.reshape(total * top_k)
         v_k = v_init.reshape(total * top_k)
@@ -1199,11 +1223,7 @@ def try_project_surface(
             total,
             top_k,
         )
-        best_batch_ids = (
-            torch.arange(b_size, device=device, dtype=torch.int64).repeat_interleave(m)
-            if not shared_geom
-            else torch.zeros(total, device=device, dtype=torch.int64)
-        )
+        best_batch_ids = _projection_batch_ids(b_size, m, shared_geom, device)
         best_pts = _eval_patch_point(
             best_u, best_v, u_axis, v_axis, p_flat, w_flat, best_batch_ids, shared_geom
         )
@@ -1416,7 +1436,7 @@ def surface_project_pull(
     need_ift = (not distance_only) and (
         grad_u is not None or grad_v is not None or grad_points is not None
     )
-    if ctx.fused_surface:
+    if ctx.fused_surface and not torch.are_deterministic_algorithms_enabled():
         gx, gp, gw, singular = _fused.pull(
             x_flat, p_flat, w_flat, u_axis, v_axis, u, v, dist, m, shared_geom,
             ctx.squared, need_ift, grad_u, grad_v, grad_points, grad_dist,
@@ -1432,6 +1452,8 @@ def surface_project_pull(
             else gw.view(*batch, nu, nv).sum_to_size(w_snap.shape)
         )
     else:
+        if batch_ids is None:
+            batch_ids = _projection_batch_ids(b_size, m, shared_geom, x_snap.device)
         max_order = 2 if need_ift else 0
         (
             s_pt,

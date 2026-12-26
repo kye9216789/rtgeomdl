@@ -183,3 +183,9 @@ def test_deterministic_switch_before_backward(device, mode, monkeypatch):
             torch.testing.assert_close(pull.cpu(), expected[0], atol=1e-13, rtol=1e-13)
     finally:
         torch.set_deterministic_debug_mode(previous)
+
+
+def test_deterministic_rational_backward_rejects_float32():
+    p, w, seed, rows = _case(8, 2, torch.float32, True)
+    with pytest.raises(TypeError, match="float64"):
+        fused._deterministic_rational_backward(p, w.expand(p.shape[:-1]), rows, seed)

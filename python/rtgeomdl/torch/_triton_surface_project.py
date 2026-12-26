@@ -7,7 +7,8 @@ from ._triton_kernels import _HAS_TRITON, _is_triton_available, tl, triton
 
 def supported(device, pu, pv, dim):
     return (device.type == "cuda" and 1 <= pu <= 3 and 1 <= pv <= 3
-            and dim in (2, 3) and _is_triton_available() and hasattr(tl, "gather"))
+            and dim in (2, 3) and not torch.are_deterministic_algorithms_enabled()
+            and _is_triton_available() and hasattr(tl, "gather"))
 
 
 if _HAS_TRITON:
