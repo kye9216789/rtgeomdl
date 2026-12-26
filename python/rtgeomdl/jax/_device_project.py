@@ -331,10 +331,10 @@ def _nearest_grid_indices(
     t_u = targets_bm / t_div
     g2 = jnp.sum(grid_pts * grid_pts, axis=-1)
     if shared_geom:
-        cross = jnp.einsum("bmd,kd->bmk", t_u, grid_pts[0])
+        cross = jnp.einsum("bmd,kd->bmk", t_u, grid_pts[0], precision=jax.lax.Precision.HIGHEST)
         score = g2[0][None, None, :] / t_div - 2.0 * cross
     else:
-        cross = jnp.einsum("bmd,bkd->bmk", t_u, grid_pts)
+        cross = jnp.einsum("bmd,bkd->bmk", t_u, grid_pts, precision=jax.lax.Precision.HIGHEST)
         score = g2[:, None, :] / t_div - 2.0 * cross
     return jnp.argmin(score, axis=-1)
 

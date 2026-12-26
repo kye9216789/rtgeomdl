@@ -20,6 +20,128 @@ def _force_jax_x32():
         jax.config.update("jax_enable_x64", prev)
 
 
+def _jaxpr_equations(graph):
+    for eqn in graph.eqns:
+        yield eqn
+        for nested in jax.tree_util.tree_leaves(eqn.params):
+            inner = getattr(nested, "jaxpr", nested)
+            if hasattr(inner, "eqns"):
+                yield from _jaxpr_equations(inner)
+
+
+def _assert_highest_precision(fn, *args):
+    def loss(*inputs):
+        return jnp.sum(fn(*inputs) ** 2)
+
+    grad = jax.grad(loss, argnums=tuple(range(len(args))))
+    for transform in (fn, grad):
+        graph = jax.make_jaxpr(transform)(*args).jaxpr
+        dots = []
+        for eqn in _jaxpr_equations(graph):
+            assert "callback" not in eqn.primitive.name
+            if eqn.primitive.name == "dot_general":
+                dots.append(eqn.params["precision"])
+        assert dots
+        assert all(pair == (jax.lax.Precision.HIGHEST,) * 2 for pair in dots), dots
+
+
+@pytest.mark.parametrize("n_ctrl", [8, 129])
+@pytest.mark.parametrize("order", [0, 1, 2])
+@pytest.mark.parametrize("rational", [False, True])
+def test_curve_highest_precision(n_ctrl, order, rational):
+    knots = rt.generate_uniform_knots(3, n_ctrl)
+    fn = rtj.make_curve_eval_fn(knots, 3, np.linspace(0, 1, 17), deriv_order=order)
+    args = (jnp.ones((n_ctrl, 3)),)
+    if rational:
+        args += (jnp.ones(n_ctrl),)
+    _assert_highest_precision(fn, *args)
+
+
+@pytest.mark.parametrize("nu,mu,grid", [(8, 9, True), (8, 19, True), (129, 17, True), (8, 17, False)])
+@pytest.mark.parametrize("rational", [False, True])
+def test_surface_highest_precision(nu, mu, grid, rational):
+    ku, kv = rt.generate_uniform_knots(3, nu), rt.generate_uniform_knots(3, 8)
+    fn = rtj.make_surface_eval_fn(
+        ku, kv, 3, 3, np.linspace(0, 1, mu), np.linspace(0, 1, 17), grid=grid
+    )
+    args = (jnp.ones((nu, 8, 3)),)
+    if rational:
+        args += (jnp.ones((nu, 8)),)
+    _assert_highest_precision(fn, *args)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_projection_highest_precision(shared):
+    k = rt.generate_uniform_knots(3, 6)
+    batch = () if shared else (2,)
+    targets = jnp.ones((2, 5, 3))
+    _assert_highest_precision(
+        lambda t, p: rtj.project_curve(t, p, k, 3)[2], targets, jnp.ones((*batch, 6, 3))
+    )
+    _assert_highest_precision(
+        lambda t, p: rtj.project_surface(t, p, k, k, 3, 3)[3],
+        targets, jnp.ones((*batch, 6, 6, 3)),
+    )
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_fixed_lsq_highest_precision(pinned):
+    k = rt.generate_uniform_knots(3, 6)
+    t = np.linspace(0, 1, 17)
+    curve = rt.CurveLsqDiffPlan(t, k, 3, 6, pin_endpoints=pinned)
+    surface = rt.SurfaceLsqDiffPlan(t, t, k, k, 3, 3, 6, 6, pin_endpoints=pinned)
+    _assert_highest_precision(lambda x: rtj.fit_curve_lsq_with_plan(x, curve), jnp.ones((17, 3)))
+    _assert_highest_precision(
+        lambda x: rtj.fit_surface_lsq_with_plan(x, surface), jnp.ones((17, 17, 3))
+    )
+
+
+@pytest.mark.parametrize("degree", [3, 5])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("surface", [False, True])
+def test_fp32_basis_rust_parity(degree, rational, surface):
+    n = 32
+    knots = rt.generate_uniform_knots(degree, n) * (n - degree)
+    t = np.linspace(0, n - degree, 64 if surface else 256)
+    x = np.linspace(0, 2 * np.pi, n)
+    if surface:
+        u, v = np.meshgrid(x, x, indexing="ij")
+        ctrl = np.stack((np.cos(u), np.sin(v), np.sin(u + v)), axis=-1)
+        weights = 1 + 0.25 * np.cos(u - v)
+    else:
+        ctrl = np.stack((np.cos(x), np.sin(x), np.sin(2 * x)), axis=-1)
+        weights = 1 + 0.25 * np.cos(x)
+    args = (ctrl, weights) if rational else (ctrl,)
+    inputs = tuple(jnp.asarray(a, dtype=jnp.float32) for a in args)
+    p = np.asarray(inputs[0], dtype=np.float64)
+    w = np.asarray(inputs[1], dtype=np.float64) if rational else None
+    if surface:
+        fn = rtj.make_surface_eval_fn(knots, knots, degree, degree, t, t)
+        geom = rt.NurbsSurface(degree, degree, p, knots, knots, w)
+        expected = geom.eval_grid(t, t)
+    else:
+        fn = rtj.make_curve_eval_fn(knots, degree, t, deriv_order=2)
+        geom = rt.NurbsCurve(degree, p, knots, w)
+        expected = geom.eval_ders_batch(t, 2)
+
+    cot = np.random.default_rng(356).standard_normal(expected.shape).astype(np.float32)
+    if surface:
+        ref = rt.surface_eval_grid_vjp(geom, t, t, cot.astype(np.float64))
+    else:
+        ref = rt.curve_eval_ders_vjp(geom, t, 2, cot.astype(np.float64))
+
+    def loss(*xs):
+        return jnp.sum(fn(*xs) * cot)
+
+    values = jax.jit(fn)(*inputs)
+    grads = jax.jit(jax.grad(loss, argnums=tuple(range(len(inputs)))))(*inputs)
+    assert values.dtype == jnp.float32
+    np.testing.assert_allclose(values, expected, atol=4e-6, rtol=2e-6)
+    np.testing.assert_allclose(grads[0], ref.grad_ctrlpts, atol=5e-6, rtol=3e-6)
+    if rational:
+        np.testing.assert_allclose(grads[1], ref.grad_weights, atol=8e-6, rtol=3e-6)
+
+
 def test_jax_x32_projection_lossless_residuals_domain_boundary_kink_and_clarke() -> None:
     assert not jax.config.jax_enable_x64
     ctrl = jnp.array([[0.0, 0.0], [0.5, 0.5], [1.0, 0.0]], dtype=jnp.float32)

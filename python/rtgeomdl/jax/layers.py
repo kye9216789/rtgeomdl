@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, Callable
 
 import jax
@@ -18,6 +18,10 @@ from rtgeomdl.jax._common import (
     _promote_jax_dtype,
     _validate_out_dtype_jax,
 )
+
+
+_matmul = partial(jnp.matmul, precision=jax.lax.Precision.HIGHEST)
+_einsum = partial(jnp.einsum, precision=jax.lax.Precision.HIGHEST)
 
 
 @jax.jit
@@ -120,7 +124,7 @@ def make_curve_eval_fn(
     def _contract(field: jax.Array) -> jax.Array:
         if indices is None:
             dense = coefficients(field)
-            out = jnp.matmul(dense, field)
+            out = _matmul(dense, field)
             if k_order == 0:
                 return out
             batch = field.shape[:-2]
@@ -129,8 +133,8 @@ def make_curve_eval_fn(
         basis = coefficients(field)
         gathered = jnp.take(field, indices(field), axis=-2)
         if k_order == 0:
-            return jnp.einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
-        return jnp.einsum("mkj,...mjd->...mkd", basis, gathered)
+            return _einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
+        return _einsum("mkj,...mjd->...mkd", basis, gathered)
 
     def eval_fn(ctrlpts: jax.Array, weights: jax.Array | None = None) -> jax.Array:
         if ctrlpts.ndim < 2 or ctrlpts.shape[-2] != n_ctrl:
@@ -205,21 +209,21 @@ def make_surface_eval_fn(
             batch_shape = field.shape[:-3]
             dim = field.shape[-1]
             if nu * mv <= mu * nv:
-                tmp = jnp.matmul(v_val, field)
-                return jnp.matmul(u_val, tmp.reshape(*batch_shape, nu, mv * dim)).reshape(
+                tmp = _matmul(v_val, field)
+                return _matmul(u_val, tmp.reshape(*batch_shape, nu, mv * dim)).reshape(
                     *batch_shape, mu, mv, dim
                 )
-            tmp = jnp.matmul(u_val, field.reshape(*batch_shape, nu, nv * dim)).reshape(
+            tmp = _matmul(u_val, field.reshape(*batch_shape, nu, nv * dim)).reshape(
                 *batch_shape, mu, nv, dim
             )
-            return jnp.matmul(v_val, tmp)
+            return _matmul(v_val, tmp)
         if is_grid:
             u_gath = jnp.take(field, u_indices(field), axis=-3)
-            u_red = jnp.einsum("ra,...ravd->...rvd", u_val, u_gath)
+            u_red = _einsum("ra,...ravd->...rvd", u_val, u_gath)
             v_gath = jnp.take(u_red, v_indices(field), axis=-2)
-            return jnp.einsum("cb,...rcbd->...rcd", v_val, v_gath)
+            return _einsum("cb,...rcbd->...rcd", v_val, v_gath)
         gath = _gather_pairs(field, u_indices(field), v_indices(field))
-        return jnp.einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
+        return _einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
 
     def eval_fn(ctrlpts: jax.Array, weights: jax.Array | None = None) -> jax.Array:
         if ctrlpts.ndim < 3 or ctrlpts.shape[-3] != nu or ctrlpts.shape[-2] != nv:
