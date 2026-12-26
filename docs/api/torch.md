@@ -15,16 +15,16 @@ For these development APIs, install from the source checkout with `pip install "
 | `basis_matrix_torch_csr` | Sparse CSR B-spline basis tensor for CPU and CUDA eager execution. |
 | `hodograph_matrix`, `hodograph_matrix_torch_csr` | Dense and CSR maps from polynomial control points to derivative control points. See [time scaling and bounds](optim.md). |
 
-### Tier 2 — Dynamic Evaluation, Projection & Linear LSQ (1st-Order AD Only)
+### Tier 2 — Dynamic Evaluation, Projection & Linear LSQ
 
 | Symbol | Description |
 | :--- | :--- |
-| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `project_curve_distance`, `project_surface_distance` | Envelope-theorem distances with broadcast target and geometry batches. |
-| `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)`. |
-| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots. |
-| `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Differentiable linear B-spline LSQ reusing a prebuilt `CurveLsqDiffPlan` / `SurfaceLsqDiffPlan`. |
+| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
+| `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (CUDA fused Triton kernels for eligible paired `eval_surface`; 1st-order AD). |
+| `project_curve_distance`, `project_surface_distance` | Envelope-theorem distances with broadcast target and geometry batches (device-resident CUDA/MPS surface projection; 1st-order AD). |
+| `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)` (device-resident CUDA/MPS surface projection; 1st-order AD). |
+| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots (host-bridged, 1st-order AD). |
+| `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Device-resident linear B-spline LSQ on CPU/MPS/CUDA (`<= 64 MiB` per-axis operator cache) supporting arbitrary leading batch dims (incl. `B=0`) and `create_graph=True` on cached device paths. |
 
 ---
 
@@ -255,7 +255,7 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 
 ## Tier 2: Dynamic Evaluation, Projection & Linear LSQ
 
-Tier 2 PyTorch functions use local CUDA evaluation where eligible and otherwise bridge to Rust `float64` VJP kernels. They support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
+Tier 2 PyTorch functions use device-resident CUDA/MPS paths where eligible (and CPU/MPS/CUDA device residency for cached `*_with_plan` LSQ within `64 MiB` per axis) and otherwise bridge to Rust `float64` VJP kernels. Cached device-resident `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` support exact higher-order autograd (`create_graph=True`); oversized host fallback (`> 64 MiB`) and the other 10 Tier 2 ops support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
 
 ### Forward values used by backward
 
@@ -334,6 +334,14 @@ These bounds do not guarantee accuracy for nearly cancelling sums, extreme
 cotangents or poorly conditioned rational derivatives. Use a fixed layer
 when UVs stay constant and their gradients are unnecessary.
 
+For eligible paired `eval_surface` calls on CUDA where `u` and `v` do not
+require gradients (`2 <= degree_u + 1 <= 5`, `2 <= degree_v + 1 <= 5`,
+`D <= 8`, `batch <= 65535`, strided `float32`/`float64`, non-compiling,
+non-functorch, non-deterministic mode), `rtgeomdl.torch` dispatches fused Triton
+kernels (`_triton_scattered_surface`) without materializing per-sample control
+patches. When `torch.are_deterministic_algorithms_enabled()` is active,
+backward falls back to deterministic chunked/index-add reductions.
+
 **Parameters & Returns**
 
 - `u, v : Tensor, shape (N,)` (`eval_curve`, `eval_curve_ders`, `eval_surface`) or `us : Tensor, shape (Nu,)`, `vs : Tensor, shape (Nv,)` (`eval_surface_grid`) — Evaluation parameters (differentiable).
@@ -405,6 +413,38 @@ for backward and reject seeded unresolved rows as described above. When an
 accepted CUDA solve needs native backward diagnostics, the bridge reuses the
 saved inputs and solved parameters without running another search.
 
+#### CUDA and MPS surface projection
+
+`project_surface` and `project_surface_distance` run **device-resident** on
+CUDA (`float64` working precision; fused Triton kernels for `1 <= degree_u,
+degree_v <= 3`, `dim in (2, 3)`, and non-deterministic mode) and Apple MPS
+(`float32` working precision), for degrees `1–8`, strided `float32`/`float64`
+inputs, and up to `262,144` total broadcast targets. Ineligible calls,
+compilation (`torch.compile`), and CPU tensors fall back to the native Rust
+solver.
+
+- **CUDA Graph capture & cross-stream cache:** Warm up once eagerly with the
+  same `(knots_u, knots_v, degree_u, degree_v, device, work_dtype)` before
+  capturing a CUDA Graph; attempting to capture without warmup raises
+  `RuntimeError`. Warmed grids are shared across CUDA streams via
+  `record_stream`, and grids used during capture are pinned separately in
+  `_CAPTURED_GRIDS`.
+- **Releasing captured surface-projection caches:** After stopping concurrent
+  projections, destroying every live CUDA Graph that references these grids,
+  and synchronizing outstanding work on each affected device, call the
+  internal module helper:
+
+```python
+from rtgeomdl.torch._surface_project import clear_surface_projection_cache
+
+clear_surface_projection_cache()
+```
+
+  Calling this helper while any affected device is actively capturing a CUDA
+  Graph raises `RuntimeError`. It is kept on `rtgeomdl.torch._surface_project`
+  (not exported in `rtgeomdl.torch.__all__`) to preserve the v0.4 public API
+  snapshot. Warm up again before capturing a new graph.
+
 ### Differentiable Linear Least-Squares Fitting
 
 ::: rtgeomdl.torch.fit_curve_lsq
@@ -416,7 +456,7 @@ Fit control points to data points with exact analytic backpropagation through th
 
 **Parameters**
 
-- `points : Tensor, shape (N, D)` / `grid : Tensor, shape (Nu_pts, Nv_pts, D)` — Unbatched target points.
+- `points : Tensor, shape (..., N, D)` / `grid : Tensor, shape (..., Nu_pts, Nv_pts, D)` — Unbatched `(N, D)` / `(Nu_pts, Nv_pts, D)` for `fit_curve_lsq` and `fit_surface_lsq`; arbitrary leading batch dimensions including `B=0` for `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan`.
 - `method : {'chord', 'centripetal', 'uniform'}, default 'chord'` — Parameterization method when `params` is `None`.
 - `pin_endpoints : bool, default True` — Interpolate the first and last samples along each fitted axis. At exact clamped boundaries this pins the corresponding control points directly.
 - `smoothing_lambda : float, default 0.0` — Second-derivative fairness regularization weight.
@@ -429,4 +469,5 @@ Fit control points to data points with exact analytic backpropagation through th
 
 **Notes**
 
-- `fit_curve_lsq` and `fit_surface_lsq` propagate the full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda`.
+- Within the `64 MiB` per-axis operator cache, `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` execute **device-resident** on CPU, Apple MPS, and CUDA with exact higher-order autograd (`create_graph=True`) and arbitrary leading batch dimensions (including `B=0`). Oversized plans (`> 64 MiB` per axis) fall back to the host Rust bridge and raise `NotImplementedError` on `create_graph=True`.
+- `fit_curve_lsq` and `fit_surface_lsq` are host-bridged and propagate the full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda` (1st-order AD only; `create_graph=True` raises `NotImplementedError`).

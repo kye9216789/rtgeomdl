@@ -14,16 +14,16 @@ Install with `pip install "rtgeomdl[jax]"` (CPU, `jax >= 0.4.25`), or `pip insta
 | `make_surface_eval_fn` | Build a pure-JAX callable evaluating batched grid (`grid=True`) or scattered (`grid=False`) tensor-product surfaces. |
 | `basis_matrix_jax_bcoo` | Sparse `jax.experimental.sparse.BCOO` B-spline basis matrix `(len(params), M)`. |
 
-### Tier 2 — Dynamic Operators (1st-Order AD Only)
+### Tier 2 — Dynamic Operators (Device-Resident Paths + Host Fallbacks)
 
 | Symbol | Description |
 | :--- | :--- |
-| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `project_curve_distance`, `project_surface_distance` | Envelope-theorem point-to-NURBS distance with broadcast target and geometry batches. |
-| `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)`. |
-| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots. |
-| `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Differentiable linear B-spline LSQ reusing a prebuilt `CurveLsqDiffPlan` / `SurfaceLsqDiffPlan`. |
+| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
+| `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
+| `project_curve_distance`, `project_surface_distance` | Pure-JAX device-resident envelope-theorem point-to-NURBS distance (zero callbacks on eligible non-empty batches) with host fallback (1st-order AD). |
+| `project_curve`, `project_surface` | Pure-JAX device-resident 4-state KKT-IFT foot-point projection (zero callbacks on eligible non-empty batches) returning `(params, points, distances)` or `(params_u, params_v, points, distances)` (1st-order AD). |
+| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots (host `pure_callback`, 1st-order AD). |
+| `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Pure-JAX device-resident linear B-spline LSQ (`custom_jvp`, zero callbacks within `64 MiB` per-axis operator cache) supporting arbitrary leading batch dims including `B=0`. |
 
 ---
 
@@ -88,7 +88,7 @@ Return a sparse `jax.experimental.sparse.BCOO` B-spline basis matrix of shape `(
 
 ---
 
-## Tier 2: Dynamic Operators (1st-Order AD)
+## Tier 2: Dynamic Operators (Device-Resident Paths + Host Fallbacks)
 
 ### Dynamic Evaluation
 
@@ -141,9 +141,17 @@ Dynamic evaluation supports first-order reverse AD only.
 
 Targets `(..., N_targets, D)`, curve controls `(..., M, D)` or surface controls
 `(..., Nu, Nv, D)` and optional weights without the coordinate axis broadcast
-over leading dimensions, including empty batches. A host callback can flatten
-targets for shared geometry or loop over distinct geometries. Each parameter
-and distance has shape `(*batch, N_targets)` and points append the axis `D`.
+over leading dimensions, including empty batches. Each parameter and distance
+has shape `(*batch, N_targets)` and points append the axis `D`.
+
+For eligible non-empty batches (clamped knot vectors, degrees `1–8`, `float32`
+or `float64`, valid finite tolerances and `max_iter >= 1`, plus finite `init_u`
+if supplied), `project_curve`, `project_curve_distance`, `project_surface`,
+and `project_surface_distance` run **pure-JAX device-resident** on CPU and GPU
+with custom IFT/envelope VJPs and **zero host callbacks**. Ineligible inputs
+and empty-batch validation use the host `pure_callback` fallback. On TF32-capable
+GPUs, call `jax.config.update("jax_enable_x64", True)` when `float64` precision
+is needed.
 
 **Returns**
 
@@ -157,6 +165,11 @@ and distance has shape `(*batch, N_targets)` and points append the axis `D`.
 ::: rtgeomdl.jax.fit_curve_lsq_with_plan
 ::: rtgeomdl.jax.fit_surface_lsq
 ::: rtgeomdl.jax.fit_surface_lsq_with_plan
+
+**Execution & Batching**
+
+- `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` run **pure-JAX device-resident** on CPU and GPU (**zero host callbacks**) within the `64 MiB` per-axis operator cache, using `jax.lax.Precision.HIGHEST` and `jax.custom_jvp` (compatible with `jax.jit`, `jax.vmap`, forward- and reverse-mode AD). Both accept arbitrary leading batch dimensions including `B=0`.
+- Oversized `*_with_plan` operators (`> 64 MiB` per axis) and auto-parameterized `fit_curve_lsq` / `fit_surface_lsq` (unbatched) fall back to host `pure_callback` with 1st-order `custom_vjp`.
 
 **Returns**
 

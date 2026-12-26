@@ -34,6 +34,98 @@ For explicit state management, `AugmentedLagrangianState` maintains the
 inequality penalties and multipliers, and `BatchedLBFGS.step_` performs
 one update. Reset state before reusing it for an unrelated problem.
 
+## API reference
+
+### `ALMConfig`
+
+Frozen dataclass controlling the outer augmented Lagrangian schedule:
+
+| Field | Type | Default | Constraint |
+| --- | --- | --- | --- |
+| `outer_iters` | `int` | `4` | `>= 1` |
+| `inner_iters` | `int` | `25` | `>= 0` |
+| `rho_init` | `float` | `1.0` | finite, `> 0` |
+| `rho_growth` | `float` | `4.0` | finite, `>= 1.0` |
+| `rho_max` | `float` | `256.0` | finite, `>= rho_init` |
+| `mu_max` | `float` | `1e4` | finite, `>= 0` |
+| `viol_decrease_ratio` | `float` | `0.5` | `[0.0, 1.0]` |
+| `reset_lbfgs_on_outer` | `bool` | `True` | — |
+| `normalize_residuals` | `bool` | `False` | — |
+
+### `LBFGSConfig`
+
+Frozen dataclass controlling the inner batched L-BFGS solver:
+
+| Field | Type | Default | Constraint |
+| --- | --- | --- | --- |
+| `history_size` | `int` | `6` | `>= 1` |
+| `alphas` | `tuple[float, ...]` | `(0.04, 0.12, 0.30, 0.60, 1.0)` | non-empty sequence of positive finite floats |
+| `c1_armijo` | `float` | `1e-4` | `[0.0, 1.0)` |
+| `max_step_inf` | `float` | `0.35` | `> 0` or `+inf` |
+| `sy_eps` | `float` | `1e-10` | finite, `> 0` |
+| `yy_eps` | `float` | `1e-12` | finite, `> 0` |
+| `gamma_min` | `float` | `1e-4` | finite, `> 0`, `<= gamma_max` |
+| `gamma_max` | `float` | `50.0` | finite, `> 0`, `>= gamma_min` |
+
+### `ConvexHullBounds.violations_and_energy`
+
+```python
+bounds.violations_and_energy(
+    ctrlpts: Tensor,
+    duration: float | Tensor = 1.0,
+    weights: Tensor | None = None,
+    *,
+    rational_safety_margin: bool = True,
+    max_log_weight_step: float = 0.08,
+    max_log_weight_span: float = 0.25,
+) -> tuple[dict[str, Tensor], tuple[Tensor, Tensor]]
+```
+
+Returns `(violations_dict, (vel_energy, acc_energy))` in one pass, avoiding duplicate derivative-control matrix multiplies. `vel_energy` and `acc_energy` match the batch shape and dtype of `smoothness_energy(ctrlpts, duration)` even when `weights` introduces extra batch axes or higher precision.
+
+### `solve_batched_alm`
+
+```python
+solve_batched_alm(
+    x_init: Tensor,
+    objective_fn: Callable[[Tensor], Tensor],
+    constraints_fn: Callable[[Tensor], Tensor] | None = None,
+    *,
+    project_fn: Callable[[Tensor], Tensor] | None = None,
+    lbfgs_cfg: LBFGSConfig | None = None,
+    alm_cfg: ALMConfig | None = None,
+    use_cuda_graph: bool = False,
+    warmup_iters: int = 2,
+    feasibility_tol: float | None = None,
+) -> tuple[Tensor, dict[str, Any]]
+```
+
+Creates a `BatchedALMSession`, warms and captures when `use_cuda_graph=True` on CUDA, executes the fixed schedule, and returns `(x, info)`. `warmup_iters` (`>= 0`) controls the number of side-stream warmup iterations executed before CUDA Graph capture.
+
+### `BatchedALMSession`
+
+```python
+BatchedALMSession(
+    x_init: Tensor,
+    objective_fn: Callable[[Tensor], Tensor],
+    constraints_fn: Callable[[Tensor], Tensor] | None = None,
+    *,
+    project_fn: Callable[[Tensor], Tensor] | None = None,
+    lbfgs_cfg: LBFGSConfig | None = None,
+    alm_cfg: ALMConfig | None = None,
+    use_cuda_graph: bool = False,
+    warmup_iters: int = 2,
+    feasibility_tol: float | None = None,
+)
+```
+
+Fixed-shape, single-stream reusable session for repeated independent problems on the same CUDA stream (or eager CPU/MPS). Call `warmup()`, `capture()`, and then `replay(x_init, *, compute_diagnostics=False, timing_events=None)`. Keep captured callback tensors alive and update problem data in place on the binding stream before `replay()`.
+
+- `warmup() -> None` — Runs `warmup_iters` iterations on a side stream once when CUDA Graph capture is enabled; no-op in eager mode.
+- `capture() -> None` — Calls `warmup()` if needed and captures reusable inner and outer `torch.cuda.CUDAGraph` instances.
+- `replay(x_init, *, compute_diagnostics=False, timing_events=None) -> tuple[Tensor, dict[str, Any]]` — Copies `x_init` into internal `x_buf`, resets state, executes the schedule (optionally recording caller-owned CUDA timing events around the iterations only), and returns a cloned solution and optional `{"diagnostics": ...}`.
+- `diagnostics() -> dict[str, Tensor]` — Evaluates final per-row diagnostics on the last solved `x_buf` before modifying callback inputs.
+
 ## Check the returned rows
 
 The default iteration budget can leave a finite solution outside its limits.
