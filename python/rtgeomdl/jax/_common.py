@@ -85,8 +85,10 @@ def _is_dynamic_tracer(val: Any) -> bool:
 
 
 def _check_positive_weights_device(weights: jax.Array) -> None:
-    w = jax.lax.stop_gradient(weights)
-    if not bool(jnp.all(jnp.isfinite(w) & (w > 0))):
+    with jax.ensure_compile_time_eval():
+        w = jax.lax.stop_gradient(weights)
+        ok = bool(jnp.all(jnp.isfinite(w) & (w > 0)))
+    if not ok:
         raise NurbsError("non-positive or non-finite weight encountered in weights")
 
 
