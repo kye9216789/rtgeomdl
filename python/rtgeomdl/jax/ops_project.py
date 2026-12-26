@@ -32,6 +32,14 @@ from rtgeomdl.jax._common import (
 )
 
 
+from rtgeomdl.jax._device_project import (
+    can_use_device_project_curve as _can_use_device_project_curve,
+    can_use_device_project_surface as _can_use_device_project_surface,
+    project_curve_device as _project_curve_device,
+    project_surface_device as _project_surface_device,
+)
+
+
 def _prepare_init_u_jax(
     init_u: npt.ArrayLike | None, out_dtype: Any
 ) -> tuple[np.ndarray | None, jax.Array | None, tuple[int, ...] | None]:
@@ -93,6 +101,33 @@ def _project_curve_impl(
             jnp.empty(u_shape, dtype=out_dtype),
             jnp.empty(pts_shape, dtype=out_dtype),
             jnp.empty(u_shape, dtype=out_dtype),
+        )
+    if (
+        (init_static is None or bool(np.all(np.isfinite(init_static))))
+        and _can_use_device_project_curve(
+            knots_np, deg, p_shape[-2], dim, out_dtype, p_tol, c_tol, m_iter
+        )
+    ):
+        u0_arg = (
+            init_traced
+            if init_traced is not None
+            else (None if init_static is None else jnp.asarray(init_static, dtype=out_dtype))
+        )
+        return _project_curve_device(
+            targets,
+            ctrlpts,
+            knots_np,
+            deg,
+            weights,
+            u0_arg,
+            squared=sq,
+            point_tol=p_tol,
+            cosine_tol=c_tol,
+            max_iter=m_iter,
+            distance_only=distance_only,
+            batch=batch,
+            shared_geom=shared_geom,
+            out_dtype=out_dtype,
         )
     _check_static_project_curve_jax(
         targets, ctrlpts, weights, init_static, init_traced, knots_np, deg, p_tol, c_tol, m_iter
@@ -473,6 +508,26 @@ def _project_surface_impl(
             jnp.empty(u_shape, dtype=out_dtype),
             jnp.empty(pts_shape, dtype=out_dtype),
             jnp.empty(u_shape, dtype=out_dtype),
+        )
+    if _can_use_device_project_surface(
+        ku_np, kv_np, pu, pv, p_shape[-3], p_shape[-2], dim, out_dtype, p_tol, c_tol, m_iter
+    ):
+        return _project_surface_device(
+            targets,
+            ctrlpts,
+            ku_np,
+            kv_np,
+            pu,
+            pv,
+            weights,
+            squared=sq,
+            point_tol=p_tol,
+            cosine_tol=c_tol,
+            max_iter=m_iter,
+            distance_only=distance_only,
+            batch=batch,
+            shared_geom=shared_geom,
+            out_dtype=out_dtype,
         )
     _check_static_project_surface_jax(
         targets, ctrlpts, weights, ku_np, kv_np, pu, pv, p_tol, c_tol, m_iter
