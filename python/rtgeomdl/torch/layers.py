@@ -56,6 +56,10 @@ from rtgeomdl.torch._triton_kernels import (
     _contract_triton_1d,
     _is_triton_available,
     _triton_fallback_reason,
+    should_keep_curve_basis,
+)
+from rtgeomdl.torch._triton_scattered_surface import (
+    can_use_triton_scattered_surface, triton_scattered_surface_eval,
 )
 
 _TRITON_F64_PREWARM_MAX_BYTES: int = 4 * 1024 * 1024
@@ -140,8 +144,7 @@ class NurbsCurveLayer(_FixedBasisLayer):
         )
         actual_dev = self.basis_vals.device
         if self._uses_triton_plan(actual_dev, buf_dtype):
-            self._clear_basis_plan(buf_dtype)
-            self._maybe_prewarm_triton(actual_dev, buf_dtype)
+            self._install_cuda_curve_plan(actual_dev, buf_dtype)
         else:
             self._install_basis_plan(actual_dev, buf_dtype)
 
@@ -246,6 +249,13 @@ class NurbsCurveLayer(_FixedBasisLayer):
             return True
         return acc_dtype == torch.float32 and (dev, torch.float64) in self._triton_val_cache
 
+    def _install_cuda_curve_plan(self, dev: torch.device, dtype: torch.dtype) -> None:
+        if should_keep_curve_basis(self.num_ctrlpts, self.num_samples, dtype):
+            self._install_basis_plan(dev, dtype)
+        else:
+            self._clear_basis_plan(dtype)
+        self._maybe_prewarm_triton(dev, dtype)
+
     def _maybe_prewarm_triton(self, dev: torch.device, buf_dtype: torch.dtype) -> None:
         if self._uses_triton_plan(dev, buf_dtype):
             self._ensure_triton_tensors(dev, buf_dtype)
@@ -300,8 +310,7 @@ class NurbsCurveLayer(_FixedBasisLayer):
         if dev.type != "meta" and self.basis_vals.dtype != new_plan_dtype:
             self.basis_vals = _buffer_from_numpy(self._basis_vals_f64, dev, new_plan_dtype)
         if self._uses_triton_plan(dev, new_plan_dtype):
-            self._clear_basis_plan(new_plan_dtype)
-            self._maybe_prewarm_triton(dev, new_plan_dtype)
+            self._install_cuda_curve_plan(dev, new_plan_dtype)
             return self
         if dev.type != "meta" and (
             not self._plan_installed
@@ -361,7 +370,11 @@ class NurbsCurveLayer(_FixedBasisLayer):
         dev = field.device
         k1 = self.deriv_order + 1
         reason = _triton_fallback_reason(
-            field, self.num_ctrlpts, self.num_samples, k1, self.degree + 1
+            field, self.num_ctrlpts, self.num_samples, k1, self.degree + 1,
+            has_basis_plan=(
+                dev == self.basis_vals.device and acc_dtype == self._plan_dtype
+                and (self.dense_basis is not None or self.block_basis is not None)
+            ),
         )
         if reason is None and not self._can_use_triton_compiled(dev, acc_dtype):
             reason = "compiled_plan_unavailable"
@@ -972,6 +985,10 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
         v_idx = self.v_indices if self.v_indices.device == dev else self.v_indices.to(device=dev)
         u_val = _select_buf(self, self.u_vals, "_u_vals_f64", dev, dtype)
         v_val = _select_buf(self, self.v_vals, "_v_vals_f64", dev, dtype)
+        if can_use_triton_scattered_surface(
+            field, u_val.shape[1], v_val.shape[1], u_val.shape[0]
+        ):
+            return triton_scattered_surface_eval(field, u_val, v_val, u_idx, v_idx)
         flat_idx = u_idx.unsqueeze(-1) * self.num_ctrlpts_v + v_idx.unsqueeze(-2)
         if _is_functorch_tensor(field):
             batch_shape = field.shape[:-3]
