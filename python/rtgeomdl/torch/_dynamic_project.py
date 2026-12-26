@@ -5,6 +5,7 @@ import math
 import numpy as np
 import torch
 
+from . import _grouped_project as grouped
 from ._common import _to_f64_numpy
 from ._cubic_project import cubic_origin, cubic_project
 
@@ -183,7 +184,23 @@ def try_project(
         if result is None:
             return None
         valid, width, (u, y, dist, row, dr, tangent, residual, active, h) = result
-        ok = ok & valid
+        accepted = ok & valid
+        if raw is not None and u.numel() >= grouped.MIN_ROWS:
+            index = (~accepted).flatten().nonzero().flatten()
+            if index.numel() > grouped.MAX_REJECTED:
+                return None
+            if index.numel():
+                u, y, dist = u.contiguous(), y.contiguous(), dist.contiguous()
+                ctx.grouped = grouped.delegate(index, x, points, raw, knots, u, y, dist)
+                # Failed proposals may contain NaNs even with zero seeds.
+                bad = ~accepted
+                row, dr, tangent, residual = (
+                    z.masked_fill(bad[..., None], 0.) for z in (row, dr, tangent, residual)
+                )
+                h = h.masked_fill(bad, 1.)
+            ok = True
+        else:
+            ok = accepted.all()
     elif split:
         mid = float(knots[degree + 1])
         first, left = _span(x, p[..., : degree + 1, :], w[..., : degree + 1], degree)
@@ -255,10 +272,36 @@ def try_project(
     return u.to(dtype), y.to(dtype), (dist.square() if squared else dist).to(dtype)
 
 
-def project_pull(ctx, gu, gy, gd):
+def _prepare_diagnostics(ctx, x, points, raw, u):
+    """Replay exceptional cotangents with original row numbers and reductions."""
+    ctx.t_np = _to_f64_numpy(x)
+    ctx.p_np = _to_f64_numpy(points)
+    ctx.w_np = None if raw is None else _to_f64_numpy(raw)
+    ctx.params_np = _to_f64_numpy(u)
+    ctx.curves = None
+    ctx.shared_geom = all(n == 1 for n in points.shape[:-2]) and (
+        raw is None or all(n == 1 for n in raw.shape[:-1])
+    )
+    ctx.t_spec = (x.device, ctx.specs[0])
+    ctx.p_spec = (x.device, ctx.specs[1])
+    ctx.w_spec = None if raw is None else (x.device, ctx.specs[2])
+    ctx.squared_dist = ctx.squared
+
+
+def project_pull(ctx, gu, gy, gd, *, distance_only=False):
     width, local, x, points, raw, u, row, dr, tangent, r, dist, active, h = (
         ctx.saved_tensors
     )
+    queue = getattr(ctx, "grouped", None)
+    if queue is not None:
+        try:
+            (gu, gy, gd), host = grouped.pull(ctx, gu, gy, gd, u.shape, distance_only)
+        except ValueError:
+            # A compact VJP can report a queue-local index or overflow a
+            # partial sum. Retry only that exceptional path in original order.
+            _prepare_diagnostics(ctx, x, points, raw, u)
+            return None
+        dist = dist.flatten().index_fill(0, queue.index, 1.).view_as(dist)
     # The distance envelope has no implicit contribution. The active
     # endpoint is fixed for both the point and parameter pullbacks.
     g = torch.zeros_like(r) if gy is None else gy.double()
@@ -308,6 +351,8 @@ def project_pull(ctx, gu, gy, gd):
             delta = delta - (row.unsqueeze(-1) * delta).sum(-2, keepdim=True)
             part = _dot(terms, delta) - row * _dot(g1, tangent).unsqueeze(-1)
             gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
+    if queue is not None:
+        gx, gp, gw = grouped.combine(queue, host, gx, gp, gw)
     gx = gx.sum_to_size(x.shape)
     # Match the bridge's rejection of nonfinite cotangents and gradients.
     # Only exceptional values need native diagnostics.
@@ -343,7 +388,7 @@ def project_pull(ctx, gu, gy, gd):
                 refine.unsqueeze(-1), gd.double().unsqueeze(-1) * direction, env
             )
             local_gx = multiplier * tangent - env
-            gx = local_gx.sum_to_size(x.shape)
+
             explicit = g - multiplier * tangent
             control = g - local_gx
             if signed is not None:
@@ -370,6 +415,9 @@ def project_pull(ctx, gu, gy, gd):
                 part,
             )
             gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
+            if queue is not None:
+                local_gx, gp, gw = grouped.combine(queue, host, local_gx, gp, gw)
+            gx = local_gx.sum_to_size(x.shape)
             ok = (
                 torch.isfinite(gx).all()
                 & torch.isfinite(gp).all()
@@ -380,18 +428,7 @@ def project_pull(ctx, gu, gy, gd):
         else:
             ok = bool(status)
     if not bool(ok):
-        ctx.t_np = _to_f64_numpy(x)
-        ctx.p_np = _to_f64_numpy(points)
-        ctx.w_np = None if raw is None else _to_f64_numpy(raw)
-        ctx.params_np = _to_f64_numpy(u)
-        ctx.curves = None
-        ctx.shared_geom = all(n == 1 for n in points.shape[:-2]) and (
-            raw is None or all(n == 1 for n in raw.shape[:-1])
-        )
-        ctx.t_spec = (x.device, ctx.specs[0])
-        ctx.p_spec = (x.device, ctx.specs[1])
-        ctx.w_spec = None if raw is None else (x.device, ctx.specs[2])
-        ctx.squared_dist = ctx.squared
+        _prepare_diagnostics(ctx, x, points, raw, u)
         return None
     return (
         tuple(

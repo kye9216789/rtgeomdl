@@ -173,9 +173,9 @@ def _solve(x, p, w, plan):
     uniform = positive.all(-1) | negative.all(-1)
     selected = definite & increasing & (crossing | uniform)
     safe.scatter_(-1, idx.unsqueeze(-1), selected.gather(-1, idx.unsqueeze(-1)))
-    ok = (safe | far).all() & (
+    ok = (safe | far).all(-1) & (
         (active | interior) & (dist > 1e-7) & (speed > 1e-5)
-    ).all()
+    )
     # Only after checking the original residual, enforce the interior
     # stationarity identity for the pullback. Otherwise a large distance
     # seed magnifies the rounding error along the tangent. A constrained

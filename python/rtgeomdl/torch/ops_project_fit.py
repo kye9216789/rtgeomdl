@@ -147,7 +147,7 @@ class _ProjectCurveDistanceFn(torch.autograd.Function):
             return (None,) * 10
         device_solve = hasattr(ctx, "project_state")
         if device_solve:
-            result = project_pull(ctx, None, None, grad_dist)
+            result = project_pull(ctx, None, None, grad_dist, distance_only=True)
             if result is not None:
                 return result
         gd_np = _to_f64_numpy(grad_dist)
