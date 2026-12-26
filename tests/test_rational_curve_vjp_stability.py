@@ -275,6 +275,75 @@ def test_local_autocast_backward(device):
         torch.use_deterministic_algorithms(previous, warn_only=warn_only)
 
 
+def check_transformed_amp(device, precision, transform, params, order, scale=1):
+    torch = pytest.importorskip("torch")
+    from rtgeomdl.torch.layers import NurbsCurveLayer
+
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    layer = NurbsCurveLayer(KNOTS, 3, params, deriv_order=order, device=device, dtype=torch.float32)
+    inputs = tuple(
+        torch.tensor(a, device=device).expand(2, *a.shape).clone().requires_grad_()
+        for a in (CTRL, WEIGHTS)
+    )
+
+    def loss(p, w):
+        y = layer(p, w)
+        return y.sum() * scale, y
+
+    compile_graph = transform in ("compile", "compile_vmap")
+    fn = torch.vmap(layer) if transform in ("vmap", "compile_vmap") else layer
+
+    def run(enabled):
+        with torch.autocast(device, dtype=getattr(torch, precision), enabled=enabled):
+            if transform == "grad":
+                grads, y = torch.func.grad(loss, argnums=(0, 1), has_aux=True)(*inputs)
+            else:
+                y = fn(*inputs)
+                grads = torch.autograd.grad(y.sum() * scale, inputs)
+            return y, *grads
+
+    if compile_graph:
+        torch._dynamo.reset()
+    try:
+        if compile_graph:
+            fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+        expected = run(False)
+        actual = run(True)
+        for a, b in zip(actual, expected, strict=True):
+            assert torch.isfinite(a).all()
+            torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-6)
+    finally:
+        if compile_graph:
+            torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("scale", [1, 16])
+@pytest.mark.parametrize("device,precision", [
+    ("cpu", "bfloat16"),
+    pytest.param("mps", "float16", marks=pytest.mark.requires_capability("mps")),
+    pytest.param("cuda", "float16", marks=pytest.mark.requires_capability("cuda")),
+    pytest.param("cuda", "bfloat16", marks=pytest.mark.requires_capability("cuda")),
+])
+def test_local_vmap_autocast_backward(device, precision, scale):
+    check_transformed_amp(device, precision, "vmap", REPEAT, 3, scale)
+
+
+@pytest.mark.parametrize("device", ["cpu", MPS])
+def test_local_func_grad_autocast(device):
+    precision = "bfloat16" if device == "cpu" else "float16"
+    check_transformed_amp(device, precision, "grad", REPEAT, 3)
+
+
+@pytest.mark.parametrize("device", ["cpu", MPS])
+@pytest.mark.parametrize("transform", ["compile", "vmap", "compile_vmap"])
+def test_shared_support_autocast_backward(device, transform):
+    precision = "bfloat16" if device == "cpu" else "float16"
+    check_transformed_amp(device, precision, transform, np.linspace(0.0001, 0.003, 8), 0)
+
+
 @pytest.mark.parametrize("params", [REPEAT, np.r_[REPEAT, 0.23]])
 def test_torch_transforms(params):
     torch = pytest.importorskip("torch")

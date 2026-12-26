@@ -109,6 +109,10 @@ class _AnchorBmm(torch.autograd.Function):
         return None, _AnchorBmm.apply(basis.mT, grad)
 
 
+def _anchor_sum(basis: Tensor, field: Tensor) -> Tensor:
+    return (basis.unsqueeze(-1) * field.unsqueeze(-3)).sum(-2)
+
+
 def _safe_curve_origin(points: Tensor, origin: Tensor) -> Tensor:
     safe = torch.isfinite(points.detach() - origin).all(dim=-2, keepdim=True)
     return torch.where(safe, origin, 0.0)
@@ -658,7 +662,10 @@ class NurbsCurveLayer(_FixedBasisLayer):
             origin = _safe_curve_origin(points, points.detach().transpose(-3, -2))
             relative = (points - origin) * w
             homog = torch.cat([relative, w.expand(*relative.shape[:-1], 1)], dim=-1)
-            out_h = _contract_dense_1d(basis[:, 0], homog, width, rows.numel(), 1, guard_autocast)
+            if _is_compiling() or _is_functorch_tensor(homog):
+                out_h = _anchor_sum(basis[:, 0], homog)
+            else:
+                out_h = _contract_dense_1d(basis[:, 0], homog, width, rows.numel(), 1, guard_autocast)
             select = choice.expand(*choice.shape[:-1], ctrl.shape[-1] + 1)
             out_h = out_h.gather(-3, select.unsqueeze(-3)).squeeze(-3)
             origin = origin.squeeze(-2).gather(-2, select[..., :-1])
@@ -676,7 +683,9 @@ class NurbsCurveLayer(_FixedBasisLayer):
         origin = points.detach().gather(-2, choice.unsqueeze(-1).expand(*choice.shape, ctrl.shape[-1]))
         origin = _safe_curve_origin(points, origin)
         homog = torch.cat([(points - origin) * w, w], dim=-1)
-        if guard_autocast and not _is_functorch_tensor(homog):
+        if _is_compiling() or _is_functorch_tensor(homog):
+            out_h = _anchor_sum(basis, homog)
+        elif guard_autocast:
             batch_basis = basis.expand(*homog.shape[:-2], *basis.shape[-2:])
             product = _AnchorBmm.apply(batch_basis.flatten(0, -3), homog.flatten(0, -3))
             out_h = product.reshape(*homog.shape[:-2], *product.shape[-2:])
