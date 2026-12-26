@@ -86,6 +86,12 @@ def cases():
                 w,
                 rng.normal(size=(len(s), 4, 3)).astype("f"),
             )
+    for extra in ([], [0.25]):
+        s = np.r_[0.0, np.geomspace(2**-24, 0.003, 15), extra]
+        w = WEIGHTS.copy()
+        w[1] = 4096
+        g = rng.normal(size=(len(s), 1, 3)).astype("f")
+        yield f"shared_window{len(s)}", KNOTS, s, CTRL, w, g
     yield "endpoints", KNOTS, np.array([0.0, 0.5, 1.0]), CTRL, WEIGHTS, UPSTREAM
     for seed in range(20):
         rng = np.random.default_rng(seed)
@@ -173,15 +179,56 @@ def evaluate(backend, knots, s, p, w, g):
             yield tuple(a.detach().cpu().numpy() for a in (z, *grads))
 
 
-@pytest.mark.parametrize(
-    "backend",
-    [
-        "cpu",
-        "mps",
-        pytest.param("cuda", marks=pytest.mark.requires_capability("cuda")),
-        "jax",
-    ],
-)
+MPS = pytest.param("mps", marks=pytest.mark.requires_capability("mps"))
+BACKENDS = ["cpu", MPS, pytest.param("cuda", marks=pytest.mark.requires_capability("cuda")), "jax"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("d", [0, 3])
+def test_mixed_exact_rows(backend, d):
+    for outlier, scale in [(False, 1e-6), (True, 1e-3)]:
+        p = CTRL.copy()
+        if outlier:
+            p[-1] = 1000
+        previous = None
+        for extra in ([], [0.49999999]):
+            s = np.array([0, 0.25, 0.5, 0.75, 1, *extra])
+            g = np.zeros((len(s), d + 1, 3), dtype="f")
+            g[::2] = UPSTREAM[:, : d + 1]
+            g[1, 0] = scale * g[0, 0]
+            args = KNOTS, s, p, WEIGHTS, g
+            for k, (actual, expected) in enumerate(
+                zip(evaluate(backend, *args), reference(*args), strict=True)
+            ):
+                for a, b in zip(actual, expected, strict=True):
+                    assert np.max(abs(a - b)) <= 1e-5 * np.max(abs(b))
+                if k == 0:
+                    y, dp, dw = actual
+                    np.testing.assert_array_equal(y[::2], p[::3])
+                    assert dw[-1] == 0
+                    if previous is not None:
+                        for a, b in zip((y[:5], dp, dw), previous, strict=True):
+                            np.testing.assert_allclose(a, b, rtol=1e-5, atol=0)
+                    previous = actual
+            g[1] = 0
+            _, dp, dw = next(evaluate(backend, *args))
+            np.testing.assert_array_equal(dw, 0)
+            np.testing.assert_array_equal(dp[::3], g[::2, 0])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("u", [0.0, 0.001])
+def test_extreme_local_control_range(backend, u):
+    p = np.array([-2e38, 2e38, 0, 0], dtype="f")[:, None]
+    args = [0] * 4 + [1] * 4, [u], p, np.ones(4, "f"), np.ones((1, 1, 1), "f")
+    actual = next(evaluate(backend, *args))
+    expected = next(reference(*args))
+    for a, b in zip(actual, expected, strict=True):
+        assert np.isfinite(a).all()
+        np.testing.assert_allclose(a, b, rtol=5e-5, atol=0)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_curve_stability(backend):
     for name, *args in cases():
         for k, (actual, expected) in enumerate(
@@ -198,6 +245,34 @@ def test_curve_stability(backend):
                     error,
                     np.max(abs(b)),
                 )
+
+
+@pytest.mark.parametrize("device", ["cpu", MPS])
+def test_local_autocast_backward(device):
+    torch = pytest.importorskip("torch")
+    from rtgeomdl.torch.layers import NurbsCurveLayer
+
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    layer = NurbsCurveLayer(KNOTS, 3, REPEAT, deriv_order=3, device=device, dtype=torch.float32)
+    inputs = tuple(
+        torch.tensor(a, device=device).expand(2, *a.shape).clone().requires_grad_()
+        for a in (CTRL, WEIGHTS)
+    )
+    dtype = torch.bfloat16 if device == "cpu" else torch.float16
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        expected = layer(*inputs)
+        grads = torch.autograd.grad(expected.sum(), inputs)
+        with torch.autocast(device, dtype=dtype):
+            actual = layer(*inputs)
+            amp_grads = torch.autograd.grad(actual.sum(), inputs)
+        for a, b in zip((actual, *amp_grads), (expected, *grads), strict=True):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn_only)
 
 
 @pytest.mark.parametrize("params", [REPEAT, np.r_[REPEAT, 0.23]])
@@ -298,7 +373,7 @@ def test_infinite_box_origin(backend, s):
     np.testing.assert_array_equal(y, p[: len(s)])
 
 
-@pytest.mark.parametrize("backend", ["cpu", "mps", "jax"])
+@pytest.mark.parametrize("backend", ["cpu", MPS, "jax"])
 def test_curve_box_origin(backend):
     inf = np.inf
     bounds = np.array(
@@ -332,7 +407,8 @@ def test_clamped_bulk_anchor_plan(d):
     knots = np.r_[np.zeros(3), np.linspace(0, 1, 30), np.ones(3)]
     grid = np.linspace(0, 1, 1024)
     layer = NurbsCurveLayer(knots, 3, grid, deriv_order=d, dtype=torch.float32)
-    assert layer.anchor_indices.numel() == 0
+    assert layer.exact_indices[1].tolist() == [0, 31]
+    assert layer.anchor_indices.tolist() == ([0, 1023] if d else [])
     grid[1] = 2**-24
     near = NurbsCurveLayer(knots, 3, grid, deriv_order=d, dtype=torch.float32)
-    assert near.anchor_indices.tolist() == [0, 1, 1023]
+    assert near.anchor_indices.tolist() == ([0, 1, 1023] if d else [1])

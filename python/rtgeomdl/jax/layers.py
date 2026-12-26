@@ -131,10 +131,14 @@ def make_curve_eval_fn(
     m_samples = int(col_idx_np.shape[0])
 
     position_basis = basis_np[:, 0]
-    mask = position_basis.max(axis=-1) > 0.98
-    if not mask.all() and np.all(np.count_nonzero(position_basis[mask], axis=-1) == 1):
-        mask.fill(False)
-    anchors = np.flatnonzero(mask)
+    peak = position_basis.max(axis=-1)
+    exact = (peak == 1.0) & (np.count_nonzero(position_basis, axis=-1) == 1)
+    exact_rows = np.flatnonzero(exact)
+    exact_cols = col_idx_np[exact_rows, position_basis[exact].argmax(axis=-1)]
+    near = (peak > 0.98) & ~exact
+    anchors = np.flatnonzero(near | exact if k_order else near)
+    exact_samples = _fixed_array(exact_rows, axis_size=m_samples)
+    exact_controls = _fixed_array(exact_cols, axis_size=n_ctrl)
     anchor_rows = _fixed_array(anchors, axis_size=m_samples)
     anchor_cols = _fixed_array(col_idx_np[anchors], axis_size=n_ctrl)
     anchor_basis = _fixed_array(basis_np[anchors])
@@ -152,7 +156,8 @@ def make_curve_eval_fn(
         w = jnp.take(weights, columns, axis=-2)
         choice = jnp.argmax(basis[:, 0] * w[..., 0], axis=-1)
         origin = jax.lax.stop_gradient(jnp.take_along_axis(points, choice[..., None, None], axis=-2))
-        origin = jnp.where(jnp.isfinite(origin), origin, 0.0)
+        safe = jnp.all(jnp.isfinite(jax.lax.stop_gradient(points) - origin), axis=-2, keepdims=True)
+        origin = jnp.where(safe, origin, 0.0)
         homog = jnp.concatenate([(points - origin) * w, w], axis=-1)
         out_h = _einsum("mkj,...mjd->...mkd", basis, homog)
         return _quotient(out_h if k_order else out_h[..., 0, :], origin[..., 0, :])
@@ -199,17 +204,30 @@ def make_curve_eval_fn(
             )
             return jnp.empty(shape, dtype=ret_dtype)
         if anchors.size == m_samples:
-            return _anchor_curve(ctrl_b, w_b).astype(ret_dtype)
-        origin = _curve_box_origin(ctrl_b)
-        homog = jnp.concatenate([(ctrl_b - origin) * w_b, w_b], axis=-1)
-        result = _quotient(_contract(homog), origin)
-        if anchors.size:
-            local = _anchor_curve(ctrl_b, w_b)
-            rows = anchor_rows(ctrl_b)
-            if k_order:
-                result = result.at[..., rows, :, :].set(local, unique_indices=True)
+            result = _anchor_curve(ctrl_b, w_b)
+        else:
+            if not k_order and anchors.size + exact_rows.size == m_samples:
+                if not anchors.size:
+                    return jnp.take(ctrl_b, exact_controls(ctrl_b), axis=-2).astype(ret_dtype)
+                result = jnp.empty((*ctrl_b.shape[:-2], m_samples, ctrl_b.shape[-1]), dtype=acc_dtype)
             else:
-                result = result.at[..., rows, :].set(local, unique_indices=True)
+                origin = _curve_box_origin(ctrl_b)
+                homog = jnp.concatenate([(ctrl_b - origin) * w_b, w_b], axis=-1)
+                result = _quotient(_contract(homog), origin)
+            if anchors.size:
+                local = _anchor_curve(ctrl_b, w_b)
+                rows = anchor_rows(ctrl_b)
+                if k_order:
+                    result = result.at[..., rows, :, :].set(local, unique_indices=True)
+                else:
+                    result = result.at[..., rows, :].set(local, unique_indices=True)
+        if exact_rows.size:
+            values = jnp.take(ctrl_b, exact_controls(ctrl_b), axis=-2)
+            samples = exact_samples(ctrl_b)
+            if k_order:
+                result = result.at[..., samples, 0, :].set(values, unique_indices=True)
+            else:
+                result = result.at[..., samples, :].set(values, unique_indices=True)
         return result.astype(ret_dtype)
 
     return eval_fn

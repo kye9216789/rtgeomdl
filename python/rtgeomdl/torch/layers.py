@@ -42,6 +42,7 @@ from rtgeomdl.torch._kernels import (
 from rtgeomdl.torch._layer_policy import (
     _auto_plan_changed,
     _buffer_from_numpy,
+    _is_compiling,
     _plan_dtype,
     _prepare_controls,
     _register_block_buffers,
@@ -95,7 +96,27 @@ def _curve_box_origin(ctrl: Tensor) -> Tensor:
         )
 
 
+class _AnchorBmm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, basis: Tensor, field: Tensor) -> Tensor:
+        ctx.save_for_backward(basis)
+        with torch.amp.autocast(device_type=field.device.type, enabled=False):
+            return torch.bmm(basis, field)
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[None, Tensor]:
+        (basis,) = ctx.saved_tensors
+        return None, _AnchorBmm.apply(basis.mT, grad)
+
+
+def _safe_curve_origin(points: Tensor, origin: Tensor) -> Tensor:
+    safe = torch.isfinite(points.detach() - origin).all(dim=-2, keepdim=True)
+    return torch.where(safe, origin, 0.0)
+
+
 class NurbsCurveLayer(_FixedBasisLayer):
+    merge_indices: Tensor
+    exact_indices: Tensor
     anchor_indices: Tensor
     col_indices: Tensor
     basis_vals: Tensor
@@ -133,14 +154,38 @@ class NurbsCurveLayer(_FixedBasisLayer):
         self.block_basis_mode = validated_block
         self._col_indices_np = col_idx_np
         position_basis = basis_np[:, 0]
-        mask = position_basis.max(axis=-1) > 0.98
-        if not mask.all() and np.all(np.count_nonzero(position_basis[mask], axis=-1) == 1):
-            mask.fill(False)
-        self._anchor_np = np.flatnonzero(mask)
+        peak = position_basis.max(axis=-1)
+        exact = (peak == 1.0) & (np.count_nonzero(position_basis, axis=-1) == 1)
+        exact_rows = np.flatnonzero(exact)
+        exact_cols = col_idx_np[exact_rows, position_basis[exact].argmax(axis=-1)]
+        near = (peak > 0.98) & ~exact
+        self._all_local = bool(self.num_samples and (near | exact).all())
+        self._anchor_np = np.flatnonzero(near | exact if self.deriv_order else near)
+        if self.deriv_order:
+            positions = np.searchsorted(self._anchor_np, exact_rows) * (self.deriv_order + 1)
+            self._merge_np = self._anchor_np
+        else:
+            positions = exact_rows
+            self._merge_np = np.concatenate((self._anchor_np, exact_rows))
+        self._exact_prefix = bool(exact_rows.size and exact_rows[-1] == exact_rows.size - 1)
+        self._exact_cols = tuple(exact_cols.tolist())
+        self._exact_np = np.stack((positions, exact_cols))
+        self.register_buffer(
+            "merge_indices", _buffer_from_numpy(self._merge_np, eff_dev), persistent=False
+        )
+        self.register_buffer(
+            "exact_indices", _buffer_from_numpy(self._exact_np, eff_dev), persistent=False
+        )
         self._anchor_starts = tuple(col_idx_np[self._anchor_np, 0].tolist())
         self.register_buffer(
             "anchor_indices", _buffer_from_numpy(self._anchor_np, eff_dev), persistent=False
         )
+        self._shared_start: int | None = None
+        if (
+            not self.deriv_order and self._anchor_np.size > self.degree + 1
+            and len(set(self._anchor_starts)) == 1
+        ):
+            self._shared_start = self._anchor_starts[0]
         self._basis_vals_f64 = basis_np
         self._dense_basis_f64: np.ndarray | None = None
         self._block_basis_f64: np.ndarray | None = None
@@ -325,6 +370,8 @@ class NurbsCurveLayer(_FixedBasisLayer):
         super()._apply(fn, recurse=recurse)
         self._triton_idx_cache.clear()
         self._triton_val_cache.clear()
+        self.merge_indices = _restore_int_buffer(self.merge_indices, self._merge_np)
+        self.exact_indices = _restore_int_buffer(self.exact_indices, self._exact_np)
         self.anchor_indices = _restore_int_buffer(self.anchor_indices, self._anchor_np)
         self.col_indices = _restore_int_buffer(self.col_indices, self._col_indices_np)
         self.basis_vals = _restore_buffer_from_f64(self.basis_vals, self._basis_vals_f64)
@@ -551,8 +598,31 @@ class NurbsCurveLayer(_FixedBasisLayer):
         w_exp = _normalize_weights_torch(w_w, -1).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
         rows = self.anchor_indices.to(device=ctrl_b.device)
-        if rows.numel() and rows.numel() == self.num_samples:
-            res = self._anchor_curve(ctrl_b, w_b, rows)
+        exact = self.exact_indices.to(device=ctrl_b.device)
+        local = None
+        if rows.numel():
+            local = self._anchor_curve(ctrl_b, w_b, rows, guard_autocast)
+        if exact.shape[1]:
+            if _is_mps_deterministic(ctrl_b.device):
+                values = torch.stack([ctrl_b[..., i, :] for i in self._exact_cols], -2)
+            else:
+                values = ctrl_b.index_select(-2, exact[1])
+            if local is None:
+                local = values
+                if self._all_local:
+                    local = local + w_b[..., :0, :].sum(-2, keepdim=True)
+            elif self.deriv_order:
+                local = local.flatten(-3, -2).index_copy(-2, exact[0], values).reshape_as(local)
+            elif self._all_local and self._exact_prefix:
+                local = torch.cat((values, local), dim=-2)
+            else:
+                local = torch.cat((local, values), dim=-2)
+                if self._all_local:
+                    merge = self.merge_indices.to(device=ctrl_b.device)
+                    local = torch.empty_like(local).index_copy(-2, merge, local)
+        if self._all_local:
+            assert local is not None
+            res = local
             if on_backward is not None and res.requires_grad:
                 def report(grad: Tensor) -> None:
                     on_backward("banded", "local_anchor", _TRITON_IMPORT_FAILURE)
@@ -563,29 +633,55 @@ class NurbsCurveLayer(_FixedBasisLayer):
             homog = torch.cat([(ctrl_b - origin) * w_b, w_b], dim=-1)
             out_h = self._contract_field(homog, guard_autocast, on_backward)
             res = self._curve_quotient(out_h, origin)
-            if rows.numel():
-                local = self._anchor_curve(ctrl_b, w_b, rows)
-                res = res.index_copy(-3 if self.deriv_order else -2, rows, local)
+            if local is not None:
+                merge = self.merge_indices.to(device=ctrl_b.device)
+                axis = -3 if self.deriv_order else -2
+                if _is_compiling() or torch._C._functorch.is_functorch_wrapped_tensor(res):
+                    res = res.index_copy(axis, merge, local)
+                else:
+                    res.index_copy_(axis, merge, local)
         return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)
 
-    def _anchor_curve(self, ctrl: Tensor, weights: Tensor, rows: Tensor) -> Tensor:
+    def _anchor_curve(
+        self, ctrl: Tensor, weights: Tensor, rows: Tensor, guard_autocast: bool,
+    ) -> Tensor:
         basis = _select_buf(self, self.basis_vals, "_basis_vals_f64", ctrl.device, ctrl.dtype)
-        columns = self.col_indices.to(device=ctrl.device)
         if rows.numel() != self.num_samples:
             basis = basis.index_select(0, rows)
-            columns = columns.index_select(0, rows)
-        if _is_mps_deterministic(ctrl.device):
-            width = self.degree + 1
+        width = self.degree + 1
+        deterministic = _is_mps_deterministic(ctrl.device)
+        if self._shared_start is not None and not deterministic:
+            start = self._shared_start
+            points = ctrl[..., start:start + width, :].unsqueeze(-3)
+            w = weights[..., start:start + width, :].unsqueeze(-3)
+            choice = (basis[:, 0] * w.detach()[..., 0]).argmax(-1, keepdim=True)
+            origin = _safe_curve_origin(points, points.detach().transpose(-3, -2))
+            relative = (points - origin) * w
+            homog = torch.cat([relative, w.expand(*relative.shape[:-1], 1)], dim=-1)
+            out_h = _contract_dense_1d(basis[:, 0], homog, width, rows.numel(), 1, guard_autocast)
+            select = choice.expand(*choice.shape[:-1], ctrl.shape[-1] + 1)
+            out_h = out_h.gather(-3, select.unsqueeze(-3)).squeeze(-3)
+            origin = origin.squeeze(-2).gather(-2, select[..., :-1])
+            return self._curve_quotient(out_h, origin)
+        if deterministic:
             points = torch.stack([ctrl[..., i:i + width, :] for i in self._anchor_starts], -3)
             w = torch.stack([weights[..., i:i + width, :] for i in self._anchor_starts], -3)
         else:
+            columns = self.col_indices.to(device=ctrl.device)
+            if rows.numel() != self.num_samples:
+                columns = columns.index_select(0, rows)
             points = ctrl[..., columns, :]
             w = weights[..., columns, :]
         choice = (basis[:, 0] * w.detach()[..., 0]).argmax(-1, keepdim=True)
         origin = points.detach().gather(-2, choice.unsqueeze(-1).expand(*choice.shape, ctrl.shape[-1]))
-        origin = torch.where(torch.isfinite(origin), origin, 0.0)
+        origin = _safe_curve_origin(points, origin)
         homog = torch.cat([(points - origin) * w, w], dim=-1)
-        out_h = (basis.unsqueeze(-1) * homog.unsqueeze(-3)).sum(-2)
+        if guard_autocast and not _is_functorch_tensor(homog):
+            batch_basis = basis.expand(*homog.shape[:-2], *basis.shape[-2:])
+            product = _AnchorBmm.apply(batch_basis.flatten(0, -3), homog.flatten(0, -3))
+            out_h = product.reshape(*homog.shape[:-2], *product.shape[-2:])
+        else:
+            out_h = torch.matmul(basis, homog)
         if not self.deriv_order:
             out_h = out_h.squeeze(-2)
         return self._curve_quotient(out_h, origin.squeeze(-2))
