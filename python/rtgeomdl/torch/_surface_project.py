@@ -15,7 +15,6 @@ import torch.nn.functional as F
 from . import _triton_surface_project as _fused
 from ._common import _to_f64_numpy
 from ._dynamic_basis import _LocalBasis
-from ._dynamic_curve import _prepare as _prepare_f64_basis
 from ._dynamic_surface import _product as _separable_product
 from ._layer_policy import _is_compiling
 
@@ -34,13 +33,24 @@ class _GridCache:
     v_grid: Tensor
     basis_u: Tensor
     basis_v: Tensor
+    u_axis: _AxisBasis
+    v_axis: _AxisBasis
+    creator: int
+
+    def record_stream(self, stream: torch.cuda.Stream) -> None:
+        for tensor in (self.u_grid, self.v_grid, self.basis_u, self.basis_v):
+            tensor.record_stream(stream)
+        for axis in (self.u_axis, self.v_axis):
+            plan = axis.f64_plan
+            assert plan is not None
+            plan._knots.record_stream(stream)
+            plan._offsets.record_stream(stream)
 
 
 _GRID_CACHE_LOCK = threading.Lock()
-_GRID_CACHE: OrderedDict[
-    tuple[bytes, bytes, int, int, int, torch.device, torch.dtype, int],
-    _GridCache,
-] = OrderedDict()
+_GridKey = tuple[bytes, bytes, int, int, int, torch.device, torch.dtype]
+_GRID_CACHE: OrderedDict[_GridKey, _GridCache] = OrderedDict()
+_CAPTURED_GRIDS: dict[_GridKey, _GridCache] = {}
 
 
 def _is_stream_capturing(device: torch.device) -> bool:
@@ -153,18 +163,17 @@ def _build_f32_basis(raw: bytes, degree: int, device: torch.device) -> _AxisBasi
 
 @lru_cache(maxsize=16)
 def _prepare_f32_basis_cached(
-    raw: bytes, degree: int, device: torch.device, stream: int
+    raw: bytes, degree: int, device: torch.device
 ) -> _AxisBasis:
-    del stream
     return _build_f32_basis(raw, degree, device)
 
 
 def _prepare_f32_basis(
-    raw: bytes, degree: int, device: torch.device, stream: int
+    raw: bytes, degree: int, device: torch.device
 ) -> _AxisBasis:
     if _is_compiling():
         return _build_f32_basis(raw, degree, device)
-    return _prepare_f32_basis_cached(raw, degree, device, stream)
+    return _prepare_f32_basis_cached(raw, degree, device)
 
 
 def _knots_smooth_and_bounded(
@@ -207,16 +216,12 @@ def _prepare_axis_basis(
     degree: int,
     device: torch.device,
     work_dtype: torch.dtype,
-    stream: int,
 ) -> _AxisBasis | None:
     n_ctrl = knots_np.size - degree - 1
     if not _knots_smooth_and_bounded(knots_np, degree, n_ctrl, work_dtype):
         return None
-    raw = knots_np.tobytes()
     if work_dtype == torch.float64:
-        plan = _prepare_f64_basis(raw, degree, device, stream)
-        if plan is None:
-            return None
+        plan = _LocalBasis(knots_np, degree, device)
         u_min = float(plan._host[degree])
         u_max = float(plan._host[n_ctrl])
         return _AxisBasis(
@@ -231,7 +236,7 @@ def _prepare_axis_basis(
             f32_stop=0,
             f32_offsets=None,
         )
-    return _prepare_f32_basis(raw, degree, device, stream)
+    return _prepare_f32_basis(knots_np.tobytes(), degree, device)
 
 
 def _interval_samples(knots: np.ndarray, degree: int, n_ctrl: int, sp: int) -> np.ndarray:
@@ -292,9 +297,13 @@ def _build_grid_cache(
     max_grid_samples: int,
     device: torch.device,
     work_dtype: torch.dtype,
-    u_axis: _AxisBasis,
-    v_axis: _AxisBasis,
+    creator: int,
 ) -> _GridCache | None:
+    u_axis = _prepare_axis_basis(ku_np, degree_u, device, work_dtype)
+    v_axis = (u_axis if degree_u == degree_v and np.array_equal(ku_np, kv_np)
+              else _prepare_axis_basis(kv_np, degree_v, device, work_dtype))
+    if u_axis is None or v_axis is None:
+        return None
     grid_pair = _choose_grid_samples(ku_np, kv_np, degree_u, degree_v, nu, nv, max_grid_samples)
     if grid_pair is None:
         return None
@@ -304,7 +313,7 @@ def _build_grid_cache(
         v_grid = torch.from_numpy(v_grid_np).to(device=device, dtype=work_dtype)
         basis_u = u_axis.dense_0(u_grid)
         basis_v = v_axis.dense_0(v_grid)
-    return _GridCache(u_grid=u_grid, v_grid=v_grid, basis_u=basis_u, basis_v=basis_v)
+    return _GridCache(u_grid, v_grid, basis_u, basis_v, u_axis, v_axis, creator)
 
 
 def _prepare_grid_cache(
@@ -316,43 +325,46 @@ def _prepare_grid_cache(
     nv: int,
     device: torch.device,
     work_dtype: torch.dtype,
-    stream: int,
-    u_axis: _AxisBasis,
-    v_axis: _AxisBasis,
+    capturing: bool,
     max_grid_samples: int = _MAX_GRID_SAMPLES,
 ) -> _GridCache | None:
-    if _is_compiling():
-        return _build_grid_cache(
-            ku_np, kv_np, degree_u, degree_v, nu, nv, max_grid_samples, device, work_dtype, u_axis, v_axis
-        )
-    key = (
-        ku_np.tobytes(),
-        kv_np.tobytes(),
-        degree_u,
-        degree_v,
-        max_grid_samples,
-        device,
-        work_dtype,
-        stream,
-    )
+    args = ku_np, kv_np, degree_u, degree_v, nu, nv, max_grid_samples, device, work_dtype
+    stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+    creator = stream.cuda_stream if stream is not None else 0
+    if _is_compiling() and not capturing:
+        return _build_grid_cache(*args, creator)
+    key = (ku_np.tobytes(), kv_np.tobytes(), degree_u, degree_v, max_grid_samples, device, work_dtype)
     with _GRID_CACHE_LOCK:
+        cached = _CAPTURED_GRIDS.get(key)
+        if cached is not None:
+            return cached
         cached = _GRID_CACHE.get(key)
+        if capturing and stream is not None:
+            if cached is None:
+                raise RuntimeError(
+                    "project_surface requires warmup with these knots and degrees on this "
+                    "device before CUDA Graph capture"
+                )
+            _CAPTURED_GRIDS[key] = _GRID_CACHE.pop(key)
+            return cached
         if cached is not None:
             _GRID_CACHE.move_to_end(key)
-            return cached
-    built = _build_grid_cache(
-        ku_np, kv_np, degree_u, degree_v, nu, nv, max_grid_samples, device, work_dtype, u_axis, v_axis
-    )
+    if cached is not None:
+        if stream is not None and cached.creator != creator:
+            cached.record_stream(stream)
+        return cached
+    built = _build_grid_cache(*args, creator)
     if built is None:
         return None
+    if stream is not None:
+        ready = torch.cuda.Event()
+        ready.record(stream)
+        ready.synchronize()
     with _GRID_CACHE_LOCK:
-        existing = _GRID_CACHE.get(key)
-        if existing is not None:
-            _GRID_CACHE.move_to_end(key)
-            return existing
-        _GRID_CACHE[key] = built
-        if len(_GRID_CACHE) > _MAX_GRID_CACHE:
-            _GRID_CACHE.popitem(last=False)
+        if key not in _CAPTURED_GRIDS and key not in _GRID_CACHE:
+            _GRID_CACHE[key] = built
+            if len(_GRID_CACHE) > _MAX_GRID_CACHE:
+                _GRID_CACHE.popitem(last=False)
     return built
 
 
@@ -1030,26 +1042,13 @@ def try_project_surface(
 
     device = targets.device
     work_dtype = torch.float32 if device.type == "mps" else torch.float64
-    stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
-    u_axis = _prepare_axis_basis(knots_u_np, degree_u, device, work_dtype, stream)
-    v_axis = _prepare_axis_basis(knots_v_np, degree_v, device, work_dtype, stream)
-    if u_axis is None or v_axis is None:
-        return None
+    capture = _is_stream_capturing(device)
     grid_cache = _prepare_grid_cache(
-        knots_u_np,
-        knots_v_np,
-        degree_u,
-        degree_v,
-        nu,
-        nv,
-        device,
-        work_dtype,
-        stream,
-        u_axis,
-        v_axis,
+        knots_u_np, knots_v_np, degree_u, degree_v, nu, nv, device, work_dtype, capture
     )
     if grid_cache is None:
         return None
+    u_axis, v_axis = grid_cache.u_axis, grid_cache.v_axis
 
     x_snap = targets.to(dtype=work_dtype, copy=True)
     p_snap = ctrlpts.to(dtype=work_dtype, copy=True)
@@ -1096,7 +1095,6 @@ def try_project_surface(
         periodic_tol = 1e-6
 
     fused = _fused.supported(device, degree_u, degree_v, dim)
-    capture = _is_stream_capturing(device)
     geom_scale, scale_u, scale_v = _surface_scales(p_b)
     if not capture:
         finite_ok = torch.isfinite(x_snap).all() & torch.isfinite(p_snap).all()

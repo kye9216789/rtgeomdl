@@ -148,3 +148,38 @@ def test_fixed_transpose_has_linear_pullback():
     dp, = torch.autograd.grad(y, x, g, create_graph=True)
     dg, = torch.autograd.grad(dp, g, x.detach())
     torch.testing.assert_close(dg, y, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[
+    cuda, pytest.mark.requires_capability("cuda"),
+])])
+@pytest.mark.parametrize("mode", ["fixed", "centered", "rational"])
+def test_deterministic_switch_before_backward(device, mode, monkeypatch):
+    case = _case(73, 3, torch.float64, mode == "rational")
+    p, w, seed, rows = case
+    expected = _evaluate(case, "cpu", "reference")
+    inputs = tuple(t.to(device).requires_grad_() for t in (p, w) if t is not None)
+    rows = tuple(t.to(device) for t in rows)
+    previous = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(False)
+        if device == "cpu":
+            monkeypatch.setattr(fused, "_launch", lambda *args: expected[0].detach().clone())
+        if mode == "fixed":
+            y = fused.triton_scattered_surface_eval(inputs[0], *rows)
+        else:
+            y = fused.centered_scattered_surface_eval(
+                inputs[0], inputs[1] if w is not None else None, *rows
+            )
+        torch.use_deterministic_algorithms(True)
+        monkeypatch.setattr(fused, "_launch", lambda *args: pytest.fail("atomic backward"))
+        monkeypatch.setattr(fused._Transpose, "apply", lambda *args: pytest.fail("atomic transpose"))
+        g = seed.to(device).requires_grad_()
+        grads = torch.autograd.grad(y, inputs, g, create_graph=mode == "fixed")
+        for actual, want in zip(grads, expected[1:], strict=True):
+            torch.testing.assert_close(actual.cpu(), want, atol=1e-13, rtol=1e-13)
+        if mode == "fixed":
+            pull, = torch.autograd.grad(grads[0], g, inputs[0].detach())
+            torch.testing.assert_close(pull.cpu(), expected[0], atol=1e-13, rtol=1e-13)
+    finally:
+        torch.set_deterministic_debug_mode(previous)

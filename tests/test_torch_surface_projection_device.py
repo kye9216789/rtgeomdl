@@ -784,3 +784,89 @@ def test_capture_failed_candidate_and_singular_pull(monkeypatch):
         assert torch.isnan(a[1]).all()
     assert torch.isfinite(gx[0]).all() and torch.isnan(gx[1:]).all()
     assert torch.isnan(gp).all() and torch.isnan(gw).all()
+
+
+def test_cross_stream_projection_cache(monkeypatch):
+    from collections import OrderedDict
+    from unittest.mock import Mock
+
+    from rtgeomdl.torch import _surface_project as sp
+
+    device = torch.device("cuda:0")
+    knots = _clamped_uniform_knots(5, 3)
+    source = SimpleNamespace(cuda_stream=17)
+    other = SimpleNamespace(cuda_stream=23)
+    current = source
+    capturing = False
+    ready = Mock()
+    monkeypatch.setattr(sp, "_GRID_CACHE", OrderedDict())
+    monkeypatch.setattr(sp, "_CAPTURED_GRIDS", {})
+    monkeypatch.setattr(sp, "_is_stream_capturing", lambda _: capturing)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: current)
+    monkeypatch.setattr(torch.cuda, "Event", lambda: ready)
+    build = sp._build_grid_cache
+
+    def build_on_cpu(ku, kv, pu, pv, nu, nv, samples, dev, dtype, creator):
+        assert dev == device and not capturing
+        return build(ku, kv, pu, pv, nu, nv, samples, torch.device("cpu"), dtype, creator)
+
+    monkeypatch.setattr(sp, "_build_grid_cache", build_on_cpu)
+
+    def get():
+        return sp._prepare_grid_cache(
+            knots, knots, 3, 3, 5, 5, device, F64, sp._is_stream_capturing(device)
+        )
+
+    warm = get()
+    assert warm.u_axis.f64_plan is not None
+    ready.record.assert_called_once_with(source)
+    ready.synchronize.assert_called_once_with()
+    with (
+        patch.object(torch, "from_numpy", side_effect=AssertionError("pageable copy")),
+        patch.object(sp._GridCache, "record_stream") as record,
+    ):
+        assert get() is warm
+        record.assert_not_called()
+        current = other
+        assert get() is warm
+        record.assert_called_once_with(other)
+        capturing = True
+        current = SimpleNamespace(cuda_stream=0)
+        assert get() is warm
+        current = other
+        assert get() is warm
+        knots[4] = .375
+        with pytest.raises(RuntimeError, match="warmup.*CUDA Graph capture"):
+            get()
+        ready.synchronize.assert_called_once_with()
+        record.assert_called_once_with(other)
+
+
+@pytest.mark.requires_capability("cuda")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cuda_cross_stream_projection_capture():
+    ku, kv, ctrl, w = _build_surface(2, 3, 4, 5, rational=True, dtype=F64)
+    targets = _region_targets(F64)["interior"]
+    args = tuple(t.detach().cuda().requires_grad_() for t in (targets, ctrl, w))
+    warm, capture = torch.cuda.Stream(), torch.cuda.Stream()
+    warm.wait_stream(torch.cuda.current_stream())
+
+    def run():
+        return _run_op(*args, ku, kv, 2, 3, squared=False, distance_only=False)
+
+    with torch.cuda.stream(warm):
+        expected = run()
+    capture.wait_stream(warm)
+    graph = torch.cuda.CUDAGraph()
+    with (
+        torch.cuda.graph(graph, stream=capture),
+        patch.object(torch, "from_numpy", side_effect=AssertionError("pageable copy")),
+    ):
+        actual = run()
+    torch.cuda.current_stream().wait_stream(capture)
+    graph.replay()
+    torch.testing.assert_close(actual, expected, atol=1e-9, rtol=1e-9)
+    with torch.no_grad():
+        args[0].add_(.001)
+    graph.replay()
+    torch.testing.assert_close(actual, run(), atol=1e-9, rtol=1e-9)
