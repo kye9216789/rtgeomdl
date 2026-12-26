@@ -366,7 +366,7 @@ impl PySurfaceProjectVjp {
     }
 }
 
-#[pyclass(name = "CurveLsqDiffPlan", module = "rtgeomdl._core", frozen)]
+#[pyclass(name = "CurveLsqDiffPlan", module = "rtgeomdl._core", frozen, weakref)]
 pub struct PyCurveLsqDiffPlan {
     inner: CoreCurveLsqDiffPlan,
 }
@@ -480,6 +480,32 @@ impl PyCurveLsqDiffPlan {
         PyArray1::from_slice(py, self.inner.knots())
     }
 
+    fn _pinned_rows(&self) -> (bool, bool) {
+        let [start, end] = self.inner.pinned_rows();
+        (start, end)
+    }
+
+    #[pyo3(signature = (max_bytes = 64 * 1024 * 1024))]
+    fn _operator_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        max_bytes: usize,
+    ) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        let Some(op) = py
+            .detach(|| self.inner.operator_matrix(max_bytes))
+            .map_err(to_py_err)?
+        else {
+            return Ok(None);
+        };
+        let arr = freeze_array(vec_to_pyarray2(
+            py,
+            self.inner.num_ctrlpts(),
+            self.inner.num_points(),
+            op,
+        )?)?;
+        Ok(Some(arr.bind(py).clone()))
+    }
+
     fn solve<'py>(
         &self,
         py: Python<'py>,
@@ -573,7 +599,7 @@ impl PyCurveLsqDiffPlan {
     }
 }
 
-#[pyclass(name = "SurfaceLsqDiffPlan", module = "rtgeomdl._core", frozen)]
+#[pyclass(name = "SurfaceLsqDiffPlan", module = "rtgeomdl._core", frozen, weakref)]
 pub struct PySurfaceLsqDiffPlan {
     inner: CoreSurfaceLsqDiffPlan,
 }
@@ -717,6 +743,39 @@ impl PySurfaceLsqDiffPlan {
     #[getter]
     fn knots_v<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         PyArray1::from_slice(py, self.inner.knots_v())
+    }
+
+    fn _pinned_rows(&self) -> ((bool, bool), (bool, bool)) {
+        let [u0, u1] = self.inner.pinned_rows_u();
+        let [v0, v1] = self.inner.pinned_rows_v();
+        ((u0, u1), (v0, v1))
+    }
+
+    #[pyo3(signature = (max_axis_bytes = 64 * 1024 * 1024))]
+    fn _operator_matrices<'py>(
+        &self,
+        py: Python<'py>,
+        max_axis_bytes: usize,
+    ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)>> {
+        let Some((op_u, op_v)) = py
+            .detach(|| self.inner.operator_matrices(max_axis_bytes))
+            .map_err(to_py_err)?
+        else {
+            return Ok(None);
+        };
+        let arr_u = freeze_array(vec_to_pyarray2(
+            py,
+            self.inner.num_ctrlpts_u(),
+            self.inner.num_points_u(),
+            op_u,
+        )?)?;
+        let arr_v = freeze_array(vec_to_pyarray2(
+            py,
+            self.inner.num_ctrlpts_v(),
+            self.inner.num_points_v(),
+            op_v,
+        )?)?;
+        Ok(Some((arr_u.bind(py).clone(), arr_v.bind(py).clone())))
     }
 
     #[getter]

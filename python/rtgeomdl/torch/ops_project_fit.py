@@ -29,6 +29,10 @@ from rtgeomdl.torch._common import (
     _snapshot_f64,
     _to_f64_numpy,
 )
+from rtgeomdl.torch._device_lsq import (
+    try_fit_curve_lsq_device as _try_fit_curve_lsq_device,
+    try_fit_surface_lsq_device as _try_fit_surface_lsq_device,
+)
 from rtgeomdl.torch._dynamic_project import project_pull, try_project
 from rtgeomdl.torch._layer_policy import _is_compiling
 
@@ -518,6 +522,42 @@ class _ProjectSurfaceFn(torch.autograd.Function):
         return grad_t, grad_p, grad_w, None, None, None, None, None, None, None, None
 
 
+def _solve_curve_plan_host(plan: CurveLsqDiffPlan, pts_np: np.ndarray) -> np.ndarray:
+    if pts_np.ndim == 2:
+        return plan.solve(pts_np)
+    batch = pts_np.shape[:-2]
+    flat = pts_np.reshape(-1, pts_np.shape[-2], pts_np.shape[-1])
+    out = np.stack([plan.solve(item) for item in flat], axis=0)
+    return out.reshape(*batch, plan.num_ctrlpts, pts_np.shape[-1])
+
+
+def _vjp_curve_plan_host(plan: CurveLsqDiffPlan, gp_np: np.ndarray) -> np.ndarray:
+    if gp_np.ndim == 2:
+        return plan.vjp(gp_np)
+    batch = gp_np.shape[:-2]
+    flat = gp_np.reshape(-1, gp_np.shape[-2], gp_np.shape[-1])
+    out = np.stack([plan.vjp(item) for item in flat], axis=0)
+    return out.reshape(*batch, plan.num_points, gp_np.shape[-1])
+
+
+def _solve_surface_plan_host(plan: SurfaceLsqDiffPlan, grid_np: np.ndarray) -> np.ndarray:
+    if grid_np.ndim == 3:
+        return plan.solve(grid_np)
+    batch = grid_np.shape[:-3]
+    flat = grid_np.reshape(-1, grid_np.shape[-3], grid_np.shape[-2], grid_np.shape[-1])
+    out = np.stack([plan.solve(item) for item in flat], axis=0)
+    return out.reshape(*batch, plan.num_ctrlpts_u, plan.num_ctrlpts_v, grid_np.shape[-1])
+
+
+def _vjp_surface_plan_host(plan: SurfaceLsqDiffPlan, gp_np: np.ndarray) -> np.ndarray:
+    if gp_np.ndim == 3:
+        return plan.vjp(gp_np)
+    batch = gp_np.shape[:-3]
+    flat = gp_np.reshape(-1, gp_np.shape[-3], gp_np.shape[-2], gp_np.shape[-1])
+    out = np.stack([plan.vjp(item) for item in flat], axis=0)
+    return out.reshape(*batch, plan.num_points_u, plan.num_points_v, gp_np.shape[-1])
+
+
 class _FitCurveLsqPlanFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -528,7 +568,11 @@ class _FitCurveLsqPlanFn(torch.autograd.Function):
         auto_cfg: tuple[np.ndarray, str, bool, bool] | None,
     ) -> Tensor:
         out_dtype = _promote_dtypes(points)
-        ctrl_np = precomputed if precomputed is not None else plan.solve(_to_f64_numpy(points))
+        ctrl_np = (
+            precomputed
+            if precomputed is not None
+            else _solve_curve_plan_host(plan, _to_f64_numpy(points))
+        )
         ctx.plan = plan
         ctx.ref = points
         ctx.auto_cfg = auto_cfg
@@ -541,7 +585,7 @@ class _FitCurveLsqPlanFn(torch.autograd.Function):
             return None, None, None, None
         gp_np = _to_f64_numpy(grad_ctrlpts)
         if ctx.auto_cfg is None:
-            gq_np = ctx.plan.vjp(gp_np)
+            gq_np = _vjp_curve_plan_host(ctx.plan, gp_np)
         else:
             pts_np, method, custom_params, custom_knots = ctx.auto_cfg
             gq_np = ctx.plan._vjp_full(
@@ -564,7 +608,11 @@ class _FitSurfaceLsqPlanFn(torch.autograd.Function):
         auto_cfg: tuple[np.ndarray, str, bool, bool, bool, bool] | None,
     ) -> Tensor:
         out_dtype = _promote_dtypes(grid)
-        ctrl_np = precomputed if precomputed is not None else plan.solve(_to_f64_numpy(grid))
+        ctrl_np = (
+            precomputed
+            if precomputed is not None
+            else _solve_surface_plan_host(plan, _to_f64_numpy(grid))
+        )
         ctx.plan = plan
         ctx.ref = grid
         ctx.auto_cfg = auto_cfg
@@ -577,7 +625,7 @@ class _FitSurfaceLsqPlanFn(torch.autograd.Function):
             return None, None, None, None
         gp_np = _to_f64_numpy(grad_ctrlpts)
         if ctx.auto_cfg is None:
-            gq_np = ctx.plan.vjp(gp_np)
+            gq_np = _vjp_surface_plan_host(ctx.plan, gp_np)
         else:
             grid_np, method, cpu, cpv, cku, ckv = ctx.auto_cfg
             gq_np = ctx.plan._vjp_full(
@@ -711,10 +759,16 @@ def project_surface(
 
 
 def fit_curve_lsq_with_plan(points: Tensor, plan: CurveLsqDiffPlan) -> Tensor:
+    result = _try_fit_curve_lsq_device(points, plan)
+    if result is not None:
+        return result
     return _FitCurveLsqPlanFn.apply(points, plan, None, None)
 
 
 def fit_surface_lsq_with_plan(grid: Tensor, plan: SurfaceLsqDiffPlan) -> Tensor:
+    result = _try_fit_surface_lsq_device(grid, plan)
+    if result is not None:
+        return result
     return _FitSurfaceLsqPlanFn.apply(grid, plan, None, None)
 
 
@@ -730,10 +784,24 @@ def fit_curve_lsq(
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
 ) -> tuple[Tensor, np.ndarray, np.ndarray]:
-    pts_np = _to_f64_numpy(points)
+    if points.ndim != 2:
+        raise ValueError(f"expected `points` with ndim=2, got shape {tuple(points.shape)}")
     pw_np = _as_f64_1d(point_weights) if point_weights is not None else None
     p_np = _as_f64_1d(params) if params is not None else None
     k_np = _as_f64_1d(knots) if knots is not None else None
+    if p_np is not None and k_np is not None:
+        plan = CurveLsqDiffPlan(
+            p_np,
+            k_np,
+            int(degree),
+            int(num_ctrlpts),
+            point_weights=pw_np,
+            pin_endpoints=bool(pin_endpoints),
+            smoothing_lambda=float(smoothing_lambda),
+        )
+        ctrlpts = fit_curve_lsq_with_plan(points, plan)
+        return ctrlpts, np.asarray(plan.knots, dtype=np.float64), np.asarray(plan.params, dtype=np.float64)
+    pts_np = _to_f64_numpy(points)
     plan, curve = CurveLsqDiffPlan.from_points(
         pts_np,
         int(degree),
@@ -767,11 +835,34 @@ def fit_surface_lsq(
     pin_endpoints: bool = True,
     smoothing_lambda: float = 0.0,
 ) -> tuple[Tensor, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    grid_np = _to_f64_numpy(grid)
+    if grid.ndim != 3:
+        raise ValueError(f"expected `grid` with ndim=3, got shape {tuple(grid.shape)}")
     pu_np = _as_f64_1d(params_u) if params_u is not None else None
     pv_np = _as_f64_1d(params_v) if params_v is not None else None
     ku_np = _as_f64_1d(knots_u) if knots_u is not None else None
     kv_np = _as_f64_1d(knots_v) if knots_v is not None else None
+    if pu_np is not None and pv_np is not None and ku_np is not None and kv_np is not None:
+        plan = SurfaceLsqDiffPlan(
+            pu_np,
+            pv_np,
+            ku_np,
+            kv_np,
+            int(degree_u),
+            int(degree_v),
+            int(num_ctrlpts_u),
+            int(num_ctrlpts_v),
+            pin_endpoints=bool(pin_endpoints),
+            smoothing_lambda=float(smoothing_lambda),
+        )
+        ctrlpts = fit_surface_lsq_with_plan(grid, plan)
+        return (
+            ctrlpts,
+            np.asarray(plan.knots_u, dtype=np.float64),
+            np.asarray(plan.knots_v, dtype=np.float64),
+            np.asarray(plan.params_u, dtype=np.float64),
+            np.asarray(plan.params_v, dtype=np.float64),
+        )
+    grid_np = _to_f64_numpy(grid)
     plan, surf = SurfaceLsqDiffPlan.from_grid(
         grid_np,
         int(degree_u),

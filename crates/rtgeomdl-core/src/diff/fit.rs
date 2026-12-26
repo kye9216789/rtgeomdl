@@ -1077,9 +1077,7 @@ impl CurveLsqDiffPlan {
         self.smoothing_lambda
     }
 
-    fn pinned_rows(&self) -> [bool; 2] {
-        // A parameter within the domain tolerance can still be inside a
-        // small span. Only exact boundary rows can be restored by copying.
+    pub fn pinned_rows(&self) -> [bool; 2] {
         if self.pin_endpoints {
             return [
                 self.params[0] == self.knots[self.degree],
@@ -1087,6 +1085,32 @@ impl CurveLsqDiffPlan {
             ];
         }
         [false; 2]
+    }
+
+    pub fn operator_matrix(&self, max_bytes: usize) -> Result<Option<Vec<f64>>, NurbsError> {
+        let n = self.num_ctrlpts;
+        let m = self.num_points;
+        let Some(bytes) = n
+            .checked_mul(m)
+            .and_then(|elems| elems.checked_mul(std::mem::size_of::<f64>()))
+        else {
+            return Ok(None);
+        };
+        if bytes > max_bytes {
+            return Ok(None);
+        }
+        let mut eye = vec![0.0_f64; n * n];
+        for i in 0..n {
+            eye[i * n + i] = 1.0;
+        }
+        let mt = self.vjp(&eye, n)?;
+        let mut op = vec![0.0_f64; n * m];
+        for row in 0..m {
+            for col in 0..n {
+                op[col * m + row] = mt[row * n + col];
+            }
+        }
+        Ok(Some(op))
     }
 
     pub(crate) fn solve_raw(&self, points: &[f64], n_rhs: usize) -> Result<Vec<f64>, NurbsError> {
@@ -1979,6 +2003,29 @@ impl SurfaceLsqDiffPlan {
     #[inline]
     pub fn smoothing_lambda(&self) -> f64 {
         self.plan_u.smoothing_lambda()
+    }
+
+    #[inline]
+    pub fn pinned_rows_u(&self) -> [bool; 2] {
+        self.plan_u.pinned_rows()
+    }
+
+    #[inline]
+    pub fn pinned_rows_v(&self) -> [bool; 2] {
+        self.plan_v.pinned_rows()
+    }
+
+    pub fn operator_matrices(
+        &self,
+        max_axis_bytes: usize,
+    ) -> Result<Option<(Vec<f64>, Vec<f64>)>, NurbsError> {
+        let Some(op_u) = self.plan_u.operator_matrix(max_axis_bytes)? else {
+            return Ok(None);
+        };
+        let Some(op_v) = self.plan_v.operator_matrix(max_axis_bytes)? else {
+            return Ok(None);
+        };
+        Ok(Some((op_u, op_v)))
     }
 
     pub fn solve(&self, grid: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {

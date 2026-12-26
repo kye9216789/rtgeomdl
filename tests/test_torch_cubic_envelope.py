@@ -13,7 +13,7 @@ ops = pytest.importorskip("rtgeomdl.torch.ops_project_fit")
 @pytest.mark.parametrize("curved", [False, True])
 def test_cubic_distance_envelope(device, reverse, curved, monkeypatch):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
+        pytest.skip("CUDA unavailable")
     if device == "cpu":
         monkeypatch.setattr(ops, "_projection_device", lambda _: True)
     axis = np.array([3.0, 1.0])
@@ -62,7 +62,7 @@ def test_cubic_distance_envelope(device, reverse, curved, monkeypatch):
 @pytest.mark.parametrize("squared", [True, False])
 def test_opposing_cubic_normal(device, axis, squared, monkeypatch):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
+        pytest.skip("CUDA unavailable")
     if device == "cpu":
         monkeypatch.setattr(ops, "_projection_device", lambda _: True)
     a = np.array(axis)
@@ -99,7 +99,7 @@ def test_opposing_cubic_normal(device, axis, squared, monkeypatch):
 @pytest.mark.parametrize("sign", [-1.0, 1.0])
 def test_reinforcing_cubic_range(device, sign, monkeypatch):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
+        pytest.skip("CUDA unavailable")
     if device == "cpu":
         monkeypatch.setattr(ops, "_projection_device", lambda _: True)
     k = np.r_[[0.0] * 4, np.arange(1, 8) / 8, [1.0] * 4]

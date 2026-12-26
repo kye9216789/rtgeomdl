@@ -13,7 +13,7 @@ ops = pytest.importorskip("rtgeomdl.torch.ops_project_fit")
 def device(request, monkeypatch):
     if request.param == "cuda":
         if not torch.cuda.is_available():
-            pytest.skip("requires CUDA")
+            pytest.skip("CUDA unavailable")
     else:
         monkeypatch.setattr(ops, "_projection_device", lambda _: True)
     return request.param
@@ -97,7 +97,7 @@ def test_grouped_unresolved_original_index(full, monkeypatch, device):
 @pytest.mark.parametrize("sign", [-1.0, 1.0])
 def test_grouped_reinforcing_range(device, sign, monkeypatch):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
+        pytest.skip("CUDA unavailable")
     if device == "cpu":
         monkeypatch.setattr(ops, "_projection_device", lambda _: True)
     k = np.r_[[0.0] * 4, np.arange(1, 8) / 8, [1.0] * 4]

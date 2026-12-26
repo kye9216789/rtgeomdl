@@ -14,7 +14,7 @@ ops = pytest.importorskip("rtgeomdl.torch.ops_project_fit")
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_cubic_support(monkeypatch, reverse, squared, distance, device):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
+        pytest.skip("CUDA unavailable")
     if device == "cpu":
         monkeypatch.setattr(ops, "_projection_device", lambda _: True)
     from scipy.interpolate import BSpline

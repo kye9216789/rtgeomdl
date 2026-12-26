@@ -148,7 +148,9 @@ piecewise_power_to_bspline
 point_on_bezier_curve
 power_to_bezier_matrix
 project_curve_distance_vjp
+project_curve_distance_vjp_saved
 project_curve_vjp
+project_curve_vjp_saved
 project_point
 project_points_batch
 project_surface_distance_vjp

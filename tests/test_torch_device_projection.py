@@ -195,7 +195,7 @@ def test_invalid_backward_and_higher_order(monkeypatch):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_strict_endpoint_and_seeded_native_search(device, monkeypatch):
     if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
+        pytest.skip("CUDA unavailable")
     if device == "cpu":
         monkeypatch.setattr(ops, "_projection_device", lambda _: True)
     x = torch.tensor(
