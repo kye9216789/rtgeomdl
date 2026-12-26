@@ -86,6 +86,7 @@ def test_paired_vjp(n, degree, dtype, weighted, device):
             torch.testing.assert_close(value.cpu(), expected, atol=tol, rtol=tol)
 
 
+@pytest.mark.requires_capability("cuda")
 @cuda
 @pytest.mark.parametrize("weighted", [False, True])
 def test_fixed_local_nonfinite_masks(weighted):
@@ -97,6 +98,8 @@ def test_fixed_local_nonfinite_masks(weighted):
         torch.testing.assert_close(value.cpu(), expected, equal_nan=True, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.cuda_graph
+@pytest.mark.requires_capability("cuda")
 @cuda
 @pytest.mark.parametrize("uv_grad", [False, True])
 def test_captured_dynamic_replay(uv_grad, monkeypatch):
@@ -135,6 +138,7 @@ def test_captured_dynamic_replay(uv_grad, monkeypatch):
         torch.testing.assert_close(value, expected, atol=1e-12, rtol=1e-12)
 
 
+@pytest.mark.requires_capability("cuda")
 @cuda
 def test_fixed_transpose_has_linear_pullback():
     p, _, seed, rows = _case(73, 3, torch.float64, False)
