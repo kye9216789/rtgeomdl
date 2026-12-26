@@ -389,6 +389,15 @@ near tie sends the whole call to the native solver. Each accepted forward
 and first-order backward reads one scalar decision on the host. Nonfinite
 pullbacks delegate to native diagnostics.
 
+A separate cubic screen supports 5–16 controls on [0, 1], simple interior
+knots, spans at least 1/128 wide, at most 64 broadcast geometries and 8192
+total targets. The same weight, dimension and coordinate limits apply.
+Static knot operators split each span into four Bézier pieces. The search
+uses Bernstein signs and control boxes to exclude competitors, then checks
+the chosen root or endpoint. A single unresolved target sends the batch
+to native search, which can add overhead for large interior batches.
+Only static operators are cached, keyed by knot contents, device and stream.
+
 Explicit starts, custom settings and other layouts retain the native search.
 A local stationary point need not minimize distance globally. The Torch
 tuple omits native convergence flags. Native forward calls retain those flags

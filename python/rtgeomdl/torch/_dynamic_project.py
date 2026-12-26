@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from ._common import _to_f64_numpy
+from ._cubic_project import cubic_origin, cubic_project
 
 
 def _dot(a, b):
@@ -123,20 +124,24 @@ def try_project(
 ):
     # The two-span layout has one C0 join. Bound FP64 intermediates
     # by the broadcast target count, rather than the input storage.
-    if degree not in (1, 2):
+    if degree not in (1, 2, 3):
         return None
-    split = controls.shape[-2] == 2 * degree + 1
-    if split:
-        if len(knots) != 3 * degree + 2 or not 0.125 <= knots[degree + 1] <= 0.875:
-            return None
-        internal = [knots[degree + 1]] * degree
-    else:
+    split = degree != 3 and controls.shape[-2] == 2 * degree + 1
+    if degree != 3:
         internal = []
-    if (
-        controls.shape[-2] != degree + 1 + len(internal)
-        or not 1 <= controls.shape[-1] <= 4
-        or not np.array_equal(
+        if split:
+            if len(knots) != 3 * degree + 2 or not 0.125 <= knots[degree + 1] <= 0.875:
+                return None
+            internal = [knots[degree + 1]] * degree
+        if controls.shape[-2] != degree + 1 + len(internal) or not np.array_equal(
             knots, [0.0] * (degree + 1) + internal + [1.0] * (degree + 1)
+        ):
+            return None
+    if (
+        not 1 <= controls.shape[-1] <= 4
+        or (
+            degree == 3
+            and (math.prod(batch) * targets.shape[-2] > 8192 or math.prod(batch) > 64)
         )
         or init is not None
         or tol is not None
@@ -168,7 +173,18 @@ def try_project(
         (x.abs() <= 256).all() & (p.abs() <= 256).all() & ((w >= 0.25) & (w <= 4)).all()
     )
     local = None
-    if split:
+    if degree == 3:
+        result = cubic_project(
+            x,
+            points.expand(*batch, *points.shape[-2:]),
+            w.squeeze(-2).expand(*batch, points.shape[-2]),
+            knots,
+        )
+        if result is None:
+            return None
+        valid, width, (u, y, dist, row, dr, tangent, residual, active, h) = result
+        ok = ok & valid
+    elif split:
         mid = float(knots[degree + 1])
         first, left = _span(x, p[..., : degree + 1, :], w[..., : degree + 1], degree)
         second, right = _span(x, p[..., degree:, :], w[..., degree:], degree)
@@ -278,7 +294,9 @@ def project_pull(ctx, gu, gy, gd):
                 gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
         else:
             origin = points[..., :1, :]
-            if width is not None:
+            if ctx.degree == 3:
+                origin = cubic_origin(points, row)
+            elif width is not None:
                 # Start at the chosen piece's first control. A global
                 # offset can erase small differences on the second span.
                 origin = torch.where(
@@ -298,6 +316,69 @@ def project_pull(ctx, gu, gy, gd):
         ok = ok & torch.isfinite(gw).all()
     if gu is not None:
         ok = ok & torch.isfinite(gu).all()
+    if ctx.degree == 3 and raw is not None and gd is not None:
+        # Reuse the finite check synchronization. Reserve half the existing
+        # 2e-13 absolute weight budget for unit-scale FP64 dot roundoff.
+        # This is a routing estimate, not a bound for ill-conditioned data.
+        refine = gd.abs() > 1e-13 / torch.finfo(torch.float64).eps
+        large = refine.any()
+        status = int(ok.int() + large.int() * 2)
+        if status >= 2:
+            from ._cubic_envelope import distance_dot, split_normal
+
+            dot, residual = distance_dot(
+                ctx.knots_np, x, points, raw, u, tangent, h, width, active
+            )
+            corrected = residual[0] + residual[1]
+            signed = None
+            if gy is not None:
+                g, signed = split_normal(residual, g, gd, ctx.squared, refine)
+                total = _dot(g, tangent)
+                if gu is not None:
+                    total = total + width * gu.double()
+                multiplier = (total / h).masked_fill(active, 0.0).unsqueeze(-1)
+                g1 = -multiplier * r
+            direction = 2 * corrected if ctx.squared else corrected / dist.unsqueeze(-1)
+            env = torch.where(
+                refine.unsqueeze(-1), gd.double().unsqueeze(-1) * direction, env
+            )
+            local_gx = multiplier * tangent - env
+            gx = local_gx.sum_to_size(x.shape)
+            explicit = g - multiplier * tangent
+            control = g - local_gx
+            if signed is not None:
+                control = torch.where(signed != 0, explicit, control)
+            basis = row.unsqueeze(-1)
+            terms = basis * control.unsqueeze(-2) + dr.unsqueeze(-1) * g1.unsqueeze(-2)
+            if signed is not None:
+                # Scale before doubling. The sum of two reinforcing
+                # seeds can overflow even when each control fits.
+                reinforce = torch.where(signed > 0, env, 0.0)
+                terms = terms + 2 * (basis * reinforce.unsqueeze(-2))
+            gp = terms.sum(-3).sum_to_size(points.shape)
+            base = row * _dot(explicit.unsqueeze(-2), delta)
+            base += dr * _dot(g1.unsqueeze(-2), delta) - row * _dot(
+                g1, tangent
+            ).unsqueeze(-1)
+            normal = 2 * dot if ctx.squared else dot / dist.unsqueeze(-1)
+            weight_env = (row * normal) * gd.double().unsqueeze(-1)
+            if signed is not None:
+                weight_env = torch.where(signed < 0, 0.0, weight_env * (1 + signed))
+            part = torch.where(
+                refine.unsqueeze(-1),
+                base + weight_env,
+                part,
+            )
+            gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)
+            ok = (
+                torch.isfinite(gx).all()
+                & torch.isfinite(gp).all()
+                & torch.isfinite(gw).all()
+            )
+            if gu is not None:
+                ok = ok & torch.isfinite(gu).all()
+        else:
+            ok = bool(status)
     if not bool(ok):
         ctx.t_np = _to_f64_numpy(x)
         ctx.p_np = _to_f64_numpy(points)

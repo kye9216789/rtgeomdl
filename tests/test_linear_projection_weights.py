@@ -255,9 +255,19 @@ def test_default_line_backward_reuses_forward_status(monkeypatch, distance_only)
     t = p.new_tensor([[[16.5, .001]], [[16.4921875, 1e-9]]])
     w = p.new_tensor([1., 2.], requires_grad=True)
     fn = ops.project_curve_distance if distance_only else ops.project_curve
-    for opts in ({}, {"init_u": np.full((2, 1), .5)}, {"max_iter": 1}):
+    for opts in ({}, {"init_u": np.full((2, 1), .5)}, {"max_iter": 63}, {"max_iter": 1}):
         out = fn(t, p, [0., 0., 1., 1.], 1, w, **opts)
         d = out if distance_only else out[2]
+        if opts.get("max_iter") == 1:
+            # An active unconverged row fails before the supplied-u VJP.
+            with pytest.raises(RuntimeError, match="did not converge"):
+                torch.autograd.grad(d.sum(), w, retain_graph=True)
+            assert not calls
+            grad, = torch.autograd.grad(d, w, torch.zeros_like(d))
+            assert torch.count_nonzero(grad) == 0
+            assert len(calls) == 1
+            calls.clear()
+            continue
         grad, = torch.autograd.grad(d.sum(), w)
         if not opts:
             torch.testing.assert_close(grad, torch.zeros_like(w), rtol=0., atol=0.)
