@@ -413,14 +413,13 @@ fn empty_grid_checks_match_vjp() {
         assert_eq!(grad.grad_weights.unwrap(), vec![0.0; s.weights().unwrap().len()]);
     }
     for (us, vs) in [(&[2.0][..], &[][..]), (&[][..], &[2.0][..])] {
-        assert!(matches!(
-            surface_eval_grid_vjp(&s, us, vs, &[]),
-            Err(NurbsError::ParameterOutOfDomain { .. })
-        ));
-        assert!(matches!(
-            s.eval_grid(us, vs),
-            Err(NurbsError::ParameterOutOfDomain { .. })
-        ));
+        let err = s.eval_grid(us, vs).unwrap_err();
+        if us.is_empty() {
+            assert!(matches!(err, NurbsError::ParameterVOutOfDomain { .. }));
+        } else {
+            assert!(matches!(err, NurbsError::ParameterOutOfDomain { .. }));
+        }
+        assert_eq!(surface_eval_grid_vjp(&s, us, vs, &[]).unwrap_err(), err);
     }
 }
 

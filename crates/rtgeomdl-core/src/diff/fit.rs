@@ -1816,7 +1816,7 @@ impl SurfaceLsqDiffPlan {
             None,
             pin_endpoints,
             smoothing_lambda,
-        )?;
+        ).map_err(NurbsError::on_v_axis)?;
         Ok(Self { plan_u, plan_v })
     }
 

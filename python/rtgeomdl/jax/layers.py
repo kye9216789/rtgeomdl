@@ -10,7 +10,9 @@ import numpy as np
 import numpy.typing as npt
 
 from rtgeomdl._diff_common import build_dense_basis as _build_dense_basis
+from rtgeomdl._diff_common import extract_surface_v_basis as _extract_surface_v_basis
 from rtgeomdl.jax._common import (
+    _as_f64_1d,
     _accum_jax_dtype,
     _extract_banded_basis,
     _promote_jax_dtype,
@@ -178,7 +180,9 @@ def make_surface_eval_fn(
 ) -> Callable[..., jax.Array]:
     validated_out = _validate_out_dtype_jax(out_dtype)
     u_idx_np, u_vals_np, nu = _extract_banded_basis(knots_u, int(degree_u), us, 0)
-    v_idx_np, v_vals_np, nv = _extract_banded_basis(knots_v, int(degree_v), vs, 0)
+    v_idx_np, v_vals_np, nv = _extract_surface_v_basis(
+        _as_f64_1d(knots_v), int(degree_v), _as_f64_1d(vs)
+    )
     if not grid and u_idx_np.shape[0] != v_idx_np.shape[0]:
         raise ValueError(
             f"scattered surface evaluator requires len(us) == len(vs), got {u_idx_np.shape[0]} vs {v_idx_np.shape[0]}"

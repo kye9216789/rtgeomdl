@@ -146,7 +146,7 @@ fn test_a5_3_insert_knot_u_and_v_invariance_and_errors() {
         ));
         assert!(matches!(
             srf.insert_knot_v(1.1, 1),
-            Err(NurbsError::ParameterOutOfDomain { .. })
+            Err(NurbsError::ParameterVOutOfDomain { .. })
         ));
     }
 }

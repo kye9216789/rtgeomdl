@@ -58,6 +58,9 @@ pub enum NurbsError {
     #[error("parameter u = {u} is outside the valid domain [{start}, {end}]")]
     ParameterOutOfDomain { u: f64, start: f64, end: f64 },
 
+    #[error("parameter v = {v} is outside the valid domain [{start}, {end}]")]
+    ParameterVOutOfDomain { v: f64, start: f64, end: f64 },
+
     #[error("invalid knot span {span} for degree {degree} and knot vector length {knots_len}")]
     InvalidSpan {
         span: usize,
@@ -113,4 +116,15 @@ pub enum NurbsError {
         reason: &'static str,
         iterations: usize,
     },
+}
+
+impl NurbsError {
+    pub(crate) fn on_v_axis(self) -> Self {
+        match self {
+            Self::ParameterOutOfDomain { u, start, end } => {
+                Self::ParameterVOutOfDomain { v: u, start, end }
+            }
+            other => other,
+        }
+    }
 }

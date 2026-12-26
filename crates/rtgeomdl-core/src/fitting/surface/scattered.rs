@@ -1083,7 +1083,7 @@ fn eval_basis_rows_2d(
     let n_v = nv - 1;
     for k in 0..m {
         let su = find_span(n_u, degree_u, us[k], knots_u)?;
-        let sv = find_span(n_v, degree_v, vs[k], knots_v)?;
+        let sv = find_span(n_v, degree_v, vs[k], knots_v).map_err(NurbsError::on_v_axis)?;
         spans_u.push(su);
         spans_v.push(sv);
         basis_funs_into(
@@ -3523,8 +3523,8 @@ pub(crate) fn parameterize_scattered_surface(
         }
         for &v in vs {
             if !v.is_finite() || v < v_dom.0 || v > v_dom.1 {
-                return Err(NurbsError::ParameterOutOfDomain {
-                    u: v,
+                return Err(NurbsError::ParameterVOutOfDomain {
+                    v,
                     start: v_dom.0,
                     end: v_dom.1,
                 });

@@ -835,8 +835,8 @@ pub fn project_surface_distance_vjp(
     }
     for &v in params_v {
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });
@@ -900,7 +900,7 @@ pub fn project_surface_distance_vjp(
                 for &su_side in u_sides {
                     let cand_su = find_span_side(nu - 1, pu, u, knots_u, su_side)?;
                     for &sv_side in v_sides {
-                        let cand_sv = find_span_side(nv - 1, pv, v, knots_v, sv_side)?;
+                        let cand_sv = find_span_side(nv - 1, pv, v, knots_v, sv_side).map_err(NurbsError::on_v_axis)?;
                         let (w0_c, wd_c) = eval_surface_point_on_spans(
                             surface, u, v, cand_su, cand_sv, &mut bu, &mut lu, &mut ru, &mut bv,
                             &mut lv, &mut rv, &mut s_alt,
@@ -1493,8 +1493,8 @@ pub fn project_surface_vjp(
     }
     for &v in params_v {
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });

@@ -117,8 +117,8 @@ impl NurbsSurface {
     pub fn insert_knot_v(&self, v: f64, times: usize) -> Result<NurbsSurface, NurbsError> {
         let (v_min, v_max) = self.domain_v();
         if !v.is_finite() || v < v_min || v > v_max {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });
@@ -246,7 +246,7 @@ impl NurbsSurface {
         }
         let q = self.degree_v();
         let n = self.num_ctrlpts_v() - 1;
-        let (k, s) = find_span_mult(n, q, v, self.knots_v())?;
+        let (k, s) = find_span_mult(n, q, v, self.knots_v()).map_err(NurbsError::on_v_axis)?;
         let r = q.saturating_sub(s);
 
         let hs = HomogSurface::from_surface(self)?;

@@ -11,7 +11,9 @@ from torch import Tensor, nn
 from rtgeomdl._diff_common import (
     DENSE_BASIS_MAX_ELEMS as _DENSE_BASIS_MAX_ELEMS,
 )
+from rtgeomdl._diff_common import extract_surface_v_basis as _extract_surface_v_basis
 from rtgeomdl.torch._common import (
+    _as_f64_1d,
     _extract_banded_basis,
     _is_functorch_tensor,
     _is_mps_deterministic,
@@ -579,7 +581,9 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
         validated_block = _validate_block_basis_mode(block_basis)
         buf_dtype = _plan_dtype(dtype, validated_out)
         u_idx_np, u_vals_np, nu = _extract_banded_basis(knots_u, degree_u, us, 0)
-        v_idx_np, v_vals_np, nv = _extract_banded_basis(knots_v, degree_v, vs, 0)
+        v_idx_np, v_vals_np, nv = _extract_surface_v_basis(
+            _as_f64_1d(knots_v), int(degree_v), _as_f64_1d(vs)
+        )
         if not grid and u_idx_np.shape[0] != v_idx_np.shape[0]:
             raise ValueError(
                 f"scattered surface layer requires len(us) == len(vs), got {u_idx_np.shape[0]} vs {v_idx_np.shape[0]}"

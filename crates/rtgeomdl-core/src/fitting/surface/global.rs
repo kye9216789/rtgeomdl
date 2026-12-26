@@ -407,7 +407,7 @@ pub fn interpolate_surface_with_params(
     let r_buf = solve_collocation_multi_rhs(params_u, knots_u, degree_u, &norm.points, nv * dim)?;
     let r_transposed = transpose_uv(&r_buf, nu, nv, dim);
     let p_transposed =
-        solve_collocation_multi_rhs(params_v, knots_v, degree_v, &r_transposed, nu * dim)?;
+        solve_collocation_multi_rhs(params_v, knots_v, degree_v, &r_transposed, nu * dim).map_err(NurbsError::on_v_axis)?;
     let mut ctrlpts = transpose_uv(&p_transposed, nv, nu, dim);
     norm.unscale_ctrlpts(&mut ctrlpts);
 
@@ -532,7 +532,7 @@ pub fn approximate_surface(
         num_ctrlpts_u * dim,
         options.pin_endpoints,
         options.smoothing_lambda,
-    )?;
+    ).map_err(NurbsError::on_v_axis)?;
     let mut ctrlpts = transpose_uv(&p_transposed, num_ctrlpts_v, num_ctrlpts_u, dim);
     norm.unscale_lsq_surface(
         &mut ctrlpts,
