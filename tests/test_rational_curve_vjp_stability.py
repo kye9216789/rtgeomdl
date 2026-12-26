@@ -173,7 +173,15 @@ def evaluate(backend, knots, s, p, w, g):
             yield tuple(a.detach().cpu().numpy() for a in (z, *grads))
 
 
-@pytest.mark.parametrize("backend", ["cpu", "mps", "cuda", "jax"])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        "mps",
+        pytest.param("cuda", marks=pytest.mark.requires_capability("cuda")),
+        "jax",
+    ],
+)
 def test_curve_stability(backend):
     for name, *args in cases():
         for k, (actual, expected) in enumerate(
@@ -209,14 +217,18 @@ def test_torch_transforms(params):
     inputs = (torch.stack((p, p + 1)), torch.stack((w, 2 * w)))
     expected = layer(*inputs)
     torch.testing.assert_close(torch.vmap(layer)(*inputs), expected)
-    compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
-    actual = compiled(*inputs)
-    torch.testing.assert_close(actual, expected)
-    for y, z in zip(
-        torch.autograd.grad(actual.sum(), inputs),
-        torch.autograd.grad(expected.sum(), inputs),
-    ):
-        torch.testing.assert_close(y, z)
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
+        actual = compiled(*inputs)
+        torch.testing.assert_close(actual, expected)
+        for y, z in zip(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad(expected.sum(), inputs),
+        ):
+            torch.testing.assert_close(y, z)
+    finally:
+        torch._dynamo.reset()
     assert layer(inputs[0][:0], inputs[1][:0]).shape == (0, len(params), 3, 3)
     events = []
     layer(p, w, on_backward=lambda *args: events.append(args)).sum().backward()
@@ -247,6 +259,8 @@ def test_jax_transforms(params):
     assert fn(p[None][:0], w[None][:0]).shape == (0, len(params), 3, 3)
 
 
+@pytest.mark.cuda_graph
+@pytest.mark.requires_capability("cuda")
 def test_cuda_graph():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
