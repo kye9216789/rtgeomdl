@@ -10,10 +10,15 @@ import json
 import math
 import platform
 import statistics
+import subprocess
 import sys
 import time
 from itertools import pairwise
 from pathlib import Path
+
+
+SEED = 265
+MAX_AMORTIZATION_LATENCY_DROP = 0.05
 
 
 def cases(suite):
@@ -60,6 +65,83 @@ def summarize(samples_us, elements):
     )
 
 
+def hardware_name(device, torch):
+    if device == "cuda":
+        return torch.cuda.get_device_name()
+    if sys.platform == "darwin":
+        return subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
+        ).strip()
+    if sys.platform.startswith("linux"):
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() in ("model name", "Hardware") and value.strip():
+                return value.strip()
+    return platform.processor()
+
+
+def validate_metadata(previous, expected, prefix=""):
+    if not isinstance(previous, dict):
+        raise ValueError(f"baseline {prefix or 'report'} must be an object")
+    if prefix and previous.keys() - expected.keys():
+        raise ValueError(f"baseline {prefix} contains unexpected fields")
+    for key, value in expected.items():
+        name = prefix + key
+        if key not in previous:
+            raise ValueError(f"baseline missing {name}")
+        if isinstance(value, dict):
+            validate_metadata(previous[key], value, name + ".")
+        elif type(previous[key]) is not type(value) or previous[key] != value:
+            raise ValueError(f"baseline {name} differs: {previous[key]!r} != {value!r}")
+
+
+def verified_point(row, case, source):
+    if not isinstance(row, dict) or row.get("case") != case:
+        raise ValueError(f"{source}: missing or inconsistent case")
+    elements = row.get("elements")
+    if type(elements) is not int or elements <= 0:
+        raise ValueError(f"{source}: invalid elements")
+    for key in ("median_us", "per_elem_ns"):
+        value = row.get(key)
+        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{source}: invalid {key}")
+    expected = row["median_us"] * 1000 / elements
+    if not math.isclose(row["per_elem_ns"], expected, rel_tol=1e-12):
+        raise ValueError(f"{source}: per_elem_ns disagrees with median_us and elements")
+    return {**row, "per_elem_ns": expected}
+
+
+def validate_confirmations(gate):
+    if not isinstance(gate, dict):
+        raise ValueError("invalid baseline gate")
+    for group in ("checks", "failures"):
+        entries = gate.get(group, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"invalid baseline gate {group}")
+        for index, entry in enumerate(entries):
+            source = f"baseline gate.{group}[{index}]"
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid {source}")
+            if "confirmation" in entry:
+                pair = entry["confirmation"]
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError(f"invalid {source} confirmation")
+                for side, point in zip(("left", "right"), pair):
+                    verified_point(
+                        point, entry.get(side), f"{source} confirmation {side}"
+                    )
+
+
+def classify(left, right, direction):
+    if direction == "forward":
+        return "forward_slowdown"
+    if right["elements"] > left["elements"] and right["median_us"] >= left[
+        "median_us"
+    ] * (1 - MAX_AMORTIZATION_LATENCY_DROP):
+        return "amortization"
+    return "reverse_cliff"
+
+
 def evaluate(rows, measure, threshold, baseline=None):
     """Confirm only the original direction. Baseline observations stay frozen."""
     checks = []
@@ -91,11 +173,20 @@ def evaluate(rows, measure, threshold, baseline=None):
         jump = (high - low) / low
         entry.update(
             direction=direction,
+            classification=classify(left, right, direction),
+            confirmation_classification=classify(first, second, direction)
+            if jump > threshold
+            else None,
             confirmation=[first, second],
             confirmed_jump=jump,
             confirmed=jump > threshold,
         )
-        if entry["confirmed"]:
+        entry["violation"] = (
+            entry["confirmed"]
+            and entry["classification"] != "amortization"
+            and entry["classification"] == entry["confirmation_classification"]
+        )
+        if entry["violation"]:
             failures.append(entry)
 
     for left, right in pairwise(rows):
@@ -107,7 +198,11 @@ def evaluate(rows, measure, threshold, baseline=None):
                 raise ValueError("baseline cases or output sizes differ")
             check(old, new, "baseline")
     return dict(
-        threshold=threshold, checks=checks, failures=failures, passed=not failures
+        threshold=threshold,
+        max_amortization_latency_drop=MAX_AMORTIZATION_LATENCY_DROP,
+        checks=checks,
+        failures=failures,
+        passed=not failures,
     )
 
 
@@ -129,11 +224,11 @@ def workload(case, args):
         shape = (b, m, 7)
     else:
         k = knots(m, 3)
-        v = np.random.default_rng(265).random(n)
+        v = np.random.default_rng(SEED).random(n)
         layer = NurbsSurfaceLayer(k, k, 3, 3, u, v, grid=False, **options)
         shape = (b, m, m, 3)
     x = torch.randn(
-        shape, generator=torch.Generator().manual_seed(265), dtype=options["dtype"]
+        shape, generator=torch.Generator().manual_seed(SEED), dtype=options["dtype"]
     ).to(args.device)
     x.requires_grad_(args.mode != "forward")
     y = layer(x)
@@ -212,33 +307,52 @@ def main(argv=None):
         k: vars(args)[k]
         for k in ("device", "dtype", "threads", "mode", "suite", "warmup", "repeats")
     }
+    metadata = dict(
+        schema=1,
+        config=config,
+        torch=str(torch.__version__),
+        seed=SEED,
+        timer="synchronized perf_counter_ns",
+        platform=platform.platform(),
+        hardware=hardware_name(args.device, torch),
+    )
+    if not metadata["hardware"].strip():
+        parser.error("hardware model unavailable")
+    expected_cases = list(cases(args.suite))
     baseline = None
     if args.compare:
         if args.compare.resolve() == args.out.resolve():
             parser.error("output would overwrite baseline")
-        previous = json.loads(args.compare.read_text())
-        if previous["config"] != config or previous["schema"] != 1:
-            parser.error("baseline configuration or schema differs")
-        baseline = previous["points"]
+        try:
+            previous = json.loads(args.compare.read_text())
+            validate_metadata(previous, metadata)
+            validate_confirmations(previous.get("gate", {}))
+            points = previous.get("points")
+            if not isinstance(points, list) or len(points) != len(expected_cases):
+                raise ValueError("baseline points differ from suite")
+            baseline = [
+                verified_point(points[i], case, f"baseline points[{i}]")
+                for i, case in enumerate(expected_cases)
+            ]
+        except (OSError, ValueError, OverflowError) as exc:
+            parser.error(f"--compare: {exc}")
 
     def sample(case):
-        return measure(case, args)
+        row = measure(case, args)
+        if baseline is None:
+            return row
+        return verified_point(row, case, f"candidate {case}")
 
-    rows = [sample(case) for case in cases(args.suite)]
-    gate = evaluate(rows, sample, args.jump_threshold, baseline)
+    try:
+        rows = [sample(case) for case in expected_cases]
+        gate = evaluate(rows, sample, args.jump_threshold, baseline)
+    except (ValueError, OverflowError) as exc:
+        parser.error(str(exc))
     report = dict(
-        schema=1,
-        config=config,
-        torch=torch.__version__,
+        **metadata,
         rtgeomdl_path=rtgeomdl.__file__,
         rtgeomdl_version=getattr(rtgeomdl, "__version__", None),
-        seed=265,
         gate_enabled=args.gate,
-        timer="synchronized perf_counter_ns",
-        platform=platform.platform(),
-        hardware=torch.cuda.get_device_name()
-        if args.device == "cuda"
-        else platform.machine(),
         baseline=str(args.compare) if args.compare else None,
         points=rows,
         gate=gate,

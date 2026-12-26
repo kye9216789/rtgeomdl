@@ -123,3 +123,143 @@ def test_quick_cpu(tmp_path):
         assert len(point["samples_us"]) == report["config"]["repeats"]
         assert 0 < point["median_us"] <= point["p95_us"]
         assert point["per_elem_ns"] == point["median_us"] * 1000 / point["elements"]
+
+
+@pytest.fixture
+def comparison(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch, "set_num_threads", lambda count: None)
+    rows = points(100, 100)
+    monkeypatch.setattr(sweep, "cases", lambda suite: [row["case"] for row in rows])
+    monkeypatch.setattr(sweep, "measure", lambda case, args: rows[case["B"] - 4])
+    baseline = tmp_path / "baseline.json"
+    candidate = tmp_path / "candidate.json"
+    assert sweep.main(["--out", str(baseline)]) == 0
+    argv = ["--compare", str(baseline), "--out", str(candidate), "--gate"]
+    return baseline, candidate, rows, argv
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "seed",
+        "hardware",
+        "torch",
+        "platform",
+        "timer",
+        "device",
+        "dtype",
+        "threads",
+        "mode",
+        "suite",
+        "warmup",
+        "repeats",
+        "schema",
+    ],
+)
+@pytest.mark.parametrize("missing", [False, True])
+def test_compare_metadata(comparison, field, missing, capsys):
+    baseline, candidate, _, argv = comparison
+    report = json.loads(baseline.read_text())
+    target = report["config"] if field in report["config"] else report
+    old = target.pop(field)
+    if not missing:
+        target[field] = old + 1 if isinstance(old, int) else "other"
+    baseline.write_text(json.dumps(report))
+    with pytest.raises(SystemExit) as exc:
+        sweep.main(argv)
+    assert exc.value.code == 2
+    assert field in capsys.readouterr().err
+    assert not candidate.exists()
+
+
+@pytest.mark.parametrize("source", ["baseline", "candidate"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("per_elem_ns", 101),
+        ("median_us", 0),
+        ("elements", False),
+        ("per_elem_ns", float("nan")),
+        ("elements", 0),
+    ],
+)
+def test_compare_invalid_point(comparison, source, field, value, capsys):
+    baseline, candidate, rows, argv = comparison
+    report = json.loads(baseline.read_text())
+    target = report["points"] if source == "baseline" else rows
+    target[-1][field] = value
+    baseline.write_text(json.dumps(report))
+    with pytest.raises(SystemExit) as exc:
+        sweep.main(argv)
+    assert exc.value.code == 2
+    assert source in capsys.readouterr().err
+    assert not candidate.exists()
+
+
+def test_compare_recomputes_roundoff(comparison):
+    baseline, candidate, rows, argv = comparison
+    report = json.loads(baseline.read_text())
+    report["points"][0]["per_elem_ns"] += 1e-11
+    baseline.write_text(json.dumps(report))
+    rows[0]["per_elem_ns"] -= 1e-11
+    assert sweep.main(argv) == 0
+    gate = json.loads(candidate.read_text())["gate"]
+    assert gate["passed"]
+    assert all(check["forward"] == check["reverse"] == 0 for check in gate["checks"])
+
+
+@pytest.mark.parametrize(
+    "times,classification",
+    [
+        ([360, 359, 361, 360, 362, 361, 360], "amortization"),
+        ([360, 450], "amortization"),
+        ([1000, 500], "reverse_cliff"),
+    ],
+)
+def test_batch_classification(times, classification):
+    rows = [
+        dict(case=c, **sweep.summarize([t], c["B"] * c["N"] * 21))
+        for c, t in zip(sweep.cases("cuda_curve"), times)
+    ]
+    gate = sweep.evaluate(rows, lambda c: rows[c["B"] - 1], 0.15)
+    assert gate["passed"] == (classification == "amortization")
+    assert len(gate["checks"]) == len(times) - 1
+    for check in gate["checks"]:
+        assert check["classification"] == classification
+        assert check["forward"] < 0 and check["reverse"] > 0.15
+        assert check["confirmed"]
+
+
+def test_forward_sample_boundary():
+    rows = [
+        dict(case=c, **sweep.summarize([t], c["B"] * c["N"] * 21))
+        for c, t in zip(list(sweep.cases("quick"))[-4:], [100, 120])
+    ]
+    gate = sweep.evaluate(rows, lambda c: rows[c["N"] - 1365], 0.15)
+    assert not gate["passed"]
+    assert gate["failures"][0]["classification"] == "forward_slowdown"
+
+
+def test_compare_corrupt_confirmation(comparison, capsys):
+    baseline, _, _, argv = comparison
+    report = json.loads(baseline.read_text())
+    report["gate"]["checks"][0]["confirmation"] = [
+        report["points"][0],
+        {**report["points"][1], "per_elem_ns": 42},
+    ]
+    baseline.write_text(json.dumps(report))
+    with pytest.raises(SystemExit) as exc:
+        sweep.main(argv)
+    assert exc.value.code == 2
+    assert "confirmation right" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("repeat,passed", [(950, True), (949, False)])
+def test_reverse_cliff_requires_repeated_absolute_drop(repeat, passed):
+    left, right = points(1000, 500)
+    right.update(sweep.summarize([500], 2000))
+    fresh = iter([left, {**right, **sweep.summarize([repeat], 2000)}])
+    result = sweep.evaluate([left, right], lambda case: next(fresh), 0.15)
+    assert result["passed"] == passed
+    assert result["checks"][0]["violation"] != passed
