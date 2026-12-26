@@ -2935,3 +2935,67 @@ fn curve_station_203_transverse() {
         assert_eq!([g[1], g[3], g[5]], [-expected, expected, 0.0]);
     }
 }
+
+#[test]
+fn regular_curve_point_seed_range() {
+    for (length, width, exponent) in [
+        (2., 1., 1023),
+        (2f64.powi(1022), 1., 2),
+        (1., 2f64.powi(-1020), 4),
+        (1., 2f64.powi(-1020), -100),
+        (2f64.powi(-500), 1., -600),
+    ] {
+        let line = NurbsCurve::from_points(
+            1,
+            &[[0., 0.], [length, 0.]],
+            vec![0., 0., width, width],
+            None,
+        )
+        .unwrap();
+        for sign in [1., -1.] {
+            let q = sign * 2f64.powi(exponent);
+            let v = project_curve_vjp(
+                &line,
+                &[length / 4., length / 4.],
+                &[width / 4.],
+                None,
+                Some(&[q, 0.]),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(v.singular, [false]);
+            assert_eq!(v.clamped, [false]);
+            assert_eq!(v.grad_targets, [q, 0.]);
+            assert_eq!(v.grad_ctrlpts, [0., -q / 4., 0., q / 4.]);
+        }
+    }
+}
+
+#[test]
+fn linear_projection_weights_ignore_geometric_seeds() {
+    let curve = NurbsCurve::from_points(
+        1,
+        &[[34., 32.], [33., 32.], [32., 288.]],
+        vec![0., 0., 0.625, 1., 1.],
+        Some(vec![2., 1., 1.]),
+    )
+    .unwrap();
+    let x = [33.5, 32.25, 34.25, 32.25];
+    let a = curve.project_points_batch(&x, None, None).unwrap();
+    assert_eq!(a.converged, [true, true]);
+    for q in [2f64.powi(50), -2f64.powi(50)] {
+        let gd = [-q, q];
+        let gu = [q.signum(), -q.signum()];
+        let only = project_curve_distance_vjp(&curve, &x, &a.params, &gd, false).unwrap();
+        assert_eq!(only.grad_weights.unwrap(), [0.; 3]);
+        let full = project_curve_vjp(
+            &curve, &x, &a.params, Some(&gu), None, Some(&gd), false,
+        )
+        .unwrap();
+        let dw = full.grad_weights.unwrap();
+        assert!((dw[0] - gu[0] * 5. / 72.).abs() < 2e-15);
+        assert!((dw[1] + gu[0] * 5. / 36.).abs() < 2e-15);
+        assert_eq!(dw[2], 0.);
+    }
+}

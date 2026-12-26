@@ -1,7 +1,7 @@
 use super::{checked_product_2, validate_finite_slice, validate_tangent_inputs, CurveEvalVjp};
 use crate::basis::{
     ders_basis_funs_rescaled_with_scratch, div_pow_k, find_span_from_hint, find_span_side,
-    DersBasisScratch, Side, MAX_DERIV_ORDER,
+    DersBasisScratch, ScaledF64, Side, MAX_DERIV_ORDER,
 };
 use crate::bezier::binomial;
 use crate::curve::NurbsCurve;
@@ -697,6 +697,7 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
     side: Side,
     grad_c0: &[f64],
     grad_c1: &[f64],
+    residual_factor: Option<ScaledF64>,
     scratch: &mut DersBasisScratch,
     nders: &mut [f64],
     hint: &mut usize,
@@ -719,6 +720,14 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
     let first = span - p;
     let n0 = &nders[0..p1];
     let n1 = &nders[p1..2 * p1];
+    // Exceptional projection rows supply residuals and their common multiplier.
+    let scaled_g1 = |d: usize| match residual_factor {
+        Some(factor) => factor
+            .mul(ScaledF64::from_f64(grad_c1[d]))
+            .div(ScaledF64::from_f64(scale_h))
+            .to_f64(),
+        None => div_pow_k(grad_c1[d], scale_h, 1),
+    };
     let has_c1 = grad_c1.iter().any(|&v| v != 0.0);
     let shift = scale_h != 1.0 && span_shift_finite(ctrlpts, first, p1, dim);
     let cp0 = &ctrlpts[first * dim..(first + 1) * dim];
@@ -735,7 +744,7 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
                         contrib += nb0 * grad_c0[d];
                     }
                     if nb1 != 0.0 && grad_c1[d] != 0.0 {
-                        contrib += nb1 * div_pow_k(grad_c1[d], scale_h, 1);
+                        contrib += nb1 * scaled_g1(d);
                     }
                     grad_ctrlpts[base + d] += contrib;
                 }
@@ -789,7 +798,7 @@ pub(crate) fn accumulate_curve_ders1_ctrl_vjp(
                 }
                 let c0_d = if use_inv { a0_d * inv_w0 } else { a0_d / w0 };
                 let g1 = if grad_c1[d] != 0.0 {
-                    div_pow_k(grad_c1[d], scale_h, 1)
+                    scaled_g1(d)
                 } else {
                     0.0
                 };

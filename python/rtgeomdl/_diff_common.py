@@ -6,6 +6,8 @@ import numpy as np
 
 from rtgeomdl._core import (
     NurbsCurve,
+    _project_curve_vjp_saved,
+    _project_curve_distance_vjp_saved,
     NurbsError,
     NurbsSurface,
     basis_matrix_csr,
@@ -344,7 +346,12 @@ def host_project_curve_forward(
     shared_geom: bool,
     *,
     converged_out: np.ndarray | None = None,
+    default_rows: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[NurbsCurve]]:
+    # Only record convergence from the exact default solve used by the
+    # native supplied-parameter check. Alternate starts retain that check.
+    if init_u_np is not None or point_tol is not None or cosine_tol != 1e-12 or max_iter != 64:
+        default_rows = None
     m, dim = t_np.shape[-2], t_np.shape[-1]
     n_ctrl = p_np.shape[-2]
     if not batch:
@@ -358,6 +365,8 @@ def host_project_curve_forward(
         )
         if converged_out is not None:
             converged_out[...] = np.asarray(proj.converged).reshape(*batch, m)
+        if default_rows is not None:
+            default_rows.append(np.asarray(proj.converged))
         params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
         points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
         dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
@@ -412,6 +421,8 @@ def host_project_curve_forward(
         )
         if converged_out is not None:
             converged_out[...] = np.asarray(proj.converged).reshape(*batch, m)
+        if default_rows is not None:
+            default_rows.append(np.asarray(proj.converged))
         params_np = np.ascontiguousarray(proj.params, dtype=np.float64).reshape(*batch, m)
         points_np = np.ascontiguousarray(proj.points, dtype=np.float64).reshape(*batch, m, dim)
         dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64).reshape(*batch, m)
@@ -453,6 +464,8 @@ def host_project_curve_forward(
         )
         if converged_out is not None:
             converged_out.reshape(b_size, m)[b] = proj.converged
+        if default_rows is not None:
+            default_rows.append(np.asarray(proj.converged))
         params_b[b] = proj.params
         points_b[b] = proj.points
         dists = np.asarray(proj.distances, dtype=np.float64)
@@ -482,6 +495,7 @@ def host_project_curve_backward(
     grad_points: np.ndarray | None,
     grad_dist: np.ndarray | None,
     distance_only: bool,
+    default_rows: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     t_shape = t_np.shape
     p_shape = p_np.shape
@@ -496,8 +510,20 @@ def host_project_curve_backward(
         gu_item: np.ndarray | None,
         gp_item: np.ndarray | None,
         gd_item: np.ndarray | None,
+        item: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        if distance_only:
+        if default_rows:
+            rows = default_rows[item]
+            if distance_only:
+                assert gd_item is not None
+                vjp = _project_curve_distance_vjp_saved(
+                    curve, t_item, u_item, gd_item, squared, rows
+                )
+            else:
+                vjp = _project_curve_vjp_saved(
+                    curve, t_item, u_item, gu_item, gp_item, gd_item, squared, rows
+                )
+        elif distance_only:
             assert gd_item is not None
             vjp = project_curve_distance_vjp(curve, t_item, u_item, gd_item, squared=squared)
         else:
@@ -618,6 +644,7 @@ def host_project_curve_backward(
             None if gu_b is None else gu_b[b],
             None if gp_b_in is None else gp_b_in[b],
             None if gd_b is None else gd_b[b],
+            item=b,
         )
         gt_out_b[b] = gt_i
         gp_out_b[b] = gp_i
