@@ -35,10 +35,18 @@ from rtgeomdl.torch._device_lsq import (
 )
 from rtgeomdl.torch._dynamic_project import project_pull, try_project
 from rtgeomdl.torch._layer_policy import _is_compiling
+from rtgeomdl.torch._surface_project import (
+    surface_project_pull,
+    try_project_surface,
+)
 
 
 def _projection_device(targets: Tensor) -> bool:
     return targets.is_cuda and not _is_compiling()
+
+
+def _surface_projection_device(targets: Tensor) -> bool:
+    return targets.device.type in ("cuda", "mps") and not _is_compiling()
 
 
 def _saved_projection_param(values: np.ndarray, device: torch.device, dtype: torch.dtype) -> np.ndarray:
@@ -211,6 +219,26 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
             None if weights is None else tuple(weights.shape),
             3,
         )
+        if _surface_projection_device(targets):
+            result = try_project_surface(
+                ctx,
+                targets,
+                ctrlpts,
+                weights,
+                knots_u_np,
+                knots_v_np,
+                degree_u,
+                degree_v,
+                point_tol,
+                cosine_tol,
+                max_iter,
+                batch,
+                shared_geom,
+                squared,
+                out_dtype,
+            )
+            if result is not None:
+                return result[3]
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
@@ -253,6 +281,12 @@ class _ProjectSurfaceDistanceFn(torch.autograd.Function):
         _reject_higher_order_autograd("project_surface_distance")
         if grad_dist is None:
             return (None,) * 11
+        if hasattr(ctx, "surface_project_state"):
+            result = surface_project_pull(
+                ctx, None, None, None, grad_dist, distance_only=True
+            )
+            if result is not None:
+                return result
         gd_np = _to_f64_numpy(grad_dist)
         gt_np, gp_np, gw_np = _host_project_surface_backward(
             ctx.t_np,
@@ -433,6 +467,26 @@ class _ProjectSurfaceFn(torch.autograd.Function):
             None if weights is None else tuple(weights.shape),
             3,
         )
+        if _surface_projection_device(targets):
+            result = try_project_surface(
+                ctx,
+                targets,
+                ctrlpts,
+                weights,
+                knots_u_np,
+                knots_v_np,
+                degree_u,
+                degree_v,
+                point_tol,
+                cosine_tol,
+                max_iter,
+                batch,
+                shared_geom,
+                squared_dist,
+                out_dtype,
+            )
+            if result is not None:
+                return result
         t_np = _to_f64_numpy(targets)
         p_np = _to_f64_numpy(ctrlpts)
         w_np = _to_f64_numpy(weights) if weights is not None else None
@@ -486,6 +540,10 @@ class _ProjectSurfaceFn(torch.autograd.Function):
         _reject_higher_order_autograd("project_surface")
         if grad_u is None and grad_v is None and grad_points is None and grad_dist is None:
             return (None,) * 11
+        if hasattr(ctx, "surface_project_state"):
+            result = surface_project_pull(ctx, grad_u, grad_v, grad_points, grad_dist)
+            if result is not None:
+                return result
         gu_np = _to_f64_numpy(grad_u) if grad_u is not None else None
         gv_np = _to_f64_numpy(grad_v) if grad_v is not None else None
         gp_np = _to_f64_numpy(grad_points) if grad_points is not None else None

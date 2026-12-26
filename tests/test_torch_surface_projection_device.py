@@ -1,0 +1,527 @@
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+rt = pytest.importorskip("rtgeomdl")
+ops = pytest.importorskip("rtgeomdl.torch.ops_project_fit")
+
+F64 = torch.float64
+F32 = torch.float32
+MPS_AVAILABLE = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+
+
+def _clamped_uniform_knots(n_ctrl: int, degree: int) -> np.ndarray:
+    n_int = n_ctrl - degree - 1
+    if n_int <= 0:
+        return np.array([0.0] * (degree + 1) + [1.0] * (degree + 1), dtype=np.float64)
+    interior = np.linspace(0.0, 1.0, n_int + 2, dtype=np.float64)[1:-1]
+    return np.concatenate([np.zeros(degree + 1), interior, np.ones(degree + 1)])
+
+
+def _build_surface(
+    pu: int,
+    pv: int,
+    nu: int,
+    nv: int,
+    *,
+    rational: bool,
+    dtype: torch.dtype,
+    device: torch.device | str = "cpu",
+    waviness: float = 0.35,
+    weight_spread: float = 0.8,
+) -> tuple[np.ndarray, np.ndarray, torch.Tensor, torch.Tensor | None]:
+    ku = _clamped_uniform_knots(nu, pu)
+    kv = _clamped_uniform_knots(nv, pv)
+    xs = np.linspace(0.0, 2.0, nu, dtype=np.float64)
+    ys = np.linspace(0.0, 2.0, nv, dtype=np.float64)
+    xg, yg = np.meshgrid(xs, ys, indexing="ij")
+    zg = waviness * np.sin(np.pi * xg / 2.0) * np.cos(np.pi * yg / 2.0) + 0.12 * (xg - 1.0) * (yg - 1.0)
+    ctrl_np = np.stack([xg, yg, zg], axis=-1)
+    ctrl = torch.tensor(ctrl_np, dtype=dtype, device=device, requires_grad=True)
+    if rational:
+        w_np = 1.0 + weight_spread * (
+            0.5 + 0.5 * np.sin(1.7 * xg + 0.3) * np.cos(1.3 * yg - 0.2)
+        )
+        w = torch.tensor(w_np, dtype=dtype, device=device, requires_grad=True)
+    else:
+        w = None
+    return ku, kv, ctrl, w
+
+
+def _run_op(
+    targets: torch.Tensor,
+    ctrl: torch.Tensor,
+    w: torch.Tensor | None,
+    ku: np.ndarray,
+    kv: np.ndarray,
+    pu: int,
+    pv: int,
+    *,
+    squared: bool,
+    distance_only: bool,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    inputs = (targets, ctrl) if w is None else (targets, ctrl, w)
+    if distance_only:
+        out = (
+            ops.project_surface_distance(
+                targets, ctrl, ku, kv, pu, pv, w, squared=squared
+            ),
+        )
+    else:
+        out = ops.project_surface(
+            targets, ctrl, ku, kv, pu, pv, w, squared_dist=squared
+        )
+    seeds = tuple(
+        torch.linspace(0.3, 1.1, y.numel(), device=y.device, dtype=y.dtype).reshape_as(y)
+        for y in out
+    )
+    grads = torch.autograd.grad(out, inputs, seeds)
+    return out, grads
+
+
+def _region_targets(dtype: torch.dtype, device: torch.device | str = "cpu") -> dict[str, torch.Tensor]:
+    return {
+        "interior": torch.tensor(
+            [[0.65, 0.72, 0.75], [1.28, 1.15, -0.55], [0.95, 1.42, 0.62]],
+            dtype=dtype,
+            device=device,
+        ),
+        "edges": torch.tensor(
+            [
+                [-0.55, 0.85, 0.35],
+                [2.55, 0.90, 0.40],
+                [1.05, -0.60, 0.45],
+                [0.95, 2.55, -0.45],
+            ],
+            dtype=dtype,
+            device=device,
+        ),
+        "corners": torch.tensor(
+            [
+                [-0.6, -0.5, 0.4],
+                [-0.5, 2.6, 0.5],
+                [2.6, -0.6, -0.4],
+                [2.55, 2.55, 0.55],
+            ],
+            dtype=dtype,
+            device=device,
+        ),
+    }
+
+
+def _independent_surface_distance_ref(
+    ku: np.ndarray,
+    kv: np.ndarray,
+    pu: int,
+    pv: int,
+    ctrl_np: np.ndarray,
+    w_np: np.ndarray | None,
+    targets_np: np.ndarray,
+    squared: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    surf = rt.NurbsSurface(pu, pv, ctrl_np, ku, kv, w_np)
+    u_lin = np.linspace(float(ku[pu]), float(ku[-pu - 1]), 121)
+    v_lin = np.linspace(float(kv[pv]), float(kv[-pv - 1]), 121)
+    grid = surf.eval_grid(u_lin, v_lin)
+    m = targets_np.shape[0]
+    best_u = np.empty(m, dtype=np.float64)
+    best_v = np.empty(m, dtype=np.float64)
+    best_pt = np.empty_like(targets_np)
+    best_d = np.empty(m, dtype=np.float64)
+    for idx in range(m):
+        tgt = targets_np[idx]
+        d2 = np.sum((grid - tgt[None, None, :]) ** 2, axis=-1)
+        iu, iv = np.unravel_index(int(np.argmin(d2)), d2.shape)
+        u0, v0 = float(u_lin[iu]), float(v_lin[iv])
+        du = float(u_lin[1] - u_lin[0])
+        dv = float(v_lin[1] - v_lin[0])
+        for _ in range(8):
+            ul = np.linspace(max(float(ku[pu]), u0 - du), min(float(ku[-pu - 1]), u0 + du), 17)
+            vl = np.linspace(max(float(kv[pv]), v0 - dv), min(float(kv[-pv - 1]), v0 + dv), 17)
+            local = surf.eval_grid(ul, vl)
+            ld2 = np.sum((local - tgt[None, None, :]) ** 2, axis=-1)
+            liu, liv = np.unravel_index(int(np.argmin(ld2)), ld2.shape)
+            u0, v0 = float(ul[liu]), float(vl[liv])
+            du = float(ul[1] - ul[0])
+            dv = float(vl[1] - vl[0])
+        pt = np.asarray(surf.eval(u0, v0), dtype=np.float64)
+        dist = float(np.linalg.norm(pt - tgt))
+        best_u[idx] = u0
+        best_v[idx] = v0
+        best_pt[idx] = pt
+        best_d[idx] = dist * dist if squared else dist
+    return best_u, best_v, best_pt, best_d
+
+
+@pytest.mark.parametrize("pu,pv,nu,nv", [(1, 1, 2, 2), (2, 2, 4, 4), (3, 3, 5, 5), (2, 3, 4, 5)])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("squared", [False, True])
+@pytest.mark.parametrize("distance_only", [False, True])
+def test_fp64_device_parity_and_zero_bridge(
+    pu: int,
+    pv: int,
+    nu: int,
+    nv: int,
+    rational: bool,
+    squared: bool,
+    distance_only: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ku, kv, ctrl, w = _build_surface(pu, pv, nu, nv, rational=rational, dtype=F64)
+    regions = _region_targets(F64)
+    targets_base = torch.cat(list(regions.values()), dim=0)
+
+    t_ref = targets_base.clone().requires_grad_(True)
+    c_ref = ctrl.detach().clone().requires_grad_(True)
+    w_ref = None if w is None else w.detach().clone().requires_grad_(True)
+    with monkeypatch.context() as m:
+        m.setattr(ops, "_surface_projection_device", lambda _: False)
+        ref_out, ref_grads = _run_op(
+            t_ref, c_ref, w_ref, ku, kv, pu, pv, squared=squared, distance_only=distance_only
+        )
+
+    t_dev = targets_base.clone().requires_grad_(True)
+    c_dev = ctrl.detach().clone().requires_grad_(True)
+    w_dev = None if w is None else w.detach().clone().requires_grad_(True)
+    with monkeypatch.context() as m:
+        m.setattr(ops, "_surface_projection_device", lambda _: True)
+        with patch.object(
+            ops, "_host_project_surface_forward", side_effect=AssertionError("unexpected host forward")
+        ), patch.object(
+            ops, "_host_project_surface_backward", side_effect=AssertionError("unexpected host backward")
+        ):
+            dev_out, dev_grads = _run_op(
+                t_dev, c_dev, w_dev, ku, kv, pu, pv, squared=squared, distance_only=distance_only
+            )
+
+    for got, want in zip(dev_out, ref_out, strict=True):
+        torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
+    for got, want in zip(dev_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
+
+
+@pytest.mark.parametrize("region", ["interior", "edges", "corners"])
+@pytest.mark.parametrize("rational", [False, True])
+def test_accuracy_against_independent_refinement(
+    region: str,
+    rational: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ku, kv, ctrl, w = _build_surface(3, 3, 5, 5, rational=rational, dtype=F64)
+    targets = _region_targets(F64)[region]
+    ref_u, ref_v, ref_pt, ref_d = _independent_surface_distance_ref(
+        ku,
+        kv,
+        3,
+        3,
+        ctrl.detach().numpy(),
+        None if w is None else w.detach().numpy(),
+        targets.numpy(),
+        squared=False,
+    )
+    monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+    with patch.object(
+        ops, "_host_project_surface_forward", side_effect=AssertionError("unexpected host forward")
+    ):
+        got_u, got_v, got_pt, got_d = ops.project_surface(targets, ctrl, ku, kv, 3, 3, w)
+    np.testing.assert_allclose(got_u.detach().numpy(), ref_u, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(got_v.detach().numpy(), ref_v, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(got_pt.detach().numpy(), ref_pt, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(got_d.detach().numpy(), ref_d, atol=1e-9, rtol=1e-9)
+
+
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("squared", [False, True])
+@pytest.mark.parametrize("distance_only", [False, True])
+def test_fp32_cpu_device_parity(
+    rational: bool,
+    squared: bool,
+    distance_only: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ku, kv, ctrl64, w64 = _build_surface(2, 2, 4, 4, rational=rational, dtype=F64)
+    targets64 = torch.cat(list(_region_targets(F64).values()), dim=0)
+    with monkeypatch.context() as m:
+        m.setattr(ops, "_surface_projection_device", lambda _: False)
+        ref_out, ref_grads = _run_op(
+            targets64.clone().requires_grad_(True),
+            ctrl64.detach().clone().requires_grad_(True),
+            None if w64 is None else w64.detach().clone().requires_grad_(True),
+            ku,
+            kv,
+            2,
+            2,
+            squared=squared,
+            distance_only=distance_only,
+        )
+    with monkeypatch.context() as m:
+        m.setattr(ops, "_surface_projection_device", lambda _: True)
+        with patch.object(
+            ops, "_host_project_surface_forward", side_effect=AssertionError("unexpected host forward")
+        ), patch.object(
+            ops, "_host_project_surface_backward", side_effect=AssertionError("unexpected host backward")
+        ):
+            dev_out, dev_grads = _run_op(
+                targets64.to(F32).requires_grad_(True),
+                ctrl64.detach().to(F32).requires_grad_(True),
+                None if w64 is None else w64.detach().to(F32).requires_grad_(True),
+                ku,
+                kv,
+                2,
+                2,
+                squared=squared,
+                distance_only=distance_only,
+            )
+    for got, want in zip(dev_out, ref_out, strict=True):
+        assert got.dtype == F32
+        torch.testing.assert_close(got.double(), want, atol=1e-4, rtol=1e-4)
+    for got, want in zip(dev_grads, ref_grads, strict=True):
+        assert got.dtype == F32
+        torch.testing.assert_close(got.double(), want, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="requires MPS")
+@pytest.mark.parametrize("pu,pv,nu,nv", [(1, 1, 2, 2), (2, 2, 4, 4), (3, 3, 5, 5)])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("squared", [False, True])
+@pytest.mark.parametrize("distance_only", [False, True])
+def test_mps_resident_parity_and_zero_bridge(
+    pu: int,
+    pv: int,
+    nu: int,
+    nv: int,
+    rational: bool,
+    squared: bool,
+    distance_only: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mps = torch.device("mps")
+    ku, kv, ctrl64, w64 = _build_surface(pu, pv, nu, nv, rational=rational, dtype=F64)
+    targets64 = torch.cat(list(_region_targets(F64).values()), dim=0)
+    with monkeypatch.context() as m:
+        m.setattr(ops, "_surface_projection_device", lambda _: False)
+        ref_out, ref_grads = _run_op(
+            targets64.clone().requires_grad_(True),
+            ctrl64.detach().clone().requires_grad_(True),
+            None if w64 is None else w64.detach().clone().requires_grad_(True),
+            ku,
+            kv,
+            pu,
+            pv,
+            squared=squared,
+            distance_only=distance_only,
+        )
+
+    t_mps = targets64.to(device=mps, dtype=F32).requires_grad_(True)
+    c_mps = ctrl64.detach().to(device=mps, dtype=F32).requires_grad_(True)
+    w_mps = None if w64 is None else w64.detach().to(device=mps, dtype=F32).requires_grad_(True)
+    with patch.object(
+        ops, "_host_project_surface_forward", side_effect=AssertionError("unexpected host forward")
+    ), patch.object(
+        ops, "_host_project_surface_backward", side_effect=AssertionError("unexpected host backward")
+    ):
+        mps_out, mps_grads = _run_op(
+            t_mps, c_mps, w_mps, ku, kv, pu, pv, squared=squared, distance_only=distance_only
+        )
+    for got, want in zip(mps_out, ref_out, strict=True):
+        assert got.device.type == "mps" and got.dtype == F32
+        torch.testing.assert_close(got.cpu().double(), want, atol=1e-3, rtol=1e-3)
+    for got, want in zip(mps_grads, ref_grads, strict=True):
+        assert got.device.type == "mps" and got.dtype == F32
+        torch.testing.assert_close(got.cpu().double(), want, atol=5e-3, rtol=5e-3)
+
+
+@pytest.mark.parametrize("shared_geom", [True, False])
+@pytest.mark.parametrize("rational", [False, True])
+def test_batched_broadcast_and_gradcheck(
+    shared_geom: bool,
+    rational: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(259)
+    ku, kv, ctrl_base, w_base = _build_surface(2, 2, 4, 4, rational=rational, dtype=F64)
+    ctrl_np = ctrl_base.detach().numpy()
+    if shared_geom:
+        p = torch.tensor(ctrl_np, dtype=F64, requires_grad=True)
+        w = None if w_base is None else w_base.detach().clone().requires_grad_(True)
+        t = torch.tensor(
+            [[[0.6, 0.7, 0.65], [1.4, 0.8, -0.5]], [[-0.4, 1.1, 0.45], [1.2, 2.4, 0.55]]],
+            dtype=F64,
+            requires_grad=True,
+        )
+    else:
+        p_b = np.stack([ctrl_np, ctrl_np + 0.08 * rng.standard_normal(ctrl_np.shape)], axis=0)
+        p = torch.tensor(p_b[:, None], dtype=F64, requires_grad=True)
+        if rational and w_base is not None:
+            w_np = w_base.detach().numpy()
+            w_b = np.stack([w_np, w_np * 1.15], axis=0)
+            w = torch.tensor(w_b[None], dtype=F64, requires_grad=True)
+        else:
+            w = None
+        t = torch.tensor(
+            [
+                [[[0.6, 0.7, 0.65], [1.4, 0.8, -0.5]]],
+                [[[-0.4, 1.1, 0.45], [1.2, 2.4, 0.55]]],
+            ],
+            dtype=F64,
+            requires_grad=True,
+        )
+
+    with monkeypatch.context() as m:
+        m.setattr(ops, "_surface_projection_device", lambda _: False)
+        ref_out, ref_grads = _run_op(
+            t.detach().clone().requires_grad_(True),
+            p.detach().clone().requires_grad_(True),
+            None if w is None else w.detach().clone().requires_grad_(True),
+            ku,
+            kv,
+            2,
+            2,
+            squared=True,
+            distance_only=False,
+        )
+
+    monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+    with patch.object(
+        ops, "_host_project_surface_forward", side_effect=AssertionError("unexpected host forward")
+    ), patch.object(
+        ops, "_host_project_surface_backward", side_effect=AssertionError("unexpected host backward")
+    ):
+        dev_out, dev_grads = _run_op(
+            t, p, w, ku, kv, 2, 2, squared=True, distance_only=False
+        )
+        for got, want in zip(dev_out, ref_out, strict=True):
+            assert got.shape == want.shape
+            torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
+        for got, want in zip(dev_grads, ref_grads, strict=True):
+            assert got.shape == want.shape
+            torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
+
+        if rational and w is not None:
+            assert torch.autograd.gradcheck(
+                lambda x_, c_, r_: ops.project_surface(x_, c_, ku, kv, 2, 2, r_, squared_dist=False),
+                (t, p, w),
+                eps=1e-6,
+                atol=1e-5,
+                rtol=1e-4,
+            )
+            assert torch.autograd.gradcheck(
+                lambda x_, c_, r_: ops.project_surface_distance(x_, c_, ku, kv, 2, 2, r_, squared=True),
+                (t, p, w),
+                eps=1e-6,
+                atol=1e-5,
+                rtol=1e-4,
+            )
+        else:
+            assert torch.autograd.gradcheck(
+                lambda x_, c_: ops.project_surface(x_, c_, ku, kv, 2, 2, squared_dist=False),
+                (t, p),
+                eps=1e-6,
+                atol=1e-5,
+                rtol=1e-4,
+            )
+
+
+def test_snapshot_isolation_on_device_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+    ku, kv, ctrl, w = _build_surface(2, 2, 4, 4, rational=True, dtype=F64)
+    targets = torch.tensor([[0.65, 0.72, 0.75], [-0.5, 0.9, 0.4]], dtype=F64, requires_grad=True)
+    with patch.object(
+        ops, "_host_project_surface_forward", side_effect=AssertionError("unexpected host forward")
+    ), patch.object(
+        ops, "_host_project_surface_backward", side_effect=AssertionError("unexpected host backward")
+    ):
+        ref_t = targets.detach().clone().requires_grad_(True)
+        ref_c = ctrl.detach().clone().requires_grad_(True)
+        ref_w = w.detach().clone().requires_grad_(True)
+        ru, rv, rp, rd = ops.project_surface(ref_t, ref_c, ku, kv, 2, 2, ref_w, squared_dist=True)
+        ref_grads = torch.autograd.grad(ru.sum() + rv.sum() + rp.sum() + rd.sum(), (ref_t, ref_c, ref_w))
+
+        u, v, pts, d = ops.project_surface(targets, ctrl, ku, kv, 2, 2, w, squared_dist=True)
+        loss = u.sum() + v.sum() + pts.sum() + d.sum()
+        with torch.no_grad():
+            targets.fill_(99.0)
+            ctrl.fill_(-42.0)
+            w.fill_(5.0)
+            u.fill_(7.0)
+            v.fill_(8.0)
+        got_grads = torch.autograd.grad(loss, (targets, ctrl, w))
+    for got, want in zip(got_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, want, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["degenerate", "contact", "periodic", "c_minus_1", "empty", "nan_target", "bad_weight", "invalid_iter"],
+)
+def test_fallback_and_contract_errors(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    ku, kv, ctrl, w = _build_surface(2, 2, 4, 4, rational=True, dtype=F64)
+    targets = torch.tensor([[0.65, 0.72, 0.75]], dtype=F64, requires_grad=True)
+    kwargs: dict[str, object] = {}
+
+    if case == "degenerate":
+        ctrl = torch.zeros_like(ctrl).requires_grad_(True)
+    elif case == "contact":
+        surf = rt.NurbsSurface(2, 2, ctrl.detach().numpy(), ku, kv, w.detach().numpy())
+        targets = torch.tensor([surf.eval(0.5, 0.5)], dtype=F64, requires_grad=True)
+    elif case == "periodic":
+        p_np = ctrl.detach().numpy().copy()
+        p_np[-1] = p_np[0]
+        ctrl = torch.tensor(p_np, dtype=F64, requires_grad=True)
+    elif case == "c_minus_1":
+        ku = np.array([0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0], dtype=np.float64)
+        ctrl = torch.zeros((6, 4, 3), dtype=F64)
+        ctrl[:, :, 0] = torch.linspace(0.0, 2.0, 6)[:, None]
+        ctrl[:, :, 1] = torch.linspace(0.0, 2.0, 4)[None, :]
+        ctrl.requires_grad_(True)
+        w = None
+    elif case == "empty":
+        targets = targets[:0]
+    elif case == "nan_target":
+        targets = torch.tensor([[float("nan"), 0.5, 0.5]], dtype=F64, requires_grad=True)
+    elif case == "bad_weight":
+        w = torch.zeros_like(w).requires_grad_(True)
+    elif case == "invalid_iter":
+        kwargs["max_iter"] = 0
+
+    def call() -> tuple[torch.Tensor, ...]:
+        return ops.project_surface(targets, ctrl, ku, kv, 2, 2, w, **kwargs)
+
+    if case in ("nan_target", "bad_weight", "invalid_iter"):
+        with monkeypatch.context() as m:
+            m.setattr(ops, "_surface_projection_device", lambda _: False)
+            with pytest.raises(Exception) as ref_exc:
+                call()
+        with monkeypatch.context() as m:
+            m.setattr(ops, "_surface_projection_device", lambda _: True)
+            with pytest.raises(type(ref_exc.value)) as got_exc:
+                call()
+        assert str(got_exc.value) == str(ref_exc.value)
+    else:
+        with monkeypatch.context() as m:
+            m.setattr(ops, "_surface_projection_device", lambda _: False)
+            expected = call()
+        with monkeypatch.context() as m:
+            m.setattr(ops, "_surface_projection_device", lambda _: True)
+            with patch.object(
+                ops, "_host_project_surface_forward", wraps=ops._host_project_surface_forward
+            ) as bridge:
+                actual = call()
+                assert bridge.call_count == 1
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+
+
+def test_higher_order_and_nonfinite_backward_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+    ku, kv, ctrl, w = _build_surface(2, 2, 4, 4, rational=True, dtype=F64)
+    targets = torch.tensor([[0.65, 0.72, 0.75]], dtype=F64, requires_grad=True)
+    dist = ops.project_surface_distance(targets, ctrl, ku, kv, 2, 2, w)
+    with pytest.raises(NotImplementedError):
+        torch.autograd.grad(dist.sum(), targets, create_graph=True)
+    with pytest.raises(Exception, match="non-finite"):
+        torch.autograd.grad(dist, targets, torch.full_like(dist, float("nan")))
