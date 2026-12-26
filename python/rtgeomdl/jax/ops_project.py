@@ -46,13 +46,13 @@ def _prepare_init_u_jax(
 ) -> tuple[np.ndarray | None, jax.Array | None, tuple[int, ...] | None]:
     if init_u is None:
         return None, None, None
-    if isinstance(init_u, jax.core.Tracer):
+    if isinstance(init_u, jax.Array):
         if jnp.issubdtype(init_u.dtype, jnp.complexfloating) or init_u.dtype == jnp.bool_:
             raise TypeError(f"expected real numeric dtype for `init_u`, got {init_u.dtype}")
         if init_u.ndim < 1:
             raise ValueError(f"expected `init_u` with ndim >= 1, got shape {init_u.shape}")
-        tr = _ensure_float_array(jax.lax.stop_gradient(init_u), out_dtype)
-        return None, tr, tuple(tr.shape)
+        dev_u = _ensure_float_array(jax.lax.stop_gradient(init_u), out_dtype)
+        return None, dev_u, tuple(dev_u.shape)
     arr = _as_f64_nd(init_u, "init_u")
     return arr, None, arr.shape
 

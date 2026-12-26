@@ -66,11 +66,42 @@ def _batch_trace_ids(val: Any) -> set[int]:
     return ids
 
 
+def _has_empty_batch_tracer(val: Any) -> bool:
+    cur = val
+    while isinstance(cur, jax.core.Tracer):
+        if type(cur).__name__ != "BatchTracer":
+            break
+        bdim = getattr(cur, "batch_dim", None)
+        if bdim is not None and cur.val.shape[bdim] == 0:
+            return True
+        if not hasattr(cur, "val"):
+            break
+        cur = _unwrap_ad_tracer(cur.val)
+    return False
+
+
+def _is_dynamic_tracer(val: Any) -> bool:
+    return isinstance(val, jax.core.Tracer) and type(val).__name__ != "BatchTracer"
+
+
+def _check_positive_weights_device(weights: jax.Array) -> None:
+    w = jax.lax.stop_gradient(weights)
+    if not bool(jnp.all(jnp.isfinite(w) & (w > 0))):
+        raise NurbsError("non-positive or non-finite weight encountered in weights")
+
+
 def _emit_project_array_check(arr: jax.Array, kind: str) -> None:
     if kind == "weights":
         jax.debug.callback(lambda x: _validate_positive_weights_f64(_host_f64(x)), arr)
     else:
         jax.debug.callback(lambda x: _validate_finite_f64(_host_f64(x), kind), arr)
+
+
+def _check_concrete_array_host(arr: jax.Array, kind: str) -> None:
+    if kind == "weights":
+        _validate_positive_weights_f64(_host_f64(arr))
+    else:
+        _validate_finite_f64(_host_f64(arr), kind)
 
 
 @lru_cache(maxsize=16)
@@ -84,7 +115,10 @@ def _empty_vmap_guard(kinds: tuple[str, ...]) -> Callable[..., jax.Array]:
         if axis_size == 0:
             for x, batched, kind in zip(xs, in_batched, kinds):
                 if not batched:
-                    _emit_project_array_check(x, kind)
+                    if isinstance(x, jax.core.Tracer):
+                        _emit_project_array_check(x, kind)
+                    else:
+                        _check_concrete_array_host(x, kind)
         return _guard(*xs), False
 
     return _guard
@@ -105,12 +139,22 @@ def _check_device_project_args_jax(
         else:
             concrete.append((unwrapped, kind))
     if not traced:
+        for val, kind in concrete:
+            if kind == "weights":
+                _check_positive_weights_device(val)
         return
-    for val, kind in concrete:
-        if kind == "weights":
-            _validate_positive_weights_f64(_host_f64(val))
-        else:
-            _validate_finite_f64(_host_f64(val), kind)
+    empty_bt = any(_has_empty_batch_tracer(val) for val, _ in traced)
+    has_dyn_tr = any(_is_dynamic_tracer(val) for val, _ in traced)
+    if empty_bt or has_dyn_tr:
+        for val, kind in concrete:
+            if kind == "weights":
+                _check_positive_weights_device(val)
+            else:
+                _check_concrete_array_host(val, kind)
+    else:
+        for val, kind in concrete:
+            if kind == "weights":
+                _check_positive_weights_device(val)
     if len(traced) >= 2:
         kinds = tuple(kind for _, kind in traced)
         _empty_vmap_guard(kinds)(*(val for val, _ in traced))
