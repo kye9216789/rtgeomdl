@@ -15,7 +15,9 @@ from rtgeomdl._diff_common import (
 from rtgeomdl.interop import hodograph_matrix as _interop_hodograph_matrix
 
 _DENSE_BASIS_MAX_CTRL_F32 = 256
-_DENSE_BASIS_MAX_ELEMS_F32 = 1_048_576
+# The measured CPU crossover for 256 controls and three jet rows is near
+# 768 samples. Bound the automatic dense buffer to 2.25 MiB in FP32.
+_DENSE_BASIS_MAX_ELEMS_F32 = 589_824
 _DENSE_BASIS_FORCED_MAX_ELEMS = 4_194_304
 _BLOCK_BASIS_MAX_ELEMS = 2_097_152
 _BLOCK_BASIS_MAX_BLOCKS = 64
