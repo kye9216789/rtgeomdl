@@ -85,6 +85,16 @@ class _FixedBasisLayer(nn.Module):
         self._fp64_basis = {}
 
 
+def _curve_box_origin(ctrl: Tensor) -> Tensor:
+    with torch.no_grad():
+        points = ctrl.detach()
+        lo = points.amin(dim=-2, keepdim=True)
+        hi = points.amax(dim=-2, keepdim=True)
+        return torch.nan_to_num(
+            lo.clamp(min=0.0) + hi.clamp(max=0.0), nan=0.0, posinf=0.0, neginf=0.0
+        )
+
+
 class NurbsCurveLayer(_FixedBasisLayer):
     anchor_indices: Tensor
     col_indices: Tensor
@@ -122,7 +132,11 @@ class NurbsCurveLayer(_FixedBasisLayer):
         self.out_dtype = validated_out
         self.block_basis_mode = validated_block
         self._col_indices_np = col_idx_np
-        self._anchor_np = np.flatnonzero(basis_np[:, 0].max(axis=-1) > 0.98)
+        position_basis = basis_np[:, 0]
+        mask = position_basis.max(axis=-1) > 0.98
+        if not mask.all() and np.all(np.count_nonzero(position_basis[mask], axis=-1) == 1):
+            mask.fill(False)
+        self._anchor_np = np.flatnonzero(mask)
         self._anchor_starts = tuple(col_idx_np[self._anchor_np, 0].tolist())
         self.register_buffer(
             "anchor_indices", _buffer_from_numpy(self._anchor_np, eff_dev), persistent=False
@@ -545,11 +559,7 @@ class NurbsCurveLayer(_FixedBasisLayer):
 
                 res.register_hook(report)
         else:
-            points = ctrl_b.detach()
-            lo = points.amin(dim=-2, keepdim=True)
-            hi = points.amax(dim=-2, keepdim=True)
-            origin = torch.where(lo > 0, lo, torch.where(hi < 0, hi, 0.0))
-            origin = torch.where(torch.isfinite(lo) & torch.isfinite(hi), origin, 0.0)
+            origin = _curve_box_origin(ctrl_b)
             homog = torch.cat([(ctrl_b - origin) * w_b, w_b], dim=-1)
             out_h = self._contract_field(homog, guard_autocast, on_backward)
             res = self._curve_quotient(out_h, origin)

@@ -282,3 +282,43 @@ def test_infinite_box_origin(backend, s):
     g = np.ones((len(s), 1, 2), dtype="f")
     y, _, _ = next(evaluate(backend, [0.0] * 4 + [1.0] * 4, s, p, w, g))
     np.testing.assert_array_equal(y, p[: len(s)])
+
+
+@pytest.mark.parametrize("backend", ["cpu", "mps", "jax"])
+def test_curve_box_origin(backend):
+    inf = np.inf
+    bounds = np.array(
+        [[2, -7, -3, -inf, 5, inf, -inf, np.nan], [7, -2, 4, -5, inf, inf, -inf, 3]],
+        dtype="f",
+    )
+    if backend == "jax":
+        jax = pytest.importorskip("jax")
+        from rtgeomdl.jax.layers import _curve_box_origin
+
+        origin = _curve_box_origin(jax.numpy.asarray(bounds))
+    else:
+        torch = pytest.importorskip("torch")
+        from rtgeomdl.torch.layers import _curve_box_origin
+
+        if backend == "mps" and not torch.backends.mps.is_available():
+            pytest.skip("MPS unavailable")
+        origin = _curve_box_origin(
+            torch.tensor(bounds, device=backend, requires_grad=True)
+        )
+        assert not origin.requires_grad
+        origin = origin.cpu().numpy()
+    np.testing.assert_array_equal(origin, [[2, -2, 0, -5, 5, 0, 0, 0]])
+
+
+@pytest.mark.parametrize("d", [0, 2])
+def test_clamped_bulk_anchor_plan(d):
+    torch = pytest.importorskip("torch")
+    from rtgeomdl.torch.layers import NurbsCurveLayer
+
+    knots = np.r_[np.zeros(3), np.linspace(0, 1, 30), np.ones(3)]
+    grid = np.linspace(0, 1, 1024)
+    layer = NurbsCurveLayer(knots, 3, grid, deriv_order=d, dtype=torch.float32)
+    assert layer.anchor_indices.numel() == 0
+    grid[1] = 2**-24
+    near = NurbsCurveLayer(knots, 3, grid, deriv_order=d, dtype=torch.float32)
+    assert near.anchor_indices.tolist() == [0, 1, 1023]

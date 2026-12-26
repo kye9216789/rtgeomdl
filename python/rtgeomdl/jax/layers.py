@@ -105,6 +105,15 @@ def _leibniz_derivs_jax(ad: jax.Array, wd: jax.Array, deriv_order: int) -> jax.A
     return jnp.stack(derivs, axis=-2)
 
 
+def _curve_box_origin(ctrl: jax.Array) -> jax.Array:
+    points = jax.lax.stop_gradient(ctrl)
+    lo = jnp.min(points, axis=-2, keepdims=True)
+    hi = jnp.max(points, axis=-2, keepdims=True)
+    return jnp.nan_to_num(
+        jnp.maximum(lo, 0.0) + jnp.minimum(hi, 0.0), nan=0.0, posinf=0.0, neginf=0.0
+    )
+
+
 def make_curve_eval_fn(
     knots: npt.ArrayLike,
     degree: int,
@@ -121,7 +130,11 @@ def make_curve_eval_fn(
     k_order = int(deriv_order)
     m_samples = int(col_idx_np.shape[0])
 
-    anchors = np.flatnonzero(basis_np[:, 0].max(axis=-1) > 0.98)
+    position_basis = basis_np[:, 0]
+    mask = position_basis.max(axis=-1) > 0.98
+    if not mask.all() and np.all(np.count_nonzero(position_basis[mask], axis=-1) == 1):
+        mask.fill(False)
+    anchors = np.flatnonzero(mask)
     anchor_rows = _fixed_array(anchors, axis_size=m_samples)
     anchor_cols = _fixed_array(col_idx_np[anchors], axis_size=n_ctrl)
     anchor_basis = _fixed_array(basis_np[anchors])
@@ -187,11 +200,7 @@ def make_curve_eval_fn(
             return jnp.empty(shape, dtype=ret_dtype)
         if anchors.size == m_samples:
             return _anchor_curve(ctrl_b, w_b).astype(ret_dtype)
-        points = jax.lax.stop_gradient(ctrl_b)
-        lo = jnp.min(points, axis=-2, keepdims=True)
-        hi = jnp.max(points, axis=-2, keepdims=True)
-        origin = jnp.where(lo > 0, lo, jnp.where(hi < 0, hi, 0.0))
-        origin = jnp.where(jnp.isfinite(lo) & jnp.isfinite(hi), origin, 0.0)
+        origin = _curve_box_origin(ctrl_b)
         homog = jnp.concatenate([(ctrl_b - origin) * w_b, w_b], axis=-1)
         result = _quotient(_contract(homog), origin)
         if anchors.size:
