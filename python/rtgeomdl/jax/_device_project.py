@@ -311,23 +311,32 @@ def _eval_surface_grid(
     patch_w = strip_w[:, :, iv]
     patch_wp = strip_wp[:, :, iv, :]
     bv_w = bv[None, None, :, :] * patch_w
-    num = (bv_w[..., None] * patch_wp).sum(axis=3)
+    num = (bv[None, None, :, :, None] * patch_wp).sum(axis=3)
     den = bv_w.sum(axis=3, keepdims=True)
     return (num / den).reshape(bg, ku * kv, dim)
+
+
+def _safe_norm(x: jax.Array) -> jax.Array:
+    xmax = jnp.max(jnp.abs(x), axis=-1)
+    safe_m = jnp.where(xmax > 0, xmax, jnp.asarray(1.0, dtype=x.dtype))
+    scaled = x / safe_m[..., None]
+    return xmax * jnp.sqrt(jnp.sum(scaled * scaled, axis=-1))
 
 
 def _nearest_grid_indices(
     targets_bm: jax.Array, grid_pts: jax.Array, shared_geom: bool
 ) -> jax.Array:
-    t2 = jnp.sum(targets_bm * targets_bm, axis=-1, keepdims=True)
+    t_max = jnp.max(jnp.abs(targets_bm), axis=-1, keepdims=True)
+    t_div = jnp.maximum(t_max, jnp.asarray(1.0, dtype=targets_bm.dtype))
+    t_u = targets_bm / t_div
     g2 = jnp.sum(grid_pts * grid_pts, axis=-1)
     if shared_geom:
-        cross = jnp.einsum("bmd,kd->bmk", targets_bm, grid_pts[0])
-        d2 = t2 + g2[0][None, None, :] - 2.0 * cross
+        cross = jnp.einsum("bmd,kd->bmk", t_u, grid_pts[0])
+        score = g2[0][None, None, :] / t_div - 2.0 * cross
     else:
-        cross = jnp.einsum("bmd,bkd->bmk", targets_bm, grid_pts)
-        d2 = t2 + g2[:, None, :] - 2.0 * cross
-    return jnp.argmin(d2, axis=-1)
+        cross = jnp.einsum("bmd,bkd->bmk", t_u, grid_pts)
+        score = g2[:, None, :] / t_div - 2.0 * cross
+    return jnp.argmin(score, axis=-1)
 
 
 def _normalize_curve_inputs(
@@ -337,12 +346,8 @@ def _normalize_curve_inputs(
     p_c = p - origin
     t_c = t - origin
     sp = jnp.max(jnp.abs(p_c), axis=(-2, -1), keepdims=True)
-    st = jnp.max(jnp.abs(t_c), axis=(-2, -1), keepdims=True)
-    if shared_geom:
-        st = jnp.max(st, axis=0, keepdims=True)
-    scale = jnp.maximum(sp, st)
     safe_scale = jax.lax.stop_gradient(
-        jnp.where(scale > 0, scale, jnp.asarray(1.0, dtype=t.dtype))
+        jnp.where(sp > 0, sp, jnp.asarray(1.0, dtype=t.dtype))
     )
     p_s = p_c / safe_scale
     t_s = t_c / safe_scale
@@ -362,12 +367,8 @@ def _normalize_surface_inputs(
     p_c = p - origin
     t_c = t - origin[..., 0, :]
     sp = jnp.max(jnp.abs(p_c), axis=(-3, -2, -1), keepdims=True)
-    st = jnp.max(jnp.abs(t_c), axis=(-2, -1), keepdims=True)[..., None, :]
-    if shared_geom:
-        st = jnp.max(st, axis=0, keepdims=True)
-    scale = jnp.maximum(sp, st)
     safe_scale = jax.lax.stop_gradient(
-        jnp.where(scale > 0, scale, jnp.asarray(1.0, dtype=t.dtype))
+        jnp.where(sp > 0, sp, jnp.asarray(1.0, dtype=t.dtype))
     )
     p_s = p_c / safe_scale
     t_s = t_c / safe_scale[..., 0, :]
@@ -381,11 +382,87 @@ def _normalize_surface_inputs(
 
 
 def _safe_cos(a: jax.Array, b: jax.Array) -> jax.Array:
-    an = jnp.sqrt(jnp.sum(a * a, axis=-1))
-    bn = jnp.sqrt(jnp.sum(b * b, axis=-1))
-    denom = an * bn
-    safe_d = jnp.where(denom > 0, denom, jnp.asarray(1.0, dtype=a.dtype))
-    return jnp.where(denom > 0, jnp.sum(a * b, axis=-1) / safe_d, jnp.asarray(0.0, dtype=a.dtype))
+    an = _safe_norm(a)
+    bn = _safe_norm(b)
+    safe_a = jnp.where(an > 0, an, jnp.asarray(1.0, dtype=a.dtype))
+    safe_b = jnp.where(bn > 0, bn, jnp.asarray(1.0, dtype=b.dtype))
+    au = a / safe_a[..., None]
+    bu = b / safe_b[..., None]
+    valid = (an > 0) & (bn > 0)
+    return jnp.where(valid, jnp.sum(au * bu, axis=-1), jnp.asarray(0.0, dtype=a.dtype))
+
+
+def _equilibrate_surface_2x2(
+    r: jax.Array,
+    dist: jax.Array,
+    su: jax.Array,
+    sv: jax.Array,
+    suu: jax.Array,
+    suv: jax.Array,
+    svv: jax.Array,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    dtype = r.dtype
+    tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
+    r_div = jnp.maximum(dist, jnp.asarray(1.0, dtype=dtype))
+    sqrt_r = jnp.sqrt(r_div)
+    r_u = r / r_div[:, None]
+    d_u = dist / r_div
+    su_n = _safe_norm(su)
+    sv_n = _safe_norm(sv)
+    suu_n = _safe_norm(suu)
+    svv_n = _safe_norm(svv)
+
+    d0 = jnp.maximum(su_n / sqrt_r, jnp.sqrt(d_u * suu_n))
+    d1 = jnp.maximum(sv_n / sqrt_r, jnp.sqrt(d_u * svv_n))
+    safe_d0 = jnp.where(d0 > tiny, d0, jnp.asarray(1.0, dtype=dtype))
+    safe_d1 = jnp.where(d1 > tiny, d1, jnp.asarray(1.0, dtype=dtype))
+
+    su_hat = su / (sqrt_r * safe_d0)[:, None]
+    sv_hat = sv / (sqrt_r * safe_d1)[:, None]
+    tgn00 = jnp.sum(su_hat * su_hat, axis=-1)
+    tgn01 = jnp.sum(su_hat * sv_hat, axis=-1)
+    tgn11 = jnp.sum(sv_hat * sv_hat, axis=-1)
+
+    th00 = tgn00 + jnp.sum(r_u * (suu / safe_d0[:, None]), axis=-1) / safe_d0
+    th01 = tgn01 + jnp.sum(r_u * (suv / safe_d0[:, None]), axis=-1) / safe_d1
+    th11 = tgn11 + jnp.sum(r_u * (svv / safe_d1[:, None]), axis=-1) / safe_d1
+    ts00 = tgn00 + d_u * (suu_n / safe_d0) / safe_d0
+    ts11 = tgn11 + d_u * (svv_n / safe_d1) / safe_d1
+    return (
+        r_div,
+        r_u,
+        d0,
+        d1,
+        safe_d0,
+        safe_d1,
+        tgn00,
+        tgn01,
+        tgn11,
+        th00,
+        th01,
+        th11,
+        ts00,
+        ts11,
+        su_n,
+        sv_n,
+    )
 
 
 def _kink_clamped_curve(
@@ -477,6 +554,98 @@ def _kink_clamped_surface_axis(
     return near & (tan_jump > 1e-10 * tan_scale) & (cos_l <= kkt_tol) & (cos_r >= -kkt_tol)
 
 
+def _run_curve_lm(
+    u_init: jax.Array,
+    u_lo: jax.Array,
+    u_hi: jax.Array,
+    fixed_span: jax.Array | None,
+    t_flat: jax.Array,
+    p_flat: jax.Array,
+    w_flat: jax.Array | None,
+    batch_idx: jax.Array | None,
+    knots: np.ndarray,
+    degree: int,
+    *,
+    p_tol_lane: jax.Array | None,
+    cos_eff: jax.Array,
+    d2_slack: jax.Array,
+    damp_min: jax.Array,
+    damp_max: jax.Array,
+    max_iter: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    dtype = t_flat.dtype
+    eps = float(jnp.finfo(dtype).eps)
+    tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
+    max_step = 0.5 * (u_hi - u_lo)
+    t_norm = _safe_norm(t_flat)
+
+    def _eval(u_val: jax.Array) -> list[jax.Array]:
+        if fixed_span is None:
+            return _eval_curve_ders(u_val, p_flat, w_flat, batch_idx, knots, degree, 2)
+        ids, rows = _local_rows_at_span(u_val, fixed_span, knots, degree, 2)
+        return _eval_curve_from_rows(ids, rows, p_flat, w_flat, batch_idx, 2)
+
+    u_start = jnp.clip(u_init, u_lo, u_hi)
+    c0_0, c1_0, c2_0 = _eval(u_start)
+    r0 = c0_0 - t_flat
+    dist_0 = _safe_norm(r0)
+    damp_0 = jnp.full_like(u_start, 1e-8 if dtype == jnp.float64 else 1e-5)
+
+    def _body(_: int, state: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        u, c0, c1, c2, dist, damp = state
+        r = c0 - t_flat
+        c0_norm = _safe_norm(c0)
+        zero_stop = (4.0 * eps) * jnp.maximum(t_norm, c0_norm)
+        r_div = jnp.maximum(dist, jnp.asarray(1.0, dtype=dtype))
+        r_u = r / r_div[:, None]
+        speed = _safe_norm(c1)
+        speed2_u = jnp.sum((c1 / jnp.sqrt(r_div)[:, None]) ** 2, axis=-1)
+        rc2_u = jnp.sum(r_u * c2, axis=-1)
+        g_u = jnp.sum(r_u * c1, axis=-1)
+        h_full = speed2_u + rc2_u
+        h_pos = jnp.where(
+            h_full > 0.1 * speed2_u, h_full, speed2_u + 0.5 * jnp.abs(rc2_u)
+        )
+        denom = h_pos * (1.0 + damp)
+        cos_val = jnp.abs(_safe_cos(c1, r))
+        at_lo = (u <= u_lo) & (g_u >= 0)
+        at_hi = (u >= u_hi) & (g_u <= 0)
+        done = (cos_val <= cos_eff) | (dist <= zero_stop) | (speed <= tiny) | at_lo | at_hi
+        if p_tol_lane is not None:
+            done = done | (dist <= p_tol_lane)
+        step_ok = (~done) & (denom > tiny)
+        safe_denom = jnp.where(step_ok, denom, jnp.asarray(1.0, dtype=dtype))
+        step = jnp.where(step_ok, -g_u / safe_denom, jnp.asarray(0.0, dtype=dtype))
+        step = jnp.clip(step, -max_step, max_step)
+        u_try = jnp.clip(u + step, u_lo, u_hi)
+        nc0, nc1, nc2 = _eval(u_try)
+        nr = nc0 - t_flat
+        ndist = _safe_norm(nr)
+        ncos = jnp.abs(_safe_cos(nc1, nr))
+        improve_g = (ndist <= dist * (1.0 + d2_slack)) & (ncos < cos_val)
+        accept = (~done) & ((ndist < dist) | improve_g)
+        u_next = jnp.where(accept, u_try, u)
+        c0_next = jnp.where(accept[:, None], nc0, c0)
+        c1_next = jnp.where(accept[:, None], nc1, c1)
+        c2_next = jnp.where(accept[:, None], nc2, c2)
+        dist_next = jnp.where(accept, ndist, dist)
+        damp_next = jnp.where(
+            done,
+            damp,
+            jnp.where(
+                accept,
+                jnp.maximum(damp * 0.2, damp_min),
+                jnp.minimum(damp * 4.0, damp_max),
+            ),
+        )
+        return (u_next, c0_next, c1_next, c2_next, dist_next, damp_next)
+
+    u_fin, c0_fin, _, _, dist_fin, _ = jax.lax.fori_loop(
+        0, max_iter, _body, (u_start, c0_0, c1_0, c2_0, dist_0, damp_0)
+    )
+    return u_fin, c0_fin, dist_fin
+
+
 def _solve_curve_forward(
     t_s: jax.Array,
     p_s: jax.Array,
@@ -484,6 +653,7 @@ def _solve_curve_forward(
     u0_s: jax.Array | None,
     knots: np.ndarray,
     degree: int,
+    kinks: np.ndarray,
     *,
     shared_geom: bool,
     point_tol_scaled: jax.Array | None,
@@ -497,10 +667,8 @@ def _solve_curve_forward(
     u_min = jnp.asarray(knots[degree], dtype=dtype)
     u_max = jnp.asarray(knots[n_ctrl], dtype=dtype)
     dom_w = u_max - u_min
-    max_step = 0.5 * dom_w
     cos_eff = jnp.asarray(max(cosine_tol, 4.0 * eps), dtype=dtype)
     d2_slack = jnp.asarray(16.0 * eps, dtype=dtype)
-    reg_min = jnp.asarray(1e-24 if dtype == jnp.float64 else 1e-12, dtype=dtype)
     damp_min = jnp.asarray(1e-14 if dtype == jnp.float64 else 1e-7, dtype=dtype)
     damp_max = jnp.asarray(1e12 if dtype == jnp.float64 else 1e8, dtype=dtype)
 
@@ -524,54 +692,268 @@ def _solve_curve_forward(
     else:
         u_init = jnp.clip(u0_s.reshape(b_size * m), u_min, u_max)
 
-    c0_0, c1_0, c2_0 = _eval_curve_ders(u_init, p_flat, w_flat, batch_idx, knots, degree, 2)
-    r0 = c0_0 - t_flat
-    d2_0 = jnp.sum(r0 * r0, axis=-1)
-    g0 = jnp.sum(r0 * c1_0, axis=-1)
-    damp_0 = jnp.full_like(u_init, 1e-8 if dtype == jnp.float64 else 1e-5)
-    p_tol2 = (
+    p_tol_lane = (
         None
         if point_tol_scaled is None
         else (point_tol_scaled.reshape(b_size, 1) * jnp.ones((b_size, m), dtype=dtype)).reshape(
             b_size * m
         )
-        ** 2
+    )
+    lo_all = jnp.full_like(u_init, u_min)
+    hi_all = jnp.full_like(u_init, u_max)
+    u_fin, c0_fin, dist_fin = _run_curve_lm(
+        u_init,
+        lo_all,
+        hi_all,
+        None,
+        t_flat,
+        p_flat,
+        w_flat,
+        batch_idx,
+        knots,
+        degree,
+        p_tol_lane=p_tol_lane,
+        cos_eff=cos_eff,
+        d2_slack=d2_slack,
+        damp_min=damp_min,
+        damp_max=damp_max,
+        max_iter=max_iter,
     )
 
-    def _body(_: int, state: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
-        u, c0, c1, c2, d2, g, damp = state
-        r = c0 - t_flat
-        speed2 = jnp.sum(c1 * c1, axis=-1)
-        rc2 = jnp.sum(r * c2, axis=-1)
-        h_full = speed2 + rc2
-        h_pos = jnp.where(
-            h_full > 0.1 * speed2, h_full, speed2 + 0.5 * jnp.abs(rc2)
+    if u0_s is None and kinks.size > 0:
+        kinks_j = jnp.asarray(kinks, dtype=dtype)
+        diffs = jnp.abs(u_init[:, None] - kinks_j[None, :])
+        nearest_idx = jnp.argmin(diffs, axis=-1)
+        at_kink = jnp.min(diffs, axis=-1) <= (4.0 * eps) * dom_w
+        kink_u = kinks_j[nearest_idx]
+
+        def _refine_kink(cur: tuple[jax.Array, jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
+            bu, bc, bd = cur
+            k_j = jnp.asarray(knots, dtype=dtype)
+            span_l = jnp.maximum(jnp.searchsorted(k_j, kink_u, side="left") - 1, degree)
+            span_r = jnp.minimum(
+                jnp.searchsorted(k_j, kink_u, side="right") - 1, len(knots) - degree - 2
+            )
+            lo_l = k_j[span_l]
+            hi_r = k_j[span_r + 1]
+            c_k = _eval_curve_ders(kink_u, p_flat, w_flat, batch_idx, knots, degree, 0)[0]
+            d_k = _safe_norm(c_k - t_flat)
+            u_l, c_l, d_l = _run_curve_lm(
+                kink_u,
+                lo_l,
+                kink_u,
+                span_l,
+                t_flat,
+                p_flat,
+                w_flat,
+                batch_idx,
+                knots,
+                degree,
+                p_tol_lane=p_tol_lane,
+                cos_eff=cos_eff,
+                d2_slack=d2_slack,
+                damp_min=damp_min,
+                damp_max=damp_max,
+                max_iter=max_iter,
+            )
+            u_r, c_r, d_r = _run_curve_lm(
+                kink_u,
+                kink_u,
+                hi_r,
+                span_r,
+                t_flat,
+                p_flat,
+                w_flat,
+                batch_idx,
+                knots,
+                degree,
+                p_tol_lane=p_tol_lane,
+                cos_eff=cos_eff,
+                d2_slack=d2_slack,
+                damp_min=damp_min,
+                damp_max=damp_max,
+                max_iter=max_iter,
+            )
+            ku, kc, kd = kink_u, c_k, d_k
+            use_l = d_l < kd
+            ku = jnp.where(use_l, u_l, ku)
+            kc = jnp.where(use_l[:, None], c_l, kc)
+            kd = jnp.where(use_l, d_l, kd)
+            use_r = d_r < kd
+            ku = jnp.where(use_r, u_r, ku)
+            kc = jnp.where(use_r[:, None], c_r, kc)
+            kd = jnp.where(use_r, d_r, kd)
+            take = at_kink & (kd <= bd)
+            return (
+                jnp.where(take, ku, bu),
+                jnp.where(take[:, None], kc, bc),
+                jnp.where(take, kd, bd),
+            )
+
+        u_fin, c0_fin, dist_fin = jax.lax.cond(
+            jnp.any(at_kink),
+            _refine_kink,
+            lambda cur: cur,
+            (u_fin, c0_fin, dist_fin),
         )
-        denom = h_pos + damp * jnp.maximum(h_pos, jnp.asarray(1.0, dtype=dtype))
-        denom = jnp.maximum(denom, reg_min)
-        dist = jnp.sqrt(jnp.maximum(d2, jnp.asarray(0.0, dtype=dtype)))
-        speed = jnp.sqrt(jnp.maximum(speed2, jnp.asarray(0.0, dtype=dtype)))
-        cos_val = jnp.abs(g) / jnp.maximum(dist * speed, reg_min)
-        at_lo = (u <= u_min) & (g >= 0)
-        at_hi = (u >= u_max) & (g <= 0)
-        done = (cos_val <= cos_eff) | (d2 <= reg_min) | at_lo | at_hi
-        if p_tol2 is not None:
-            done = done | (d2 <= p_tol2)
-        step = jnp.where(done, jnp.asarray(0.0, dtype=dtype), -g / denom)
-        step = jnp.clip(step, -max_step, max_step)
-        u_try = jnp.clip(u + step, u_min, u_max)
-        nc0, nc1, nc2 = _eval_curve_ders(u_try, p_flat, w_flat, batch_idx, knots, degree, 2)
-        nr = nc0 - t_flat
-        nd2 = jnp.sum(nr * nr, axis=-1)
-        ng = jnp.sum(nr * nc1, axis=-1)
-        improve_g = (nd2 <= d2 * (1.0 + d2_slack) + reg_min) & (jnp.abs(ng) < jnp.abs(g))
-        accept = (~done) & ((nd2 < d2) | improve_g)
+
+    if u0_s is None:
+        end_lo = jnp.full_like(u_fin, u_min)
+        end_hi = jnp.full_like(u_fin, u_max)
+        c_lo = _eval_curve_ders(end_lo, p_flat, w_flat, batch_idx, knots, degree, 0)[0]
+        c_hi = _eval_curve_ders(end_hi, p_flat, w_flat, batch_idx, knots, degree, 0)[0]
+        d_lo = _safe_norm(c_lo - t_flat)
+        d_hi = _safe_norm(c_hi - t_flat)
+        use_lo = d_lo < dist_fin
+        u_fin = jnp.where(use_lo, end_lo, u_fin)
+        c0_fin = jnp.where(use_lo[:, None], c_lo, c0_fin)
+        dist_fin = jnp.where(use_lo, d_lo, dist_fin)
+        use_hi = d_hi < dist_fin
+        u_fin = jnp.where(use_hi, end_hi, u_fin)
+        c0_fin = jnp.where(use_hi[:, None], c_hi, c0_fin)
+        dist_fin = jnp.where(use_hi, d_hi, dist_fin)
+
+    return u_fin.reshape(b_size, m), c0_fin.reshape(b_size, m, dim), dist_fin.reshape(b_size, m)
+
+
+def _run_surface_lm(
+    u_init: jax.Array,
+    v_init: jax.Array,
+    u_lo: jax.Array,
+    u_hi: jax.Array,
+    v_lo: jax.Array,
+    v_hi: jax.Array,
+    fixed_span_u: jax.Array | None,
+    fixed_span_v: jax.Array | None,
+    t_flat: jax.Array,
+    p_flat: jax.Array,
+    w_flat: jax.Array | None,
+    batch_idx: jax.Array | None,
+    knots_u: np.ndarray,
+    knots_v: np.ndarray,
+    degree_u: int,
+    degree_v: int,
+    *,
+    p_tol_lane: jax.Array | None,
+    cos_eff: jax.Array,
+    d2_slack: jax.Array,
+    damp_min: jax.Array,
+    damp_max: jax.Array,
+    max_iter: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    dtype = t_flat.dtype
+    eps = float(jnp.finfo(dtype).eps)
+    tiny = jnp.asarray(jnp.finfo(dtype).tiny, dtype=dtype)
+    max_du = 0.5 * (u_hi - u_lo)
+    max_dv = 0.5 * (v_hi - v_lo)
+    t_norm = _safe_norm(t_flat)
+
+    def _eval(u_val: jax.Array, v_val: jax.Array) -> list[jax.Array]:
+        if fixed_span_u is None:
+            iu, ru = _local_rows(u_val, knots_u, degree_u, 2)
+        else:
+            iu, ru = _local_rows_at_span(u_val, fixed_span_u, knots_u, degree_u, 2)
+        if fixed_span_v is None:
+            iv, rv = _local_rows(v_val, knots_v, degree_v, 2)
+        else:
+            iv, rv = _local_rows_at_span(v_val, fixed_span_v, knots_v, degree_v, 2)
+        return _eval_surface_from_rows(iu, ru, iv, rv, p_flat, w_flat, batch_idx, 2)
+
+    u_start = jnp.clip(u_init, u_lo, u_hi)
+    v_start = jnp.clip(v_init, v_lo, v_hi)
+    s0_0, su_0, sv_0, suu_0, suv_0, svv_0 = _eval(u_start, v_start)
+    r0 = s0_0 - t_flat
+    dist_0 = _safe_norm(r0)
+    damp_0 = jnp.full_like(u_start, 1e-8 if dtype == jnp.float64 else 1e-5)
+
+    def _body(_: int, state: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        u, v, s0, su, sv, suu, suv, svv, dist, damp = state
+        r = s0 - t_flat
+        s0_norm = _safe_norm(s0)
+        zero_stop = (4.0 * eps) * jnp.maximum(t_norm, s0_norm)
+        (
+            _,
+            r_u,
+            d0,
+            d1,
+            safe_d0,
+            safe_d1,
+            tgn00,
+            tgn01,
+            tgn11,
+            th00,
+            th01,
+            th11,
+            _,
+            _,
+            su_n,
+            sv_n,
+        ) = _equilibrate_surface_2x2(r, dist, su, sv, suu, suv, svv)
+
+        tg0 = jnp.sum(r_u * su, axis=-1) / safe_d0
+        tg1 = jnp.sum(r_u * sv, axis=-1) / safe_d1
+        cos_u = jnp.abs(_safe_cos(su, r))
+        cos_v = jnp.abs(_safe_cos(sv, r))
+
+        act_u = ((u <= u_lo) & (tg0 >= 0)) | ((u >= u_hi) & (tg0 <= 0)) | (d0 <= tiny)
+        act_v = ((v <= v_lo) & (tg1 >= 0)) | ((v >= v_hi) & (tg1 <= 0)) | (d1 <= tiny)
+        ok_u = act_u | (cos_u <= cos_eff) | (su_n <= tiny)
+        ok_v = act_v | (cos_v <= cos_eff) | (sv_n <= tiny)
+        done = (ok_u & ok_v) | (dist <= zero_stop)
+        if p_tol_lane is not None:
+            done = done | (dist <= p_tol_lane)
+
+        det_th = th00 * th11 - th01 * th01
+        spd = (
+            (th00 > 0.1 * tgn00)
+            & (th11 > 0.1 * tgn11)
+            & (det_th > 0.05 * jnp.maximum(tgn00 * tgn11, tiny))
+        )
+        a00 = jnp.where(spd, th00, tgn00)
+        a01 = jnp.where(spd, th01, tgn01)
+        a11 = jnp.where(spd, th11, tgn11)
+        d00 = a00 * (1.0 + damp)
+        d11 = a11 * (1.0 + damp)
+        ok0 = d00 > tiny
+        ok1 = d11 > tiny
+        safe_d00 = jnp.where(ok0, d00, jnp.asarray(1.0, dtype=dtype))
+        safe_d11 = jnp.where(ok1, d11, jnp.asarray(1.0, dtype=dtype))
+
+        det_d = d00 * d11 - a01 * a01
+        det_ok = ok0 & ok1 & (det_d > tiny * tiny)
+        safe_det = jnp.where(det_ok, det_d, jnp.asarray(1.0, dtype=dtype))
+
+        du_1d = jnp.where(ok0, -tg0 / safe_d00, jnp.asarray(0.0, dtype=dtype))
+        dv_1d = jnp.where(ok1, -tg1 / safe_d11, jnp.asarray(0.0, dtype=dtype))
+        du_free = jnp.where(det_ok, -(d11 * tg0 - a01 * tg1) / safe_det, du_1d)
+        dv_free = jnp.where(det_ok, -(-a01 * tg0 + d00 * tg1) / safe_det, dv_1d)
+
+        du_n = jnp.where(act_u, jnp.asarray(0.0, dtype=dtype), jnp.where(act_v, du_1d, du_free))
+        dv_n = jnp.where(act_v, jnp.asarray(0.0, dtype=dtype), jnp.where(act_u, dv_1d, dv_free))
+        du = jnp.where(done, jnp.asarray(0.0, dtype=dtype), jnp.clip(du_n / safe_d0, -max_du, max_du))
+        dv = jnp.where(done, jnp.asarray(0.0, dtype=dtype), jnp.clip(dv_n / safe_d1, -max_dv, max_dv))
+
+        u_try = jnp.clip(u + du, u_lo, u_hi)
+        v_try = jnp.clip(v + dv, v_lo, v_hi)
+        ns0, nsu, nsv, nsuu, nsuv, nsvv = _eval(u_try, v_try)
+        nr = ns0 - t_flat
+        ndist = _safe_norm(nr)
+        ncos_u = jnp.abs(_safe_cos(nsu, nr))
+        ncos_v = jnp.abs(_safe_cos(nsv, nr))
+        cos_old2 = jnp.where(act_u, 0.0, cos_u * cos_u) + jnp.where(act_v, 0.0, cos_v * cos_v)
+        cos_new2 = jnp.where(act_u, 0.0, ncos_u * ncos_u) + jnp.where(act_v, 0.0, ncos_v * ncos_v)
+        improve_g = (ndist <= dist * (1.0 + d2_slack)) & (cos_new2 < cos_old2)
+        accept = (~done) & ((ndist < dist) | improve_g)
+
         u_next = jnp.where(accept, u_try, u)
-        c0_next = jnp.where(accept[:, None], nc0, c0)
-        c1_next = jnp.where(accept[:, None], nc1, c1)
-        c2_next = jnp.where(accept[:, None], nc2, c2)
-        d2_next = jnp.where(accept, nd2, d2)
-        g_next = jnp.where(accept, ng, g)
+        v_next = jnp.where(accept, v_try, v)
+        s0_next = jnp.where(accept[:, None], ns0, s0)
+        su_next = jnp.where(accept[:, None], nsu, su)
+        sv_next = jnp.where(accept[:, None], nsv, sv)
+        suu_next = jnp.where(accept[:, None], nsuu, suu)
+        suv_next = jnp.where(accept[:, None], nsuv, suv)
+        svv_next = jnp.where(accept[:, None], nsvv, svv)
+        dist_next = jnp.where(accept, ndist, dist)
         damp_next = jnp.where(
             done,
             damp,
@@ -581,30 +963,26 @@ def _solve_curve_forward(
                 jnp.minimum(damp * 4.0, damp_max),
             ),
         )
-        return (u_next, c0_next, c1_next, c2_next, d2_next, g_next, damp_next)
+        return (
+            u_next,
+            v_next,
+            s0_next,
+            su_next,
+            sv_next,
+            suu_next,
+            suv_next,
+            svv_next,
+            dist_next,
+            damp_next,
+        )
 
-    u_fin, c0_fin, _, _, d2_fin, _, _ = jax.lax.fori_loop(
-        0, max_iter, _body, (u_init, c0_0, c1_0, c2_0, d2_0, g0, damp_0)
+    u_fin, v_fin, s0_fin, _, _, _, _, _, dist_fin, _ = jax.lax.fori_loop(
+        0,
+        max_iter,
+        _body,
+        (u_start, v_start, s0_0, su_0, sv_0, suu_0, suv_0, svv_0, dist_0, damp_0),
     )
-
-    if u0_s is None:
-        end_lo = jnp.full_like(u_fin, u_min)
-        end_hi = jnp.full_like(u_fin, u_max)
-        c_lo = _eval_curve_ders(end_lo, p_flat, w_flat, batch_idx, knots, degree, 0)[0]
-        c_hi = _eval_curve_ders(end_hi, p_flat, w_flat, batch_idx, knots, degree, 0)[0]
-        d2_lo = jnp.sum((c_lo - t_flat) ** 2, axis=-1)
-        d2_hi = jnp.sum((c_hi - t_flat) ** 2, axis=-1)
-        use_lo = d2_lo < d2_fin
-        u_fin = jnp.where(use_lo, end_lo, u_fin)
-        c0_fin = jnp.where(use_lo[:, None], c_lo, c0_fin)
-        d2_fin = jnp.where(use_lo, d2_lo, d2_fin)
-        use_hi = d2_hi < d2_fin
-        u_fin = jnp.where(use_hi, end_hi, u_fin)
-        c0_fin = jnp.where(use_hi[:, None], c_hi, c0_fin)
-        d2_fin = jnp.where(use_hi, d2_hi, d2_fin)
-
-    dist_fin = jnp.sqrt(jnp.maximum(d2_fin, jnp.asarray(0.0, dtype=dtype)))
-    return u_fin.reshape(b_size, m), c0_fin.reshape(b_size, m, dim), dist_fin.reshape(b_size, m)
+    return u_fin, v_fin, s0_fin, dist_fin
 
 
 def _solve_surface_forward(
@@ -615,6 +993,8 @@ def _solve_surface_forward(
     knots_v: np.ndarray,
     degree_u: int,
     degree_v: int,
+    kinks_u: np.ndarray,
+    kinks_v: np.ndarray,
     *,
     shared_geom: bool,
     point_tol_scaled: jax.Array | None,
@@ -629,11 +1009,10 @@ def _solve_surface_forward(
     u_max = jnp.asarray(knots_u[nu], dtype=dtype)
     v_min = jnp.asarray(knots_v[degree_v], dtype=dtype)
     v_max = jnp.asarray(knots_v[nv], dtype=dtype)
-    max_du = 0.5 * (u_max - u_min)
-    max_dv = 0.5 * (v_max - v_min)
+    dom_u = u_max - u_min
+    dom_v = v_max - v_min
     cos_eff = jnp.asarray(max(cosine_tol, 4.0 * eps), dtype=dtype)
     d2_slack = jnp.asarray(16.0 * eps, dtype=dtype)
-    reg_min = jnp.asarray(1e-24 if dtype == jnp.float64 else 1e-12, dtype=dtype)
     damp_min = jnp.asarray(1e-14 if dtype == jnp.float64 else 1e-7, dtype=dtype)
     damp_max = jnp.asarray(1e12 if dtype == jnp.float64 else 1e8, dtype=dtype)
 
@@ -658,131 +1037,191 @@ def _solve_surface_forward(
     u_init = ug[idx0 // kv_len].reshape(b_size * m)
     v_init = vg[idx0 % kv_len].reshape(b_size * m)
 
-    s0_0, su_0, sv_0, suu_0, suv_0, svv_0 = _eval_surface_ders(
-        u_init, v_init, p_flat, w_flat, batch_idx, knots_u, knots_v, degree_u, degree_v, 2
-    )
-    r0 = s0_0 - t_flat
-    d2_0 = jnp.sum(r0 * r0, axis=-1)
-    g0_0 = jnp.sum(r0 * su_0, axis=-1)
-    g1_0 = jnp.sum(r0 * sv_0, axis=-1)
-    damp_0 = jnp.full_like(u_init, 1e-8 if dtype == jnp.float64 else 1e-5)
-    p_tol2 = (
+    p_tol_lane = (
         None
         if point_tol_scaled is None
         else (point_tol_scaled.reshape(b_size, 1) * jnp.ones((b_size, m), dtype=dtype)).reshape(
             b_size * m
         )
-        ** 2
+    )
+    u_lo_all = jnp.full_like(u_init, u_min)
+    u_hi_all = jnp.full_like(u_init, u_max)
+    v_lo_all = jnp.full_like(v_init, v_min)
+    v_hi_all = jnp.full_like(v_init, v_max)
+    u_fin, v_fin, s0_fin, dist_fin = _run_surface_lm(
+        u_init,
+        v_init,
+        u_lo_all,
+        u_hi_all,
+        v_lo_all,
+        v_hi_all,
+        None,
+        None,
+        t_flat,
+        p_flat,
+        w_flat,
+        batch_idx,
+        knots_u,
+        knots_v,
+        degree_u,
+        degree_v,
+        p_tol_lane=p_tol_lane,
+        cos_eff=cos_eff,
+        d2_slack=d2_slack,
+        damp_min=damp_min,
+        damp_max=damp_max,
+        max_iter=max_iter,
     )
 
-    def _body(_: int, state: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
-        u, v, s0, su, sv, suu, suv, svv, d2, g0, g1, damp = state
-        r = s0 - t_flat
-        gn00 = jnp.sum(su * su, axis=-1)
-        gn01 = jnp.sum(su * sv, axis=-1)
-        gn11 = jnp.sum(sv * sv, axis=-1)
-        h00 = gn00 + jnp.sum(r * suu, axis=-1)
-        h01 = gn01 + jnp.sum(r * suv, axis=-1)
-        h11 = gn11 + jnp.sum(r * svv, axis=-1)
-        det_h = h00 * h11 - h01 * h01
-        spd = (
-            (h00 > 0.1 * gn00)
-            & (h11 > 0.1 * gn11)
-            & (det_h > 0.05 * jnp.maximum(gn00 * gn11, reg_min * reg_min))
-        )
-        a00 = jnp.where(spd, h00, gn00)
-        a01 = jnp.where(spd, h01, gn01)
-        a11 = jnp.where(spd, h11, gn11)
-        d00 = a00 + damp * jnp.maximum(a00, jnp.asarray(1.0, dtype=dtype))
-        d11 = a11 + damp * jnp.maximum(a11, jnp.asarray(1.0, dtype=dtype))
-        d00 = jnp.maximum(d00, reg_min)
-        d11 = jnp.maximum(d11, reg_min)
+    if kinks_u.size > 0 or kinks_v.size > 0:
+        ku_j = jnp.asarray(knots_u, dtype=dtype)
+        kv_j = jnp.asarray(knots_v, dtype=dtype)
+        if kinks_u.size > 0:
+            kinks_uj = jnp.asarray(kinks_u, dtype=dtype)
+            diffs_u = jnp.abs(u_init[:, None] - kinks_uj[None, :])
+            at_kink_u = jnp.min(diffs_u, axis=-1) <= (4.0 * eps) * dom_u
+            kink_u = kinks_uj[jnp.argmin(diffs_u, axis=-1)]
+            span_lu = jnp.maximum(jnp.searchsorted(ku_j, kink_u, side="left") - 1, degree_u)
+            span_ru = jnp.minimum(
+                jnp.searchsorted(ku_j, kink_u, side="right") - 1, len(knots_u) - degree_u - 2
+            )
+            lo_lu = ku_j[span_lu]
+            hi_ru = ku_j[span_ru + 1]
+        else:
+            at_kink_u = jnp.zeros_like(u_init, dtype=jnp.bool_)
+            kink_u = u_init
+            span_lu = span_ru = None
+            lo_lu = hi_ru = u_init
 
-        act_u = ((u <= u_min) & (g0 >= 0)) | ((u >= u_max) & (g0 <= 0))
-        act_v = ((v <= v_min) & (g1 >= 0)) | ((v >= v_max) & (g1 <= 0))
+        if kinks_v.size > 0:
+            kinks_vj = jnp.asarray(kinks_v, dtype=dtype)
+            diffs_v = jnp.abs(v_init[:, None] - kinks_vj[None, :])
+            at_kink_v = jnp.min(diffs_v, axis=-1) <= (4.0 * eps) * dom_v
+            kink_v = kinks_vj[jnp.argmin(diffs_v, axis=-1)]
+            span_lv = jnp.maximum(jnp.searchsorted(kv_j, kink_v, side="left") - 1, degree_v)
+            span_rv = jnp.minimum(
+                jnp.searchsorted(kv_j, kink_v, side="right") - 1, len(knots_v) - degree_v - 2
+            )
+            lo_lv = kv_j[span_lv]
+            hi_rv = kv_j[span_rv + 1]
+        else:
+            at_kink_v = jnp.zeros_like(v_init, dtype=jnp.bool_)
+            kink_v = v_init
+            span_lv = span_rv = None
+            lo_lv = hi_rv = v_init
 
-        dist = jnp.sqrt(jnp.maximum(d2, jnp.asarray(0.0, dtype=dtype)))
-        cu = jnp.abs(g0) / jnp.maximum(dist * jnp.sqrt(jnp.maximum(gn00, reg_min)), reg_min)
-        cv = jnp.abs(g1) / jnp.maximum(dist * jnp.sqrt(jnp.maximum(gn11, reg_min)), reg_min)
-        ok_u = act_u | (cu <= cos_eff)
-        ok_v = act_v | (cv <= cos_eff)
-        done = (ok_u & ok_v) | (d2 <= reg_min)
-        if p_tol2 is not None:
-            done = done | (d2 <= p_tol2)
+        any_kink = at_kink_u | at_kink_v
 
-        det_d = d00 * d11 - a01 * a01
-        safe_det = jnp.where(det_d > reg_min * reg_min, det_d, jnp.asarray(1.0, dtype=dtype))
-        du_free = jnp.where(
-            det_d > reg_min * reg_min,
-            -(d11 * g0 - a01 * g1) / safe_det,
-            -g0 / d00,
-        )
-        dv_free = jnp.where(
-            det_d > reg_min * reg_min,
-            -(-a01 * g0 + d00 * g1) / safe_det,
-            -g1 / d11,
-        )
-        du = jnp.where(act_u, jnp.asarray(0.0, dtype=dtype), jnp.where(act_v, -g0 / d00, du_free))
-        dv = jnp.where(act_v, jnp.asarray(0.0, dtype=dtype), jnp.where(act_u, -g1 / d11, dv_free))
-        du = jnp.where(done, jnp.asarray(0.0, dtype=dtype), jnp.clip(du, -max_du, max_du))
-        dv = jnp.where(done, jnp.asarray(0.0, dtype=dtype), jnp.clip(dv, -max_dv, max_dv))
+        def _update_best(
+            best: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+            cand: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+            mask: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            bu, bv, bs, bd = best
+            cu, cv, cs, cd = cand
+            take = mask & (cd < bd)
+            return (
+                jnp.where(take, cu, bu),
+                jnp.where(take, cv, bv),
+                jnp.where(take[:, None], cs, bs),
+                jnp.where(take, cd, bd),
+            )
 
-        u_try = jnp.clip(u + du, u_min, u_max)
-        v_try = jnp.clip(v + dv, v_min, v_max)
-        ns0, nsu, nsv, nsuu, nsuv, nsvv = _eval_surface_ders(
-            u_try, v_try, p_flat, w_flat, batch_idx, knots_u, knots_v, degree_u, degree_v, 2
-        )
-        nr = ns0 - t_flat
-        nd2 = jnp.sum(nr * nr, axis=-1)
-        ng0 = jnp.sum(nr * nsu, axis=-1)
-        ng1 = jnp.sum(nr * nsv, axis=-1)
-        g_norm_old = jnp.where(act_u, 0.0, g0 * g0) + jnp.where(act_v, 0.0, g1 * g1)
-        g_norm_new = jnp.where(act_u, 0.0, ng0 * ng0) + jnp.where(act_v, 0.0, ng1 * ng1)
-        improve_g = (nd2 <= d2 * (1.0 + d2_slack) + reg_min) & (g_norm_new < g_norm_old)
-        accept = (~done) & ((nd2 < d2) | improve_g)
+        def _refine_kink_surf(
+            cur: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            bu, bv, bs, bd = cur
+            ku0 = jnp.where(at_kink_u, kink_u, u_init)
+            kv0 = jnp.where(at_kink_v, kink_v, v_init)
+            sk = _eval_surface_ders(
+                ku0, kv0, p_flat, w_flat, batch_idx, knots_u, knots_v, degree_u, degree_v, 0
+            )[0]
+            dk = _safe_norm(sk - t_flat)
+            best = (
+                jnp.where(any_kink, ku0, bu),
+                jnp.where(any_kink, kv0, bv),
+                jnp.where(any_kink[:, None], sk, bs),
+                jnp.where(any_kink, dk, bd),
+            )
 
-        u_next = jnp.where(accept, u_try, u)
-        v_next = jnp.where(accept, v_try, v)
-        s0_next = jnp.where(accept[:, None], ns0, s0)
-        su_next = jnp.where(accept[:, None], nsu, su)
-        sv_next = jnp.where(accept[:, None], nsv, sv)
-        suu_next = jnp.where(accept[:, None], nsuu, suu)
-        suv_next = jnp.where(accept[:, None], nsuv, suv)
-        svv_next = jnp.where(accept[:, None], nsvv, svv)
-        d2_next = jnp.where(accept, nd2, d2)
-        g0_next = jnp.where(accept, ng0, g0)
-        g1_next = jnp.where(accept, ng1, g1)
-        damp_next = jnp.where(
-            done,
-            damp,
-            jnp.where(
-                accept,
-                jnp.maximum(damp * 0.2, damp_min),
-                jnp.minimum(damp * 4.0, damp_max),
-            ),
-        )
-        return (
-            u_next,
-            v_next,
-            s0_next,
-            su_next,
-            sv_next,
-            suu_next,
-            suv_next,
-            svv_next,
-            d2_next,
-            g0_next,
-            g1_next,
-            damp_next,
+            def _try_branch(
+                u0_b: jax.Array,
+                v0_b: jax.Array,
+                ulo_b: jax.Array,
+                uhi_b: jax.Array,
+                vlo_b: jax.Array,
+                vhi_b: jax.Array,
+                su_b: jax.Array | None,
+                sv_b: jax.Array | None,
+                mask_b: jax.Array,
+            ) -> None:
+                nonlocal best
+                cand = _run_surface_lm(
+                    u0_b,
+                    v0_b,
+                    ulo_b,
+                    uhi_b,
+                    vlo_b,
+                    vhi_b,
+                    su_b,
+                    sv_b,
+                    t_flat,
+                    p_flat,
+                    w_flat,
+                    batch_idx,
+                    knots_u,
+                    knots_v,
+                    degree_u,
+                    degree_v,
+                    p_tol_lane=p_tol_lane,
+                    cos_eff=cos_eff,
+                    d2_slack=d2_slack,
+                    damp_min=damp_min,
+                    damp_max=damp_max,
+                    max_iter=max_iter,
+                )
+                best = _update_best(best, cand, mask_b)
+
+            if span_lu is not None and span_ru is not None:
+                _try_branch(
+                    kink_u, v_init, lo_lu, kink_u, v_lo_all, v_hi_all, span_lu, None, at_kink_u & (~at_kink_v)
+                )
+                _try_branch(
+                    kink_u, v_init, kink_u, hi_ru, v_lo_all, v_hi_all, span_ru, None, at_kink_u & (~at_kink_v)
+                )
+            if span_lv is not None and span_rv is not None:
+                _try_branch(
+                    u_init, kink_v, u_lo_all, u_hi_all, lo_lv, kink_v, None, span_lv, at_kink_v & (~at_kink_u)
+                )
+                _try_branch(
+                    u_init, kink_v, u_lo_all, u_hi_all, kink_v, hi_rv, None, span_rv, at_kink_v & (~at_kink_u)
+                )
+            if (
+                span_lu is not None
+                and span_ru is not None
+                and span_lv is not None
+                and span_rv is not None
+            ):
+                both = at_kink_u & at_kink_v
+                for u_lo_q, u_hi_q, su_q in ((lo_lu, kink_u, span_lu), (kink_u, hi_ru, span_ru)):
+                    for v_lo_q, v_hi_q, sv_q in ((lo_lv, kink_v, span_lv), (kink_v, hi_rv, span_rv)):
+                        _try_branch(kink_u, kink_v, u_lo_q, u_hi_q, v_lo_q, v_hi_q, su_q, sv_q, both)
+
+            take = any_kink & (best[3] <= bd)
+            return (
+                jnp.where(take, best[0], bu),
+                jnp.where(take, best[1], bv),
+                jnp.where(take[:, None], best[2], bs),
+                jnp.where(take, best[3], bd),
+            )
+
+        u_fin, v_fin, s0_fin, dist_fin = jax.lax.cond(
+            jnp.any(any_kink),
+            _refine_kink_surf,
+            lambda cur: cur,
+            (u_fin, v_fin, s0_fin, dist_fin),
         )
 
-    u_fin, v_fin, s0_fin, _, _, _, _, _, d2_fin, _, _, _ = jax.lax.fori_loop(
-        0,
-        max_iter,
-        _body,
-        (u_init, v_init, s0_0, su_0, sv_0, suu_0, suv_0, svv_0, d2_0, g0_0, g1_0, damp_0),
-    )
-    dist_fin = jnp.sqrt(jnp.maximum(d2_fin, jnp.asarray(0.0, dtype=dtype)))
     return (
         u_fin.reshape(b_size, m),
         v_fin.reshape(b_size, m),
@@ -846,9 +1285,9 @@ def _curve_vjp_backward(
     ders = _eval_curve_ders(u_flat, p_flat, w_flat, batch_idx, knots, degree, order)
     c0 = ders[0]
     r_s = c0 - t_flat
-    dist_s = jnp.sqrt(jnp.sum(r_s * r_s, axis=-1))
-    t_norm = jnp.sqrt(jnp.sum(t_flat * t_flat, axis=-1))
-    c_norm = jnp.sqrt(jnp.sum(c0 * c0, axis=-1))
+    dist_s = _safe_norm(r_s)
+    t_norm = _safe_norm(t_flat)
+    c_norm = _safe_norm(c0)
     zero_tol = zero_rel * jnp.maximum(jnp.maximum(t_norm, c_norm), tiny)
     safe_d = jnp.where(dist_s > zero_tol, dist_s, jnp.asarray(1.0, dtype=dtype))
     if squared:
@@ -889,7 +1328,7 @@ def _curve_vjp_backward(
         )
         speed2 = jnp.sum(c1 * c1, axis=-1)
         rc2 = jnp.sum(r_s * c2, axis=-1)
-        c2_norm = jnp.sqrt(jnp.sum(c2 * c2, axis=-1))
+        c2_norm = _safe_norm(c2)
         h = speed2 + rc2
         s_h = speed2 + dist_s * c2_norm
         singular = (s_h <= tiny) | (h <= sing_tol * s_h)
@@ -990,9 +1429,9 @@ def _surface_vjp_backward(
     )
     s0 = ders[0]
     r_s = s0 - t_flat
-    dist_s = jnp.sqrt(jnp.sum(r_s * r_s, axis=-1))
-    t_norm = jnp.sqrt(jnp.sum(t_flat * t_flat, axis=-1))
-    s_norm = jnp.sqrt(jnp.sum(s0 * s0, axis=-1))
+    dist_s = _safe_norm(r_s)
+    t_norm = _safe_norm(t_flat)
+    s_norm = _safe_norm(s0)
     zero_tol = zero_rel * jnp.maximum(jnp.maximum(t_norm, s_norm), tiny)
     safe_d = jnp.where(dist_s > zero_tol, dist_s, jnp.asarray(1.0, dtype=dtype))
     if squared:
@@ -1072,37 +1511,52 @@ def _surface_vjp_backward(
             1,
         )
 
-        su2 = jnp.sum(su * su, axis=-1)
-        sv2 = jnp.sum(sv * sv, axis=-1)
-        suu_n = jnp.sqrt(jnp.sum(suu * suu, axis=-1))
-        svv_n = jnp.sqrt(jnp.sum(svv * svv, axis=-1))
-        h00 = su2 + jnp.sum(r_s * suu, axis=-1)
-        h01 = jnp.sum(su * sv, axis=-1) + jnp.sum(r_s * suv, axis=-1)
-        h11 = sv2 + jnp.sum(r_s * svv, axis=-1)
-        sh00 = su2 + dist_s * suu_n
-        sh11 = sv2 + dist_s * svv_n
-        det = h00 * h11 - h01 * h01
-        norm_sc = jnp.maximum(h00 * h00 + h01 * h01, h01 * h01 + h11 * h11)
+        (
+            r_div,
+            _,
+            d0,
+            d1,
+            safe_d0,
+            safe_d1,
+            _,
+            _,
+            _,
+            th00,
+            th01,
+            th11,
+            ts00,
+            ts11,
+            _,
+            _,
+        ) = _equilibrate_surface_2x2(r_s, dist_s, su, sv, suu, suv, svv)
 
-        ok_00 = (sh00 > tiny) & (h00 > sing_tol * sh00)
-        ok_11 = (sh11 > tiny) & (h11 > sing_tol * sh11)
+        ok_00 = (d0 > tiny) & (ts00 > tiny) & jnp.isfinite(th00) & (th00 > sing_tol * ts00)
+        ok_11 = (d1 > tiny) & (ts11 > tiny) & jnp.isfinite(th11) & (th11 > sing_tol * ts11)
+        det = th00 * th11 - th01 * th01
+        norm_sc = jnp.maximum(th00 * th00 + th01 * th01, th01 * th01 + th11 * th11)
         ok_22 = ok_00 & ok_11 & (det > sing_tol * jnp.maximum(norm_sc, tiny))
 
-        safe_h00 = jnp.where(ok_00, h00, jnp.asarray(1.0, dtype=dtype))
-        safe_h11 = jnp.where(ok_11, h11, jnp.asarray(1.0, dtype=dtype))
+        safe_th00 = jnp.where(ok_00, th00, jnp.asarray(1.0, dtype=dtype))
+        safe_th11 = jnp.where(ok_11, th11, jnp.asarray(1.0, dtype=dtype))
         safe_det = jnp.where(ok_22, det, jnp.asarray(1.0, dtype=dtype))
 
-        lu_22 = jnp.where(
-            ok_22, -(h11 * bar_u - h01 * bar_v) / safe_det, jnp.asarray(0.0, dtype=dtype)
+        bu_n = (bar_u / r_div) / safe_d0
+        bv_n = (bar_v / r_div) / safe_d1
+        lu_2n = jnp.where(
+            ok_22, -(th11 * bu_n - th01 * bv_n) / safe_det, jnp.asarray(0.0, dtype=dtype)
         )
-        lv_22 = jnp.where(
-            ok_22, -(-h01 * bar_u + h00 * bar_v) / safe_det, jnp.asarray(0.0, dtype=dtype)
+        lv_2n = jnp.where(
+            ok_22, -(-th01 * bu_n + th00 * bv_n) / safe_det, jnp.asarray(0.0, dtype=dtype)
         )
-        lu_1d = jnp.where(ok_00, -bar_u / safe_h00, jnp.asarray(0.0, dtype=dtype))
-        lv_1d = jnp.where(ok_11, -bar_v / safe_h11, jnp.asarray(0.0, dtype=dtype))
+        lu_1d = jnp.where(ok_00, -bu_n / safe_th00, jnp.asarray(0.0, dtype=dtype)) / safe_d0
+        lv_1d = jnp.where(ok_11, -bv_n / safe_th11, jnp.asarray(0.0, dtype=dtype)) / safe_d1
 
-        lam_u = jnp.where(cu, jnp.asarray(0.0, dtype=dtype), jnp.where(cv, lu_1d, lu_22))
-        lam_v = jnp.where(cv, jnp.asarray(0.0, dtype=dtype), jnp.where(cu, lv_1d, lv_22))
+        lam_u = jnp.where(
+            cu, jnp.asarray(0.0, dtype=dtype), jnp.where(cv, lu_1d, lu_2n / safe_d0)
+        )
+        lam_v = jnp.where(
+            cv, jnp.asarray(0.0, dtype=dtype), jnp.where(cu, lv_1d, lv_2n / safe_d1)
+        )
 
         tan_comb = lam_u[:, None] * su + lam_v[:, None] * sv
         gx_flat = -(env + tan_comb)
@@ -1187,8 +1641,18 @@ def project_curve_device(
             if u0_in is None
             else jnp.broadcast_to(u0_in.astype(out_dtype), (*batch, m)).reshape(b_size, m)
         )
+        valid_w = (
+            None
+            if w_b is None
+            else jax.lax.stop_gradient(jnp.all(jnp.isfinite(w_b) & (w_b > 0), axis=-1))
+        )
+        w_safe = (
+            None
+            if w_b is None
+            else jnp.where(valid_w[..., None], w_b, jnp.ones_like(w_b))
+        )
         t_s, p_s, w_s, origin, safe_scale, safe_w = _normalize_curve_inputs(
-            t_b, p_b, w_b, shared_geom=shared_geom
+            t_b, p_b, w_safe, shared_geom=shared_geom
         )
         p_tol_s = (
             None
@@ -1197,12 +1661,12 @@ def project_curve_device(
         )
         if point_tol is not None and shared_geom and b_size > 1:
             p_tol_s = jnp.broadcast_to(p_tol_s, (b_size,))
-        return t_s, p_s, w_s, u0_b, origin, safe_scale, safe_w, p_tol_s
+        return t_s, p_s, w_s, u0_b, origin, safe_scale, safe_w, p_tol_s, valid_w
 
     def _run_fwd(
         t_in: jax.Array, p_in: jax.Array, w_in: jax.Array | None, u0_in: jax.Array | None
     ) -> tuple[Any, Any]:
-        t_s, p_s, w_s, u0_b, origin, safe_scale, safe_w, p_tol_s = _prepare(
+        t_s, p_s, w_s, u0_b, origin, safe_scale, safe_w, p_tol_s, valid_w = _prepare(
             t_in, p_in, w_in, u0_in
         )
         u_bm, pts_s, dist_s = _solve_curve_forward(
@@ -1212,19 +1676,26 @@ def project_curve_device(
             u0_b,
             knots,
             degree,
+            kinks,
             shared_geom=shared_geom,
             point_tol_scaled=p_tol_s,
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
         dist = dist_s * safe_scale[..., 0]
-        d_out = (dist * dist if squared else dist).reshape(u_shape)
+        d_out = dist * dist if squared else dist
+        pts_bm = origin + pts_s * safe_scale
+        if valid_w is not None:
+            w_mask = valid_w[:, None]
+            d_out = jnp.where(w_mask, d_out, jnp.asarray(jnp.nan, dtype=out_dtype))
+            u_bm = jnp.where(w_mask, u_bm, jnp.asarray(jnp.nan, dtype=out_dtype))
+            pts_bm = jnp.where(w_mask[..., None], pts_bm, jnp.asarray(jnp.nan, dtype=out_dtype))
+        d_out = d_out.reshape(u_shape)
         if distance_only:
             out: Any = d_out
         else:
-            pts = (origin + pts_s * safe_scale).reshape(pts_shape)
-            out = (u_bm.reshape(u_shape), pts, d_out)
-        res = (t_s, p_s, w_s, u_bm, safe_scale, safe_w, u0_in)
+            out = (u_bm.reshape(u_shape), pts_bm.reshape(pts_shape), d_out)
+        res = (t_s, p_s, w_s, u_bm, safe_scale, safe_w, u0_in, valid_w)
         return out, res
 
     @jax.custom_vjp
@@ -1239,7 +1710,7 @@ def project_curve_device(
         return _run_fwd(t_in, p_in, w_in, u0_in)
 
     def _op_bwd(res: Any, g: Any) -> tuple[Any, Any, Any, Any]:
-        t_s, p_s, w_s, u_bm, safe_scale, safe_w, u0_in = res
+        t_s, p_s, w_s, u_bm, safe_scale, safe_w, u0_in, valid_w = res
         if distance_only:
             g_u, g_pts, g_d = None, None, g.astype(out_dtype)
         else:
@@ -1265,6 +1736,12 @@ def project_curve_device(
             p_shape=p_shape,
             w_shape=w_shape,
         )
+        if valid_w is not None:
+            all_ok = jnp.all(valid_w)
+            gt = jnp.where(all_ok, gt, jnp.asarray(jnp.nan, dtype=out_dtype))
+            gp = jnp.where(all_ok, gp, jnp.asarray(jnp.nan, dtype=out_dtype))
+            if gw is not None:
+                gw = jnp.where(all_ok, gw, jnp.asarray(jnp.nan, dtype=out_dtype))
         return (
             gt.astype(t_orig_dt),
             gp.astype(p_orig_dt),
@@ -1325,8 +1802,18 @@ def project_surface_device(
                 if w_w is None
                 else jnp.broadcast_to(w_w, (*batch, nu, nv)).reshape(b_size, nu, nv)
             )
+        valid_w = (
+            None
+            if w_b is None
+            else jax.lax.stop_gradient(jnp.all(jnp.isfinite(w_b) & (w_b > 0), axis=(-2, -1)))
+        )
+        w_safe = (
+            None
+            if w_b is None
+            else jnp.where(valid_w[..., None, None], w_b, jnp.ones_like(w_b))
+        )
         t_s, p_s, w_s, origin, safe_scale, safe_w = _normalize_surface_inputs(
-            t_b, p_b, w_b, shared_geom=shared_geom
+            t_b, p_b, w_safe, shared_geom=shared_geom
         )
         p_tol_s = (
             None
@@ -1336,12 +1823,14 @@ def project_surface_device(
         )
         if point_tol is not None and shared_geom and b_size > 1:
             p_tol_s = jnp.broadcast_to(p_tol_s, (b_size,))
-        return t_s, p_s, w_s, origin, safe_scale, safe_w, p_tol_s
+        return t_s, p_s, w_s, origin, safe_scale, safe_w, p_tol_s, valid_w
 
     def _run_fwd(
         t_in: jax.Array, p_in: jax.Array, w_in: jax.Array | None
     ) -> tuple[Any, Any]:
-        t_s, p_s, w_s, origin, safe_scale, safe_w, p_tol_s = _prepare(t_in, p_in, w_in)
+        t_s, p_s, w_s, origin, safe_scale, safe_w, p_tol_s, valid_w = _prepare(
+            t_in, p_in, w_in
+        )
         u_bm, v_bm, pts_s, dist_s = _solve_surface_forward(
             t_s,
             p_s,
@@ -1350,19 +1839,28 @@ def project_surface_device(
             knots_v,
             degree_u,
             degree_v,
+            kinks_u,
+            kinks_v,
             shared_geom=shared_geom,
             point_tol_scaled=p_tol_s,
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
         dist = dist_s * safe_scale[..., 0]
-        d_out = (dist * dist if squared else dist).reshape(u_shape)
+        d_out = dist * dist if squared else dist
+        pts_bm = origin + pts_s * safe_scale
+        if valid_w is not None:
+            w_mask = valid_w[:, None]
+            d_out = jnp.where(w_mask, d_out, jnp.asarray(jnp.nan, dtype=out_dtype))
+            u_bm = jnp.where(w_mask, u_bm, jnp.asarray(jnp.nan, dtype=out_dtype))
+            v_bm = jnp.where(w_mask, v_bm, jnp.asarray(jnp.nan, dtype=out_dtype))
+            pts_bm = jnp.where(w_mask[..., None], pts_bm, jnp.asarray(jnp.nan, dtype=out_dtype))
+        d_out = d_out.reshape(u_shape)
         if distance_only:
             out: Any = d_out
         else:
-            pts = (origin + pts_s * safe_scale).reshape(pts_shape)
-            out = (u_bm.reshape(u_shape), v_bm.reshape(u_shape), pts, d_out)
-        res = (t_s, p_s, w_s, u_bm, v_bm, safe_scale, safe_w)
+            out = (u_bm.reshape(u_shape), v_bm.reshape(u_shape), pts_bm.reshape(pts_shape), d_out)
+        res = (t_s, p_s, w_s, u_bm, v_bm, safe_scale, safe_w, valid_w)
         return out, res
 
     @jax.custom_vjp
@@ -1373,7 +1871,7 @@ def project_surface_device(
         return _run_fwd(t_in, p_in, w_in)
 
     def _op_bwd(res: Any, g: Any) -> tuple[Any, Any, Any]:
-        t_s, p_s, w_s, u_bm, v_bm, safe_scale, safe_w = res
+        t_s, p_s, w_s, u_bm, v_bm, safe_scale, safe_w, valid_w = res
         if distance_only:
             g_u, g_v, g_pts, g_d = None, None, None, g.astype(out_dtype)
         else:
@@ -1404,6 +1902,12 @@ def project_surface_device(
             p_shape=p_shape,
             w_shape=w_shape,
         )
+        if valid_w is not None:
+            all_ok = jnp.all(valid_w)
+            gt = jnp.where(all_ok, gt, jnp.asarray(jnp.nan, dtype=out_dtype))
+            gp = jnp.where(all_ok, gp, jnp.asarray(jnp.nan, dtype=out_dtype))
+            if gw is not None:
+                gw = jnp.where(all_ok, gw, jnp.asarray(jnp.nan, dtype=out_dtype))
         return (
             gt.astype(t_orig_dt),
             gp.astype(p_orig_dt),

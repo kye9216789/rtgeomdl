@@ -550,3 +550,276 @@ def test_shared_geom_batched_curve_and_surface() -> None:
     val_s, (gt_s, gp_s, gw_s) = fn_s(st_b, s_ctrl, s_w)
     assert bool(jnp.isfinite(val_s)) and gt_s.shape == st_b.shape
     assert gp_s.shape == s_ctrl.shape and gw_s.shape == s_w.shape
+
+
+def test_b5_rational_surface_grid_matches_local_and_extruded_polyline() -> None:
+    if not jax.config.x64_enabled:
+        pytest.skip("x64 disabled")
+    from rtgeomdl.jax._device_project import _eval_surface_ders, _eval_surface_grid
+
+    ku = np.array([0.0, 0.0, 0.5, 1.0, 1.0], dtype=np.float64)
+    kv = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    p_np = np.array(
+        [
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 5.0]],
+            [[1.0, 0.0, 0.0], [1.0, 0.0, 5.0]],
+            [[1.0, 1.0, 0.0], [1.0, 1.0, 5.0]],
+        ],
+        dtype=np.float64,
+    )
+    w_np = np.array([[1.0, 1.0], [1.0, 1.0], [2.0, 2.0]], dtype=np.float64)
+    p = jnp.asarray(p_np, dtype=jnp.float64)
+    w = jnp.asarray(w_np, dtype=jnp.float64)
+
+    ug = jnp.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=jnp.float64)
+    vg = jnp.array([0.0, 0.2, 0.65, 1.0], dtype=jnp.float64)
+    grid_pts = _eval_surface_grid(ug, vg, p[None], w[None], ku, kv, 1, 1)[0]
+    uu, vv = jnp.meshgrid(ug, vg, indexing="ij")
+    local_pts = _eval_surface_ders(uu.reshape(-1), vv.reshape(-1), p, w, None, ku, kv, 1, 1, 0)[0]
+    np.testing.assert_allclose(np.asarray(grid_pts), np.asarray(local_pts), atol=1e-13, rtol=1e-13)
+
+    ku2, kv2, pu2, pv2, _, _, sp2, sw2 = _surface_fixture(True, jnp.float64)
+    assert sw2 is not None
+    ug2 = jnp.array([0.0, 0.3, 0.55, 1.0], dtype=jnp.float64)
+    vg2 = jnp.array([0.0, 0.4, 0.85, 1.0], dtype=jnp.float64)
+    g2 = _eval_surface_grid(ug2, vg2, sp2[None], sw2[None], ku2, kv2, pu2, pv2)[0]
+    uu2, vv2 = jnp.meshgrid(ug2, vg2, indexing="ij")
+    l2 = _eval_surface_ders(uu2.reshape(-1), vv2.reshape(-1), sp2, sw2, None, ku2, kv2, pu2, pv2, 0)[0]
+    np.testing.assert_allclose(np.asarray(g2), np.asarray(l2), atol=1e-13, rtol=1e-13)
+
+    tgt = jnp.array([[0.5, 0.01, 1.0]], dtype=jnp.float64)
+    fn = jax.jit(lambda x, cp, ww: rtj.project_surface(x, cp, ku, kv, 1, 1, ww))
+    fn_g = jax.jit(
+        jax.value_and_grad(
+            lambda x, cp, ww: jnp.sum(rtj.project_surface(x, cp, ku, kv, 1, 1, ww)[3]),
+            argnums=(0, 1, 2),
+        )
+    )
+    _assert_zero_callbacks(fn, tgt, p, w)
+    _assert_zero_callbacks(fn_g, tgt, p, w)
+    u, v, pt, d = fn(tgt, p, w)
+    np.testing.assert_allclose(np.asarray(u), [0.25], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(v), [0.2], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(pt), [[0.5, 0.0, 1.0]], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(d), [0.01], atol=1e-12)
+
+
+def test_b6_kink_corner_curve_and_extruded_surface() -> None:
+    if not jax.config.x64_enabled:
+        pytest.skip("x64 disabled")
+    ku = np.array([0.0, 0.0, 0.5, 1.0, 1.0], dtype=np.float64)
+    kv = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    p2 = jnp.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], dtype=jnp.float64)
+    t2 = jnp.array([[0.98, 0.01], [0.98, 0.0]], dtype=jnp.float64)
+
+    fn_c = jax.jit(lambda x, cp: rtj.project_curve(x, cp, ku, 1))
+    fn_cu = jax.jit(jax.grad(lambda x, cp: jnp.sum(rtj.project_curve(x, cp, ku, 1)[0]), argnums=0))
+    _assert_zero_callbacks(fn_c, t2, p2)
+    _assert_zero_callbacks(fn_cu, t2, p2)
+    u2, _, d2 = fn_c(t2, p2)
+    gt2 = fn_cu(t2, p2)
+    np.testing.assert_allclose(np.asarray(u2), [0.49, 0.49], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(d2), [0.01, 0.0], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(gt2), [[0.5, 0.0], [0.5, 0.0]], atol=1e-12)
+
+    u_init_right = jnp.array([0.6, 0.6], dtype=jnp.float64)
+    ur, _, dr = rtj.project_curve(t2, p2, ku, 1, init_u=u_init_right)
+    np.testing.assert_allclose(np.asarray(ur), [0.505, 0.5], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(dr), [0.02, 0.02], atol=1e-12)
+
+    p3 = jnp.array(
+        [
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 5.0]],
+            [[1.0, 0.0, 0.0], [1.0, 0.0, 5.0]],
+            [[1.0, 1.0, 0.0], [1.0, 1.0, 5.0]],
+        ],
+        dtype=jnp.float64,
+    )
+    t3 = jnp.array([[0.98, 0.01, 1.0], [0.98, 0.0, 1.0]], dtype=jnp.float64)
+    fn_s = jax.jit(lambda x, cp: rtj.project_surface(x, cp, ku, kv, 1, 1))
+    fn_su = jax.jit(
+        jax.grad(lambda x, cp: jnp.sum(rtj.project_surface(x, cp, ku, kv, 1, 1)[0]), argnums=0)
+    )
+    _assert_zero_callbacks(fn_s, t3, p3)
+    _assert_zero_callbacks(fn_su, t3, p3)
+    us, vs, _, ds = fn_s(t3, p3)
+    gts = fn_su(t3, p3)
+    np.testing.assert_allclose(np.asarray(us), [0.49, 0.49], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(vs), [0.2, 0.2], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(ds), [0.01, 0.0], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(gts), [[0.5, 0.0, 0.0], [0.5, 0.0, 0.0]], atol=1e-12)
+
+    p3_v = jnp.transpose(p3, (1, 0, 2))
+    us_v, vs_v, _, ds_v = rtj.project_surface(t3, p3_v, kv, ku, 1, 1)
+    np.testing.assert_allclose(np.asarray(us_v), [0.2, 0.2], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(vs_v), [0.49, 0.49], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(ds_v), [0.01, 0.0], atol=1e-12)
+
+    p_both = jnp.array(
+        [
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0]],
+            [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [1.0, 0.0, 2.0]],
+            [[1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 2.0]],
+        ],
+        dtype=jnp.float64,
+    )
+    tb = jnp.array([[0.98, 0.01, 1.0]], dtype=jnp.float64)
+    ub, vb, _, db = rtj.project_surface(tb, p_both, ku, ku, 1, 1)
+    np.testing.assert_allclose(np.asarray(ub), [0.49], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(vb), [0.5], atol=1e-12)
+    np.testing.assert_allclose(np.asarray(db), [0.01], atol=1e-12)
+
+
+def test_b7_batch_independence_curve_and_surface() -> None:
+    seg_k = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    seg_p = jnp.array([[0.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)
+    t_near = jnp.array([[0.5005, 0.0001]], dtype=jnp.float32)
+    t_pair = jnp.array([[0.5005, 0.0001], [1000.0, 0.0]], dtype=jnp.float32)
+
+    u1, _, d1 = rtj.project_curve(t_near, seg_p, seg_k, 1)
+    u2, _, d2 = rtj.project_curve(t_pair, seg_p, seg_k, 1)
+    g1 = jax.grad(lambda x: jnp.sum(rtj.project_curve_distance(x, seg_p, seg_k, 1)))(t_near)
+    g2 = jax.grad(lambda x: jnp.sum(rtj.project_curve_distance(x, seg_p, seg_k, 1)))(t_pair)
+    np.testing.assert_allclose(np.asarray(u1[0]), 0.5005, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(d1[0]), 1e-4, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(u2[0]), np.asarray(u1[0]), atol=1e-7)
+    np.testing.assert_allclose(np.asarray(d2[0]), np.asarray(d1[0]), atol=1e-7)
+    np.testing.assert_allclose(np.asarray(g1[0]), [0.0, 1.0], atol=1e-4)
+    np.testing.assert_allclose(np.asarray(g2[0]), np.asarray(g1[0]), atol=1e-5)
+
+    p_b = jnp.stack([seg_p, seg_p], axis=0)
+    t_b = jnp.stack([t_near, jnp.array([[1000.0, 0.0]], dtype=jnp.float32)], axis=0)
+    ub, _, db = rtj.project_curve(t_b, p_b, seg_k, 1)
+    np.testing.assert_allclose(np.asarray(ub[0, 0]), np.asarray(u1[0]), atol=1e-7)
+    np.testing.assert_allclose(np.asarray(db[0, 0]), np.asarray(d1[0]), atol=1e-7)
+
+    ku = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    kv = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    sp = jnp.array([[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]], dtype=jnp.float32)
+    st_near = jnp.array([[0.3, 0.4, 0.1]], dtype=jnp.float32)
+    st_pair = jnp.array([[0.3, 0.4, 0.1], [1e6, 0.0, 0.0]], dtype=jnp.float32)
+
+    su1, sv1, _, sd1 = rtj.project_surface(st_near, sp, ku, kv, 1, 1)
+    su2, sv2, _, sd2 = rtj.project_surface(st_pair, sp, ku, kv, 1, 1)
+    sg1 = jax.grad(lambda x: jnp.sum(rtj.project_surface_distance(x, sp, ku, kv, 1, 1)))(st_near)
+    sg2 = jax.grad(lambda x: jnp.sum(rtj.project_surface_distance(x, sp, ku, kv, 1, 1)))(st_pair)
+    np.testing.assert_allclose(np.asarray(su1[0]), 0.3, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(sv1[0]), 0.4, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(su2[0]), np.asarray(su1[0]), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(sv2[0]), np.asarray(sv1[0]), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(sd2[0]), np.asarray(sd1[0]), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(sg1[0]), [0.0, 0.0, 1.0], atol=1e-5)
+    np.testing.assert_allclose(np.asarray(sg2[0]), np.asarray(sg1[0]), atol=1e-5)
+
+    sp_b = jnp.stack([sp, sp], axis=0)
+    st_b = jnp.stack([st_near, jnp.array([[1e6, 0.0, 0.0]], dtype=jnp.float32)], axis=0)
+    sub, svb, _, sdb = rtj.project_surface(st_b, sp_b, ku, kv, 1, 1)
+    np.testing.assert_allclose(np.asarray(sub[0, 0]), np.asarray(su1[0]), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(svb[0, 0]), np.asarray(sv1[0]), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(sdb[0, 0]), np.asarray(sd1[0]), atol=1e-6)
+
+    fn_cj = jax.jit(lambda x, cp: rtj.project_curve(x, cp, seg_k, 1))
+    fn_sj = jax.jit(lambda x, cp: rtj.project_surface(x, cp, ku, kv, 1, 1))
+    _assert_zero_callbacks(fn_cj, t_pair, seg_p)
+    _assert_zero_callbacks(fn_sj, st_pair, sp)
+
+
+def test_b8_surface_ift_affine_knot_rescaling_invariance() -> None:
+    sp = jnp.array([[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]], dtype=jnp.float32)
+    tgt = jnp.array([[0.3, 0.4, 0.1]], dtype=jnp.float32)
+    ku = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    kv = np.array([0.0, 0.0, 1000.0, 1000.0], dtype=np.float64)
+
+    fn_u = jax.jit(lambda x, cp: rtj.project_surface(x, cp, ku, kv, 1, 1))
+    fn_gu = jax.jit(jax.grad(lambda x, cp: jnp.sum(rtj.project_surface(x, cp, ku, kv, 1, 1)[0]), argnums=0))
+    fn_gv = jax.jit(jax.grad(lambda x, cp: jnp.sum(rtj.project_surface(x, cp, ku, kv, 1, 1)[1]), argnums=0))
+    _assert_zero_callbacks(fn_u, tgt, sp)
+    _assert_zero_callbacks(fn_gu, tgt, sp)
+    u, v, _, d = fn_u(tgt, sp)
+    gu = fn_gu(tgt, sp)
+    gv = fn_gv(tgt, sp)
+    np.testing.assert_allclose(np.asarray(u), [0.3], atol=1e-5)
+    np.testing.assert_allclose(np.asarray(v), [400.0], atol=1e-2)
+    np.testing.assert_allclose(np.asarray(d), [0.1], atol=1e-5)
+    np.testing.assert_allclose(np.asarray(gu), [[1.0, 0.0, 0.0]], atol=1e-5)
+    np.testing.assert_allclose(np.asarray(gv), [[0.0, 1000.0, 0.0]], atol=1e-2)
+
+    ku2 = np.array([0.0, 0.0, 1000.0, 1000.0], dtype=np.float64)
+    kv2 = np.array([0.0, 0.0, 0.001, 0.001], dtype=np.float64)
+    gu2 = jax.jit(jax.grad(lambda x, cp: jnp.sum(rtj.project_surface(x, cp, ku2, kv2, 1, 1)[0]), argnums=0))(tgt, sp)
+    gv2 = jax.jit(jax.grad(lambda x, cp: jnp.sum(rtj.project_surface(x, cp, ku2, kv2, 1, 1)[1]), argnums=0))(tgt, sp)
+    np.testing.assert_allclose(np.asarray(gu2), [[1000.0, 0.0, 0.0]], atol=1e-2)
+    np.testing.assert_allclose(np.asarray(gv2), [[0.0, 0.001, 0.0]], atol=1e-5)
+
+
+def test_b9_eager_partial_vmap_zero_host_calls_and_invalid_weights(monkeypatch) -> None:
+    import rtgeomdl.jax._common as _jc
+
+    seg_k = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    seg_p = jnp.array([[0.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)
+    seg_w = jnp.array([1.0, 1.5], dtype=jnp.float32)
+    seg_t = jnp.array([[[0.25, 0.1]], [[0.75, 0.2]]], dtype=jnp.float32)
+    seg_u0 = jnp.array([0.2], dtype=jnp.float32)
+
+    sk = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    sp = jnp.array([[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]], dtype=jnp.float32)
+    sw = jnp.array([[1.0, 1.2], [0.8, 1.1]], dtype=jnp.float32)
+    st = jnp.array([[[0.3, 0.4, 0.1]], [[0.6, 0.7, 0.2]]], dtype=jnp.float32)
+
+    hf_calls = []
+    np_calls = []
+    orig_hf = _jc._host_f64
+    orig_np = np.asarray
+
+    def spy_hf(arr):
+        hf_calls.append(getattr(arr, "shape", None))
+        return orig_hf(arr)
+
+    def spy_np(arr, *args, **kwargs):
+        if isinstance(arr, jax.Array):
+            np_calls.append(getattr(arr, "shape", None))
+        return orig_np(arr, *args, **kwargs)
+
+    monkeypatch.setattr(_jc, "_host_f64", spy_hf)
+    monkeypatch.setattr(np, "asarray", spy_np)
+
+    _ = jax.vmap(lambda ti: rtj.project_curve_distance(ti, seg_p, seg_k, 1))(seg_t)
+    _ = jax.vmap(lambda ti: rtj.project_curve_distance(ti, seg_p, seg_k, 1, seg_w))(seg_t)
+    _ = jax.vmap(lambda ti: rtj.project_curve_distance(ti, seg_p, seg_k, 1, init_u=seg_u0))(seg_t)
+    _ = rtj.project_curve_distance(seg_t[0], seg_p, seg_k, 1, init_u=seg_u0)
+    _ = jax.vmap(lambda ti: rtj.project_surface_distance(ti, sp, sk, sk, 1, 1))(st)
+    _ = jax.vmap(lambda ti: rtj.project_surface_distance(ti, sp, sk, sk, 1, 1, sw))(st)
+    assert hf_calls == []
+    assert np_calls == []
+
+    monkeypatch.setattr(_jc, "_host_f64", orig_hf)
+    monkeypatch.setattr(np, "asarray", orig_np)
+
+    for bad_w in ([-1.0, -1.0], [1.0, 0.0]):
+        bw = jnp.array(bad_w, dtype=jnp.float32)
+        with pytest.raises(rt.NurbsError, match="weight"):
+            rtj.project_curve_distance(seg_t[0], seg_p, seg_k, 1, bw)
+        with pytest.raises(rt.NurbsError, match="weight"):
+            jax.vmap(lambda ti: rtj.project_curve_distance(ti, seg_p, seg_k, 1, bw))(seg_t)
+        fn_jit_bad = jax.jit(lambda x, cp, ww: rtj.project_curve_distance(x, cp, seg_k, 1, ww))
+        _assert_zero_callbacks(fn_jit_bad, seg_t[0], seg_p, bw)
+        assert bool(jnp.all(jnp.isnan(fn_jit_bad(seg_t[0], seg_p, bw))))
+
+    for bad_sw in ([[-1.0, -1.0], [1.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]]):
+        bsw = jnp.array(bad_sw, dtype=jnp.float32)
+        with pytest.raises(rt.NurbsError, match="weight"):
+            rtj.project_surface_distance(st[0], sp, sk, sk, 1, 1, bsw)
+        fn_sjit_bad = jax.jit(
+            lambda x, cp, ww: rtj.project_surface_distance(x, cp, sk, sk, 1, 1, ww)
+        )
+        _assert_zero_callbacks(fn_sjit_bad, st[0], sp, bsw)
+        assert bool(jnp.all(jnp.isnan(fn_sjit_bad(st[0], sp, bsw))))
+
+    fn_vm_grad = jax.vmap(
+        jax.value_and_grad(
+            lambda ti, cp, ww: jnp.sum(rtj.project_curve_distance(ti, cp, seg_k, 1, ww)),
+            argnums=(0, 1, 2),
+        ),
+        in_axes=(0, None, None),
+    )
+    _assert_zero_callbacks(fn_vm_grad, seg_t, seg_p, seg_w)
