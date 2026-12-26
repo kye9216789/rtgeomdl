@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 import threading
 from typing import Any
 import weakref
@@ -13,6 +14,8 @@ import numpy as np
 from rtgeomdl._core import CurveLsqDiffPlan, SurfaceLsqDiffPlan
 from rtgeomdl.jax._common import _accum_jax_dtype
 
+# Preserve IEEE FP32 in both the primal and custom JVP on TF32-capable GPUs.
+_matmul = partial(jnp.matmul, precision=jax.lax.Precision.HIGHEST)
 MAX_OPERATOR_BYTES = 64 * 1024 * 1024
 _MISSING = object()
 
@@ -70,12 +73,12 @@ def _make_curve_apply(
         center, scale, mask_b = _center_scale_curve(x, mask_arr)
         x_clean = jnp.where(mask_b, x, center)
         norm = (x_clean - center) / scale
-        out = jnp.matmul(op_arr, norm) * scale + center
+        out = _matmul(op_arr, norm) * scale + center
         return _restore_curve_pins(out, x, pinned)
 
     @jax.jit
     def _tan(tx: jax.Array) -> jax.Array:
-        return jnp.matmul(op_arr, tx)
+        return _matmul(op_arr, tx)
 
     @jax.custom_jvp
     def _apply(x: jax.Array) -> jax.Array:
@@ -105,7 +108,7 @@ def _make_curve_apply_unplaced(
         center, scale, mask_b = _center_scale_curve(x, mask_arr)
         x_clean = jnp.where(mask_b, x, center)
         norm = (x_clean - center) / scale
-        out = jnp.matmul(op_arr, norm) * scale + center
+        out = _matmul(op_arr, norm) * scale + center
         return _restore_curve_pins(out, x, pinned)
 
     @_apply.defjvp
@@ -115,7 +118,7 @@ def _make_curve_apply_unplaced(
         (x,) = primals
         (tx,) = tangents
         op_arr = jnp.asarray(op_np, dtype=work_dtype)
-        return _apply(x), jnp.matmul(op_arr, tx)
+        return _apply(x), _matmul(op_arr, tx)
 
     return _apply
 
@@ -358,11 +361,11 @@ def _matmul_surface(op_u: jax.Array, op_v: jax.Array, x: jax.Array) -> jax.Array
     nu_p, nv_p, dim = x.shape[-3], x.shape[-2], x.shape[-1]
     nu_c = op_u.shape[0]
     nv_c = op_v.shape[0]
-    r = jnp.matmul(op_u, x.reshape(*batch, nu_p, nv_p * dim)).reshape(
+    r = _matmul(op_u, x.reshape(*batch, nu_p, nv_p * dim)).reshape(
         *batch, nu_c, nv_p, dim
     )
     r_t = jnp.swapaxes(r, -3, -2).reshape(*batch, nv_p, nu_c * dim)
-    p_t = jnp.matmul(op_v, r_t).reshape(*batch, nv_c, nu_c, dim)
+    p_t = _matmul(op_v, r_t).reshape(*batch, nv_c, nu_c, dim)
     return jnp.swapaxes(p_t, -3, -2)
 
 

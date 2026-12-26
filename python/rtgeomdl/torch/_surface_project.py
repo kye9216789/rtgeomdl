@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 
+from . import _triton_surface_project as _fused
 from ._common import _to_f64_numpy
 from ._dynamic_basis import _LocalBasis
 from ._dynamic_curve import _prepare as _prepare_f64_basis
@@ -43,7 +44,10 @@ _GRID_CACHE: OrderedDict[
 
 
 def _is_stream_capturing(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def _check_device_ok(ok: Tensor, device: torch.device) -> bool:
@@ -792,7 +796,13 @@ def _solve_uv_chunk(
         dist, cos_u, cos_v, u, v, u_min, u_max, v_min, v_max, su_d, sv_d, eff_point_tol, eff_cos_tol
     )
 
-    for _ in range(max_iter):
+    # Only eager CPU/Metal may read completion flags. CUDA keeps all decisions
+    # on device, including when the optional Triton path is unavailable.
+    poll = x.device.type in ("cpu", "mps") and not _is_compiling() and not _is_stream_capturing(x.device)
+    done = torch.ones_like(converged) if poll else None
+    for iteration in range(max_iter):
+        if done is not None and iteration % 8 == 0 and torch.equal(converged, done):
+            break
         du, dv = _newton_direction(
             u,
             v,
@@ -889,7 +899,9 @@ def _solve_uv_chunk(
         next_v = torch.where(full_better, full_v, next_v)
         accepted = accepted | full_better
         alpha = 0.5
-        for _ in range(max_ls - 1):
+        for trial in range(max_ls - 1):
+            if done is not None and trial % 8 == 0 and torch.equal(accepted, done):
+                break
             cand_u = (u + alpha * du).clamp(u_min, u_max)
             cand_v = (v + alpha * dv).clamp(v_min, v_max)
             cand_pt = _eval_patch_point(
@@ -1084,15 +1096,17 @@ def try_project_surface(
         contact_mul = 1e-6
         periodic_tol = 1e-6
 
-    finite_ok = torch.isfinite(x_snap).all() & torch.isfinite(p_snap).all()
-    range_ok = (x_snap.abs() <= coord_lim).all() & (p_snap.abs() <= coord_lim).all()
-    if w_snap is not None:
-        finite_ok = finite_ok & torch.isfinite(w_snap).all()
-        range_ok = range_ok & ((w_snap >= w_lo) & (w_snap <= w_hi)).all()
-
+    fused = _fused.supported(device, degree_u, degree_v, dim)
+    capture = _is_stream_capturing(device)
     geom_scale, scale_u, scale_v = _surface_scales(p_b)
-    periodic = _is_periodic_surface(p_b, geom_scale, periodic_tol)
-    pre_ok = finite_ok & range_ok & (~periodic) & (geom_scale > 0.0).all()
+    if not capture:
+        finite_ok = torch.isfinite(x_snap).all() & torch.isfinite(p_snap).all()
+        range_ok = (x_snap.abs() <= coord_lim).all() & (p_snap.abs() <= coord_lim).all()
+        if w_snap is not None:
+            finite_ok = finite_ok & torch.isfinite(w_snap).all()
+            range_ok = range_ok & ((w_snap >= w_lo) & (w_snap <= w_hi)).all()
+        periodic = _is_periodic_surface(p_b, geom_scale, periodic_tol)
+        pre_ok = finite_ok & range_ok & (~periodic) & (geom_scale > 0.0).all()
 
     u_grid = grid_cache.u_grid
     v_grid = grid_cache.v_grid
@@ -1106,111 +1120,120 @@ def try_project_surface(
     )
     grid_pts = _eval_grid_points(grid_cache.basis_u, grid_cache.basis_v, safe_p_b, safe_w_b)
     top_k = min(_TOP_K, u_grid.numel() * v_grid.numel())
-    u_init, v_init = _select_candidates(safe_x_flat, grid_pts, u_grid, v_grid, shared_geom, top_k)
-
-    p_flat = safe_p_b.reshape(g_b * nu * nv, dim)
-    w_flat = None if safe_w_b is None else safe_w_b.reshape(g_b * nu * nv)
-    all_batch_ids = (
-        torch.arange(b_size, device=device, dtype=torch.int64)
-        .repeat_interleave(m * top_k)
-        if not shared_geom
-        else torch.zeros(total * top_k, device=device, dtype=torch.int64)
-    )
-    x_k = safe_x_flat.reshape(total, dim).repeat_interleave(top_k, dim=0)
-    u_k = u_init.reshape(total * top_k)
-    v_k = v_init.reshape(total * top_k)
-
-    g_scale_k = (
-        geom_scale.repeat_interleave(m * top_k)
-        if not shared_geom
-        else geom_scale.expand(total * top_k)
-    )
-    su_scale_k = (
-        scale_u.repeat_interleave(m * top_k)
-        if not shared_geom
-        else scale_u.expand(total * top_k)
-    )
-    sv_scale_k = (
-        scale_v.repeat_interleave(m * top_k)
-        if not shared_geom
-        else scale_v.expand(total * top_k)
-    )
-    if point_tol is None:
-        eff_pt_tol_k = (default_pt_mul * g_scale_k).clamp_min(eps)
-    else:
-        eff_pt_tol_k = torch.full_like(g_scale_k, float(point_tol))
-
-    chunk_lanes = max(top_k, (_SOLVE_CHUNK_LANES // top_k) * top_k)
-    u_parts: list[Tensor] = []
-    v_parts: list[Tensor] = []
-    d_parts: list[Tensor] = []
-    c_parts: list[Tensor] = []
-    for start in range(0, total * top_k, chunk_lanes):
-        end = min(start + chunk_lanes, total * top_k)
-        uc, vc, dc, cc = _solve_uv_chunk(
-            x_k[start:end],
-            u_k[start:end],
-            v_k[start:end],
-            u_axis,
-            v_axis,
-            p_flat,
-            w_flat,
-            all_batch_ids[start:end],
-            shared_geom,
-            su_scale_k[start:end],
-            sv_scale_k[start:end],
-            g_scale_k[start:end],
-            eff_pt_tol_k[start:end],
-            eff_cos_tol,
-            max_iter,
-            deg_tol,
-            reg_tol,
-            flat_mul,
-            eps,
+    if fused:
+        best_batch_ids = None
+        best_u, best_v, best_d, best_c, best_pts = _fused.project(
+            safe_x_flat, safe_p_b, safe_w_b, u_axis, v_axis, grid_cache, grid_pts,
+            (geom_scale, scale_u, scale_v), shared_geom, point_tol, eff_cos_tol, max_iter,
         )
-        u_parts.append(uc)
-        v_parts.append(vc)
-        d_parts.append(dc)
-        c_parts.append(cc)
+    else:
+        u_init, v_init = _select_candidates(safe_x_flat, grid_pts, u_grid, v_grid, shared_geom, top_k)
 
-    best_u, best_v, best_d, best_c = _pick_best_candidate(
-        torch.cat(u_parts),
-        torch.cat(v_parts),
-        torch.cat(d_parts),
-        torch.cat(c_parts),
-        total,
-        top_k,
-    )
-    best_batch_ids = (
-        torch.arange(b_size, device=device, dtype=torch.int64).repeat_interleave(m)
-        if not shared_geom
-        else torch.zeros(total, device=device, dtype=torch.int64)
-    )
-    best_pts = _eval_patch_point(
-        best_u, best_v, u_axis, v_axis, p_flat, w_flat, best_batch_ids, shared_geom
-    )
-    best_g_scale = (
-        geom_scale.repeat_interleave(m) if not shared_geom else geom_scale.expand(total)
-    )
-    contact_ok = (
-        torch.ones_like(pre_ok)
-        if squared
-        else (best_d > contact_mul * best_g_scale).all()
-    )
-    ok = (
-        pre_ok
-        & best_c.all()
-        & torch.isfinite(best_u).all()
-        & torch.isfinite(best_v).all()
-        & torch.isfinite(best_pts).all()
-        & torch.isfinite(best_d).all()
-        & contact_ok
-    )
-    if not _check_device_ok(ok, device):
-        return None
+        p_flat = safe_p_b.reshape(g_b * nu * nv, dim)
+        w_flat = None if safe_w_b is None else safe_w_b.reshape(g_b * nu * nv)
+        all_batch_ids = (
+            torch.arange(b_size, device=device, dtype=torch.int64)
+            .repeat_interleave(m * top_k)
+            if not shared_geom
+            else torch.zeros(total * top_k, device=device, dtype=torch.int64)
+        )
+        x_k = safe_x_flat.reshape(total, dim).repeat_interleave(top_k, dim=0)
+        u_k = u_init.reshape(total * top_k)
+        v_k = v_init.reshape(total * top_k)
+
+        g_scale_k = (
+            geom_scale.repeat_interleave(m * top_k)
+            if not shared_geom
+            else geom_scale.expand(total * top_k)
+        )
+        su_scale_k = (
+            scale_u.repeat_interleave(m * top_k)
+            if not shared_geom
+            else scale_u.expand(total * top_k)
+        )
+        sv_scale_k = (
+            scale_v.repeat_interleave(m * top_k)
+            if not shared_geom
+            else scale_v.expand(total * top_k)
+        )
+        if point_tol is None:
+            eff_pt_tol_k = (default_pt_mul * g_scale_k).clamp_min(eps)
+        else:
+            eff_pt_tol_k = torch.full_like(g_scale_k, float(point_tol))
+
+        chunk_lanes = max(top_k, (_SOLVE_CHUNK_LANES // top_k) * top_k)
+        u_parts: list[Tensor] = []
+        v_parts: list[Tensor] = []
+        d_parts: list[Tensor] = []
+        c_parts: list[Tensor] = []
+        for start in range(0, total * top_k, chunk_lanes):
+            end = min(start + chunk_lanes, total * top_k)
+            uc, vc, dc, cc = _solve_uv_chunk(
+                x_k[start:end],
+                u_k[start:end],
+                v_k[start:end],
+                u_axis,
+                v_axis,
+                p_flat,
+                w_flat,
+                all_batch_ids[start:end],
+                shared_geom,
+                su_scale_k[start:end],
+                sv_scale_k[start:end],
+                g_scale_k[start:end],
+                eff_pt_tol_k[start:end],
+                eff_cos_tol,
+                max_iter,
+                deg_tol,
+                reg_tol,
+                flat_mul,
+                eps,
+            )
+            u_parts.append(uc)
+            v_parts.append(vc)
+            d_parts.append(dc)
+            c_parts.append(cc)
+
+        best_u, best_v, best_d, best_c = _pick_best_candidate(
+            torch.cat(u_parts),
+            torch.cat(v_parts),
+            torch.cat(d_parts),
+            torch.cat(c_parts),
+            total,
+            top_k,
+        )
+        best_batch_ids = (
+            torch.arange(b_size, device=device, dtype=torch.int64).repeat_interleave(m)
+            if not shared_geom
+            else torch.zeros(total, device=device, dtype=torch.int64)
+        )
+        best_pts = _eval_patch_point(
+            best_u, best_v, u_axis, v_axis, p_flat, w_flat, best_batch_ids, shared_geom
+        )
+    if not capture:
+        best_g_scale = (
+            geom_scale.repeat_interleave(m) if not shared_geom else geom_scale.expand(total)
+        )
+        contact_ok = (
+            torch.ones_like(pre_ok)
+            if squared
+            else (best_d > contact_mul * best_g_scale).all()
+        )
+        ok = (
+            pre_ok
+            & best_c.all()
+            & torch.isfinite(best_u).all()
+            & torch.isfinite(best_v).all()
+            & torch.isfinite(best_pts).all()
+            & torch.isfinite(best_d).all()
+            & contact_ok
+        )
+        if not _check_device_ok(ok, device):
+            return None
 
     out_shape = (*batch, m)
     out_pt_shape = (*batch, m, dim)
+    ctx.fused_surface = fused
     ctx.surface_project_state = True
     ctx.u_axis = u_axis
     ctx.v_axis = v_axis
@@ -1377,149 +1400,166 @@ def surface_project_pull(
     need_ift = (not distance_only) and (
         grad_u is not None or grad_v is not None or grad_points is not None
     )
-    max_order = 2 if need_ift else 0
-    (
-        s_pt,
-        s0,
-        su,
-        sv,
-        suu,
-        suv,
-        svv,
-        gather_ids,
-        bu,
-        bv,
-        delta,
-        _,
-        w_raw,
-        w_den,
-        rho_u,
-        rho_v,
-    ) = _eval_patch_ders(
-        u, v, u_axis, v_axis, p_flat, w_flat, batch_ids, shared_geom, max_order
-    )
-
-    r = s_pt - x_flat
-    eps = 1e-300 if work_dtype == torch.float64 else 1e-30
-    gs = torch.zeros_like(r)
-    gx = torch.zeros_like(r)
-
-    if grad_dist is not None:
-        gd = grad_dist.to(work_dtype).reshape(total)
-        if ctx.squared:
-            direction = 2.0 * r
-        else:
-            direction = torch.where(
-                (dist > 0).unsqueeze(-1),
-                r / dist.clamp_min(eps).unsqueeze(-1),
-                torch.zeros_like(r),
-            )
-        env = gd.unsqueeze(-1) * direction
-        gs = gs + env
-        gx = gx - env
-
-    gsu = None
-    gsv = None
-    singular = torch.zeros_like(dist, dtype=torch.bool)
-    if need_ift:
-        gu = torch.zeros_like(dist) if grad_u is None else grad_u.to(work_dtype).reshape(total)
-        gv = torch.zeros_like(dist) if grad_v is None else grad_v.to(work_dtype).reshape(total)
-        bar_u = gu
-        bar_v = gv
-        if grad_points is not None:
-            gy = grad_points.to(work_dtype).reshape(total, dim)
-            gs = gs + gy
-            bar_u = bar_u + _dot(gy, su)
-            bar_v = bar_v + _dot(gy, sv)
-        lam_u, lam_v, singular = _hessian_multipliers(
-            u, v, u_axis, v_axis, r, dist, su, sv, suu, suv, svv, bar_u, bar_v, work_dtype
+    if ctx.fused_surface:
+        gx, gp, gw, singular = _fused.pull(
+            x_flat, p_flat, w_flat, u_axis, v_axis, u, v, dist, m, shared_geom,
+            ctx.squared, need_ift, grad_u, grad_v, grad_points, grad_dist,
+            ctx.needs_input_grad[1], ctx.needs_input_grad[2],
         )
-        tan_comb = lam_u.unsqueeze(-1) * su + lam_v.unsqueeze(-1) * sv
-        gx = gx - tan_comb
-        gs = gs + tan_comb
-        gsu = lam_u.unsqueeze(-1) * r
-        gsv = lam_v.unsqueeze(-1) * r
-
-    pu1 = u_axis.degree + 1
-    pv1 = v_axis.degree + 1
-    a00 = (bu[0].unsqueeze(-1) * bv[0].unsqueeze(-2)).reshape(total, pu1 * pv1)
-    if need_ift:
-        a10 = (bu[1].unsqueeze(-1) * bv[0].unsqueeze(-2)).reshape(total, pu1 * pv1)
-        a01 = (bu[0].unsqueeze(-1) * bv[1].unsqueeze(-2)).reshape(total, pu1 * pv1)
+        # Shared geometry can retain arbitrarily many leading singleton axes.
+        gp_out = None if gp is None else (
+            gp.reshape(p_snap.shape) if shared_geom
+            else gp.view(*batch, nu, nv, dim).sum_to_size(p_snap.shape)
+        )
+        gw_out = None if gw is None else (
+            gw.reshape(w_snap.shape) if shared_geom
+            else gw.view(*batch, nu, nv).sum_to_size(w_snap.shape)
+        )
     else:
-        a10 = a01 = None
+        max_order = 2 if need_ift else 0
+        (
+            s_pt,
+            s0,
+            su,
+            sv,
+            suu,
+            suv,
+            svv,
+            gather_ids,
+            bu,
+            bv,
+            delta,
+            _,
+            w_raw,
+            w_den,
+            rho_u,
+            rho_v,
+        ) = _eval_patch_ders(
+            u, v, u_axis, v_axis, p_flat, w_flat, batch_ids, shared_geom, max_order
+        )
 
-    gp_out: Tensor | None = None
-    gw_out: Tensor | None = None
-    if w_flat is None:
-        if ctx.needs_input_grad[1]:
-            gp_loc = a00.unsqueeze(-1) * gs.unsqueeze(-2)
-            if need_ift and a10 is not None and a01 is not None and gsu is not None and gsv is not None:
-                gp_loc = (
-                    gp_loc
-                    + a10.unsqueeze(-1) * gsu.unsqueeze(-2)
-                    + a01.unsqueeze(-1) * gsv.unsqueeze(-2)
-                )
-            p_acc = gs.new_zeros((g_b * nu * nv, dim))
-            p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
-            if shared_geom:
-                gp_out = p_acc.reshape(p_snap.shape)
+        r = s_pt - x_flat
+        eps = 1e-300 if work_dtype == torch.float64 else 1e-30
+        gs = torch.zeros_like(r)
+        gx = torch.zeros_like(r)
+
+        if grad_dist is not None:
+            gd = grad_dist.to(work_dtype).reshape(total)
+            if ctx.squared:
+                direction = 2.0 * r
             else:
-                gp_out = p_acc.view(*batch, nu, nv, dim).sum_to_size(p_snap.shape)
-    else:
-        assert w_raw is not None and w_den is not None
-        w_loc = w_raw.reshape(total, pu1 * pv1)
-        r_w = a00 * (w_loc / w_den)
-        if need_ift and a10 is not None and a01 is not None:
-            assert rho_u is not None and rho_v is not None
-            dru = a10 * (w_loc / w_den) - rho_u * r_w
-            drv = a01 * (w_loc / w_den) - rho_v * r_w
+                direction = torch.where(
+                    (dist > 0).unsqueeze(-1),
+                    r / dist.clamp_min(eps).unsqueeze(-1),
+                    torch.zeros_like(r),
+                )
+            env = gd.unsqueeze(-1) * direction
+            gs = gs + env
+            gx = gx - env
+
+        gsu = None
+        gsv = None
+        singular = torch.zeros_like(dist, dtype=torch.bool)
+        if need_ift:
+            gu = torch.zeros_like(dist) if grad_u is None else grad_u.to(work_dtype).reshape(total)
+            gv = torch.zeros_like(dist) if grad_v is None else grad_v.to(work_dtype).reshape(total)
+            bar_u = gu
+            bar_v = gv
+            if grad_points is not None:
+                gy = grad_points.to(work_dtype).reshape(total, dim)
+                gs = gs + gy
+                bar_u = bar_u + _dot(gy, su)
+                bar_v = bar_v + _dot(gy, sv)
+            lam_u, lam_v, singular = _hessian_multipliers(
+                u, v, u_axis, v_axis, r, dist, su, sv, suu, suv, svv, bar_u, bar_v, work_dtype
+            )
+            tan_comb = lam_u.unsqueeze(-1) * su + lam_v.unsqueeze(-1) * sv
+            gx = gx - tan_comb
+            gs = gs + tan_comb
+            gsu = lam_u.unsqueeze(-1) * r
+            gsv = lam_v.unsqueeze(-1) * r
+
+        pu1 = u_axis.degree + 1
+        pv1 = v_axis.degree + 1
+        a00 = (bu[0].unsqueeze(-1) * bv[0].unsqueeze(-2)).reshape(total, pu1 * pv1)
+        if need_ift:
+            a10 = (bu[1].unsqueeze(-1) * bv[0].unsqueeze(-2)).reshape(total, pu1 * pv1)
+            a01 = (bu[0].unsqueeze(-1) * bv[1].unsqueeze(-2)).reshape(total, pu1 * pv1)
         else:
-            dru = drv = None
-        if ctx.needs_input_grad[1]:
-            gp_loc = r_w.unsqueeze(-1) * gs.unsqueeze(-2)
-            if need_ift and dru is not None and drv is not None and gsu is not None and gsv is not None:
-                gp_loc = (
-                    gp_loc
-                    + dru.unsqueeze(-1) * gsu.unsqueeze(-2)
-                    + drv.unsqueeze(-1) * gsv.unsqueeze(-2)
-                )
-            p_acc = gs.new_zeros((g_b * nu * nv, dim))
-            p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
-            if shared_geom:
-                gp_out = p_acc.reshape(p_snap.shape)
+            a10 = a01 = None
+
+        gp_out: Tensor | None = None
+        gw_out: Tensor | None = None
+        if w_flat is None:
+            if ctx.needs_input_grad[1]:
+                gp_loc = a00.unsqueeze(-1) * gs.unsqueeze(-2)
+                if need_ift and a10 is not None and a01 is not None and gsu is not None and gsv is not None:
+                    gp_loc = (
+                        gp_loc
+                        + a10.unsqueeze(-1) * gsu.unsqueeze(-2)
+                        + a01.unsqueeze(-1) * gsv.unsqueeze(-2)
+                    )
+                p_acc = gs.new_zeros((g_b * nu * nv, dim))
+                p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
+                if shared_geom:
+                    gp_out = p_acc.reshape(p_snap.shape)
+                else:
+                    gp_out = p_acc.view(*batch, nu, nv, dim).sum_to_size(p_snap.shape)
+        else:
+            assert w_raw is not None and w_den is not None
+            w_loc = w_raw.reshape(total, pu1 * pv1)
+            r_w = a00 * (w_loc / w_den)
+            if need_ift and a10 is not None and a01 is not None:
+                assert rho_u is not None and rho_v is not None
+                dru = a10 * (w_loc / w_den) - rho_u * r_w
+                drv = a01 * (w_loc / w_den) - rho_v * r_w
             else:
-                gp_out = p_acc.view(*batch, nu, nv, dim).sum_to_size(p_snap.shape)
-        if ctx.needs_input_grad[2]:
-            delta_s = delta.reshape(total, pu1 * pv1, dim) - s0.unsqueeze(-2)
-            part = r_w * _dot(gs.unsqueeze(-2), delta_s)
-            if need_ift and dru is not None and drv is not None and gsu is not None and gsv is not None:
-                part = (
-                    part
-                    + dru * _dot(gsu.unsqueeze(-2), delta_s)
-                    + drv * _dot(gsv.unsqueeze(-2), delta_s)
-                    - r_w * (_dot(gsu, su) + _dot(gsv, sv)).unsqueeze(-1)
-                )
-            gw_loc = part / w_loc
-            w_acc = gs.new_zeros((g_b * nu * nv,))
-            w_acc.index_add_(0, gather_ids, gw_loc.reshape(-1))
-            if shared_geom:
-                gw_out = w_acc.reshape(w_snap.shape)
-            else:
-                gw_out = w_acc.view(*batch, nu, nv).sum_to_size(w_snap.shape)
+                dru = drv = None
+            if ctx.needs_input_grad[1]:
+                gp_loc = r_w.unsqueeze(-1) * gs.unsqueeze(-2)
+                if need_ift and dru is not None and drv is not None and gsu is not None and gsv is not None:
+                    gp_loc = (
+                        gp_loc
+                        + dru.unsqueeze(-1) * gsu.unsqueeze(-2)
+                        + drv.unsqueeze(-1) * gsv.unsqueeze(-2)
+                    )
+                p_acc = gs.new_zeros((g_b * nu * nv, dim))
+                p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
+                if shared_geom:
+                    gp_out = p_acc.reshape(p_snap.shape)
+                else:
+                    gp_out = p_acc.view(*batch, nu, nv, dim).sum_to_size(p_snap.shape)
+            if ctx.needs_input_grad[2]:
+                delta_s = delta.reshape(total, pu1 * pv1, dim) - s0.unsqueeze(-2)
+                part = r_w * _dot(gs.unsqueeze(-2), delta_s)
+                if need_ift and dru is not None and drv is not None and gsu is not None and gsv is not None:
+                    part = (
+                        part
+                        + dru * _dot(gsu.unsqueeze(-2), delta_s)
+                        + drv * _dot(gsv.unsqueeze(-2), delta_s)
+                        - r_w * (_dot(gsu, su) + _dot(gsv, sv)).unsqueeze(-1)
+                    )
+                gw_loc = part / w_loc
+                w_acc = gs.new_zeros((g_b * nu * nv,))
+                w_acc.index_add_(0, gather_ids, gw_loc.reshape(-1))
+                if shared_geom:
+                    gw_out = w_acc.reshape(w_snap.shape)
+                else:
+                    gw_out = w_acc.view(*batch, nu, nv).sum_to_size(w_snap.shape)
 
     gx_out = gx.view(*batch, m, dim).sum_to_size(x_snap.shape)
-    ok = torch.isfinite(gx_out).all() & (~singular.any())
-    if gp_out is not None:
-        ok = ok & torch.isfinite(gp_out).all()
-    if gw_out is not None:
-        ok = ok & torch.isfinite(gw_out).all()
-    for g in (grad_u, grad_v, grad_points, grad_dist):
-        if g is not None:
-            ok = ok & torch.isfinite(g).all()
-    if not _check_device_ok(ok, x_snap.device):
-        _prepare_surface_diagnostics(ctx, x_snap, p_snap, w_snap, u, v)
-        return None
+    if not _is_stream_capturing(x_snap.device):
+        ok = torch.isfinite(gx_out).all() & (~singular.any())
+        if gp_out is not None:
+            ok = ok & torch.isfinite(gp_out).all()
+        if gw_out is not None:
+            ok = ok & torch.isfinite(gw_out).all()
+        for g in (grad_u, grad_v, grad_points, grad_dist):
+            if g is not None:
+                ok = ok & torch.isfinite(g).all()
+        if not _check_device_ok(ok, x_snap.device):
+            _prepare_surface_diagnostics(ctx, x_snap, p_snap, w_snap, u, v)
+            return None
 
     grad_t = gx_out.to(ctx.specs[0]) if ctx.needs_input_grad[0] else None
     grad_p = gp_out.to(ctx.specs[1]) if (ctx.needs_input_grad[1] and gp_out is not None) else None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -284,7 +285,8 @@ def test_fp32_cpu_device_parity(
         torch.testing.assert_close(got.double(), want, atol=1e-3, rtol=1e-3)
 
 
-@pytest.mark.skipif(not MPS_AVAILABLE, reason="requires MPS")
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
 @pytest.mark.parametrize("pu,pv,nu,nv", [(1, 1, 2, 2), (2, 2, 4, 4), (3, 3, 5, 5)])
 @pytest.mark.parametrize("rational", [False, True])
 @pytest.mark.parametrize("squared", [False, True])
@@ -633,3 +635,68 @@ def test_b4_shared_surface_multi_singleton_axes(
     for got, want in zip(dev_gf, ref_gf, strict=True):
         assert got.shape == want.shape
         torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
+
+
+def test_triton_surface_dispatch_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rtgeomdl.torch import _triton_surface_project as fused
+
+    cuda = torch.device("cuda")
+    monkeypatch.setattr(fused, "_is_triton_available", lambda: True)
+    monkeypatch.setattr(fused, "tl", SimpleNamespace(gather=object()))
+    for pu in (1, 2, 3):
+        for pv in (1, 2, 3):
+            for dim in (2, 3):
+                assert fused.supported(cuda, pu, pv, dim)
+    for device in ("mps", "cpu"):
+        assert not fused.supported(torch.device(device), 2, 3, 3)
+    for pu, pv, dim in ((4, 3, 3), (3, 4, 2), (1, 1, 1), (2, 2, 4)):
+        assert not fused.supported(cuda, pu, pv, dim)
+    monkeypatch.setattr(fused, "tl", None)
+    assert not fused.supported(cuda, 3, 3, 3)
+    monkeypatch.setattr(fused, "tl", SimpleNamespace(gather=object()))
+    monkeypatch.setattr(fused, "_is_triton_available", lambda: False)
+    assert not fused.supported(cuda, 3, 3, 3)
+
+
+@pytest.mark.cuda_graph
+@pytest.mark.requires_capability("cuda")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("pu,pv,dtype,rational,distance_only", [
+    (1, 1, F32, False, True), (2, 3, F64, True, False), (3, 3, F32, True, True),
+])
+def test_cuda_fused_surface_projection(pu, pv, dtype, rational, distance_only):
+    from rtgeomdl.torch import _surface_project as sp
+
+    nu = 2 if pu == 1 else pu + 2
+    nv = 2 if pv == 1 else pv + 2
+    ku, kv, ctrl, w = _build_surface(pu, pv, nu, nv, rational=rational, dtype=dtype)
+    targets = torch.cat(list(_region_targets(dtype).values())).requires_grad_()
+    if pu == 1:
+        ctrl = ctrl[None, None]
+        targets = targets[None, None]
+    elif pu == 2:
+        ctrl = torch.stack((ctrl, ctrl + 0.01))
+        targets = targets.expand(2, -1, -1)
+    kwargs = dict(squared=distance_only, distance_only=distance_only)
+    ref = _run_op(targets, ctrl, w, ku, kv, pu, pv, **kwargs)
+    args = (targets.cuda(), ctrl.cuda(), None if w is None else w.cuda(), ku, kv, pu, pv)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with (
+        torch.cuda.stream(stream),
+        patch.object(sp, "_solve_uv_chunk", side_effect=AssertionError("unexpected eager refinement")),
+        patch.object(sp, "_eval_patch_ders", side_effect=AssertionError("unexpected eager pull")),
+        patch.object(ops, "_host_project_surface_forward", side_effect=AssertionError("host forward")),
+        patch.object(ops, "_host_project_surface_backward", side_effect=AssertionError("host backward")),
+    ):
+        eager = _run_op(*args, **kwargs)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            replay = _run_op(*args, **kwargs)
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    tol = 1e-9 if dtype == F64 else 2e-5
+    for got in (eager, replay):
+        for group, expected in zip(got, ref, strict=True):
+            for value, want in zip(group, expected, strict=True):
+                torch.testing.assert_close(value.cpu(), want, atol=tol, rtol=tol)
