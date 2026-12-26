@@ -142,6 +142,10 @@ class BatchedLBFGS:
         self.y_hist = torch.zeros((self.B, self.m, self.D), device=self.device, dtype=self.dtype)
         self.rho_hist = torch.zeros((self.B, self.m), device=self.device, dtype=self.dtype)
         self.valid_hist = torch.zeros((self.B, self.m), device=self.device, dtype=torch.bool)
+        # Fully overwritten before use. Both vector histories share one scratch.
+        self._shift_bmd = torch.empty_like(self.s_hist)
+        self._shift_rho = torch.empty_like(self.rho_hist)
+        self._shift_valid = torch.empty_like(self.valid_hist)
         self.x_prev = torch.zeros((self.B, self.D), device=self.device, dtype=self.dtype)
         self.g_prev = torch.zeros((self.B, self.D), device=self.device, dtype=self.dtype)
         self.has_prev = torch.zeros((self.B,), device=self.device, dtype=torch.bool)
@@ -224,21 +228,18 @@ class BatchedLBFGS:
             & (sy > self.cfg.sy_eps)
             & (yy > self.cfg.yy_eps)
         )
-        rho_new = torch.where(ok, rho_cand, self._zeros_b)
-        s_clean = torch.where(ok.unsqueeze(-1), s, self._zeros_bd)
-        y_clean = torch.where(ok.unsqueeze(-1), y, self._zeros_bd)
-
-        new_s = torch.cat([s_clean.unsqueeze(1), self.s_hist[:, :-1, :]], dim=1)
-        new_y = torch.cat([y_clean.unsqueeze(1), self.y_hist[:, :-1, :]], dim=1)
-        new_rho = torch.cat([rho_new.unsqueeze(1), self.rho_hist[:, :-1]], dim=1)
-        new_valid = torch.cat([ok.unsqueeze(1), self.valid_hist[:, :-1]], dim=1)
-
-        ok3 = ok.view(self.B, 1, 1)
-        ok2 = ok.view(self.B, 1)
-        self.s_hist.copy_(torch.where(ok3, new_s, self.s_hist))
-        self.y_hist.copy_(torch.where(ok3, new_y, self.y_hist))
-        self.rho_hist.copy_(torch.where(ok2, new_rho, self.rho_hist))
-        self.valid_hist.copy_(torch.where(ok2, new_valid, self.valid_hist))
+        # Never shift overlapping slices in place. Invalid rows keep every slot.
+        ok2 = ok[:, None]
+        ok3 = ok2.unsqueeze(-1)
+        for history, scratch, first, mask in (
+            (self.s_hist, self._shift_bmd, s, ok3),
+            (self.y_hist, self._shift_bmd, y, ok3),
+            (self.rho_hist, self._shift_rho, rho_cand, ok2),
+            (self.valid_hist, self._shift_valid, ok, ok2),
+        ):
+            scratch[:, 0].copy_(first)
+            scratch[:, 1:].copy_(history[:, :-1])
+            torch.where(mask, scratch, history, out=history)
 
         self.x_prev.copy_(torch.where(state_fin_2, x, self.x_prev))
         self.g_prev.copy_(torch.where(state_fin_2, g, self.g_prev))

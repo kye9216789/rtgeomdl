@@ -12,6 +12,7 @@ del _torch
 from rtgeomdl.optim.alm import (
     ALMConfig,
     AugmentedLagrangianState,
+    BatchedALMSession,
     solve_batched_alm,
 )
 from rtgeomdl.optim.bounds import ConvexHullBounds
@@ -21,6 +22,7 @@ from rtgeomdl.torch._common import hodograph_matrix
 __all__ = [
     "ALMConfig",
     "AugmentedLagrangianState",
+    "BatchedALMSession",
     "BatchedLBFGS",
     "ConvexHullBounds",
     "LBFGSConfig",

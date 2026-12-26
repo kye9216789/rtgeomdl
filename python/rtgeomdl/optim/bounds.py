@@ -482,6 +482,33 @@ class ConvexHullBounds(nn.Module):
                 )
         return self
 
+    def warm_buffers(self, device: torch.device | str, dtype: torch.dtype) -> None:
+        """Prime polynomial and rational buffers before capture.
+
+        Move the module first. Pass the promoted input dtype, including any
+        higher-precision weights or duration. Repeat after moving or reloading.
+        """
+        dev, dt = _resolve_optim_device_dtype(device, dtype, "ConvexHullBounds")
+        # Resolve unindexed CUDA/MPS devices to the same keys as real inputs.
+        dev = torch.empty(0, device=dev, dtype=dt).device
+        if dev != self.D1.device:
+            raise ValueError(f"move ConvexHullBounds to {dev} before warming buffers")
+        calc_dtype = _accum_dtype(torch.promote_types(self.D1.dtype, dt))
+        for name, snap in (
+            ("D1", self._d1_f64),
+            ("D2", self._d2_f64),
+            ("D3", self._d3_f64),
+            ("q_lower", self._q_lower_f64),
+            ("q_upper", self._q_upper_f64),
+            ("v_max", self._v_max_f64),
+            ("a_max", self._a_max_f64),
+            ("j_max", self._j_max_f64),
+            ("_bez_mat", self._bez_mat_f64),
+            ("_bez_inv_h", self._bez_inv_h_f64),
+        ):
+            if snap is not None:
+                self._select_buf(name, getattr(self, name), snap, dev, calc_dtype)
+
     def _select_buf(
         self, name: str, buf: Tensor, snap: np.ndarray, dev: torch.device, target_dtype: torch.dtype
     ) -> Tensor:

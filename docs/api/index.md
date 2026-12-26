@@ -71,7 +71,7 @@ types. A tensor on an accelerator alone does not establish device residency.
 | `rtgeomdl.jax` | Host bridge | `project_surface`, `project_surface_distance` |
 | `rtgeomdl.jax` | Framework | `make_curve_eval_fn`, `make_surface_eval_fn` |
 | `rtgeomdl.optim` | Host | `ALMConfig`, `LBFGSConfig` |
-| `rtgeomdl.optim` | Conditional | `AugmentedLagrangianState`, `BatchedLBFGS`, `ConvexHullBounds`, `solve_batched_alm` |
+| `rtgeomdl.optim` | Conditional | `AugmentedLagrangianState`, `BatchedALMSession`, `BatchedLBFGS`, `ConvexHullBounds`, `solve_batched_alm` |
 | `rtgeomdl.optim` | Host setup | `hodograph_matrix` |
 | `rtgeomdl.compat` | Host | `BSpline`, `NURBS`, `exchange`, `fitting`, `helpers`, `knotvector`, `operations` |
 | `rtgeomdl` | Host | `Aabb`, `BatchProjection`, `BatchSurfaceProjection`, `ConicBezierArc`, `ConicFitResult`, `ConvergenceError`, `CoonsSurfaceResult`, `CurveEvalBatchVjp`, `CurveEvalVjp`, `CurveLsqDiffPlan` |
