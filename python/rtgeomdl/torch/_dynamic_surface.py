@@ -3,8 +3,13 @@
 import numpy as np
 import torch
 
-from ._common import _dtype_eps_f64, _promote_dtypes, _reject_higher_order_autograd
+from ._common import (
+    _dtype_eps_f64, _is_functorch_tensor, _promote_dtypes, _reject_higher_order_autograd,
+)
 from ._dynamic_curve import _prepare
+from ._triton_scattered_surface import (
+    can_use_triton_scattered_surface, centered_scattered_surface_eval,
+)
 
 
 def _in_domain(x, plan):
@@ -335,11 +340,22 @@ def _contrast_grid(up, vp, u, v, p, w, *, lift=False):
     return torch.cat(tiles, -2).unflatten(-2, (u.numel(), v.numel()))
 
 
-def _surface_trusted(up, vp, u, v, p, w, *, grid=False):
+def _surface_trusted(up, vp, u, v, p, w, *, grid=False, lift=False):
     """Prevalidated resident inputs. No host decision or sample caching."""
     if grid:
         return _Grid.apply(u, v, p, w, up, vp)
-    return _Scattered.apply(u, v, p, w, up, vp, False)
+    # UV derivatives need the compensated strip reduction in _patch.
+    # Broadcasted batches can be larger than the original control field.
+    if (p.is_cuda and not (u.requires_grad or v.requires_grad)
+            and not any(_is_functorch_tensor(x) for x in (u, v, w) if x is not None)):
+        batch = p.shape[:-3] if w is None else torch.broadcast_shapes(p.shape[:-3], w.shape[:-2])
+        field = p.expand(*batch, *p.shape[-3:])
+        if can_use_triton_scattered_surface(field, up.degree + 1, vp.degree + 1, u.numel()):
+            i, a, _ = _axis(up, u, False)
+            j, b, _ = _axis(vp, v, False)
+            out = centered_scattered_surface_eval(p, w, a, b, i, j)
+            return out.to(_promote_dtypes(u, v, p, w))
+    return _Scattered.apply(u, v, p, w, up, vp, lift)
 
 
 def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
@@ -392,6 +408,14 @@ def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
             # If controls alone consume half the negative exponent
             # range, reserve room for small basis factors as well.
             tiny = ((magnitude > 0) & (magnitude < torch.finfo(torch.float64).tiny ** .5)).any()
+    if p.is_cuda and not grid:
+        with torch.cuda.device(p.device):
+            if torch.cuda.is_current_stream_capturing():
+                # Graph replay cannot delegate to CPU. Require the checked
+                # range on every replay, including after sample updates.
+                torch._assert_async(ok, "captured surface inputs outside resident range")
+                return _surface_trusted(up, vp, u, v, p, w, lift=tiny is not None)
+    # Checked eager callers require a synchronous None for native fallback.
     # Pack the exceptional routes into the existing single host read.
     decision = ok if contrast is None else ok.to(torch.int8) + (ok & contrast)
     if tiny is not None:
@@ -401,7 +425,7 @@ def _try_surface(u, v, p, w, ku, kv, pu, pv, *, grid=False):
         return None
     if mode >= 3:
         if not grid:
-            return _Scattered.apply(u, v, p, w, up, vp, True)
+            return _surface_trusted(up, vp, u, v, p, w, lift=True)
         if u.numel() and v.numel():
             return _contrast_grid(up, vp, u, v, p, w, lift=True)
     if mode == 2:
