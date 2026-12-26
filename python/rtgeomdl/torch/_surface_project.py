@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+import threading
 from typing import Any
 
 import numpy as np
@@ -14,14 +16,40 @@ from ._common import _to_f64_numpy
 from ._dynamic_basis import _LocalBasis
 from ._dynamic_curve import _prepare as _prepare_f64_basis
 from ._dynamic_surface import _product as _separable_product
+from ._layer_policy import _is_compiling
 
 _MAX_TOTAL_TARGETS = 262_144
 _MAX_GRID_SAMPLES = 2_048
+_MAX_GRID_CACHE = 32
 _DIST_CHUNK_PAIRS = 262_144
 _SOLVE_CHUNK_LANES = 65_536
 _TOP_K = 4
-_FIRST_BLOCK_ITERS = 12
 _MAX_LINE_SEARCH = 16
+
+
+@dataclass(frozen=True)
+class _GridCache:
+    u_grid: Tensor
+    v_grid: Tensor
+    basis_u: Tensor
+    basis_v: Tensor
+
+
+_GRID_CACHE_LOCK = threading.Lock()
+_GRID_CACHE: OrderedDict[
+    tuple[bytes, bytes, int, int, int, torch.device, torch.dtype, int],
+    _GridCache,
+] = OrderedDict()
+
+
+def _is_stream_capturing(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+
+def _check_device_ok(ok: Tensor, device: torch.device) -> bool:
+    if _is_stream_capturing(device):
+        return True
+    return bool(ok)
 
 
 @dataclass(frozen=True)
@@ -97,10 +125,7 @@ def _eval_basis_f32_orders(
     return cols, rows
 
 
-@lru_cache(maxsize=16)
-def _prepare_f32_basis(
-    raw: bytes, degree: int, device: torch.device
-) -> _AxisBasis | None:
+def _build_f32_basis(raw: bytes, degree: int, device: torch.device) -> _AxisBasis:
     knots = np.frombuffer(raw, dtype=np.float64)
     n_ctrl = knots.size - degree - 1
     u_min, u_max = float(knots[degree]), float(knots[n_ctrl])
@@ -120,6 +145,22 @@ def _prepare_f32_basis(
         f32_stop=stop,
         f32_offsets=offsets,
     )
+
+
+@lru_cache(maxsize=16)
+def _prepare_f32_basis_cached(
+    raw: bytes, degree: int, device: torch.device, stream: int
+) -> _AxisBasis:
+    del stream
+    return _build_f32_basis(raw, degree, device)
+
+
+def _prepare_f32_basis(
+    raw: bytes, degree: int, device: torch.device, stream: int
+) -> _AxisBasis:
+    if _is_compiling():
+        return _build_f32_basis(raw, degree, device)
+    return _prepare_f32_basis_cached(raw, degree, device, stream)
 
 
 def _knots_smooth_and_bounded(
@@ -186,7 +227,7 @@ def _prepare_axis_basis(
             f32_stop=0,
             f32_offsets=None,
         )
-    return _prepare_f32_basis(raw, degree, device)
+    return _prepare_f32_basis(raw, degree, device, stream)
 
 
 def _interval_samples(knots: np.ndarray, degree: int, n_ctrl: int, sp: int) -> np.ndarray:
@@ -210,7 +251,13 @@ def _count_spans(knots: np.ndarray, degree: int, n_ctrl: int) -> int:
 
 
 def _choose_grid_samples(
-    ku_np: np.ndarray, kv_np: np.ndarray, pu: int, pv: int, nu: int, nv: int
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    pu: int,
+    pv: int,
+    nu: int,
+    nv: int,
+    max_grid_samples: int = _MAX_GRID_SAMPLES,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     spans_u = _count_spans(ku_np, pu, nu)
     spans_v = _count_spans(kv_np, pv, nv)
@@ -218,7 +265,7 @@ def _choose_grid_samples(
         return None
     sp_u = max(pu + 2, 4)
     sp_v = max(pv + 2, 4)
-    while (spans_u * sp_u + 1) * (spans_v * sp_v + 1) > _MAX_GRID_SAMPLES:
+    while (spans_u * sp_u + 1) * (spans_v * sp_v + 1) > max_grid_samples:
         if sp_u >= sp_v and sp_u > 2:
             sp_u -= 1
         elif sp_v > 2:
@@ -231,22 +278,92 @@ def _choose_grid_samples(
     )
 
 
+def _build_grid_cache(
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    degree_u: int,
+    degree_v: int,
+    nu: int,
+    nv: int,
+    max_grid_samples: int,
+    device: torch.device,
+    work_dtype: torch.dtype,
+    u_axis: _AxisBasis,
+    v_axis: _AxisBasis,
+) -> _GridCache | None:
+    grid_pair = _choose_grid_samples(ku_np, kv_np, degree_u, degree_v, nu, nv, max_grid_samples)
+    if grid_pair is None:
+        return None
+    u_grid_np, v_grid_np = grid_pair
+    with torch.inference_mode(False):
+        u_grid = torch.from_numpy(u_grid_np).to(device=device, dtype=work_dtype)
+        v_grid = torch.from_numpy(v_grid_np).to(device=device, dtype=work_dtype)
+        basis_u = u_axis.dense_0(u_grid)
+        basis_v = v_axis.dense_0(v_grid)
+    return _GridCache(u_grid=u_grid, v_grid=v_grid, basis_u=basis_u, basis_v=basis_v)
+
+
+def _prepare_grid_cache(
+    ku_np: np.ndarray,
+    kv_np: np.ndarray,
+    degree_u: int,
+    degree_v: int,
+    nu: int,
+    nv: int,
+    device: torch.device,
+    work_dtype: torch.dtype,
+    stream: int,
+    u_axis: _AxisBasis,
+    v_axis: _AxisBasis,
+    max_grid_samples: int = _MAX_GRID_SAMPLES,
+) -> _GridCache | None:
+    if _is_compiling():
+        return _build_grid_cache(
+            ku_np, kv_np, degree_u, degree_v, nu, nv, max_grid_samples, device, work_dtype, u_axis, v_axis
+        )
+    key = (
+        ku_np.tobytes(),
+        kv_np.tobytes(),
+        degree_u,
+        degree_v,
+        max_grid_samples,
+        device,
+        work_dtype,
+        stream,
+    )
+    with _GRID_CACHE_LOCK:
+        cached = _GRID_CACHE.get(key)
+        if cached is not None:
+            _GRID_CACHE.move_to_end(key)
+            return cached
+    built = _build_grid_cache(
+        ku_np, kv_np, degree_u, degree_v, nu, nv, max_grid_samples, device, work_dtype, u_axis, v_axis
+    )
+    if built is None:
+        return None
+    with _GRID_CACHE_LOCK:
+        existing = _GRID_CACHE.get(key)
+        if existing is not None:
+            _GRID_CACHE.move_to_end(key)
+            return existing
+        _GRID_CACHE[key] = built
+        if len(_GRID_CACHE) > _MAX_GRID_CACHE:
+            _GRID_CACHE.popitem(last=False)
+    return built
+
+
 def _dot(a: Tensor, b: Tensor) -> Tensor:
     return (a * b).sum(-1)
 
 
 def _eval_grid_points(
-    u_axis: _AxisBasis,
-    v_axis: _AxisBasis,
-    u_grid: Tensor,
-    v_grid: Tensor,
+    basis_u: Tensor,
+    basis_v: Tensor,
     p_b: Tensor,
     w_b: Tensor | None,
 ) -> Tensor:
-    a = u_axis.dense_0(u_grid)
-    b = v_axis.dense_0(v_grid)
     if w_b is None:
-        return _separable_product(a, b, p_b)
+        return _separable_product(basis_u, basis_v, p_b)
     scale = w_b.amax((-2, -1), keepdim=True)
     w_s = (w_b / scale).unsqueeze(-1)
     origin = p_b.amin((-3, -2), keepdim=True).clamp_min(0) + p_b.amax(
@@ -255,7 +372,7 @@ def _eval_grid_points(
     centered = p_b - origin
     weighted, channel = torch.broadcast_tensors(centered * w_s, w_s)
     homog = torch.cat((weighted, channel[..., :1]), -1)
-    val = _separable_product(a, b, homog)
+    val = _separable_product(basis_u, basis_v, homog)
     return origin + val[..., :-1] / val[..., -1:]
 
 
@@ -273,7 +390,7 @@ def _select_candidates(
     grid_len = mu * mv
     grid_flat = grid_pts.reshape(grid_pts.shape[0], grid_len, dim)
     chunk_m = max(1, _DIST_CHUNK_PAIRS // max(1, b_size * grid_len))
-    inf = torch.tensor(float("inf"), device=x_flat.device, dtype=x_flat.dtype)
+    inf = torch.full((), float("inf"), device=x_flat.device, dtype=x_flat.dtype)
     idx_chunks: list[Tensor] = []
     for start in range(0, m, chunk_m):
         end = min(start + chunk_m, m)
@@ -675,164 +792,157 @@ def _solve_uv_chunk(
         dist, cos_u, cos_v, u, v, u_min, u_max, v_min, v_max, su_d, sv_d, eff_point_tol, eff_cos_tol
     )
 
-    first_iters = min(max_iter, _FIRST_BLOCK_ITERS)
-    it = 0
-    while it < max_iter:
-        block_end = first_iters if it == 0 else max_iter
-        while it < block_end:
-            it += 1
-            du, dv = _newton_direction(
-                u,
-                v,
-                u_min,
-                u_max,
-                v_min,
-                v_max,
-                dist,
-                su_n,
-                sv_n,
-                su_d,
-                sv_d,
-                cos_u,
-                cos_v,
-                g_uv,
-                k_uu,
-                k_uv,
-                k_vv,
-                du_dom,
-                dv_dom,
-                eps,
-                reg_tol,
-            )
-            du = torch.where(converged, torch.zeros_like(du), du)
-            dv = torch.where(converged, torch.zeros_like(dv), dv)
-            flat_tol = flat_mul * dist.maximum(target_scale)
-            accepted = converged.clone()
-            next_u = u
-            next_v = v
-            full_u = (u + du).clamp(u_min, u_max)
-            full_v = (v + dv).clamp(v_min, v_max)
-            (
-                f_dist,
-                _,
-                _,
-                f_su_d,
-                f_sv_d,
-                f_cos_u,
-                f_cos_v,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-            ) = _eval_full(full_u, full_v)
-            f_kkt = _is_kkt_stationary(
-                f_dist,
-                f_cos_u,
-                f_cos_v,
-                full_u,
-                full_v,
-                u_min,
-                u_max,
-                v_min,
-                v_max,
-                f_su_d,
-                f_sv_d,
-                eff_point_tol,
-                eff_cos_tol,
-            )
-            cur_cos_u = torch.where(
-                ((u <= u_min) & (cos_u >= 0.0)) | ((u >= u_max) & (cos_u <= 0.0)),
-                torch.zeros_like(cos_u),
-                cos_u,
-            )
-            cur_cos_v = torch.where(
-                ((v <= v_min) & (cos_v >= 0.0)) | ((v >= v_max) & (cos_v <= 0.0)),
-                torch.zeros_like(cos_v),
-                cos_v,
-            )
-            new_cos_u = torch.where(
-                ((full_u <= u_min) & (f_cos_u >= 0.0)) | ((full_u >= u_max) & (f_cos_u <= 0.0)),
-                torch.zeros_like(f_cos_u),
-                f_cos_u,
-            )
-            new_cos_v = torch.where(
-                ((full_v <= v_min) & (f_cos_v >= 0.0)) | ((full_v >= v_max) & (f_cos_v <= 0.0)),
-                torch.zeros_like(f_cos_v),
-                f_cos_v,
-            )
-            full_better = (~accepted) & (
-                (f_dist < dist)
-                | (
-                    (f_dist <= dist + flat_tol)
-                    & (
-                        f_kkt
-                        | (torch.hypot(new_cos_u, new_cos_v) < torch.hypot(cur_cos_u, cur_cos_v))
-                    )
+    for _ in range(max_iter):
+        du, dv = _newton_direction(
+            u,
+            v,
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            dist,
+            su_n,
+            sv_n,
+            su_d,
+            sv_d,
+            cos_u,
+            cos_v,
+            g_uv,
+            k_uu,
+            k_uv,
+            k_vv,
+            du_dom,
+            dv_dom,
+            eps,
+            reg_tol,
+        )
+        du = torch.where(converged, torch.zeros_like(du), du)
+        dv = torch.where(converged, torch.zeros_like(dv), dv)
+        flat_tol = flat_mul * dist.maximum(target_scale)
+        accepted = converged.clone()
+        next_u = u
+        next_v = v
+        full_u = (u + du).clamp(u_min, u_max)
+        full_v = (v + dv).clamp(v_min, v_max)
+        (
+            f_dist,
+            _,
+            _,
+            f_su_d,
+            f_sv_d,
+            f_cos_u,
+            f_cos_v,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) = _eval_full(full_u, full_v)
+        f_kkt = _is_kkt_stationary(
+            f_dist,
+            f_cos_u,
+            f_cos_v,
+            full_u,
+            full_v,
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            f_su_d,
+            f_sv_d,
+            eff_point_tol,
+            eff_cos_tol,
+        )
+        cur_cos_u = torch.where(
+            ((u <= u_min) & (cos_u >= 0.0)) | ((u >= u_max) & (cos_u <= 0.0)),
+            torch.zeros_like(cos_u),
+            cos_u,
+        )
+        cur_cos_v = torch.where(
+            ((v <= v_min) & (cos_v >= 0.0)) | ((v >= v_max) & (cos_v <= 0.0)),
+            torch.zeros_like(cos_v),
+            cos_v,
+        )
+        new_cos_u = torch.where(
+            ((full_u <= u_min) & (f_cos_u >= 0.0)) | ((full_u >= u_max) & (f_cos_u <= 0.0)),
+            torch.zeros_like(f_cos_u),
+            f_cos_u,
+        )
+        new_cos_v = torch.where(
+            ((full_v <= v_min) & (f_cos_v >= 0.0)) | ((full_v >= v_max) & (f_cos_v <= 0.0)),
+            torch.zeros_like(f_cos_v),
+            f_cos_v,
+        )
+        full_better = (~accepted) & (
+            (f_dist < dist)
+            | (
+                (f_dist <= dist + flat_tol)
+                & (
+                    f_kkt
+                    | (torch.hypot(new_cos_u, new_cos_v) < torch.hypot(cur_cos_u, cur_cos_v))
                 )
             )
-            next_u = torch.where(full_better, full_u, next_u)
-            next_v = torch.where(full_better, full_v, next_v)
-            accepted = accepted | full_better
-            alpha = 0.5
-            for _ in range(max_ls - 1):
-                cand_u = (u + alpha * du).clamp(u_min, u_max)
-                cand_v = (v + alpha * dv).clamp(v_min, v_max)
-                cand_pt = _eval_patch_point(
-                    cand_u, cand_v, u_axis, v_axis, p_flat, w_flat, batch_ids, shared_geom
-                )
-                cand_d = torch.linalg.vector_norm(cand_pt - x, dim=-1)
-                better = (~accepted) & (cand_d < dist)
-                next_u = torch.where(better, cand_u, next_u)
-                next_v = torch.where(better, cand_v, next_v)
-                accepted = accepted | better
-                alpha *= 0.5
-                if alpha < ls_floor:
-                    break
-            step_u = (next_u - u).abs()
-            step_v = (next_v - v).abs()
-            step_spatial = step_u * su_n + step_v * sv_n
-            norm_step = torch.hypot(step_u / du_dom, step_v / dv_dom)
-            u = next_u
-            v = next_v
-            (
-                dist,
-                su_n,
-                sv_n,
-                su_d,
-                sv_d,
-                cos_u,
-                cos_v,
-                g_uv,
-                k_uu,
-                k_uv,
-                k_vv,
-                _,
-                _,
-                _,
-            ) = _eval_full(u, v)
-            kkt = _is_kkt_stationary(
-                dist,
-                cos_u,
-                cos_v,
-                u,
-                v,
-                u_min,
-                u_max,
-                v_min,
-                v_max,
-                su_d,
-                sv_d,
-                eff_point_tol,
-                eff_cos_tol,
+        )
+        next_u = torch.where(full_better, full_u, next_u)
+        next_v = torch.where(full_better, full_v, next_v)
+        accepted = accepted | full_better
+        alpha = 0.5
+        for _ in range(max_ls - 1):
+            cand_u = (u + alpha * du).clamp(u_min, u_max)
+            cand_v = (v + alpha * dv).clamp(v_min, v_max)
+            cand_pt = _eval_patch_point(
+                cand_u, cand_v, u_axis, v_axis, p_flat, w_flat, batch_ids, shared_geom
             )
-            stalled = (~accepted) & (dist <= machine_dist + flat_tol)
-            small_step = accepted & (step_spatial <= eff_point_tol) & (norm_step <= step_tol)
-            converged = converged | kkt | stalled | small_step
-        if it < max_iter and bool(converged.all()):
-            break
+            cand_d = torch.linalg.vector_norm(cand_pt - x, dim=-1)
+            better = (~accepted) & (cand_d < dist)
+            next_u = torch.where(better, cand_u, next_u)
+            next_v = torch.where(better, cand_v, next_v)
+            accepted = accepted | better
+            alpha *= 0.5
+            if alpha < ls_floor:
+                break
+        step_u = (next_u - u).abs()
+        step_v = (next_v - v).abs()
+        step_spatial = step_u * su_n + step_v * sv_n
+        norm_step = torch.hypot(step_u / du_dom, step_v / dv_dom)
+        u = next_u
+        v = next_v
+        (
+            dist,
+            su_n,
+            sv_n,
+            su_d,
+            sv_d,
+            cos_u,
+            cos_v,
+            g_uv,
+            k_uu,
+            k_uv,
+            k_vv,
+            _,
+            _,
+            _,
+        ) = _eval_full(u, v)
+        kkt = _is_kkt_stationary(
+            dist,
+            cos_u,
+            cos_v,
+            u,
+            v,
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            su_d,
+            sv_d,
+            eff_point_tol,
+            eff_cos_tol,
+        )
+        stalled = (~accepted) & (dist <= machine_dist + flat_tol)
+        small_step = accepted & (step_spatial <= eff_point_tol) & (norm_step <= step_tol)
+        converged = converged | kkt | stalled | small_step
     return u, v, dist, converged
 
 
@@ -914,10 +1024,21 @@ def try_project_surface(
     v_axis = _prepare_axis_basis(knots_v_np, degree_v, device, work_dtype, stream)
     if u_axis is None or v_axis is None:
         return None
-    grid_pair = _choose_grid_samples(knots_u_np, knots_v_np, degree_u, degree_v, nu, nv)
-    if grid_pair is None:
+    grid_cache = _prepare_grid_cache(
+        knots_u_np,
+        knots_v_np,
+        degree_u,
+        degree_v,
+        nu,
+        nv,
+        device,
+        work_dtype,
+        stream,
+        u_axis,
+        v_axis,
+    )
+    if grid_cache is None:
         return None
-    u_grid_np, v_grid_np = grid_pair
 
     x_snap = targets.to(dtype=work_dtype, copy=True)
     p_snap = ctrlpts.to(dtype=work_dtype, copy=True)
@@ -973,9 +1094,8 @@ def try_project_surface(
     periodic = _is_periodic_surface(p_b, geom_scale, periodic_tol)
     pre_ok = finite_ok & range_ok & (~periodic) & (geom_scale > 0.0).all()
 
-    with torch.inference_mode(False):
-        u_grid = torch.from_numpy(u_grid_np).to(device=device, dtype=work_dtype)
-        v_grid = torch.from_numpy(v_grid_np).to(device=device, dtype=work_dtype)
+    u_grid = grid_cache.u_grid
+    v_grid = grid_cache.v_grid
 
     safe_p_b = torch.where(torch.isfinite(p_b), p_b, torch.zeros_like(p_b))
     safe_x_flat = torch.where(torch.isfinite(x_flat), x_flat, torch.zeros_like(x_flat))
@@ -984,7 +1104,7 @@ def try_project_surface(
         if w_b is None
         else torch.where(torch.isfinite(w_b) & (w_b > 0), w_b, torch.ones_like(w_b))
     )
-    grid_pts = _eval_grid_points(u_axis, v_axis, u_grid, v_grid, safe_p_b, safe_w_b)
+    grid_pts = _eval_grid_points(grid_cache.basis_u, grid_cache.basis_v, safe_p_b, safe_w_b)
     top_k = min(_TOP_K, u_grid.numel() * v_grid.numel())
     u_init, v_init = _select_candidates(safe_x_flat, grid_pts, u_grid, v_grid, shared_geom, top_k)
 
@@ -1086,7 +1206,7 @@ def try_project_surface(
         & torch.isfinite(best_d).all()
         & contact_ok
     )
-    if not bool(ok):
+    if not _check_device_ok(ok, device):
         return None
 
     out_shape = (*batch, m)
@@ -1343,7 +1463,7 @@ def surface_project_pull(
             p_acc = gs.new_zeros((g_b * nu * nv, dim))
             p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
             if shared_geom:
-                gp_out = p_acc.view(1, nu, nv, dim).sum_to_size(p_snap.shape)
+                gp_out = p_acc.reshape(p_snap.shape)
             else:
                 gp_out = p_acc.view(*batch, nu, nv, dim).sum_to_size(p_snap.shape)
     else:
@@ -1367,7 +1487,7 @@ def surface_project_pull(
             p_acc = gs.new_zeros((g_b * nu * nv, dim))
             p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
             if shared_geom:
-                gp_out = p_acc.view(1, nu, nv, dim).sum_to_size(p_snap.shape)
+                gp_out = p_acc.reshape(p_snap.shape)
             else:
                 gp_out = p_acc.view(*batch, nu, nv, dim).sum_to_size(p_snap.shape)
         if ctx.needs_input_grad[2]:
@@ -1384,7 +1504,7 @@ def surface_project_pull(
             w_acc = gs.new_zeros((g_b * nu * nv,))
             w_acc.index_add_(0, gather_ids, gw_loc.reshape(-1))
             if shared_geom:
-                gw_out = w_acc.view(1, nu, nv).sum_to_size(w_snap.shape)
+                gw_out = w_acc.reshape(w_snap.shape)
             else:
                 gw_out = w_acc.view(*batch, nu, nv).sum_to_size(w_snap.shape)
 
@@ -1397,7 +1517,7 @@ def surface_project_pull(
     for g in (grad_u, grad_v, grad_points, grad_dist):
         if g is not None:
             ok = ok & torch.isfinite(g).all()
-    if not bool(ok):
+    if not _check_device_ok(ok, x_snap.device):
         _prepare_surface_diagnostics(ctx, x_snap, p_snap, w_snap, u, v)
         return None
 

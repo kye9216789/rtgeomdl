@@ -433,3 +433,154 @@ def test_plan_weakref_cache_releases():
     del plan
     gc.collect()
     assert ref() is None
+
+
+@pytest.mark.parametrize("pin_offset", [False, True], ids=["exact_pin", "offset_pin"])
+def test_b1_zero_weight_outlier_invariant_torch_and_jax(pin_offset: bool):
+    torch = pytest.importorskip("torch")
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from rtgeomdl.torch import ops_project_fit as tops
+    import rtgeomdl.jax as rtj
+
+    t = np.linspace(0.0, 1.0, 17)
+    if pin_offset:
+        t[0] = 1e-13
+        t[-1] = 1.0 - 1e-13
+    k = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    w = np.ones(17, dtype=np.float64)
+    w[7] = 0.0
+    plan = rt.CurveLsqDiffPlan(t, k, 3, 5, point_weights=w, pin_endpoints=True)
+
+    pts_clean = np.stack([t, t], axis=-1).astype(np.float32)
+    pts_outlier = pts_clean.copy()
+    pts_outlier[7, 0] = 1e6
+    ref_x = plan.solve(pts_clean.astype(np.float64))[:, 0]
+    expected_x = np.array([0.0, 1.0 / 6.0, 0.5, 5.0 / 6.0, 1.0], dtype=np.float64)
+    if not pin_offset:
+        np.testing.assert_allclose(ref_x, expected_x, rtol=1e-12, atol=1e-12)
+
+    tc_clean_in = torch.tensor(pts_clean, requires_grad=True)
+    tc_out_in = torch.tensor(pts_outlier, requires_grad=True)
+    tc_clean = tops.fit_curve_lsq_with_plan(tc_clean_in, plan)
+    tc_out = tops.fit_curve_lsq_with_plan(tc_out_in, plan)
+    torch.testing.assert_close(tc_out, tc_clean, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(tc_out[:, 0].detach().numpy(), ref_x, rtol=1e-6, atol=1e-6)
+    cot_t = torch.arange(1, tc_out.numel() + 1, dtype=torch.float32).reshape_as(tc_out)
+    (g_tc_clean,) = torch.autograd.grad(tc_clean, tc_clean_in, cot_t)
+    (g_tc_out,) = torch.autograd.grad(tc_out, tc_out_in, cot_t)
+    torch.testing.assert_close(g_tc_out, g_tc_clean, rtol=0.0, atol=0.0)
+    assert float(g_tc_out[7].abs().max()) == 0.0
+
+    jx_clean_in = jnp.asarray(pts_clean)
+    jx_out_in = jnp.asarray(pts_outlier)
+    jx_clean = rtj.fit_curve_lsq_with_plan(jx_clean_in, plan)
+    jx_out = rtj.fit_curve_lsq_with_plan(jx_out_in, plan)
+    np.testing.assert_array_equal(np.asarray(jx_out), np.asarray(jx_clean))
+    np.testing.assert_allclose(np.asarray(jx_out)[:, 0], ref_x, rtol=1e-6, atol=1e-6)
+    cot_j = jnp.asarray(cot_t.numpy())
+    _, vjp_clean = jax.vjp(lambda z: rtj.fit_curve_lsq_with_plan(z, plan), jx_clean_in)
+    _, vjp_out = jax.vjp(lambda z: rtj.fit_curve_lsq_with_plan(z, plan), jx_out_in)
+    g_jx_clean = np.asarray(vjp_clean(cot_j)[0])
+    g_jx_out = np.asarray(vjp_out(cot_j)[0])
+    np.testing.assert_array_equal(g_jx_out, g_jx_clean)
+    assert float(np.abs(g_jx_out[7]).max()) == 0.0
+
+
+def test_b1_zero_weight_endpoint_pin_retained():
+    torch = pytest.importorskip("torch")
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from rtgeomdl.torch import ops_project_fit as tops
+    import rtgeomdl.jax as rtj
+
+    t = np.linspace(0.0, 1.0, 17)
+    k = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    w = np.ones(17, dtype=np.float64)
+    w[0] = 0.0
+    w[7] = 0.0
+    plan = rt.CurveLsqDiffPlan(t, k, 3, 5, point_weights=w, pin_endpoints=True)
+    pts = np.stack([t, t], axis=-1).astype(np.float32)
+    pts[0] = [100.0, -50.0]
+    pts[7, 0] = 1e6
+    ref = plan.solve(pts.astype(np.float64))
+
+    tc = tops.fit_curve_lsq_with_plan(torch.tensor(pts), plan).detach().numpy()
+    jx = np.asarray(rtj.fit_curve_lsq_with_plan(jnp.asarray(pts), plan))
+    np.testing.assert_allclose(tc, ref, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(jx, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_b2_jax_warmed_eager_grad_and_jit_no_reupload():
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from rtgeomdl.jax import _device_lsq as jlsq
+    import rtgeomdl.jax as rtj
+
+    t = np.linspace(0.0, 1.0, 17)
+    k = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    plan_c = rt.CurveLsqDiffPlan(t, k, 3, 5, point_weights=np.ones(17, dtype=np.float64))
+    x_c = jnp.ones((17, 2), dtype=dtype)
+    cot = jnp.ones((), dtype=dtype)
+    g_c_fn = jax.grad(lambda z: jnp.sum(rtj.fit_curve_lsq_with_plan(z, plan_c)))
+    jg_c_fn = jax.jit(g_c_fn)
+
+    _ = g_c_fn(x_c)
+    _ = g_c_fn(x_c)
+    _ = jg_c_fn(x_c)
+    _ = jax.vjp(lambda z: jnp.sum(rtj.fit_curve_lsq_with_plan(z, plan_c)), x_c)[1](cot)
+
+    with (
+        patch.object(jlsq.jnp, "asarray", side_effect=AssertionError("unexpected jnp.asarray")),
+        patch.object(jlsq.jax, "device_put", side_effect=AssertionError("unexpected device_put")),
+    ):
+        for _ in range(2):
+            _ = g_c_fn(x_c)
+            _ = jg_c_fn(x_c)
+
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        for _ in range(2):
+            _, vjp_c = jax.vjp(lambda z: jnp.sum(rtj.fit_curve_lsq_with_plan(z, plan_c)), x_c)
+            _ = vjp_c(cot)
+            _ = jg_c_fn(x_c)
+
+    try:
+        with jax.transfer_guard_host_to_device("disallow_explicit"):
+            _ = g_c_fn(x_c)
+    except Exception as exc:
+        assert "[5,17]" not in str(exc), str(exc)
+
+    u = np.linspace(0.0, 1.0, 11)
+    v = np.linspace(0.0, 1.0, 13)
+    ku = np.r_[np.zeros(4), 0.5, np.ones(4)]
+    kv = np.r_[np.zeros(4), 0.5, np.ones(4)]
+    plan_s = rt.SurfaceLsqDiffPlan(u, v, ku, kv, 3, 3, 5, 5)
+    x_s = jnp.ones((11, 13, 3), dtype=dtype)
+    g_s_fn = jax.grad(lambda z: jnp.sum(rtj.fit_surface_lsq_with_plan(z, plan_s)))
+    jg_s_fn = jax.jit(g_s_fn)
+
+    _ = g_s_fn(x_s)
+    _ = jg_s_fn(x_s)
+    _ = jax.vjp(lambda z: jnp.sum(rtj.fit_surface_lsq_with_plan(z, plan_s)), x_s)[1](cot)
+
+    with (
+        patch.object(jlsq.jnp, "asarray", side_effect=AssertionError("unexpected jnp.asarray")),
+        patch.object(jlsq.jax, "device_put", side_effect=AssertionError("unexpected device_put")),
+    ):
+        for _ in range(2):
+            _ = g_s_fn(x_s)
+            _ = jg_s_fn(x_s)
+
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        for _ in range(2):
+            _, vjp_s = jax.vjp(lambda z: jnp.sum(rtj.fit_surface_lsq_with_plan(z, plan_s)), x_s)
+            _ = vjp_s(cot)
+            _ = jg_s_fn(x_s)
+
+    ref_c = weakref.ref(plan_c)
+    ref_s = weakref.ref(plan_s)
+    del g_c_fn, jg_c_fn, vjp_c, g_s_fn, jg_s_fn, vjp_s, plan_c, plan_s
+    gc.collect()
+    assert ref_c() is None
+    assert ref_s() is None

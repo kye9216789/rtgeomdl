@@ -20,6 +20,7 @@ _MISSING = object()
 @dataclass
 class _PlanCache:
     host: Any = _MISSING
+    mask: np.ndarray | None = None
     pinned: Any = None
     devices: dict[tuple[torch.device, torch.dtype], Any] = field(default_factory=dict)
 
@@ -27,6 +28,33 @@ class _PlanCache:
 _CACHE_LOCK = threading.Lock()
 _CURVE_CACHE: weakref.WeakKeyDictionary[CurveLsqDiffPlan, _PlanCache] = weakref.WeakKeyDictionary()
 _SURFACE_CACHE: weakref.WeakKeyDictionary[SurfaceLsqDiffPlan, _PlanCache] = weakref.WeakKeyDictionary()
+
+
+def _curve_active_mask(op: np.ndarray, pinned: tuple[bool, bool]) -> np.ndarray:
+    mask = np.any(op != 0.0, axis=0)
+    pin_start, pin_end = pinned
+    if pin_start:
+        mask[0] = True
+    if pin_end:
+        mask[-1] = True
+    return np.ascontiguousarray(mask, dtype=np.bool_)
+
+
+def _surface_active_mask(
+    op_u: np.ndarray,
+    op_v: np.ndarray,
+    pinned: tuple[tuple[bool, bool], tuple[bool, bool]],
+) -> np.ndarray:
+    mask_u = np.any(op_u != 0.0, axis=0)
+    mask_v = np.any(op_v != 0.0, axis=0)
+    mask = mask_u[:, None] & mask_v[None, :]
+    (u0, u1), (v0, v1) = pinned
+    for active_u, ku in ((u0, 0), (u1, -1)):
+        if active_u:
+            for active_v, kv in ((v0, 0), (v1, -1)):
+                if active_v:
+                    mask[ku, kv] = True
+    return np.ascontiguousarray(mask, dtype=np.bool_)
 
 
 def _upload_operator(arr: np.ndarray, device: torch.device, dtype: torch.dtype) -> Tensor:
@@ -38,6 +66,18 @@ def _upload_operator(arr: np.ndarray, device: torch.device, dtype: torch.dtype) 
             copy=not (arr.flags.c_contiguous and arr.flags.writeable),
         )
         tensor = torch.from_numpy(writable).to(dtype=dtype, device=device)
+        return tensor if device.type == "cuda" else tensor.contiguous()
+
+
+def _upload_mask(mask: np.ndarray, device: torch.device) -> Tensor:
+    with torch.inference_mode(False):
+        writable = np.array(
+            mask,
+            dtype=np.bool_,
+            order="C",
+            copy=not (mask.flags.c_contiguous and mask.flags.writeable),
+        )
+        tensor = torch.from_numpy(writable).to(device=device)
         return tensor if device.type == "cuda" else tensor.contiguous()
 
 
@@ -54,14 +94,16 @@ def _get_curve_operator(
     device: torch.device,
     dtype: torch.dtype,
     max_bytes: int = MAX_OPERATOR_BYTES,
-) -> tuple[Tensor, tuple[bool, bool]] | None:
+) -> tuple[Tensor, Tensor, tuple[bool, bool]] | None:
     if device.type == "meta":
         return None
     if max_bytes != MAX_OPERATOR_BYTES:
         host_op = plan._operator_matrix(max_bytes)
         if host_op is None:
             return None
-        return _upload_operator(host_op, device, dtype), plan._pinned_rows()
+        pinned = plan._pinned_rows()
+        mask_np = _curve_active_mask(host_op, pinned)
+        return _upload_operator(host_op, device, dtype), _upload_mask(mask_np, device), pinned
 
     key = (device, dtype)
     with _CACHE_LOCK:
@@ -72,19 +114,24 @@ def _get_curve_operator(
         if entry.host is _MISSING:
             entry.host = plan._operator_matrix(max_bytes)
             entry.pinned = plan._pinned_rows()
-        if entry.host is None:
+            if entry.host is not None:
+                entry.mask = _curve_active_mask(entry.host, entry.pinned)
+        if entry.host is None or entry.mask is None:
             return None
         cached = entry.devices.get(key)
         if cached is not None:
-            return cached, entry.pinned
+            op_cached, mask_cached = cached
+            return op_cached, mask_cached, entry.pinned
         host_op = entry.host
+        mask_np = entry.mask
         pinned = entry.pinned
 
     uploaded = _upload_operator(host_op, device, dtype)
-    if _can_cache_device_tensor(uploaded):
+    uploaded_mask = _upload_mask(mask_np, device)
+    if _can_cache_device_tensor(uploaded) and _can_cache_device_tensor(uploaded_mask):
         with _CACHE_LOCK:
-            entry.devices.setdefault(key, uploaded)
-    return uploaded, pinned
+            entry.devices.setdefault(key, (uploaded, uploaded_mask))
+    return uploaded, uploaded_mask, pinned
 
 
 def _get_surface_operators(
@@ -92,7 +139,7 @@ def _get_surface_operators(
     device: torch.device,
     dtype: torch.dtype,
     max_axis_bytes: int = MAX_OPERATOR_BYTES,
-) -> tuple[tuple[Tensor, Tensor], tuple[tuple[bool, bool], tuple[bool, bool]]] | None:
+) -> tuple[tuple[Tensor, Tensor], Tensor, tuple[tuple[bool, bool], tuple[bool, bool]]] | None:
     if device.type == "meta":
         return None
     if max_axis_bytes != MAX_OPERATOR_BYTES:
@@ -100,9 +147,12 @@ def _get_surface_operators(
         if host_ops is None:
             return None
         op_u, op_v = host_ops
+        pinned = plan._pinned_rows()
+        mask_np = _surface_active_mask(op_u, op_v, pinned)
         return (
             (_upload_operator(op_u, device, dtype), _upload_operator(op_v, device, dtype)),
-            plan._pinned_rows(),
+            _upload_mask(mask_np, device),
+            pinned,
         )
 
     key = (device, dtype)
@@ -114,25 +164,37 @@ def _get_surface_operators(
         if entry.host is _MISSING:
             entry.host = plan._operator_matrices(max_axis_bytes)
             entry.pinned = plan._pinned_rows()
-        if entry.host is None:
+            if entry.host is not None:
+                entry.mask = _surface_active_mask(entry.host[0], entry.host[1], entry.pinned)
+        if entry.host is None or entry.mask is None:
             return None
         cached = entry.devices.get(key)
         if cached is not None:
-            return cached, entry.pinned
+            ops_cached, mask_cached = cached
+            return ops_cached, mask_cached, entry.pinned
         op_u_np, op_v_np = entry.host
+        mask_np = entry.mask
         pinned = entry.pinned
 
     op_u = _upload_operator(op_u_np, device, dtype)
     op_v = _upload_operator(op_v_np, device, dtype)
-    if _can_cache_device_tensor(op_u) and _can_cache_device_tensor(op_v):
+    uploaded_mask = _upload_mask(mask_np, device)
+    if (
+        _can_cache_device_tensor(op_u)
+        and _can_cache_device_tensor(op_v)
+        and _can_cache_device_tensor(uploaded_mask)
+    ):
         with _CACHE_LOCK:
-            entry.devices.setdefault(key, (op_u, op_v))
-    return (op_u, op_v), pinned
+            entry.devices.setdefault(key, ((op_u, op_v), uploaded_mask))
+    return (op_u, op_v), uploaded_mask, pinned
 
 
-def _center_scale_curve(x: Tensor) -> tuple[Tensor, Tensor]:
-    lo = x.amin(dim=-2, keepdim=True)
-    hi = x.amax(dim=-2, keepdim=True)
+def _center_scale_curve(x: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    mask_b = mask.unsqueeze(-1)
+    pos_inf = torch.full_like(x, float("inf"))
+    neg_inf = torch.full_like(x, float("-inf"))
+    lo = torch.where(mask_b, x, pos_inf).amin(dim=-2, keepdim=True)
+    hi = torch.where(mask_b, x, neg_inf).amax(dim=-2, keepdim=True)
     center = 0.5 * lo + 0.5 * hi
     half_span = (0.5 * hi - 0.5 * lo).amax(dim=-1, keepdim=True)
     scale = torch.where(
@@ -140,13 +202,16 @@ def _center_scale_curve(x: Tensor) -> tuple[Tensor, Tensor]:
         half_span,
         torch.ones_like(half_span),
     )
-    return center, scale
+    return center, scale, mask_b
 
 
-def _center_scale_surface(x: Tensor) -> tuple[Tensor, Tensor]:
+def _center_scale_surface(x: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     flat = x.reshape(*x.shape[:-3], x.shape[-3] * x.shape[-2], x.shape[-1])
-    lo = flat.amin(dim=-2, keepdim=True)
-    hi = flat.amax(dim=-2, keepdim=True)
+    mask_flat = mask.reshape(-1, 1)
+    pos_inf = torch.full_like(flat, float("inf"))
+    neg_inf = torch.full_like(flat, float("-inf"))
+    lo = torch.where(mask_flat, flat, pos_inf).amin(dim=-2, keepdim=True)
+    hi = torch.where(mask_flat, flat, neg_inf).amax(dim=-2, keepdim=True)
     center = (0.5 * lo + 0.5 * hi).unsqueeze(-2)
     half_span = (0.5 * hi - 0.5 * lo).amax(dim=-1, keepdim=True).unsqueeze(-2)
     scale = torch.where(
@@ -154,7 +219,7 @@ def _center_scale_surface(x: Tensor) -> tuple[Tensor, Tensor]:
         half_span,
         torch.ones_like(half_span),
     )
-    return center, scale
+    return center, scale, mask.unsqueeze(-1)
 
 
 def _matmul_surface(op_u: Tensor, op_v: Tensor, x: Tensor) -> Tensor:
@@ -205,13 +270,15 @@ class _DeviceCurveLsqFn(torch.autograd.Function):
         ctx: Any,
         points: Tensor,
         op: Tensor,
+        mask: Tensor,
         pinned: tuple[bool, bool],
         out_dtype: torch.dtype,
     ) -> Tensor:
         work_dtype = op.dtype
         x = points if points.dtype == work_dtype else points.to(dtype=work_dtype)
-        center, scale = _center_scale_curve(x)
-        norm = (x - center) / scale
+        center, scale, mask_b = _center_scale_curve(x, mask)
+        x_clean = torch.where(mask_b, x, center)
+        norm = (x_clean - center) / scale
         out = torch.matmul(op, norm) * scale + center
         out = _restore_curve_pins(out, x, pinned)
         ctx.op = op
@@ -220,14 +287,14 @@ class _DeviceCurveLsqFn(torch.autograd.Function):
         return out if out.dtype == out_dtype else out.to(dtype=out_dtype)
 
     @staticmethod
-    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None, None]:
+    def backward(ctx: Any, grad_ctrlpts: Tensor) -> tuple[Tensor | None, None, None, None, None]:
         if not ctx.needs_input_grad[0]:
-            return None, None, None, None
+            return None, None, None, None, None
         g = grad_ctrlpts if grad_ctrlpts.dtype == ctx.work_dtype else grad_ctrlpts.to(dtype=ctx.work_dtype)
         gq = torch.matmul(ctx.op.mT, g)
         if gq.dtype != ctx.in_dtype:
             gq = gq.to(dtype=ctx.in_dtype)
-        return gq, None, None, None
+        return gq, None, None, None, None
 
 
 class _DeviceSurfaceLsqFn(torch.autograd.Function):
@@ -237,13 +304,15 @@ class _DeviceSurfaceLsqFn(torch.autograd.Function):
         grid: Tensor,
         op_u: Tensor,
         op_v: Tensor,
+        mask: Tensor,
         pinned: tuple[tuple[bool, bool], tuple[bool, bool]],
         out_dtype: torch.dtype,
     ) -> Tensor:
         work_dtype = op_u.dtype
         x = grid if grid.dtype == work_dtype else grid.to(dtype=work_dtype)
-        center, scale = _center_scale_surface(x)
-        norm = (x - center) / scale
+        center, scale, mask_b = _center_scale_surface(x, mask)
+        x_clean = torch.where(mask_b, x, center)
+        norm = (x_clean - center) / scale
         out = _matmul_surface(op_u, op_v, norm) * scale + center
         out = _restore_surface_pins(out, x, pinned)
         ctx.op_u = op_u
@@ -255,14 +324,14 @@ class _DeviceSurfaceLsqFn(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx: Any, grad_ctrlpts: Tensor
-    ) -> tuple[Tensor | None, None, None, None, None]:
+    ) -> tuple[Tensor | None, None, None, None, None, None]:
         if not ctx.needs_input_grad[0]:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         g = grad_ctrlpts if grad_ctrlpts.dtype == ctx.work_dtype else grad_ctrlpts.to(dtype=ctx.work_dtype)
         gq = _matmul_surface(ctx.op_u.mT, ctx.op_v.mT, g)
         if gq.dtype != ctx.in_dtype:
             gq = gq.to(dtype=ctx.in_dtype)
-        return gq, None, None, None, None
+        return gq, None, None, None, None, None
 
 
 def try_fit_curve_lsq_device(points: Tensor, plan: CurveLsqDiffPlan) -> Tensor | None:
@@ -277,8 +346,8 @@ def try_fit_curve_lsq_device(points: Tensor, plan: CurveLsqDiffPlan) -> Tensor |
     resolved = _get_curve_operator(plan, points.device, work_dtype)
     if resolved is None:
         return None
-    op, pinned = resolved
-    return _DeviceCurveLsqFn.apply(points, op, pinned, out_dtype)
+    op, mask, pinned = resolved
+    return _DeviceCurveLsqFn.apply(points, op, mask, pinned, out_dtype)
 
 
 def try_fit_surface_lsq_device(grid: Tensor, plan: SurfaceLsqDiffPlan) -> Tensor | None:
@@ -294,5 +363,5 @@ def try_fit_surface_lsq_device(grid: Tensor, plan: SurfaceLsqDiffPlan) -> Tensor
     resolved = _get_surface_operators(plan, grid.device, work_dtype)
     if resolved is None:
         return None
-    (op_u, op_v), pinned = resolved
-    return _DeviceSurfaceLsqFn.apply(grid, op_u, op_v, pinned, out_dtype)
+    (op_u, op_v), mask, pinned = resolved
+    return _DeviceSurfaceLsqFn.apply(grid, op_u, op_v, mask, pinned, out_dtype)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import threading
 from typing import Any
@@ -19,53 +20,228 @@ _MISSING = object()
 @dataclass
 class _JaxPlanCache:
     host: Any = _MISSING
+    mask: np.ndarray | None = None
     pinned: Any = None
     typed: dict[Any, Any] = field(default_factory=dict)
-    devices: dict[tuple[Any, Any], Any] = field(default_factory=dict)
+    devices: dict[tuple[Any, Any], Callable[[jax.Array], jax.Array]] = field(default_factory=dict)
 
 
-def _resolve_curve_array(
+def _curve_active_mask(op: np.ndarray, pinned: tuple[bool, bool]) -> np.ndarray:
+    mask = np.any(op != 0.0, axis=0)
+    pin_start, pin_end = pinned
+    if pin_start:
+        mask[0] = True
+    if pin_end:
+        mask[-1] = True
+    return np.ascontiguousarray(mask, dtype=np.bool_)
+
+
+def _surface_active_mask(
+    op_u: np.ndarray,
+    op_v: np.ndarray,
+    pinned: tuple[tuple[bool, bool], tuple[bool, bool]],
+) -> np.ndarray:
+    mask_u = np.any(op_u != 0.0, axis=0)
+    mask_v = np.any(op_v != 0.0, axis=0)
+    mask = mask_u[:, None] & mask_v[None, :]
+    (u0, u1), (v0, v1) = pinned
+    for active_u, ku in ((u0, 0), (u1, -1)):
+        if active_u:
+            for active_v, kv in ((v0, 0), (v1, -1)):
+                if active_v:
+                    mask[ku, kv] = True
+    return np.ascontiguousarray(mask, dtype=np.bool_)
+
+
+def _default_device() -> Any:
+    configured = jax.config.jax_default_device
+    if configured is not None:
+        return configured
+    return jax.devices()[0]
+
+
+def _make_curve_apply(
+    op_arr: jax.Array,
+    mask_arr: jax.Array,
+    pinned: tuple[bool, bool],
+) -> Callable[[jax.Array], jax.Array]:
+    @jax.jit
+    def _fwd(x: jax.Array) -> jax.Array:
+        center, scale, mask_b = _center_scale_curve(x, mask_arr)
+        x_clean = jnp.where(mask_b, x, center)
+        norm = (x_clean - center) / scale
+        out = jnp.matmul(op_arr, norm) * scale + center
+        return _restore_curve_pins(out, x, pinned)
+
+    @jax.jit
+    def _tan(tx: jax.Array) -> jax.Array:
+        return jnp.matmul(op_arr, tx)
+
+    @jax.custom_jvp
+    def _apply(x: jax.Array) -> jax.Array:
+        return _fwd(x)
+
+    @_apply.defjvp
+    def _apply_jvp(
+        primals: tuple[jax.Array], tangents: tuple[jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+        (x,) = primals
+        (tx,) = tangents
+        return _fwd(x), _tan(tx)
+
+    return _apply
+
+
+def _make_curve_apply_unplaced(
+    op_np: np.ndarray,
+    mask_np: np.ndarray,
+    pinned: tuple[bool, bool],
+    work_dtype: Any,
+) -> Callable[[jax.Array], jax.Array]:
+    @jax.custom_jvp
+    def _apply(x: jax.Array) -> jax.Array:
+        op_arr = jnp.asarray(op_np, dtype=work_dtype)
+        mask_arr = jnp.asarray(mask_np, dtype=jnp.bool_)
+        center, scale, mask_b = _center_scale_curve(x, mask_arr)
+        x_clean = jnp.where(mask_b, x, center)
+        norm = (x_clean - center) / scale
+        out = jnp.matmul(op_arr, norm) * scale + center
+        return _restore_curve_pins(out, x, pinned)
+
+    @_apply.defjvp
+    def _apply_jvp(
+        primals: tuple[jax.Array], tangents: tuple[jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+        (x,) = primals
+        (tx,) = tangents
+        op_arr = jnp.asarray(op_np, dtype=work_dtype)
+        return _apply(x), jnp.matmul(op_arr, tx)
+
+    return _apply
+
+
+def _make_surface_apply(
+    op_u_arr: jax.Array,
+    op_v_arr: jax.Array,
+    mask_arr: jax.Array,
+    pinned: tuple[tuple[bool, bool], tuple[bool, bool]],
+) -> Callable[[jax.Array], jax.Array]:
+    @jax.jit
+    def _fwd(x: jax.Array) -> jax.Array:
+        center, scale, mask_b = _center_scale_surface(x, mask_arr)
+        x_clean = jnp.where(mask_b, x, center)
+        norm = (x_clean - center) / scale
+        out = _matmul_surface(op_u_arr, op_v_arr, norm) * scale + center
+        return _restore_surface_pins(out, x, pinned)
+
+    @jax.jit
+    def _tan(tx: jax.Array) -> jax.Array:
+        return _matmul_surface(op_u_arr, op_v_arr, tx)
+
+    @jax.custom_jvp
+    def _apply(x: jax.Array) -> jax.Array:
+        return _fwd(x)
+
+    @_apply.defjvp
+    def _apply_jvp(
+        primals: tuple[jax.Array], tangents: tuple[jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+        (x,) = primals
+        (tx,) = tangents
+        return _fwd(x), _tan(tx)
+
+    return _apply
+
+
+def _make_surface_apply_unplaced(
+    op_u_np: np.ndarray,
+    op_v_np: np.ndarray,
+    mask_np: np.ndarray,
+    pinned: tuple[tuple[bool, bool], tuple[bool, bool]],
+    work_dtype: Any,
+) -> Callable[[jax.Array], jax.Array]:
+    @jax.custom_jvp
+    def _apply(x: jax.Array) -> jax.Array:
+        op_u = jnp.asarray(op_u_np, dtype=work_dtype)
+        op_v = jnp.asarray(op_v_np, dtype=work_dtype)
+        mask_arr = jnp.asarray(mask_np, dtype=jnp.bool_)
+        center, scale, mask_b = _center_scale_surface(x, mask_arr)
+        x_clean = jnp.where(mask_b, x, center)
+        norm = (x_clean - center) / scale
+        out = _matmul_surface(op_u, op_v, norm) * scale + center
+        return _restore_surface_pins(out, x, pinned)
+
+    @_apply.defjvp
+    def _apply_jvp(
+        primals: tuple[jax.Array], tangents: tuple[jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+        (x,) = primals
+        (tx,) = tangents
+        op_u = jnp.asarray(op_u_np, dtype=work_dtype)
+        op_v = jnp.asarray(op_v_np, dtype=work_dtype)
+        return _apply(x), _matmul_surface(op_u, op_v, tx)
+
+    return _apply
+
+
+def _resolve_curve_apply(
     entry: _JaxPlanCache | None,
     op_np: np.ndarray,
+    mask_np: np.ndarray,
+    pinned: tuple[bool, bool],
     points: jax.Array,
     work_dtype: Any,
-) -> np.ndarray | jax.Array:
-    if entry is None or isinstance(points, jax.core.Tracer):
-        return op_np
-    target_device = points.device
-    key = (target_device, np.dtype(work_dtype))
+) -> Callable[[jax.Array], jax.Array]:
+    if entry is None:
+        return _make_curve_apply_unplaced(op_np, mask_np, pinned, work_dtype)
+    dt = np.dtype(work_dtype)
+    target_device = _default_device() if isinstance(points, jax.core.Tracer) else points.device
+    key = (target_device, dt)
     with _CACHE_LOCK:
         cached = entry.devices.get(key)
     if cached is not None:
         return cached
-    arr = jax.device_put(op_np, device=target_device)
-    if not isinstance(arr, jax.core.Tracer):
-        with _CACHE_LOCK:
-            entry.devices.setdefault(key, arr)
-    return arr
+    op_arr = jax.device_put(op_np, device=target_device)
+    mask_arr = jax.device_put(mask_np, device=target_device)
+    if isinstance(op_arr, jax.core.Tracer) or isinstance(mask_arr, jax.core.Tracer):
+        return _make_curve_apply_unplaced(op_np, mask_np, pinned, work_dtype)
+    resolved_key = (op_arr.device, dt)
+    fn = _make_curve_apply(op_arr, mask_arr, pinned)
+    with _CACHE_LOCK:
+        return entry.devices.setdefault(resolved_key, fn)
 
 
-def _resolve_surface_arrays(
+def _resolve_surface_apply(
     entry: _JaxPlanCache | None,
     op_u_np: np.ndarray,
     op_v_np: np.ndarray,
+    mask_np: np.ndarray,
+    pinned: tuple[tuple[bool, bool], tuple[bool, bool]],
     grid: jax.Array,
     work_dtype: Any,
-) -> tuple[np.ndarray | jax.Array, np.ndarray | jax.Array]:
-    if entry is None or isinstance(grid, jax.core.Tracer):
-        return op_u_np, op_v_np
-    target_device = grid.device
-    key = (target_device, np.dtype(work_dtype))
+) -> Callable[[jax.Array], jax.Array]:
+    if entry is None:
+        return _make_surface_apply_unplaced(op_u_np, op_v_np, mask_np, pinned, work_dtype)
+    dt = np.dtype(work_dtype)
+    target_device = _default_device() if isinstance(grid, jax.core.Tracer) else grid.device
+    key = (target_device, dt)
     with _CACHE_LOCK:
         cached = entry.devices.get(key)
     if cached is not None:
         return cached
-    op_u = jax.device_put(op_u_np, device=target_device)
-    op_v = jax.device_put(op_v_np, device=target_device)
-    if not isinstance(op_u, jax.core.Tracer) and not isinstance(op_v, jax.core.Tracer):
-        with _CACHE_LOCK:
-            entry.devices.setdefault(key, (op_u, op_v))
-    return op_u, op_v
+    op_u_arr = jax.device_put(op_u_np, device=target_device)
+    op_v_arr = jax.device_put(op_v_np, device=target_device)
+    mask_arr = jax.device_put(mask_np, device=target_device)
+    if (
+        isinstance(op_u_arr, jax.core.Tracer)
+        or isinstance(op_v_arr, jax.core.Tracer)
+        or isinstance(mask_arr, jax.core.Tracer)
+    ):
+        return _make_surface_apply_unplaced(op_u_np, op_v_np, mask_np, pinned, work_dtype)
+    resolved_key = (op_u_arr.device, dt)
+    fn = _make_surface_apply(op_u_arr, op_v_arr, mask_arr, pinned)
+    with _CACHE_LOCK:
+        return entry.devices.setdefault(resolved_key, fn)
 
 
 _CACHE_LOCK = threading.Lock()
@@ -81,13 +257,14 @@ def _get_curve_operator_np(
     plan: CurveLsqDiffPlan,
     dtype: Any,
     max_bytes: int = MAX_OPERATOR_BYTES,
-) -> tuple[_JaxPlanCache | None, np.ndarray, tuple[bool, bool]] | None:
+) -> tuple[_JaxPlanCache | None, np.ndarray, np.ndarray, tuple[bool, bool]] | None:
     dt = np.dtype(dtype)
     if max_bytes != MAX_OPERATOR_BYTES:
         host_op = plan._operator_matrix(max_bytes)
         if host_op is None:
             return None
-        return None, np.ascontiguousarray(host_op, dtype=dt), plan._pinned_rows()
+        pinned = plan._pinned_rows()
+        return None, np.ascontiguousarray(host_op, dtype=dt), _curve_active_mask(host_op, pinned), pinned
 
     with _CACHE_LOCK:
         entry = _CURVE_CACHE.get(plan)
@@ -97,30 +274,39 @@ def _get_curve_operator_np(
         if entry.host is _MISSING:
             entry.host = plan._operator_matrix(max_bytes)
             entry.pinned = plan._pinned_rows()
-        if entry.host is None:
+            if entry.host is not None:
+                entry.mask = _curve_active_mask(entry.host, entry.pinned)
+        if entry.host is None or entry.mask is None:
             return None
         cached = entry.typed.get(dt)
         if cached is None:
             cached = np.ascontiguousarray(entry.host, dtype=dt)
             entry.typed[dt] = cached
-        return entry, cached, entry.pinned
+        return entry, cached, entry.mask, entry.pinned
 
 
 def _get_surface_operators_np(
     plan: SurfaceLsqDiffPlan,
     dtype: Any,
     max_axis_bytes: int = MAX_OPERATOR_BYTES,
-) -> tuple[_JaxPlanCache | None, tuple[np.ndarray, np.ndarray], tuple[tuple[bool, bool], tuple[bool, bool]]] | None:
+) -> tuple[
+    _JaxPlanCache | None,
+    tuple[np.ndarray, np.ndarray],
+    np.ndarray,
+    tuple[tuple[bool, bool], tuple[bool, bool]],
+] | None:
     dt = np.dtype(dtype)
     if max_axis_bytes != MAX_OPERATOR_BYTES:
         host_ops = plan._operator_matrices(max_axis_bytes)
         if host_ops is None:
             return None
         op_u, op_v = host_ops
+        pinned = plan._pinned_rows()
         return (
             None,
             (np.ascontiguousarray(op_u, dtype=dt), np.ascontiguousarray(op_v, dtype=dt)),
-            plan._pinned_rows(),
+            _surface_active_mask(op_u, op_v, pinned),
+            pinned,
         )
 
     with _CACHE_LOCK:
@@ -131,32 +317,40 @@ def _get_surface_operators_np(
         if entry.host is _MISSING:
             entry.host = plan._operator_matrices(max_axis_bytes)
             entry.pinned = plan._pinned_rows()
-        if entry.host is None:
+            if entry.host is not None:
+                entry.mask = _surface_active_mask(entry.host[0], entry.host[1], entry.pinned)
+        if entry.host is None or entry.mask is None:
             return None
         cached = entry.typed.get(dt)
         if cached is None:
             op_u, op_v = entry.host
             cached = (np.ascontiguousarray(op_u, dtype=dt), np.ascontiguousarray(op_v, dtype=dt))
             entry.typed[dt] = cached
-        return entry, cached, entry.pinned
+        return entry, cached, entry.mask, entry.pinned
 
 
-def _center_scale_curve(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    lo = jnp.min(x, axis=-2, keepdims=True)
-    hi = jnp.max(x, axis=-2, keepdims=True)
+def _center_scale_curve(
+    x: jax.Array, mask: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    mask_b = mask.reshape((1,) * (x.ndim - 2) + (mask.shape[0], 1))
+    lo = jnp.min(jnp.where(mask_b, x, jnp.inf), axis=-2, keepdims=True)
+    hi = jnp.max(jnp.where(mask_b, x, -jnp.inf), axis=-2, keepdims=True)
     center = 0.5 * lo + 0.5 * hi
     half_span = jnp.max(0.5 * hi - 0.5 * lo, axis=-1, keepdims=True)
     scale = jnp.where((half_span > 0) & jnp.isfinite(half_span), half_span, 1.0)
-    return center, scale
+    return center, scale, mask_b
 
 
-def _center_scale_surface(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    lo = jnp.min(x, axis=(-3, -2), keepdims=True)
-    hi = jnp.max(x, axis=(-3, -2), keepdims=True)
+def _center_scale_surface(
+    x: jax.Array, mask: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    mask_b = mask.reshape((1,) * (x.ndim - 3) + (mask.shape[0], mask.shape[1], 1))
+    lo = jnp.min(jnp.where(mask_b, x, jnp.inf), axis=(-3, -2), keepdims=True)
+    hi = jnp.max(jnp.where(mask_b, x, -jnp.inf), axis=(-3, -2), keepdims=True)
     center = 0.5 * lo + 0.5 * hi
     half_span = jnp.max(0.5 * hi - 0.5 * lo, axis=-1, keepdims=True)
     scale = jnp.where((half_span > 0) & jnp.isfinite(half_span), half_span, 1.0)
-    return center, scale
+    return center, scale, mask_b
 
 
 def _matmul_surface(op_u: jax.Array, op_v: jax.Array, x: jax.Array) -> jax.Array:
@@ -210,28 +404,10 @@ def try_fit_curve_lsq_jax(
     resolved = _get_curve_operator_np(plan, work_dtype)
     if resolved is None:
         return None
-    entry, op_np, pinned = resolved
-    op_const = _resolve_curve_array(entry, op_np, points, work_dtype)
+    entry, op_np, mask_np, pinned = resolved
+    apply_fn = _resolve_curve_apply(entry, op_np, mask_np, pinned, points, work_dtype)
     x_work = points if points.dtype == work_dtype else points.astype(work_dtype)
-
-    @jax.custom_jvp
-    def _apply(x: jax.Array) -> jax.Array:
-        op_arr = jnp.asarray(op_const, dtype=work_dtype)
-        center, scale = _center_scale_curve(x)
-        norm = (x - center) / scale
-        out = jnp.matmul(op_arr, norm) * scale + center
-        return _restore_curve_pins(out, x, pinned)
-
-    @_apply.defjvp
-    def _apply_jvp(
-        primals: tuple[jax.Array], tangents: tuple[jax.Array]
-    ) -> tuple[jax.Array, jax.Array]:
-        (x,) = primals
-        (tx,) = tangents
-        op_arr = jnp.asarray(op_const, dtype=work_dtype)
-        return _apply(x), jnp.matmul(op_arr, tx)
-
-    out = _apply(x_work)
+    out = apply_fn(x_work)
     return out if out.dtype == out_dtype else out.astype(out_dtype)
 
 
@@ -249,28 +425,8 @@ def try_fit_surface_lsq_jax(
     resolved = _get_surface_operators_np(plan, work_dtype)
     if resolved is None:
         return None
-    entry, (op_u_np, op_v_np), pinned = resolved
-    op_u_const, op_v_const = _resolve_surface_arrays(entry, op_u_np, op_v_np, grid, work_dtype)
+    entry, (op_u_np, op_v_np), mask_np, pinned = resolved
+    apply_fn = _resolve_surface_apply(entry, op_u_np, op_v_np, mask_np, pinned, grid, work_dtype)
     x_work = grid if grid.dtype == work_dtype else grid.astype(work_dtype)
-
-    @jax.custom_jvp
-    def _apply(x: jax.Array) -> jax.Array:
-        op_u = jnp.asarray(op_u_const, dtype=work_dtype)
-        op_v = jnp.asarray(op_v_const, dtype=work_dtype)
-        center, scale = _center_scale_surface(x)
-        norm = (x - center) / scale
-        out = _matmul_surface(op_u, op_v, norm) * scale + center
-        return _restore_surface_pins(out, x, pinned)
-
-    @_apply.defjvp
-    def _apply_jvp(
-        primals: tuple[jax.Array], tangents: tuple[jax.Array]
-    ) -> tuple[jax.Array, jax.Array]:
-        (x,) = primals
-        (tx,) = tangents
-        op_u = jnp.asarray(op_u_const, dtype=work_dtype)
-        op_v = jnp.asarray(op_v_const, dtype=work_dtype)
-        return _apply(x), _matmul_surface(op_u, op_v, tx)
-
-    out = _apply(x_work)
+    out = apply_fn(x_work)
     return out if out.dtype == out_dtype else out.astype(out_dtype)

@@ -525,3 +525,111 @@ def test_higher_order_and_nonfinite_backward_rejected(monkeypatch: pytest.Monkey
         torch.autograd.grad(dist.sum(), targets, create_graph=True)
     with pytest.raises(Exception, match="non-finite"):
         torch.autograd.grad(dist, targets, torch.full_like(dist, float("nan")))
+
+
+def test_b3_grid_cache_and_capture_zero_host_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rtgeomdl.torch import _surface_project as sp
+
+    monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+    ku, kv, ctrl, w = _build_surface(3, 3, 5, 5, rational=True, dtype=F64)
+    targets = torch.cat(list(_region_targets(F64).values()), dim=0).requires_grad_(True)
+
+    ref_u, ref_v, ref_p, ref_d = ops.project_surface(targets, ctrl, ku, kv, 3, 3, w)
+    ref_grads = torch.autograd.grad(
+        ref_u.sum() + ref_v.sum() + ref_p.sum() + ref_d.sum(), (targets, ctrl, w)
+    )
+
+    with (
+        patch.object(sp, "_choose_grid_samples", side_effect=AssertionError("grid rebuilt")),
+        patch.object(sp.torch, "from_numpy", side_effect=AssertionError("unexpected from_numpy")),
+        patch.object(sp.torch, "tensor", side_effect=AssertionError("unexpected torch.tensor")),
+        patch.object(sp._AxisBasis, "dense_0", side_effect=AssertionError("basis rebuilt")),
+        patch.object(sp, "_is_stream_capturing", return_value=True),
+    ):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            u, v, p, d = ops.project_surface(targets, ctrl, ku, kv, 3, 3, w)
+            got_grads = torch.autograd.grad(
+                u.sum() + v.sum() + p.sum() + d.sum(), (targets, ctrl, w)
+            )
+    op_counts = {e.key: e.count for e in prof.key_averages()}
+    assert op_counts.get("aten::_local_scalar_dense", 0) == 0, op_counts
+    assert op_counts.get("aten::item", 0) == 0, op_counts
+    assert op_counts.get("aten::lift_fresh", 0) == 0, op_counts
+    for got, want in zip((u, v, p, d), (ref_u, ref_v, ref_p, ref_d), strict=True):
+        torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+    for got, want in zip(got_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+
+    with (
+        patch.object(sp, "_choose_grid_samples", side_effect=AssertionError("grid rebuilt")),
+        patch.object(sp.torch, "from_numpy", side_effect=AssertionError("unexpected from_numpy")),
+        patch.object(sp.torch, "tensor", side_effect=AssertionError("unexpected torch.tensor")),
+        patch.object(sp._AxisBasis, "dense_0", side_effect=AssertionError("basis rebuilt")),
+    ):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof_checked:
+            u2, v2, p2, d2 = ops.project_surface(targets, ctrl, ku, kv, 3, 3, w)
+            _ = torch.autograd.grad(
+                u2.sum() + v2.sum() + p2.sum() + d2.sum(), (targets, ctrl, w)
+            )
+    checked_counts = {e.key: e.count for e in prof_checked.key_averages()}
+    assert checked_counts.get("aten::_local_scalar_dense", 0) <= 2, checked_counts
+
+
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("extra_singletons", [2, 3])
+def test_b4_shared_surface_multi_singleton_axes(
+    rational: bool,
+    extra_singletons: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ku = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    kv = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    p_base = np.array(
+        [[[i, j, 0.0] for j in range(2)] for i in range(2)],
+        dtype=np.float64,
+    )
+    p_shape = (*([1] * extra_singletons), 2, 2, 3)
+    w_shape = (*([1] * extra_singletons), 2, 2)
+    t_shape = (*([1] * extra_singletons), 1, 3)
+    t_base = np.array([0.3, 0.4, 0.1], dtype=np.float64).reshape(t_shape)
+
+    def run(use_device: bool):
+        p = torch.tensor(p_base.reshape(p_shape), dtype=F64, requires_grad=True)
+        w = torch.ones(w_shape, dtype=F64, requires_grad=True) if rational else None
+        t = torch.tensor(t_base, dtype=F64, requires_grad=True)
+        with monkeypatch.context() as m:
+            m.setattr(ops, "_surface_projection_device", lambda _: use_device)
+            if use_device:
+                with patch.object(
+                    ops, "_host_project_surface_forward", side_effect=AssertionError("unexpected host forward")
+                ), patch.object(
+                    ops, "_host_project_surface_backward", side_effect=AssertionError("unexpected host backward")
+                ):
+                    d = ops.project_surface_distance(t, p, ku, kv, 1, 1, w)
+                    full = ops.project_surface(t, p, ku, kv, 1, 1, w)
+                    inputs = (t, p, w) if w is not None else (t, p)
+                    g_dist = torch.autograd.grad(d.sum(), inputs)
+                    g_full = torch.autograd.grad(
+                        full[0].sum() + full[1].sum() + full[2].sum() + full[3].sum(), inputs
+                    )
+            else:
+                d = ops.project_surface_distance(t, p, ku, kv, 1, 1, w)
+                full = ops.project_surface(t, p, ku, kv, 1, 1, w)
+                inputs = (t, p, w) if w is not None else (t, p)
+                g_dist = torch.autograd.grad(d.sum(), inputs)
+                g_full = torch.autograd.grad(
+                    full[0].sum() + full[1].sum() + full[2].sum() + full[3].sum(), inputs
+                )
+        return (d, *full), g_dist, g_full
+
+    ref_out, ref_gd, ref_gf = run(False)
+    dev_out, dev_gd, dev_gf = run(True)
+    for got, want in zip(dev_out, ref_out, strict=True):
+        assert got.shape == want.shape
+        torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
+    for got, want in zip(dev_gd, ref_gd, strict=True):
+        assert got.shape == want.shape
+        torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
+    for got, want in zip(dev_gf, ref_gf, strict=True):
+        assert got.shape == want.shape
+        torch.testing.assert_close(got, want, atol=1e-9, rtol=1e-9)
