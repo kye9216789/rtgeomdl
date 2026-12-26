@@ -5,6 +5,7 @@ import math
 import numpy as np
 
 from rtgeomdl._core import (
+    DomainError,
     NurbsCurve,
     _project_curve_vjp_saved,
     _project_curve_distance_vjp_saved,
@@ -67,6 +68,18 @@ def extract_banded_basis(
     basis_vals = np.stack(vals_list, axis=1)
     assert col_indices is not None
     return col_indices, basis_vals, n_ctrl
+
+
+def extract_surface_v_basis(
+    knots: np.ndarray, degree: int, vs: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, int]:
+    try:
+        return extract_banded_basis(knots, degree, vs)
+    except DomainError as exc:
+        message = str(exc)
+        if not message.startswith("parameter u = "):
+            raise
+        raise DomainError(message.replace("parameter u = ", "parameter v = ", 1)) from None
 
 
 def build_dense_basis_chunk(

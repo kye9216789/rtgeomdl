@@ -199,7 +199,7 @@ fn test_constructor_validation_and_accessors() {
     ));
     assert!(matches!(
         s.eval(0.5, 1.1),
-        Err(NurbsError::ParameterOutOfDomain { .. })
+        Err(NurbsError::ParameterVOutOfDomain { .. })
     ));
 }
 
@@ -815,6 +815,36 @@ fn empty_grid_checks_remaining_axis_after_output_length() {
     ));
     assert!(matches!(
         s.eval_grid(&[], &[4.0, f64::NAN, 6.0]),
-        Err(NurbsError::ParameterOutOfDomain { u, start: 3.0, end: 5.0 }) if u.is_nan()
+        Err(NurbsError::ParameterVOutOfDomain { v, start: 3.0, end: 5.0 }) if v.is_nan()
     ));
+}
+
+#[test]
+fn surface_axis_errors() {
+    let ku = vec![-4., -4., 1., 1.];
+    let kv = vec![5., 5., 11., 11.];
+    let curve = crate::NurbsCurve::new(1, 1, vec![0., 1.], ku.clone(), None).unwrap();
+    let u_error = curve.eval(2.).unwrap_err();
+    assert!(matches!(u_error, NurbsError::ParameterOutOfDomain { .. }));
+    assert_eq!(
+        u_error.to_string(),
+        "parameter u = 2 is outside the valid domain [-4, 1]"
+    );
+    for weights in [None, Some(vec![1., 2., 3., 4.])] {
+        let s =
+            NurbsSurface::new(1, 1, 2, 2, 1, vec![0.; 4], ku.clone(), kv.clone(), weights).unwrap();
+        assert_eq!(s.eval(2., 7.).unwrap_err(), u_error);
+        for err in [
+            s.eval(0., 12.).unwrap_err(),
+            s.eval_batch(&[0.], &[12.]).unwrap_err(),
+            s.eval_grid(&[0.], &[12.]).unwrap_err(),
+            s.eval_ders_batch(&[0.], &[12.], 1).unwrap_err(),
+            s.basis_matrix_csr(&[0.], &[12.], 0, 0, true).unwrap_err(),
+        ] {
+            assert_eq!(
+                err.to_string(),
+                "parameter v = 12 is outside the valid domain [5, 11]"
+            );
+        }
+    }
 }

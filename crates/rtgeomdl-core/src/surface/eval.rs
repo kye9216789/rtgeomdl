@@ -302,7 +302,7 @@ impl NurbsSurface {
         deriv_v: usize,
     ) -> Result<(CsrMatrix, CsrMatrix), NurbsError> {
         let bu = basis_matrix_csr(&self.knots_u, self.degree_u, us, deriv_u)?;
-        let bv = basis_matrix_csr(&self.knots_v, self.degree_v, vs, deriv_v)?;
+        let bv = basis_matrix_csr(&self.knots_v, self.degree_v, vs, deriv_v).map_err(NurbsError::on_v_axis)?;
         Ok((bu, bv))
     }
 
@@ -342,8 +342,8 @@ impl NurbsSurface {
                 });
             }
             if !v.is_finite() || v < v_min || v > v_max {
-                return Err(NurbsError::ParameterOutOfDomain {
-                    u: v,
+                return Err(NurbsError::ParameterVOutOfDomain {
+                    v,
                     start: v_min,
                     end: v_max,
                 });
@@ -732,8 +732,8 @@ impl NurbsSurface {
             }
             let v = vs[i];
             if !(v >= v_min && v <= v_max) {
-                return Err(NurbsError::ParameterOutOfDomain {
-                    u: v,
+                return Err(NurbsError::ParameterVOutOfDomain {
+                    v,
                     start: v_min,
                     end: v_max,
                 });
@@ -1195,13 +1195,13 @@ impl NurbsSurface {
         if total_pts == 0 {
             // Match batch and VJP validation without building unused basis tables.
             validate_grid_axis(us, self.domain_u())?;
-            return validate_grid_axis(vs, self.domain_v());
+            return validate_grid_axis(vs, self.domain_v()).map_err(NurbsError::on_v_axis);
         }
 
         let (spans_u, nu_vals) =
             precompute_basis_1d(us, self.num_ctrlpts_u, self.degree_u, &self.knots_u)?;
         let (spans_v, nv_vals) =
-            precompute_basis_1d(vs, self.num_ctrlpts_v, self.degree_v, &self.knots_v)?;
+            precompute_basis_1d(vs, self.num_ctrlpts_v, self.degree_v, &self.knots_v).map_err(NurbsError::on_v_axis)?;
 
         let p = self.degree_u;
         let p1 = p + 1;
@@ -1864,8 +1864,8 @@ impl NurbsSurface {
         }
         let (v_min, v_max) = self.domain_v();
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });
@@ -1930,8 +1930,8 @@ impl NurbsSurface {
         }
         let (v_min, v_max) = self.domain_v();
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });
@@ -2436,7 +2436,7 @@ fn validate_surface_batch_inputs<'a>(
     }
 
     validate_grid_axis(us, (u_min, u_max))?;
-    validate_grid_axis(vs, (v_min, v_max))?;
+    validate_grid_axis(vs, (v_min, v_max)).map_err(NurbsError::on_v_axis)?;
 
     Ok(ValidatedSurfaceBatch {
         n_ctrl,
@@ -2660,7 +2660,7 @@ pub fn eval_surfaces_batch(
     let p1 = degree_u + 1;
     let q1 = degree_v + 1;
     let (u_spans, u_vals) = precompute_basis_1d(us, nu, degree_u, knots_u)?;
-    let (v_spans, v_vals) = precompute_basis_1d(vs, nv, degree_v, knots_v)?;
+    let (v_spans, v_vals) = precompute_basis_1d(vs, nv, degree_v, knots_v).map_err(NurbsError::on_v_axis)?;
 
     let r = usize::from(validated.w_layout.is_some());
     let work_per_surf = m
@@ -2767,7 +2767,7 @@ pub fn eval_surfaces_grid_batch(
     let p1 = degree_u + 1;
     let q1 = degree_v + 1;
     let (u_spans, u_vals) = precompute_basis_1d(us, nu, degree_u, knots_u)?;
-    let (v_spans, v_vals) = precompute_basis_1d(vs, nv, degree_v, knots_v)?;
+    let (v_spans, v_vals) = precompute_basis_1d(vs, nv, degree_v, knots_v).map_err(NurbsError::on_v_axis)?;
 
     let mut row_touched = vec![false; nu];
     for &su in &u_spans {

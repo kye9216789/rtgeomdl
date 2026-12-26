@@ -696,8 +696,8 @@ impl NurbsSurface {
             Side::Right => {
                 let (v_min, v_max) = self.domain_v();
                 if !(v >= v_min && v <= v_max) {
-                    return Err(NurbsError::ParameterOutOfDomain {
-                        u: v,
+                    return Err(NurbsError::ParameterVOutOfDomain {
+                        v,
                         start: v_min,
                         end: v_max,
                     });
@@ -706,7 +706,7 @@ impl NurbsSurface {
                 *hint_v = s;
                 s
             }
-            Side::Left => find_span_side(nv - 1, q, v, &self.knots_v, Side::Left)?,
+            Side::Left => find_span_side(nv - 1, q, v, &self.knots_v, Side::Left).map_err(NurbsError::on_v_axis)?,
         };
 
         let p1 = p + 1;
@@ -1206,7 +1206,7 @@ impl NurbsSurface {
         let rows = order + 1;
 
         let span_u = find_span_side(nu - 1, p, u, &self.knots_u, side_u)?;
-        let span_v = find_span_side(nv - 1, q, v, &self.knots_v, side_v)?;
+        let span_v = find_span_side(nv - 1, q, v, &self.knots_v, side_v).map_err(NurbsError::on_v_axis)?;
 
         let p1 = p + 1;
         let q1 = q + 1;

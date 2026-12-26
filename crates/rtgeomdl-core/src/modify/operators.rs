@@ -249,7 +249,7 @@ pub fn warp_surface(
     let (u_min, u_max) = surface.domain_u();
     let (v_min, v_max) = surface.domain_v();
     validate_subrange(u_range.0, u_range.1, u_min, u_max)?;
-    validate_subrange(v_range.0, v_range.1, v_min, v_max)?;
+    validate_subrange(v_range.0, v_range.1, v_min, v_max).map_err(NurbsError::on_v_axis)?;
     let dim = surface.dim();
     let unit_dir = normalize_unit_vector(direction, dim, "direction")?;
     if !distance.is_finite() {
@@ -375,7 +375,7 @@ pub fn flatten_surface_to_plane(
     let (u_min, u_max) = surface.domain_u();
     let (v_min, v_max) = surface.domain_v();
     validate_subrange(u_range.0, u_range.1, u_min, u_max)?;
-    validate_subrange(v_range.0, v_range.1, v_min, v_max)?;
+    validate_subrange(v_range.0, v_range.1, v_min, v_max).map_err(NurbsError::on_v_axis)?;
     let dim = surface.dim();
     validate_target_slice(plane_origin, dim, "plane_origin")?;
     let unit_normal = normalize_unit_vector(plane_normal, dim, "plane_normal")?;
@@ -517,7 +517,7 @@ pub fn bend_surface(
     let (u_min, u_max) = surface.domain_u();
     let (v_min, v_max) = surface.domain_v();
     validate_subrange(u_range.0, u_range.1, u_min, u_max)?;
-    validate_subrange(v_range.0, v_range.1, v_min, v_max)?;
+    validate_subrange(v_range.0, v_range.1, v_min, v_max).map_err(NurbsError::on_v_axis)?;
     let dim = surface.dim();
     validate_target_slice(attractor, dim, "attractor")?;
     if !factor.is_finite() {
