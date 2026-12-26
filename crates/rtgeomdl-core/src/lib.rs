@@ -43,6 +43,9 @@ pub use curve::{
 };
 pub use curve_ops::make_compatible;
 #[cfg(feature = "diff")]
+#[doc(hidden)]
+pub use diff::{project_curve_distance_vjp_saved, project_curve_vjp_saved};
+#[cfg(feature = "diff")]
 pub use diff::{
     curve_eval_ders_jvp, curve_eval_ders_vjp, curve_eval_ders_vjp_batch, curve_eval_jvp,
     curve_eval_vjp, curve_eval_vjp_batch, project_curve_distance_vjp, project_curve_vjp,

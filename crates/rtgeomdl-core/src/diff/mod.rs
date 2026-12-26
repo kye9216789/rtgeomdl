@@ -1,3 +1,4 @@
+mod cubic_envelope;
 mod curve_eval;
 mod fit;
 mod project;
@@ -12,6 +13,8 @@ pub use curve_eval::{
     curve_eval_vjp, curve_eval_vjp_batch,
 };
 pub use fit::{CurveLsqDiffPlan, SurfaceLsqDiffPlan};
+#[doc(hidden)]
+pub use project::{project_curve_distance_vjp_saved, project_curve_vjp_saved};
 pub use project::{
     project_curve_distance_vjp, project_curve_vjp, project_surface_distance_vjp,
     project_surface_vjp,

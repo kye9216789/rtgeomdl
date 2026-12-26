@@ -8,7 +8,8 @@ use crate::error::NurbsError;
 use crate::fitting::normalize_data;
 use crate::knot::{approx_knots, average_knots, is_clamped, validate_knot_vector};
 use crate::linalg::{
-    check_schoenberg_whitney, collocation_banded, fairness_matrix_banded, fairness_sqrt_rows,
+    check_schoenberg_whitney, collocation_banded, fairness_matrix_banded,
+    fairness_sqrt_bands, BandedQr,
     normal_equations_banded, BandedCholesky, BandedLu, LinalgPar, SymBandedMatrix, ThinQrPlan,
 };
 use crate::param::{
@@ -17,6 +18,35 @@ use crate::param::{
 };
 use crate::quad::gauss_legendre_half_rule;
 use crate::surface::NurbsSurface;
+
+#[derive(Debug, Clone)]
+enum PinnedFactor {
+    Dense(ThinQrPlan),
+    Local(BandedQr),
+}
+
+impl PinnedFactor {
+    fn solve_lstsq(&self, rhs: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
+        match self {
+            Self::Dense(qr) => qr.solve_lstsq(rhs, dim),
+            Self::Local(qr) => Ok(qr.solve_lstsq(rhs, dim)),
+        }
+    }
+
+    fn apply_q_inv_rt(&self, seed: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
+        match self {
+            Self::Dense(qr) => qr.apply_q_inv_rt(seed, dim),
+            Self::Local(qr) => Ok(qr.transpose(seed, dim)),
+        }
+    }
+
+    fn solve_normal_multi(&self, seed: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
+        match self {
+            Self::Dense(qr) => qr.solve_normal_multi(seed, dim),
+            Self::Local(qr) => Ok(qr.solve_normal(seed, dim)),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum CurveLsqSolver {
@@ -32,7 +62,8 @@ enum CurveLsqSolver {
         total_rows: usize,
     },
     PinnedQr {
-        qr: Option<ThinQrPlan>,
+        pivots: Vec<EndpointPivot>,
+        qr: Option<PinnedFactor>,
         total_rows: usize,
         col0: Vec<f64>,
         col_last: Vec<f64>,
@@ -167,6 +198,101 @@ fn multiply_wb_z(
     out
 }
 
+// Replace one control coordinate by the actual endpoint evaluation. The
+// largest remaining coefficient avoids dividing by a tiny outer basis value.
+// If x = T y, the stacked design and reverse seeds both need T^T on columns.
+#[derive(Debug, Clone)]
+struct EndpointPivot {
+    boundary: usize,
+    pivot: usize,
+    row: Vec<f64>,
+}
+
+impl EndpointPivot {
+    fn transpose(&self, values: &mut [f64], dim: usize) {
+        for d in 0..dim {
+            let i = self.pivot * dim + d;
+            let scale = values[i] / self.row[self.pivot];
+            for (j, &a) in self.row.iter().enumerate() {
+                if j != self.pivot && a != 0.0 {
+                    values[j * dim + d] -= a * scale;
+                }
+            }
+            values[i] = scale;
+            values.swap(i, self.boundary * dim + d);
+        }
+    }
+
+    fn recover(&self, values: &mut [f64], dim: usize) {
+        for d in 0..dim {
+            let i = self.pivot * dim + d;
+            values.swap(i, self.boundary * dim + d);
+            let mut rhs = values[i];
+            for (j, &a) in self.row.iter().enumerate() {
+                if j != self.pivot && a != 0.0 {
+                    rhs -= a * values[j * dim + d];
+                }
+            }
+            values[i] = rhs / self.row[self.pivot];
+        }
+    }
+}
+
+fn endpoint_pivots(
+    params: &[f64],
+    knots: &[f64],
+    degree: usize,
+    n_ctrl: usize,
+) -> Result<Vec<EndpointPivot>, NurbsError> {
+    let mut pivots: Vec<EndpointPivot> = Vec::new();
+    let n = n_ctrl - 1;
+    for (boundary, u, end) in [
+        (0, params[0], knots[degree]),
+        (n, params[params.len() - 1], knots[n_ctrl]),
+    ] {
+        if u == end {
+            continue;
+        }
+        let mut row = vec![0.0; n_ctrl];
+        let span = find_span_from_hint(n, degree, u, knots, degree);
+        let mut left = vec![0.0; degree + 1];
+        let mut right = vec![0.0; degree + 1];
+        basis_funs_unchecked(
+            span, u, degree, knots, &mut row[span - degree..=span], &mut left, &mut right,
+        );
+        for prior in &pivots {
+            prior.transpose(&mut row, 1);
+        }
+        // Reserve the opposite boundary when it is already an identity row.
+        let start = usize::from(boundary == n);
+        let stop = if boundary == 0 && params[params.len() - 1] == knots[n_ctrl] {
+            n
+        } else {
+            n_ctrl
+        };
+        let pivot = (start..stop)
+            .max_by(|&i, &j| row[i].abs().total_cmp(&row[j].abs()))
+            .ok_or(NurbsError::SingularSystem { rcond: 0.0 })?;
+        if row[pivot] == 0.0 {
+            return Err(NurbsError::SingularSystem { rcond: 0.0 });
+        }
+        pivots.push(EndpointPivot { boundary, pivot, row });
+    }
+    Ok(pivots)
+}
+
+fn transpose_seed<'a>(
+    pivots: &[EndpointPivot],
+    seed: &'a [f64],
+    dim: usize,
+) -> std::borrow::Cow<'a, [f64]> {
+    let mut out = std::borrow::Cow::Borrowed(seed);
+    for pivot in pivots {
+        pivot.transpose(out.to_mut(), dim);
+    }
+    out
+}
+
 fn build_stacked_qr_solver(
     params: &[f64],
     point_weights: Option<&[f64]>,
@@ -179,17 +305,20 @@ fn build_stacked_qr_solver(
     let m = params.len();
     let n = num_ctrlpts - 1;
     let p1 = degree + 1;
-    let (f_rows_data, f_nrows) = if smoothing_lambda > 0.0 {
-        fairness_sqrt_rows(knots, degree, num_ctrlpts)?
+    let (f_rows_data, starts) = if smoothing_lambda > 0.0 {
+        fairness_sqrt_bands(knots, degree, num_ctrlpts)?
     } else {
-        (Vec::new(), 0)
+        (Vec::new(), Vec::new())
     };
+    let f_nrows = starts.len();
     let sqrt_lam = smoothing_lambda.sqrt();
     let total_rows = m + f_nrows;
 
     if pin_endpoints {
+        let pivots = endpoint_pivots(params, knots, degree, num_ctrlpts)?;
         if num_ctrlpts == 2 {
             return Ok(CurveLsqSolver::PinnedQr {
+                pivots,
                 qr: None,
                 total_rows,
                 col0: Vec::new(),
@@ -198,46 +327,70 @@ fn build_stacked_qr_solver(
         }
         let n_int = num_ctrlpts - 2;
         let last_cp = num_ctrlpts - 1;
-        let mut a_int = vec![0.0_f64; total_rows * n_int];
+        let mut a_int = Vec::new();
+        let mut bands = Vec::new();
+        if pivots.is_empty() {
+            a_int.resize(total_rows * n_int, 0.0);
+        } else {
+            bands.reserve(total_rows);
+        }
         let mut col0 = vec![0.0_f64; total_rows];
         let mut col_last = vec![0.0_f64; total_rows];
-        let mut basis = vec![0.0_f64; p1];
+        let mut row = vec![0.0; num_ctrlpts];
         let mut left = vec![0.0_f64; p1];
         let mut right = vec![0.0_f64; p1];
         let mut hint = degree;
-
-        for (k, &u) in params.iter().enumerate() {
-            let sw = point_weights.map_or(1.0, |ws| ws[k].sqrt());
-            if sw == 0.0 {
-                continue;
-            }
-            let span = find_span_from_hint(n, degree, u, knots, hint);
-            hint = span;
-            basis_funs_unchecked(span, u, degree, knots, &mut basis, &mut left, &mut right);
-            let first = span - degree;
-            for (a, &na) in basis.iter().enumerate() {
-                let col = first + a;
-                let v = sw * na;
-                if col == 0 {
-                    col0[k] = v;
-                } else if col == last_cp {
-                    col_last[k] = v;
-                } else {
-                    a_int[k * n_int + (col - 1)] = v;
+        for k in 0..total_rows {
+            let (first, scale) = if k < m {
+                let u = params[k];
+                let span = find_span_from_hint(n, degree, u, knots, hint);
+                hint = span;
+                basis_funs_unchecked(
+                    span, u, degree, knots, &mut row[span - degree..=span], &mut left, &mut right,
+                );
+                (span - degree, point_weights.map_or(1.0, |ws| ws[k].sqrt()))
+            } else {
+                let first = starts[k - m];
+                let src = (k - m) * p1;
+                row[first..first + p1].copy_from_slice(&f_rows_data[src..src + p1]);
+                (first, sqrt_lam)
+            };
+            let mut lo = first;
+            let mut hi = first + p1;
+            for pivot in &pivots {
+                if row[pivot.pivot] != 0.0 || row[pivot.boundary] != 0.0 {
+                    pivot.transpose(&mut row, 1);
+                    lo = lo.min(pivot.pivot).min(pivot.boundary);
+                    hi = hi.max(pivot.pivot + 1).max(pivot.boundary + 1);
+                    for (j, &v) in pivot.row.iter().enumerate() {
+                        if v != 0.0 {
+                            lo = lo.min(j);
+                            hi = hi.max(j + 1);
+                        }
+                    }
                 }
             }
-        }
-        for r in 0..f_nrows {
-            let f_row = &f_rows_data[r * num_ctrlpts..(r + 1) * num_ctrlpts];
-            col0[m + r] = sqrt_lam * f_row[0];
-            col_last[m + r] = sqrt_lam * f_row[last_cp];
-            let dst = &mut a_int[(m + r) * n_int..(m + r + 1) * n_int];
-            for c in 0..n_int {
-                dst[c] = sqrt_lam * f_row[c + 1];
+            col0[k] = scale * row[0];
+            col_last[k] = scale * row[last_cp];
+            let free = &row[lo.max(1)..hi.min(last_cp)];
+            let start = lo.max(1) - 1;
+            if pivots.is_empty() {
+                let base = k * n_int + start;
+                for (out, &a) in a_int[base..base + free.len()].iter_mut().zip(free) {
+                    *out = scale * a;
+                }
+            } else {
+                bands.push((k, start, free.iter().map(|a| a * scale).collect()));
             }
+            row[lo..hi].fill(0.0);
         }
-        let qr = ThinQrPlan::factor(&a_int, total_rows, n_int, LinalgPar::Seq)?;
+        let qr = if pivots.is_empty() {
+            PinnedFactor::Dense(ThinQrPlan::factor(&a_int, total_rows, n_int, LinalgPar::Seq)?)
+        } else {
+            PinnedFactor::Local(BandedQr::factor(bands, n_int)?)
+        };
         Ok(CurveLsqSolver::PinnedQr {
+            pivots,
             qr: Some(qr),
             total_rows,
             col0,
@@ -263,8 +416,9 @@ fn build_stacked_qr_solver(
             }
         }
         for r in 0..f_nrows {
-            let f_row = &f_rows_data[r * num_ctrlpts..(r + 1) * num_ctrlpts];
-            let dst = &mut a_mat[(m + r) * num_ctrlpts..(m + r + 1) * num_ctrlpts];
+            let f_row = &f_rows_data[r * p1..(r + 1) * p1];
+            let base = (m + r) * num_ctrlpts + starts[r];
+            let dst = &mut a_mat[base..base + p1];
             for (d_slot, &fv) in dst.iter_mut().zip(f_row.iter()) {
                 *d_slot = sqrt_lam * fv;
             }
@@ -573,6 +727,7 @@ fn accumulate_fairness_knot_vjp(
     let r_min_all = degree + 1;
     let r_max_all = num_ctrlpts - 1;
 
+    let mut local = Vec::with_capacity(2 * p1);
     for span in degree..num_ctrlpts {
         let a = knots[span];
         let b = knots[span + 1];
@@ -586,6 +741,10 @@ fn accumulate_fairness_knot_vjp(
         }
         let first = span - degree;
         let span_len = b - a;
+        // Translate primal values by a fixed origin. The knot and node
+        // tangents remain in the original coordinates.
+        local.clear();
+        local.extend(knots[first..=span + degree + 1].iter().map(|k| k - a));
 
         for panel in 0..sub_panels {
             let p_a_frac = panel as f64 * inv_sub;
@@ -607,7 +766,7 @@ fn accumulate_fairness_knot_vjp(
                 };
                 let n_nodes = if xi == 0.0 { 1 } else { 2 };
                 for &alpha in &alphas[..n_nodes] {
-                    let t_q = a + alpha * span_len;
+                    let t_q = alpha * span_len;
                     for (r, gk_slot) in grad_knots.iter_mut().enumerate().take(r_hi + 1).skip(r_lo) {
                         let du_tan = if r == span {
                             1.0 - alpha
@@ -624,13 +783,13 @@ fn accumulate_fairness_knot_vjp(
                             0.0
                         };
                         ders_basis_funs_knot_tangent(
-                            span,
+                            degree,
                             t_q,
                             du_tan,
                             degree,
                             2,
-                            knots,
-                            r,
+                            &local,
+                            r - first,
                             &mut ders_v,
                             &mut ders_t,
                         );
@@ -733,9 +892,20 @@ impl CurveLsqDiffPlan {
 
         let all_pos_weights = point_weights.is_none_or(|ws| ws.iter().all(|&w| w > 0.0));
         let high_weight_ratio = w_max > 0.0 && w_min_pos < f64::INFINITY && (w_max / w_min_pos) >= 1e6;
-        let prefer_qr = smoothing_lambda >= 1e8 || high_weight_ratio;
+        let offset_pin = pin_endpoints && (params[0] != u_min || params[m - 1] != u_max);
+        let prefer_qr = smoothing_lambda >= 1e8 || high_weight_ratio || offset_pin;
 
-        let solver = if m == num_ctrlpts && smoothing_lambda == 0.0 && all_pos_weights {
+        let direct = m == num_ctrlpts && smoothing_lambda == 0.0 && all_pos_weights;
+        let mut stored_weights = point_weights.map(<[f64]>::to_vec);
+        if offset_pin && !direct {
+            // Hard constraints have zero residual. Omit both weighted rows
+            // from the design, RHS and transpose, even at extreme weights.
+            let weights = stored_weights.get_or_insert_with(|| vec![1.0; m]);
+            weights[0] = 0.0;
+            weights[m - 1] = 0.0;
+        }
+        let point_weights = stored_weights.as_deref();
+        let solver = if direct {
             check_schoenberg_whitney(params, knots, degree, num_ctrlpts)?;
             let mat = collocation_banded(params, knots, degree, num_ctrlpts)?;
             CurveLsqSolver::DirectInterpolate(BandedLu::factor(&mat)?)
@@ -809,7 +979,7 @@ impl CurveLsqDiffPlan {
             num_points: m,
             params: params.to_vec(),
             knots: knots.to_vec(),
-            point_weights: point_weights.map(|w| w.to_vec()),
+            point_weights: stored_weights,
             pin_endpoints,
             smoothing_lambda,
             solver,
@@ -866,7 +1036,7 @@ impl CurveLsqDiffPlan {
             smoothing_lambda,
         )?;
         let mut ctrlpts = plan.solve_raw(&norm.points, dim)?;
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_curve(&mut ctrlpts, points, plan.pinned_rows());
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
         let curve = NurbsCurve::new(degree, dim, ctrlpts, knots, None)?;
         Ok((plan, curve))
@@ -905,6 +1075,42 @@ impl CurveLsqDiffPlan {
     #[inline]
     pub fn smoothing_lambda(&self) -> f64 {
         self.smoothing_lambda
+    }
+
+    pub fn pinned_rows(&self) -> [bool; 2] {
+        if self.pin_endpoints {
+            return [
+                self.params[0] == self.knots[self.degree],
+                self.params[self.num_points - 1] == self.knots[self.num_ctrlpts],
+            ];
+        }
+        [false; 2]
+    }
+
+    pub fn operator_matrix(&self, max_bytes: usize) -> Result<Option<Vec<f64>>, NurbsError> {
+        let n = self.num_ctrlpts;
+        let m = self.num_points;
+        let Some(bytes) = n
+            .checked_mul(m)
+            .and_then(|elems| elems.checked_mul(std::mem::size_of::<f64>()))
+        else {
+            return Ok(None);
+        };
+        if bytes > max_bytes {
+            return Ok(None);
+        }
+        let mut eye = vec![0.0_f64; n * n];
+        for i in 0..n {
+            eye[i * n + i] = 1.0;
+        }
+        let mt = self.vjp(&eye, n)?;
+        let mut op = vec![0.0_f64; n * m];
+        for row in 0..m {
+            for col in 0..n {
+                op[col * m + row] = mt[row * n + col];
+            }
+        }
+        Ok(Some(op))
     }
 
     pub(crate) fn solve_raw(&self, points: &[f64], n_rhs: usize) -> Result<Vec<f64>, NurbsError> {
@@ -989,6 +1195,7 @@ impl CurveLsqDiffPlan {
                 qr.solve_lstsq(&b_mat, n_rhs)
             }
             CurveLsqSolver::PinnedQr {
+                pivots,
                 qr,
                 total_rows,
                 col0,
@@ -1026,6 +1233,9 @@ impl CurveLsqDiffPlan {
                     let sol = qr_plan.solve_lstsq(&b_mat, n_rhs)?;
                     ctrlpts[n_rhs..last_cp * n_rhs].copy_from_slice(&sol);
                 }
+                for pivot in pivots.iter().rev() {
+                    pivot.recover(&mut ctrlpts, n_rhs);
+                }
                 Ok(ctrlpts)
             }
         }
@@ -1042,7 +1252,7 @@ impl CurveLsqDiffPlan {
             });
         }
         let mut ctrlpts = self.solve_raw(&norm.points, dim)?;
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_curve(&mut ctrlpts, points, self.pinned_rows());
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
         Ok(ctrlpts)
     }
@@ -1130,11 +1340,13 @@ impl CurveLsqDiffPlan {
                 gq
             }
             CurveLsqSolver::PinnedQr {
+                pivots,
                 qr,
                 total_rows,
                 col0,
                 col_last,
             } => {
+                let grad_ctrlpts = transpose_seed(pivots, grad_ctrlpts, n_rhs);
                 let last_pt = self.num_points - 1;
                 let last_cp = self.num_ctrlpts - 1;
                 let mut grad_q = vec![0.0_f64; self.num_points * n_rhs];
@@ -1339,11 +1551,13 @@ impl CurveLsqDiffPlan {
                 (gq, Some(z))
             }
             CurveLsqSolver::PinnedQr {
+                pivots,
                 qr,
                 total_rows,
                 col0,
                 col_last,
             } => {
+                let grad_ctrlpts = transpose_seed(pivots, grad_ctrlpts, n_rhs);
                 let last_pt = m - 1;
                 let last_cp = self.num_ctrlpts - 1;
                 let mut grad_q = vec![0.0_f64; m * n_rhs];
@@ -1374,6 +1588,9 @@ impl CurveLsqDiffPlan {
                     )?;
                     let mut z_full = vec![0.0_f64; self.num_ctrlpts * n_rhs];
                     z_full[n_rhs..last_cp * n_rhs].copy_from_slice(&z_int);
+                    for pivot in pivots.iter().rev() {
+                        pivot.recover(&mut z_full, n_rhs);
+                    }
                     Some(z_full)
                 } else {
                     None
@@ -1568,6 +1785,8 @@ impl CurveLsqDiffPlan {
     }
 }
 
+type SurfaceOperatorMatrices = (Vec<f64>, Vec<f64>);
+
 impl SurfaceLsqDiffPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1599,7 +1818,7 @@ impl SurfaceLsqDiffPlan {
             None,
             pin_endpoints,
             smoothing_lambda,
-        )?;
+        ).map_err(NurbsError::on_v_axis)?;
         Ok(Self { plan_u, plan_v })
     }
 
@@ -1705,7 +1924,13 @@ impl SurfaceLsqDiffPlan {
         let r_t = transpose_uv(&r_buf, num_ctrlpts_u, nv_pts, dim);
         let p_t = plan.plan_v.solve_raw(&r_t, num_ctrlpts_u * dim)?;
         let mut ctrlpts = transpose_uv(&p_t, num_ctrlpts_v, num_ctrlpts_u, dim);
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_surface(
+            &mut ctrlpts,
+            grid,
+            num_ctrlpts_v,
+            nv_pts,
+            [plan.plan_u.pinned_rows(), plan.plan_v.pinned_rows()],
+        );
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
 
         let surface = NurbsSurface::new(
@@ -1782,6 +2007,29 @@ impl SurfaceLsqDiffPlan {
         self.plan_u.smoothing_lambda()
     }
 
+    #[inline]
+    pub fn pinned_rows_u(&self) -> [bool; 2] {
+        self.plan_u.pinned_rows()
+    }
+
+    #[inline]
+    pub fn pinned_rows_v(&self) -> [bool; 2] {
+        self.plan_v.pinned_rows()
+    }
+
+    pub fn operator_matrices(
+        &self,
+        max_axis_bytes: usize,
+    ) -> Result<Option<SurfaceOperatorMatrices>, NurbsError> {
+        let Some(op_u) = self.plan_u.operator_matrix(max_axis_bytes)? else {
+            return Ok(None);
+        };
+        let Some(op_v) = self.plan_v.operator_matrix(max_axis_bytes)? else {
+            return Ok(None);
+        };
+        Ok(Some((op_u, op_v)))
+    }
+
     pub fn solve(&self, grid: &[f64], dim: usize) -> Result<Vec<f64>, NurbsError> {
         if dim == 0 {
             return Err(NurbsError::InvalidDimension { dim });
@@ -1803,7 +2051,13 @@ impl SurfaceLsqDiffPlan {
         let r_t = transpose_uv(&r_buf, nu_ctrl, nv_pts, dim);
         let p_t = self.plan_v.solve_raw(&r_t, nu_ctrl * dim)?;
         let mut ctrlpts = transpose_uv(&p_t, nv_ctrl, nu_ctrl, dim);
-        norm.unscale_ctrlpts(&mut ctrlpts);
+        norm.unscale_lsq_surface(
+            &mut ctrlpts,
+            grid,
+            nv_ctrl,
+            nv_pts,
+            [self.plan_u.pinned_rows(), self.plan_v.pinned_rows()],
+        );
         validate_finite_slice(&ctrlpts, "solved_ctrlpts")?;
         Ok(ctrlpts)
     }

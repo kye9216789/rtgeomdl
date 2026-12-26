@@ -215,7 +215,7 @@ weights = F.softplus(raw_weights) + 1e-4
 # Tier 1: CPU, CUDA, and Apple MPS native; supports 1st- and 2nd-order autograd
 pts = layer(ctrlpts, weights)
 
-# Tier 2: Envelope-theorem distance gradient (single unbatched curve)
+# Tier 2: Envelope-theorem distance gradient (broadcast-batched)
 targets = torch.tensor([[0.4, 0.5], [1.3, 0.8]], dtype=torch.float64, requires_grad=True)
 loss = project_curve_distance(targets, ctrlpts, knots, degree=2, weights=weights, squared=True).mean()
 loss.backward()

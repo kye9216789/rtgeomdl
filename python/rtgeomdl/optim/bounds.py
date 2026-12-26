@@ -20,6 +20,7 @@ from rtgeomdl.torch._common import (
     _accum_dtype,
     _autocast_disabled_active,
     _from_numpy_device_dtype,
+    _is_functorch_tensor,
     _normalize_knots_input_torch,
     _promote_dtypes,
     _require_same_device,
@@ -223,18 +224,66 @@ def _center_for_derivatives(cp: Tensor) -> Tensor:
     return cp - (x.amin(dim=-2, keepdim=True).clamp_min(0) + x.amax(dim=-2, keepdim=True).clamp_max(0))
 
 
+class _SafeMul(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
+        prod = a * b
+        ok = torch.isfinite(prod)
+        ctx.save_for_backward(a, b, ok)
+        return torch.where(ok, prod, 0.0), ok
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor, _mask: None) -> tuple[Tensor | None, Tensor | None]:
+        a, b, ok = ctx.saved_tensors
+        # Mask operands before multiplication, even for zero upstream gradients.
+        grad = torch.where(ok, grad, 0.0)
+        da = grad * torch.where(ok, b, 0.0) if ctx.needs_input_grad[0] else None
+        db = grad * torch.where(ok, a, 0.0) if ctx.needs_input_grad[1] else None
+        return da, db
+
+
+class _SafePosDiv(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, num: Tensor, den: Tensor) -> tuple[Tensor, Tensor]:
+        ratio = num / den
+        ok = torch.isfinite(ratio) & torch.isfinite(den) & (den > 0.0)
+        ctx.save_for_backward(num, den, ok)
+        return torch.where(ok, ratio, 0.0), ok
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor, _mask: None) -> tuple[Tensor | None, Tensor | None]:
+        num, den, ok = ctx.saved_tensors
+        safe_den = torch.where(ok, den, 1.0)
+        grad = torch.where(ok, grad, 0.0)
+        dn = grad / safe_den if ctx.needs_input_grad[0] else None
+        dd = None
+        if ctx.needs_input_grad[1]:
+            ratio = torch.where(ok, num, 0.0) / safe_den
+            dd = -grad * (ratio / safe_den)
+        return dn, dd
+
+
 def _safe_mul(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
-    a_b, b_b = torch.broadcast_tensors(a, b)
-    prod = a_b * b_b
-    ok = torch.isfinite(prod) & torch.isfinite(a_b) & torch.isfinite(b_b)
-    return torch.where(ok, a_b, 0.0) * torch.where(ok, b_b, 0.0), ok
+    # Keep native composition for forward-mode AD and torch.func transforms.
+    transformed = _is_functorch_tensor(a) or _is_functorch_tensor(b)
+    if not transformed and torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _SafeMul.apply(a, b)
+    prod = a * b
+    ok = torch.isfinite(prod)
+    if transformed:
+        return torch.where(ok, a, 0.0) * torch.where(ok, b, 0.0), ok
+    return torch.where(ok, prod, 0.0), ok
 
 
 def _safe_pos_div(num: Tensor, denom: Tensor) -> tuple[Tensor, Tensor]:
-    num_b, den_b = torch.broadcast_tensors(num, denom)
-    ratio = num_b / den_b
-    ok = torch.isfinite(ratio) & torch.isfinite(num_b) & torch.isfinite(den_b) & (den_b > 0.0)
-    return torch.where(ok, num_b, 0.0) / torch.where(ok, den_b, 1.0), ok
+    transformed = _is_functorch_tensor(num) or _is_functorch_tensor(denom)
+    if not transformed and torch.is_grad_enabled() and (num.requires_grad or denom.requires_grad):
+        return _SafePosDiv.apply(num, denom)
+    ratio = num / denom
+    ok = torch.isfinite(ratio) & torch.isfinite(denom) & (denom > 0.0)
+    if transformed:
+        return torch.where(ok, num, 0.0) / torch.where(ok, denom, 1.0), ok
+    return torch.where(ok, ratio, 0.0), ok
 
 
 class ConvexHullBounds(nn.Module):
@@ -477,6 +526,33 @@ class ConvexHullBounds(nn.Module):
                     .clone()
                 )
         return self
+
+    def warm_buffers(self, device: torch.device | str, dtype: torch.dtype) -> None:
+        """Prime polynomial and rational buffers before capture.
+
+        Move the module first. Pass the promoted input dtype, including any
+        higher-precision weights or duration. Repeat after moving or reloading.
+        """
+        dev, dt = _resolve_optim_device_dtype(device, dtype, "ConvexHullBounds")
+        # Resolve unindexed CUDA/MPS devices to the same keys as real inputs.
+        dev = torch.empty(0, device=dev, dtype=dt).device
+        if dev != self.D1.device:
+            raise ValueError(f"move ConvexHullBounds to {dev} before warming buffers")
+        calc_dtype = _accum_dtype(torch.promote_types(self.D1.dtype, dt))
+        for name, snap in (
+            ("D1", self._d1_f64),
+            ("D2", self._d2_f64),
+            ("D3", self._d3_f64),
+            ("q_lower", self._q_lower_f64),
+            ("q_upper", self._q_upper_f64),
+            ("v_max", self._v_max_f64),
+            ("a_max", self._a_max_f64),
+            ("j_max", self._j_max_f64),
+            ("_bez_mat", self._bez_mat_f64),
+            ("_bez_inv_h", self._bez_inv_h_f64),
+        ):
+            if snap is not None:
+                self._select_buf(name, getattr(self, name), snap, dev, calc_dtype)
 
     def _select_buf(
         self, name: str, buf: Tensor, snap: np.ndarray, dev: torch.device, target_dtype: torch.dtype
@@ -727,6 +803,45 @@ class ConvexHullBounds(nn.Module):
         max_log_weight_step: float = 0.08,
         max_log_weight_span: float = 0.25,
     ) -> dict[str, Tensor]:
+        out, _ = self._evaluate_bounds(
+            ctrlpts, duration, weights, rational_safety_margin, max_log_weight_step,
+            max_log_weight_span, with_energy=False,
+        )
+        return out
+
+    def violations_and_energy(
+        self,
+        ctrlpts: Tensor,
+        duration: float | Tensor = 1.0,
+        weights: Tensor | None = None,
+        *,
+        rational_safety_margin: bool = True,
+        max_log_weight_step: float = 0.08,
+        max_log_weight_span: float = 0.25,
+    ) -> tuple[dict[str, Tensor], tuple[Tensor, Tensor]]:
+        """Return violations and the two polynomial smoothness energies.
+
+        Energy has the same batch shape and dtype as smoothness_energy, even
+        when weights introduce additional batch axes or higher precision.
+        """
+        out, energy = self._evaluate_bounds(
+            ctrlpts, duration, weights, rational_safety_margin, max_log_weight_step,
+            max_log_weight_span, with_energy=True,
+        )
+        assert energy is not None
+        return out, energy
+
+    def _evaluate_bounds(
+        self,
+        ctrlpts: Tensor,
+        duration: float | Tensor,
+        weights: Tensor | None,
+        rational_safety_margin: bool,
+        max_log_weight_step: float,
+        max_log_weight_span: float,
+        *,
+        with_energy: bool,
+    ) -> tuple[dict[str, Tensor], tuple[Tensor, Tensor] | None]:
         if not isinstance(rational_safety_margin, bool):
             raise TypeError(
                 f"expected bool for `rational_safety_margin`, got {type(rational_safety_margin).__name__}"
@@ -760,7 +875,7 @@ class ConvexHullBounds(nn.Module):
         )
         calc_dtype = _accum_dtype(work_dtype)
 
-        def _impl() -> dict[str, Tensor]:
+        def _impl() -> tuple[dict[str, Tensor], tuple[Tensor, Tensor] | None]:
             cp = ctrlpts if ctrlpts.dtype == calc_dtype else ctrlpts.to(dtype=calc_dtype)
             d1 = self._select_buf("D1", self.D1, self._d1_f64, dev, calc_dtype)
             d2 = self._select_buf("D2", self.D2, self._d2_f64, dev, calc_dtype)
@@ -776,6 +891,40 @@ class ConvexHullBounds(nn.Module):
             t_batch = inv_t.shape[:-2] if isinstance(inv_t, Tensor) else ()
             w_batch = weights.shape[:-1] if weights is not None else ()
             out_batch = torch.broadcast_shapes(cp.shape[:-2], t_batch, w_batch)
+            energy = None
+            polynomial = weights is None or not rational_safety_margin
+            energy_dtype = work_dtype
+            if with_energy and weights is not None:
+                energy_dtype = _promote_dtypes(
+                    self.D1, ctrlpts, duration if isinstance(duration, Tensor) else None
+                )
+            share_energy = with_energy and energy_dtype == work_dtype
+            if with_energy and not share_energy:
+                energy = self.smoothness_energy(ctrlpts, duration)
+            if polynomial or share_energy:
+                centered = _center_for_derivatives(cp)
+                raw1 = torch.matmul(d1, centered)
+                raw2 = torch.matmul(d2, centered)
+                if polynomial:
+                    p1, p2 = raw1 * inv_t, raw2 * inv_t2
+                if share_energy:
+                    if isinstance(duration, Tensor):
+                        # Violations substitute a safe duration on invalid rows.
+                        # Energy retains the unguarded derivative_ctrlpts contract.
+                        t = _align_duration_tensor(duration, cp.shape[:-2], 2, dev, calc_dtype)
+                        scale = torch.reciprocal(t)
+                        if self.param_span != 1.0:
+                            scale = self.param_span * scale
+                        e1, e2 = raw1 * scale, raw2 * scale.square()
+                    elif polynomial:
+                        e1, e2 = p1, p2
+                    else:
+                        e1, e2 = raw1 * inv_t, raw2 * inv_t2
+                    energy = (
+                        e1.to(work_dtype).square().mean((-2, -1)),
+                        e2.to(work_dtype).square().mean((-2, -1)),
+                    )
+
             if cp.shape[:-2] != out_batch:
                 cp = cp.expand(*out_batch, self.num_ctrlpts, self.dof)
 
@@ -801,8 +950,6 @@ class ConvexHullBounds(nn.Module):
 
             if weights is not None:
                 w_c = weights if weights.dtype == calc_dtype else weights.to(dtype=calc_dtype)
-                if w_c.shape[:-1] != out_batch:
-                    w_c = w_c.expand(*out_batch, self.num_ctrlpts)
                 w_fin = torch.isfinite(w_c)
                 w_pos_fin = (w_c > 0.0) & w_fin
                 w_row_ok = w_pos_fin.all(dim=-1, keepdim=True)
@@ -829,11 +976,7 @@ class ConvexHullBounds(nn.Module):
                 w_scaled_fin = torch.isfinite(w_scaled).all(dim=-1, keepdim=True)
                 w_scaled_safe = torch.where(w_scaled_fin, w_scaled, 1.0)
 
-                log_w_raw = torch.where(
-                    w_scaled_fin,
-                    torch.log(w_scaled_safe),
-                    torch.log(w_boost),
-                )
+                log_w_raw = torch.log(torch.where(w_scaled_fin, w_scaled, w_boost))
                 dw_ok = (log_w_raw[..., 1:] - log_w_raw[..., :-1]).abs() - step_lim
                 span_ok = (
                     log_w_raw.amax(dim=-1, keepdim=True) - log_w_raw.amin(dim=-1, keepdim=True)
@@ -855,14 +998,10 @@ class ConvexHullBounds(nn.Module):
                 bez_inv_h_raw = self._select_buf(
                     "_bez_inv_h", self._bez_inv_h, self._bez_inv_h_f64, dev, calc_dtype
                 )
-                if isinstance(inv_dur, Tensor):
-                    inv_h_raw = bez_inv_h_raw * inv_dur.unsqueeze(-3)
-                    ok_invh = torch.isfinite(inv_h_raw)
-                    inv_h = torch.where(ok_invh, inv_h_raw, 1.0)
-                else:
-                    inv_h_raw = bez_inv_h_raw * inv_dur
-                    ok_invh = torch.isfinite(inv_h_raw)
-                    inv_h = torch.where(ok_invh, inv_h_raw, 1.0)
+                time_factor = inv_dur.unsqueeze(-3) if isinstance(inv_dur, Tensor) else inv_dur
+                inv_h_raw = bez_inv_h_raw * time_factor
+                ok_invh = torch.isfinite(inv_h_raw)
+                inv_h = torch.where(ok_invh, inv_h_raw, 1.0)
 
                 cp_hi = cp.amax(dim=-2, keepdim=True)
                 cp_lo = cp.amin(dim=-2, keepdim=True)
@@ -870,9 +1009,9 @@ class ConvexHullBounds(nn.Module):
                 cp0 = cp - p_gmid
                 w_col = w_scaled_safe.unsqueeze(-1)
                 wp0_safe, ok_wp = _safe_mul(w_col, cp0)
-                hw_bez = torch.matmul(bez_mat, torch.cat([wp0_safe, w_col], dim=-1)).unflatten(
-                    -2, (n_spans, p + 1)
-                )
+                w_full = w_col.expand(*out_batch, self.num_ctrlpts, 1)
+                homogeneous = torch.cat([wp0_safe, w_full], dim=-1)
+                hw_bez = torch.matmul(bez_mat, homogeneous).unflatten(-2, (n_spans, p + 1))
                 a_bez = hw_bez[..., :-1]
                 w_bez = hw_bez[..., -1:]
                 q_bez, ok_q = _safe_pos_div(a_bez, w_bez)
@@ -893,11 +1032,16 @@ class ConvexHullBounds(nn.Module):
                     & ok_ash.all(dim=-2, keepdim=True)
                 )
 
-                da1, ok_da1 = _safe_mul(float(p) * (a_sh[..., 1:, :] - a_sh[..., :-1, :]), inv_h)
-                dw1, ok_dw1 = _safe_mul(float(p) * (w_bez[..., 1:, :] - w_bez[..., :-1, :]), inv_h)
-                dq1, ok_dq1 = _safe_mul(float(p) * (q_bez[..., 1:, :] - q_bez[..., :-1, :]), inv_h)
-                w1_bar = dw1.abs().amax(dim=-2, keepdim=True)
-                dw1_rq, ok_w1r = _safe_mul(dw1.abs(), r_q)
+                # Batch homogeneous differences. Keep degree on the difference:
+                # degree * inv_h can overflow even when the derivative is finite.
+                hw = torch.cat((a_sh, w_bez, q_bez), dim=-1)
+                dh1, ok_dh1 = _safe_mul(float(p) * hw.diff(dim=-2), inv_h)
+                sizes = (self.dof, 1, self.dof)
+                da1, dw1, dq1 = dh1.split(sizes, dim=-1)
+                ok_da1, ok_dw1, ok_dq1 = ok_dh1.split(sizes, dim=-1)
+                abs_dw1 = dw1.abs()
+                w1_bar = abs_dw1.amax(dim=-2, keepdim=True)
+                dw1_rq, ok_w1r = _safe_mul(abs_dw1, r_q)
                 b1_leib_j, ok_b1l = _safe_pos_div(da1.abs() + dw1_rq, w_min)
                 b1_leib = b1_leib_j.amax(dim=-2, keepdim=True)
 
@@ -906,30 +1050,32 @@ class ConvexHullBounds(nn.Module):
                 b1_fl_j, ok_b1f = _safe_mul(r_loc2, dq1.abs())
                 b1_fl = b1_fl_j.amax(dim=-2, keepdim=True)
 
-                ok_leib_1 = ok_da1.all(dim=-2, keepdim=True) & ok_dw1.all(dim=-2, keepdim=True) & ok_w1r.all(dim=-2, keepdim=True) & ok_b1l.all(dim=-2, keepdim=True)
+                ok_deriv_1 = ok_da1.all(dim=-2, keepdim=True) & ok_dw1.all(dim=-2, keepdim=True)
+                ok_leib_1 = ok_deriv_1 & ok_w1r.all(dim=-2, keepdim=True) & ok_b1l.all(dim=-2, keepdim=True)
                 ok_fl_1 = ok_dq1.all(dim=-2, keepdim=True) & ok_rloc & ok_rloc2 & ok_b1f.all(dim=-2, keepdim=True)
                 use_fl = ok_fl_1 & ((~ok_leib_1) | (b1_fl < b1_leib))
                 b1_j = torch.where(use_fl, b1_fl_j, b1_leib_j)
                 b1 = torch.where(use_fl, b1_fl, b1_leib)
                 ok1 = ok_span & (ok_fl_1 | ok_leib_1)
 
-                da2, ok_da2 = _safe_mul(float(p - 1) * (da1[..., 1:, :] - da1[..., :-1, :]), inv_h)
-                dw2, ok_dw2 = _safe_mul(float(p - 1) * (dw1[..., 1:, :] - dw1[..., :-1, :]), inv_h)
-                w2_bar = dw2.abs().amax(dim=-2, keepdim=True)
-                dw2_rq, ok_w2r = _safe_mul(dw2.abs(), r_q)
+                dh2, ok_dh2 = _safe_mul(float(p - 1) * dh1[..., :self.dof + 1].diff(dim=-2), inv_h)
+                da2, dw2 = dh2[..., :-1], dh2[..., -1:]
+                ok_da2, ok_dw2 = ok_dh2[..., :-1], ok_dh2[..., -1:]
+                abs_dw2 = dw2.abs()
+                dw2_rq, ok_w2r = _safe_mul(abs_dw2, r_q)
                 t2_w1b1, ok_2w1 = _safe_mul(2.0 * w1_bar, b1)
                 b2_j, ok_b2 = _safe_pos_div(da2.abs() + dw2_rq + t2_w1b1, w_min)
                 ok2 = (
                     ok1
-                    & ok_da1.all(dim=-2, keepdim=True)
-                    & ok_dw1.all(dim=-2, keepdim=True)
+                    & ok_deriv_1
                     & ok_da2
                     & ok_dw2
                     & ok_w2r
                     & ok_2w1
                     & ok_b2
                 )
-                b2 = torch.where(ok2, b2_j, 0.0).amax(dim=-2, keepdim=True)
+                if d3 is not None and j_lim is not None:
+                    b2 = torch.where(ok2, b2_j, 0.0).amax(dim=-2, keepdim=True)
 
                 b1_m = _merge_span_junctions(torch.where(ok1, b1_j, float("inf")))
                 b2_m = _merge_span_junctions(torch.where(ok2, b2_j, float("inf")))
@@ -938,8 +1084,10 @@ class ConvexHullBounds(nn.Module):
 
                 j_viol: Tensor | None = None
                 if d3 is not None and j_lim is not None:
-                    da3, ok_da3 = _safe_mul(float(p - 2) * (da2[..., 1:, :] - da2[..., :-1, :]), inv_h)
-                    dw3, ok_dw3 = _safe_mul(float(p - 2) * (dw2[..., 1:, :] - dw2[..., :-1, :]), inv_h)
+                    w2_bar = abs_dw2.amax(dim=-2, keepdim=True)
+                    dh3, ok_dh3 = _safe_mul(float(p - 2) * dh2.diff(dim=-2), inv_h)
+                    da3, dw3 = dh3[..., :-1], dh3[..., -1:]
+                    ok_da3, ok_dw3 = ok_dh3[..., :-1], ok_dh3[..., -1:]
                     dw3_rq, ok_w3r = _safe_mul(dw3.abs(), r_q)
                     t3_a, ok_3a = _safe_mul(3.0 * w1_bar, b2)
                     t3_b, ok_3b = _safe_mul(3.0 * w2_bar, b1)
@@ -956,13 +1104,10 @@ class ConvexHullBounds(nn.Module):
                     if j_viol is not None:
                         j_viol = torch.where(w_ok_3, j_viol, w_bad_3)
             else:
-                cp = _center_for_derivatives(cp)
-                p1 = torch.matmul(d1, cp) * inv_t
-                p2 = torch.matmul(d2, cp) * inv_t2
                 v_viol = p1.abs() - v_lim
                 a_viol = p2.abs() - a_lim
                 j_viol = (
-                    (torch.matmul(d3, cp) * inv_t3).abs() - j_lim
+                    (torch.matmul(d3, centered) * inv_t3).abs() - j_lim
                     if d3 is not None and j_lim is not None
                     else None
                 )
@@ -988,12 +1133,12 @@ class ConvexHullBounds(nn.Module):
             if j_viol is not None:
                 out["jerk"] = j_viol.reshape(*out_batch, j_viol.shape[-2] * self.dof)
             if w_step_t is not None and w_span_t is not None:
-                out["w_step"] = w_step_t
-                out["w_span"] = w_span_t
+                out["w_step"] = w_step_t.expand(*out_batch, self.num_ctrlpts - 1)
+                out["w_span"] = w_span_t.expand(*out_batch, 1)
 
             if calc_dtype != work_dtype:
                 out = {k: v.to(dtype=work_dtype) for k, v in out.items()}
-            return out
+            return out, energy
 
         if _autocast_disabled_active(dev):
             with torch.amp.autocast(device_type=dev.type, enabled=False):

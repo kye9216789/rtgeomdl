@@ -21,12 +21,21 @@ from rtgeomdl.jax._common import (
 )
 
 
+from rtgeomdl.jax._device_lsq import (
+    try_fit_curve_lsq_jax as _try_fit_curve_lsq_jax,
+    try_fit_surface_lsq_jax as _try_fit_surface_lsq_jax,
+)
+
+
 def fit_curve_lsq_with_plan(points: jax.Array, plan: CurveLsqDiffPlan) -> jax.Array:
+    out_dtype = _promote_jax_dtype(points)
+    points = _ensure_float_array(points, out_dtype)
+    device_out = _try_fit_curve_lsq_jax(points, plan, out_dtype)
+    if device_out is not None:
+        return device_out
     _require_ndim(points, 2, "points")
     m, dim = points.shape
     n_ctrl = plan.num_ctrlpts
-    out_dtype = _promote_jax_dtype(points)
-    points = _ensure_float_array(points, out_dtype)
 
     @jax.custom_vjp
     def _fn(pts_in: jax.Array) -> jax.Array:
@@ -52,11 +61,14 @@ def fit_curve_lsq_with_plan(points: jax.Array, plan: CurveLsqDiffPlan) -> jax.Ar
 
 
 def fit_surface_lsq_with_plan(grid: jax.Array, plan: SurfaceLsqDiffPlan) -> jax.Array:
+    out_dtype = _promote_jax_dtype(grid)
+    grid = _ensure_float_array(grid, out_dtype)
+    device_out = _try_fit_surface_lsq_jax(grid, plan, out_dtype)
+    if device_out is not None:
+        return device_out
     _require_ndim(grid, 3, "grid")
     nu_pts, nv_pts, dim = grid.shape
     nu_c, nv_c = plan.num_ctrlpts_u, plan.num_ctrlpts_v
-    out_dtype = _promote_jax_dtype(grid)
-    grid = _ensure_float_array(grid, out_dtype)
 
     @jax.custom_vjp
     def _fn(grid_in: jax.Array) -> jax.Array:

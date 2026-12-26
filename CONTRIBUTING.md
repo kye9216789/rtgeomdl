@@ -15,18 +15,124 @@ Thank you for contributing to `rtgeomdl`!
 ## Local Verification Checklist
 
 ```bash
-python3 scripts/check_design_compliance.py
+python3 scripts/check_source.py
 cargo clippy -p rtgeomdl-core --no-default-features --all-targets -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p rtgeomdl-core
 cargo test -p rtgeomdl-core --no-default-features
+cargo test -p rtgeomdl-core --no-default-features --features diff
+cargo test -p rtgeomdl-core --no-default-features --features parallel
 cargo test -p rtgeomdl-core
 uv run --no-sync maturin develop --release
 uv run --no-sync pytest -v
 ```
 
-For changes to the PyTorch bridge or optimization, run the following in a development environment with PyTorch installed. Check the skip summary to distinguish unavailable devices from a missing dependency.
+## Required Python validation
+
+The lightweight dev environment can still run pytest with optional bridges absent.
+For the full gate from the checkout root, use Python 3.12 and a matching Torch build.
 
 ```bash
-uv run --no-sync pytest -v -rs tests/test_diff_torch.py tests/test_optim.py
+uv sync --locked --no-install-project --extra dev --extra torch --extra jax
+uv run --no-sync maturin develop --release
+uv run --no-sync python scripts/check_required_runner.py
+uv run --no-sync python scripts/require_tests.py cpu
 ```
+
+CI installs CPU Torch from its CPU index. The runner checks JAX CPU JIT and
+Torch compiled forward/backward, then runs the entire tests tree. Use unique
+module names matching `test_*.py` or `*_test.py` at any depth. Every matching
+file must produce items. Helpers should use other names. Collection skips,
+deselection, missing phases, unexpected skips and xfail/xpass fail the gate.
+Keep optional imports for developer runs. Required dependencies must import
+before collection. The x32 JAX fixture sets and restores precision per test.
+
+Use a `device` parameter or `@pytest.mark.requires_capability("mps")` or
+`"cuda"` for hardware cases. Use `@pytest.mark.cuda_graph` for actual Triton
+graph parity. A skip must match the unavailable capability and its documented
+reason in `scripts/require_tests.py`. The local design checker is optional
+only when absent. Available devices run even during CPU validation.
+
+Run the same command with `mps` or `cuda` on the corresponding hardware.
+These modes additionally require device forward/backward and a passing MPS
+case or CUDA/Triton graph case. Missing hardware fails explicitly. MPS fallback
+is disabled. Hosted CPU CI does not certify accelerators.
+
+Archive `target/required-<device>.json` before rerunning. It records revision,
+dirty state, extension hash, versions and per-node outcomes. Executed counts
+include call-phase skips. Failed counts include setup and teardown failures.
+Collection errors are separate. CI uploads the CPU report even on test failure.
+Release verification depends on reusable CI, strict docs, Linux and macOS
+wheels and the sdist rebuild. All three publication jobs require verification.
+Nightly fuzz campaigns and device runs remain separate.
+
+Required runs reject inherited `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, configured
+`addopts`, discovery overrides and `--runxfail`. Third-party plugin autoload is
+disabled. Use ordinary pytest for developer selections. The runner also checks
+directly declared test functions and Test-class methods against collection,
+including definitions hidden with `__test__ = False`. Duplicate test functions,
+async tests, methods and Test classes in one scope fail before module import.
+Separate classes may reuse method names and one test may have many parameters. Keep helper names outside
+these conventions. Generated cases are audited from collection onwards.
+MPS validation requires a passing MPS case marked `mps_parity` that compares
+device results with CPU results.
+
+Run `uv run --no-sync python scripts/check_workflows.py` in the dev environment
+to check the reusable CI and release jobs and exercise negative mutations.
+The checker matches complete required commands and the supported conditions.
+It checks unfiltered PRs, matrix runner binding and the verification dependency
+of release jobs using the PyPI or GitHub release actions or direct `cargo publish`
+lines. Extend the recognizer when introducing a different publication mechanism.
+Update it alongside intentional workflow changes. It does not execute Actions
+or establish hosted runner availability.
+
+## Single-span precision checks
+
+Run `python -m pytest -q tests/test_curve_precision.py` with Torch and the
+matching extension. These small CPU and MPS cases check values and first-order
+pullbacks on a clamped unit Bézier span. They require no training. The
+[reference](tests/bernstein_reference.py) uses exact fractions of the **quantized**
+controls, weights, parameters and output cotangent. Pass the cotangent directly
+to `autograd.grad` to avoid another rounded reduction. Only dynamic evaluation
+has a parameter leaf. Check output and individual gradient dtypes even under AMP.
+
+Add `--log-file=precision.log --log-file-level=INFO` to record the component
+with the highest budget fraction per case and operation. The log includes its
+index, absolute term scale and cancellation factor (undefined at zero).
+Only the displayed numbers are rounded. Comparisons and peak selection are exact.
+
+The prospective #252 policy uses the following componentwise screen for
+ordinary, finite, normal arithmetic. For degree `p`, `n=p+1` controls, `m`
+samples and `d` coordinates, charge two operations per dot-product term.
+Use `b=4p+1` for basis recurrence and storage, `h=b+2n+5` for normalization,
+homogeneous lift and contraction, and `q=2h+2` for the quotient. These depths
+are first-order estimates, not error guarantees for arbitrary splines.
+
+| Component | Polynomial depth | Rational depth |
+| --- | --- | --- |
+| Value | b+2n | q |
+| Control VJP | b+2m | h+b+2m+6 |
+| Weight VJP | N/A | q+h+b+2m+2d+8 |
+| Parameter VJP | b+2n+2d+3 | q+h+b+2n+2d+8 |
+
+For each component use its absolute term sum `S` before cancellation. For
+example, with normalized positive basis rows `R`, the value scale is
+`H=R @ abs(P)`, and the control scale is `R.T @ abs(seed)`. Bound the
+weight derivative's difference by `abs(P)+H`. In the parameter derivative,
+add the two lower-degree Bernstein terms when bounding their difference.
+
+Let `u=eps/2` for each dtype and `E=S*k*u_A/(1-k*u_A)` for depth `k`
+with `k*u_A < 1`. Fixed computation uses accumulation dtype `A` at least
+FP32 and as wide as the inputs and requested return. The dynamic bridge uses
+FP64. Compare each absolute error against `E + u64*abs(ref)`. Only for a
+narrower output or leaf `T`, add `u_T*(abs(ref)+E) + minsub_T/2`. Keep the
+original reference allowance even though the comparator now stays exact.
+Do not tune this budget to observed maxima.
+
+Reject nonfinite results. Classify range before converting to floats, even
+when only the scale exceeds FP64. When `E >= abs(ref) > 0`, the absolute
+test still applies but relative precision is unresolved. Distinguish an exact
+structural zero from cancellation. Keep subnormal, overflow and extreme
+intermediate cases separate. In particular, #268 tracks finite endpoints
+corrupted by homogeneous overflow and gradient contamination. The normal
+screen does not certify these cases or device residency.

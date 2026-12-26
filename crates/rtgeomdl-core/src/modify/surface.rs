@@ -65,7 +65,7 @@ fn active_rational_surface_basis(
     let nu = surface.num_ctrlpts_u();
     let nv = surface.num_ctrlpts_v();
     let span_u = find_span(nu - 1, p, u, surface.knots_u())?;
-    let span_v = find_span(nv - 1, q, v, surface.knots_v())?;
+    let span_v = find_span(nv - 1, q, v, surface.knots_v()).map_err(NurbsError::on_v_axis)?;
     let nu_vals = basis_funs(span_u, u, p, surface.knots_u())?;
     let nv_vals = basis_funs(span_v, v, q, surface.knots_v())?;
 
@@ -290,7 +290,7 @@ fn surface_constraint_row(
     }
 
     let span_u = find_span(nu - 1, p, constraint.u, surface.knots_u())?;
-    let span_v = find_span(nv - 1, q, constraint.v, surface.knots_v())?;
+    let span_v = find_span(nv - 1, q, constraint.v, surface.knots_v()).map_err(NurbsError::on_v_axis)?;
     let p1 = p + 1;
     let q1 = q + 1;
     let first_u = span_u - p;

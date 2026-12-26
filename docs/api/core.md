@@ -898,6 +898,10 @@ Compute analytic gradients of point-to-curve and point-to-surface projection.
 
 Pre-factorize a linear B-spline least-squares solver (banded LU, banded Cholesky, or `ThinQrPlan`) for repeated forward (`solve`) and backward (`vjp`) passes at fixed `(params, knots)`.
 
+With `pin_endpoints=True`, the first and last sample evaluations on each fitted axis are equality constraints, even for zero sample weights. At exact clamped boundaries these rows select the corresponding controls. An accepted parameter just inside a short end span can involve several controls. In this case a nonsquare pinned fit uses the actual basis rows and a banded reduced QR factorization. Storage depends on the widths of the transformed local supports and the number of data and fairness rows.
+
+During plan construction the reduced banded QR checks the diagonal ratio and estimates the reciprocal infinity-norm condition number of its triangular factor using a signed back substitution. Either check at or below `1e-14` raises `SingularSystemError`. The estimate can miss ill-conditioning. A successful factorization or a small residual alone does not guarantee accurate control points.
+
 **Returns**
 
 - `CurveLsqDiffPlan.from_points(...)` returns `(plan, curve)`.

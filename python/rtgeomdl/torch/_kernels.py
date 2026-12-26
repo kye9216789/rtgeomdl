@@ -23,7 +23,6 @@ from rtgeomdl.torch._common import (
     _DENSE_BASIS_FORCED_MAX_ELEMS,
     _DENSE_BASIS_MAX_CTRL_F32,
     _DENSE_BASIS_MAX_ELEMS_F32,
-    _accum_dtype,
     _autocast_disabled_active,
     _is_functorch_tensor,
     _is_mps_deterministic,
@@ -49,12 +48,9 @@ def _build_bmm_basis(
     ci = col_idx_np if is_id else col_idx_np[perm]
     bv = basis_np if is_id else basis_np[perm]
     target_w = max(40, 2 * p1)
-    est = max(1, math.ceil(n_ctrl / max(1, target_w - p1)))
-    k_blk = est
-    for cand in range(est, min(m, est + 4) + 1):
-        if m % cand == 0:
-            k_blk = cand
-            break
+    # Keep the control support fixed across adjacent sample counts. A short
+    # final window costs at most one padded row per block on average.
+    k_blk = max(1, math.ceil(n_ctrl / max(1, target_w - p1)))
     cm = math.ceil(m / k_blk)
     k_blk = math.ceil(m / cm)
     if k_blk > _BLOCK_BASIS_MAX_BLOCKS or m < 8 * k_blk:
@@ -172,44 +168,6 @@ def _build_block_basis(
     inv_perm = np.empty(m, dtype=np.int64)
     inv_perm[perm] = np.arange(m, dtype=np.int64)
     return permuted[0], permuted[1], perm, inv_perm
-
-
-def _restore_buffer_from_f64(buf: Tensor, snap: np.ndarray) -> Tensor:
-    if buf.device.type == "meta":
-        return buf
-    target_dtype = _accum_dtype(buf.dtype)
-    with torch.inference_mode(False):
-        if target_dtype in (torch.float32, torch.float64):
-            restored = (
-                torch.from_numpy(snap).to(dtype=target_dtype).to(device=buf.device).contiguous().clone()
-            )
-            if buf.dtype == target_dtype and not buf.is_inference():
-                buf.copy_(restored)
-                return buf
-            return restored
-        return buf.clone() if buf.is_inference() else buf
-
-
-def _restore_int_buffer(buf: Tensor, snap: np.ndarray) -> Tensor:
-    if buf.device.type == "meta":
-        return buf
-    with torch.inference_mode(False):
-        return torch.from_numpy(snap).to(device=buf.device, dtype=buf.dtype).contiguous().clone()
-
-
-def _select_basis_tensor(
-    buf: Tensor, snap: np.ndarray, dev: torch.device, acc_dtype: torch.dtype
-) -> Tensor:
-    needs_snap = (
-        (acc_dtype == torch.float64 and buf.dtype != torch.float64)
-        or (acc_dtype == torch.float32 and buf.dtype in (torch.float16, torch.bfloat16))
-    )
-    if needs_snap:
-        with torch.inference_mode(False):
-            return torch.from_numpy(snap).to(dtype=acc_dtype).to(device=dev).contiguous().clone()
-    if buf.device != dev or buf.dtype != acc_dtype:
-        return buf.to(device=dev, dtype=acc_dtype)
-    return buf
 
 
 def _normalize_weights_torch(w_w: Tensor, dims: int | tuple[int, ...]) -> Tensor:
@@ -379,6 +337,42 @@ def _scatter_bmm_grad(
     return gf
 
 
+def _needs_batch_safe_bmm(grad_out: Tensor) -> bool:
+    # AOT traces backward before the caller supplies cotangents. Keep the
+    # general packed BMM for that graph: the eager window and out= shortcuts
+    # cannot consume legacy vmap cotangents, and Dynamo cannot trace the probe.
+    return torch.compiler.is_compiling() or torch._C._functorch.is_legacy_batchedtensor(grad_out)
+
+
+def _cpu_window_vjp(
+    grad_out: Tensor,
+    b_pack: Tensor,
+    n_ctrl: int,
+    k1: int,
+    meta: _BmmMeta,
+    sample_major: Tensor | None,
+) -> Tensor:
+    """Contract ordered sample windows, packing at most one window at a time."""
+    _, rows, width, starts = meta
+    axis = -2 if k1 == 1 else -3
+    batch = grad_out.shape[:axis]
+    dim = grad_out.shape[-1]
+    bd = math.prod(batch) * dim
+    result = grad_out.new_zeros((bd, n_ctrl))
+    # Splitting first bounds the transpose scratch even for sliced channels.
+    # A short last window consumes only the live prefix of its basis.
+    if sample_major is not None:
+        windows = sample_major.view(-1, bd).T.split(rows * k1, dim=1)
+    else:
+        windows = grad_out.movedim(-1, axis).split(rows, dim=axis + 1)
+    for start, basis, window in zip(starts, b_pack.unbind(), windows, strict=True):
+        g = window.reshape(bd, -1)
+        if g.shape[1] < basis.shape[0]:
+            basis = basis[: g.shape[1]]
+        result.narrow(1, start, width).addmm_(g, basis)
+    return result.view(*batch, dim, n_ctrl).transpose(-1, -2).contiguous()
+
+
 def _block_bmm_bwd_impl(
     grad_out: Tensor,
     b_pack: Tensor,
@@ -412,6 +406,37 @@ def _block_bmm_bwd_impl(
     b_total = math.prod(batch)
     bd = b_total * dim
     g_reordered = grad_out.movedim(-2, 0) if k1 == 1 else grad_out.movedim((-3, -2), (0, 1))
+    if (
+        perm is None
+        and b_total > 1
+        and grad_out.device.type == "cpu"
+        and not _needs_batch_safe_bmm(grad_out)
+        # Large windows may exceed the host budget. Keep the existing batch
+        # chunker unless the window split is at least as fine as its cap.
+        and (k_blk >= _BMM_BWD_MAX_CHUNKS or grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST)
+        and (not g_reordered.is_contiguous() or torch.get_num_threads() > 1)
+    ):
+        # For a threaded CPU, accumulate into overlapping control slices
+        # directly to avoid launching a parallel index_add for a small result.
+        sample_major = g_reordered if g_reordered.is_contiguous() else None
+        return _cpu_window_vjp(grad_out, b_pack, n_ctrl, k1, bmm_meta, sample_major)
+    if (
+        pad
+        and perm is None
+        and grad_out.device.type == "cpu"
+        and not _needs_batch_safe_bmm(grad_out)
+        and grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST
+        and g_reordered.is_contiguous()
+    ):
+        g = g_reordered.view(n_samples * k1, bd)
+        # A short final product avoids padding the entire cotangent.
+        full = k_blk - 1
+        stop = full * cm * k1
+        dx = g.new_empty((k_blk, w_max, bd))
+        torch.bmm(bt[:full], g[:stop].view(full, cm * k1, bd), out=dx[:full])
+        torch.mm(bt[-1, :, : (cm - pad) * k1], g[stop:], out=dx[-1])
+        gf = _scatter_bmm_grad(dx, win_flat, win_starts, n_ctrl, k_blk, w_max, bd, grad_out)
+        return gf.view(n_ctrl, *batch, dim).movedim(0, -2).contiguous()
     if perm is None and pad == 0 and g_reordered.is_contiguous():
         dx = torch.bmm(bt, g_reordered.view(k_blk, cm * k1, bd))
         gf = _scatter_bmm_grad(dx, win_flat, win_starts, n_ctrl, k_blk, w_max, bd, grad_out)
@@ -532,38 +557,8 @@ class _BlockBandedBmmFwd(torch.autograd.Function):
         return gf, None, None, None, None, None, None, None
 
 
-class _CpuBlockBmm(_BlockBandedBmmFwd):
-    """Keep the batched forward, pack contiguous output gradients one window at a time."""
-
-    @staticmethod
-    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
-        # Sample-major gradients already feed BMM directly. For batch-major
-        # gradients the full transpose can displace the working set from cache.
-        # Small FP64 products favor a single BMM. Use the aspect ratio of
-        # the packed control matrix to keep narrow products on that path.
-        if (
-            # is_grads_batched uses legacy vmap, which cannot slice the
-            # cotangent into windows. The original BMM supports this layout.
-            torch._C._functorch.is_legacy_batchedtensor(grad_out)
-            or not grad_out.is_contiguous()
-            or grad_out.numel() == 0
-            or (
-                grad_out.dtype == torch.float64
-                and grad_out.numel() < ctx.n_samples * ctx.k1 * ctx.n_ctrl
-            )
-        ):
-            return _BlockBandedBmmFwd.backward(ctx, grad_out)
-        basis, _ = ctx.saved_tensors
-        _, rows, width, starts = ctx.bmm_meta
-        size = rows * ctx.k1 * width
-        blocks = tuple(
-            (start, start + width, i * rows, (i + 1) * rows, i * size, size)
-            for i, start in enumerate(starts)
-        )
-        grad = _BlockBandedCurveBwd.apply(
-            grad_out, basis.flatten(), None, None, ctx.n_ctrl, ctx.n_samples, ctx.k1, blocks
-        )
-        return grad, None, None, None, None, None, None, None
+# Complete and partial windows now share the same layout-aware backward.
+_CpuBlockBmm = _BlockBandedBmmFwd
 
 
 class _BlockBandedBmmBwd(torch.autograd.Function):

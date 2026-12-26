@@ -154,6 +154,44 @@ impl NormalizedData {
         Ok(out)
     }
 
+    // Centering may erase small coordinates next to a large extremum.
+    // Only the free controls should depend on that floating-point round trip.
+    fn restore_pins(&self, ctrlpts: &mut [f64], points: &[f64], pins: [bool; 2]) {
+        if pins[0] {
+            ctrlpts[..self.dim].copy_from_slice(&points[..self.dim]);
+        }
+        if pins[1] {
+            let last = ctrlpts.len() - self.dim;
+            ctrlpts[last..].copy_from_slice(&points[points.len() - self.dim..]);
+        }
+    }
+
+    pub(crate) fn unscale_lsq_curve(&self, ctrlpts: &mut [f64], points: &[f64], pins: [bool; 2]) {
+        self.unscale_ctrlpts(ctrlpts);
+        self.restore_pins(ctrlpts, points, pins);
+    }
+
+    pub(crate) fn unscale_lsq_surface(
+        &self,
+        ctrlpts: &mut [f64],
+        grid: &[f64],
+        nv_ctrl: usize,
+        nv_pts: usize,
+        [u, v]: [[bool; 2]; 2],
+    ) {
+        self.unscale_ctrlpts(ctrlpts);
+        // Only intersections of pinned U and V rows are input samples.
+        let cp_row = nv_ctrl * self.dim;
+        let data_row = nv_pts * self.dim;
+        if u[0] {
+            self.restore_pins(&mut ctrlpts[..cp_row], &grid[..data_row], v);
+        }
+        if u[1] {
+            let last = ctrlpts.len() - cp_row;
+            self.restore_pins(&mut ctrlpts[last..], &grid[grid.len() - data_row..], v);
+        }
+    }
+
     pub fn unscale_ctrlpts(&self, ctrlpts: &mut [f64]) {
         for pt in ctrlpts.chunks_exact_mut(self.dim) {
             for (val, &c) in pt.iter_mut().zip(self.center.iter()) {

@@ -129,7 +129,7 @@ impl NurbsSurface {
 
         let q = self.degree_v();
         let n = self.num_ctrlpts_v() - 1;
-        let (r, s) = find_span_mult(n, q, v, self.knots_v())?;
+        let (r, s) = find_span_mult(n, q, v, self.knots_v()).map_err(NurbsError::on_v_axis)?;
         if s == 0 || self.knots_v()[r] != v {
             return Ok((self.clone(), 0));
         }
@@ -454,7 +454,7 @@ impl NurbsSurface {
         let chunk_len = hs.chunk_len();
         let pw_t = transpose_flat_grid(&hs.pw, hs.nu, hs.nv, chunk_len);
         let ncomp = hs.nu * chunk_len;
-        let col_pw = eval_corner_cut_kernel(&pw_t, ncomp, &hs.knots_v, hs.degree_v, v)?;
+        let col_pw = eval_corner_cut_kernel(&pw_t, ncomp, &hs.knots_v, hs.degree_v, v).map_err(NurbsError::on_v_axis)?;
         if !hs.rational {
             return NurbsCurve::new(hs.degree_u, hs.dim, col_pw, hs.knots_u, None);
         }

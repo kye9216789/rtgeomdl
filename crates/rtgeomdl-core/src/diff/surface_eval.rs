@@ -39,8 +39,8 @@ fn validate_surface_domain_params(
     }
     for &v in vs {
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });
@@ -835,7 +835,7 @@ pub(crate) fn accumulate_surface_ders1_ctrl_vjp(
     };
     let span_v = match side_v {
         Side::Right => find_span_from_hint(nv - 1, pv, v, knots_v, *hint_v),
-        Side::Left => find_span_side(nv - 1, pv, v, knots_v, Side::Left)?,
+        Side::Left => find_span_side(nv - 1, pv, v, knots_v, Side::Left).map_err(NurbsError::on_v_axis)?,
     };
     *hint_u = span_u;
     *hint_v = span_v;
@@ -2031,8 +2031,8 @@ fn validate_surface_vjp_batch_inputs<'a>(
     }
     for &v in vs {
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });

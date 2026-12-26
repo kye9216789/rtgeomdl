@@ -133,6 +133,7 @@ class BatchedLBFGS:
         self._alphas_1k = self.alphas.view(1, self.K)
         self._alphas_1k1 = self.alphas.view(1, self.K, 1)
         self._ones_b = torch.ones((self.B,), device=self.device, dtype=self.dtype)
+        self._gamma = self._ones_b.clone()
         self._zeros_b = torch.zeros((self.B,), device=self.device, dtype=self.dtype)
         self._ones_b1 = torch.ones((self.B, 1), device=self.device, dtype=self.dtype)
         self._zeros_bd = torch.zeros((self.B, self.D), device=self.device, dtype=self.dtype)
@@ -142,6 +143,10 @@ class BatchedLBFGS:
         self.y_hist = torch.zeros((self.B, self.m, self.D), device=self.device, dtype=self.dtype)
         self.rho_hist = torch.zeros((self.B, self.m), device=self.device, dtype=self.dtype)
         self.valid_hist = torch.zeros((self.B, self.m), device=self.device, dtype=torch.bool)
+        # Fully overwritten before use. Both vector histories share one scratch.
+        self._shift_bmd = torch.empty_like(self.s_hist)
+        self._shift_rho = torch.empty_like(self.rho_hist)
+        self._shift_valid = torch.empty_like(self.valid_hist)
         self.x_prev = torch.zeros((self.B, self.D), device=self.device, dtype=self.dtype)
         self.g_prev = torch.zeros((self.B, self.D), device=self.device, dtype=self.dtype)
         self.has_prev = torch.zeros((self.B,), device=self.device, dtype=torch.bool)
@@ -154,43 +159,23 @@ class BatchedLBFGS:
         self.x_prev.zero_()
         self.g_prev.zero_()
         self.has_prev.zero_()
+        self._gamma.fill_(1.0)
 
     def _compute_direction(self, g_safe: Tensor) -> tuple[Tensor, Tensor]:
         q = g_safe
         alpha_list: list[Tensor] = []
-        for i in range(self.m):
-            s_i = self.s_hist[:, i, :]
-            y_i = self.y_hist[:, i, :]
-            rho_i = self.rho_hist[:, i]
+        # Each dot depends on the preceding update. Batch over rows, keep
+        # the original reduction precision and fuse only the vector updates.
+        pairs = tuple(zip(self.s_hist.unbind(1), self.y_hist.unbind(1), self.rho_hist.unbind(1)))
+        for s_i, y_i, rho_i in pairs:
             a_i = rho_i * (s_i * q).sum(dim=-1)
             alpha_list.append(a_i)
-            q = q - a_i.unsqueeze(-1) * y_i
+            q = torch.addcmul(q, a_i.unsqueeze(-1), y_i, value=-1)
 
-        s0 = self.s_hist[:, 0, :]
-        y0 = self.y_hist[:, 0, :]
-        sy0 = (s0 * y0).sum(dim=-1)
-        yy0 = (y0 * y0).sum(dim=-1)
-        yy0_safe = torch.where(yy0 > self.cfg.yy_eps, yy0, self._ones_b)
-        gamma_raw = sy0 / yy0_safe
-        gamma_ok = (
-            self.valid_hist[:, 0]
-            & torch.isfinite(gamma_raw)
-            & (yy0 > self.cfg.yy_eps)
-            & (sy0 > 0.0)
-        )
-        gamma = torch.where(
-            gamma_ok,
-            gamma_raw.clamp(self.cfg.gamma_min, self.cfg.gamma_max),
-            self._ones_b,
-        )
-        r = q * gamma.unsqueeze(-1)
-
-        for i in range(self.m - 1, -1, -1):
-            s_i = self.s_hist[:, i, :]
-            y_i = self.y_hist[:, i, :]
-            rho_i = self.rho_hist[:, i]
+        r = q * self._gamma.unsqueeze(-1)
+        for (s_i, y_i, rho_i), alpha in zip(reversed(pairs), reversed(alpha_list)):
             beta = rho_i * (y_i * r).sum(dim=-1)
-            r = r + s_i * (alpha_list[i] - beta).unsqueeze(-1)
+            r = torch.addcmul(r, s_i, (alpha - beta).unsqueeze(-1))
 
         d = -r
         finite_d = torch.isfinite(d).all(dim=-1)
@@ -213,7 +198,9 @@ class BatchedLBFGS:
         y = torch.where(state_fin_2, g - self.g_prev, self._zeros_bd)
         sy = (s * y).sum(dim=-1)
         yy = (y * y).sum(dim=-1)
-        sy_safe = torch.where(sy > self.cfg.sy_eps, sy, self._ones_b)
+        sy_ok = sy > self.cfg.sy_eps
+        yy_ok = yy > self.cfg.yy_eps
+        sy_safe = torch.where(sy_ok, sy, self._ones_b)
         rho_cand = torch.reciprocal(sy_safe)
         ok = (
             self.has_prev
@@ -221,27 +208,29 @@ class BatchedLBFGS:
             & torch.isfinite(sy)
             & torch.isfinite(yy)
             & torch.isfinite(rho_cand)
-            & (sy > self.cfg.sy_eps)
-            & (yy > self.cfg.yy_eps)
+            & sy_ok
+            & yy_ok
         )
-        rho_new = torch.where(ok, rho_cand, self._zeros_b)
-        s_clean = torch.where(ok.unsqueeze(-1), s, self._zeros_bd)
-        y_clean = torch.where(ok.unsqueeze(-1), y, self._zeros_bd)
+        ratio = sy / torch.where(yy_ok, yy, self._ones_b)
+        gamma = torch.where(
+            torch.isfinite(ratio), ratio.clamp(self.cfg.gamma_min, self.cfg.gamma_max), self._ones_b
+        )
+        torch.where(ok, gamma, self._gamma, out=self._gamma)
+        # Never shift overlapping slices in place. Invalid rows keep every slot.
+        ok2 = ok[:, None]
+        ok3 = ok2.unsqueeze(-1)
+        for history, scratch, first, mask in (
+            (self.s_hist, self._shift_bmd, s, ok3),
+            (self.y_hist, self._shift_bmd, y, ok3),
+            (self.rho_hist, self._shift_rho, rho_cand, ok2),
+            (self.valid_hist, self._shift_valid, ok, ok2),
+        ):
+            scratch[:, 0].copy_(first)
+            scratch[:, 1:].copy_(history[:, :-1])
+            torch.where(mask, scratch, history, out=history)
 
-        new_s = torch.cat([s_clean.unsqueeze(1), self.s_hist[:, :-1, :]], dim=1)
-        new_y = torch.cat([y_clean.unsqueeze(1), self.y_hist[:, :-1, :]], dim=1)
-        new_rho = torch.cat([rho_new.unsqueeze(1), self.rho_hist[:, :-1]], dim=1)
-        new_valid = torch.cat([ok.unsqueeze(1), self.valid_hist[:, :-1]], dim=1)
-
-        ok3 = ok.view(self.B, 1, 1)
-        ok2 = ok.view(self.B, 1)
-        self.s_hist.copy_(torch.where(ok3, new_s, self.s_hist))
-        self.y_hist.copy_(torch.where(ok3, new_y, self.y_hist))
-        self.rho_hist.copy_(torch.where(ok2, new_rho, self.rho_hist))
-        self.valid_hist.copy_(torch.where(ok2, new_valid, self.valid_hist))
-
-        self.x_prev.copy_(torch.where(state_fin_2, x, self.x_prev))
-        self.g_prev.copy_(torch.where(state_fin_2, g, self.g_prev))
+        torch.where(state_fin_2, x, self.x_prev, out=self.x_prev)
+        torch.where(state_fin_2, g, self.g_prev, out=self.g_prev)
         self.has_prev.copy_(state_fin)
 
     def step_(
@@ -306,7 +295,7 @@ class BatchedLBFGS:
                 g_safe = torch.where(g_fin.unsqueeze(-1), g_det, self._zeros_bd)
                 d, dg = self._compute_direction(g_safe)
 
-                cand_x = x_det.unsqueeze(1) + self._alphas_1k1 * d.unsqueeze(1)
+                cand_x = torch.addcmul(x_det.unsqueeze(1), self._alphas_1k1, d.unsqueeze(1))
                 if project_fn is not None:
                     cand_proj = project_fn(cand_x.reshape(self.B * self.K, self.D))
                     if (
@@ -321,7 +310,11 @@ class BatchedLBFGS:
                         )
                     cand_x = cand_proj.detach().clone().reshape(self.B, self.K, self.D)
 
-                f_cand_flat = loss_fn(cand_x.reshape(self.B * self.K, self.D).clone())
+                # A callback may overwrite its argument. Only projected
+                # candidates need their coordinates after evaluating the loss.
+                cand_fin = torch.isfinite(cand_x).all(dim=-1)
+                flat = cand_x.reshape(self.B * self.K, self.D)
+                f_cand_flat = loss_fn(flat.clone() if project_fn is not None else flat)
                 if (
                     not isinstance(f_cand_flat, Tensor)
                     or f_cand_flat.shape != (self.B * self.K,)
@@ -356,7 +349,7 @@ class BatchedLBFGS:
                     inf_val = torch.full_like(f_cand, float("inf"))
 
                 f0_fin = torch.isfinite(f0_w)
-                finite_c = torch.isfinite(f_cand) & torch.isfinite(cand_x).all(dim=-1)
+                finite_c = torch.isfinite(f_cand) & cand_fin
                 thresh = f0_w.unsqueeze(1) + self.cfg.c1_armijo * alphas_f * dg_f.unsqueeze(1)
                 armijo = finite_c & f0_fin.unsqueeze(1) & (f_cand <= thresh)
 
@@ -381,16 +374,17 @@ class BatchedLBFGS:
                         self.alphas.gather(0, chosen_idx),
                         self._zeros_b,
                     )
-                    x_next = x_det + alpha_star.unsqueeze(-1) * d
+                    x_next = torch.addcmul(x_det, alpha_star.unsqueeze(-1), d)
                 x_buf.copy_(x_next)
 
                 keep2 = accept.view(self.B, 1)
                 keep3 = accept.view(self.B, 1, 1)
-                self.s_hist.copy_(torch.where(keep3, self.s_hist, self._zeros_bmd))
-                self.y_hist.copy_(torch.where(keep3, self.y_hist, self._zeros_bmd))
-                self.valid_hist.copy_(self.valid_hist & keep2)
-                self.rho_hist.copy_(torch.where(keep2, self.rho_hist, self._zeros_b.unsqueeze(1)))
-                self.has_prev.copy_(self.has_prev & accept)
+                torch.where(keep3, self.s_hist, self._zeros_bmd, out=self.s_hist)
+                torch.where(keep3, self.y_hist, self._zeros_bmd, out=self.y_hist)
+                self.valid_hist.logical_and_(keep2)
+                torch.where(keep2, self.rho_hist, self._zeros_b.unsqueeze(1), out=self.rho_hist)
+                self.has_prev.logical_and_(accept)
+                torch.where(accept, self._gamma, self._ones_b, out=self._gamma)
 
                 chosen_f = f_cand.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
                 return torch.where(accept, chosen_f, f0_w)

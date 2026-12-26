@@ -8,7 +8,7 @@ use super::{
 };
 use crate::basis::{
     basis_funs_unchecked, find_span_from_hint, find_span_side, find_span_unchecked,
-    DersBasisScratch, Side,
+    DersBasisScratch, ScaledF64, Side,
 };
 use crate::curve::NurbsCurve;
 use crate::error::NurbsError;
@@ -487,12 +487,110 @@ fn scaled_cos_dot(a: &[f64], b: &[f64], a_norm: f64, b_norm: f64) -> f64 {
     acc
 }
 
+// The low-level VJPs also accept arbitrary supplied parameters. Only use
+// line invariance for a regular interior foot, never for a knot, a collapsed
+// chord or an off-stationary iterate. Use the same relative tolerance as KKT.
+fn regular_line_foot(
+    curve: &NurbsCurve,
+    span: usize,
+    u: f64,
+    target: &[f64],
+    residual: &[f64],
+    chord: &mut [f64],
+    solved: Option<bool>,
+) -> bool {
+    let knots = curve.knots();
+    let Some(w) = curve.weights() else {
+        return false;
+    };
+    if !(knots[span] < u && u < knots[span + 1] && w[span - 1] > 0.0 && w[span] > 0.0) {
+        return false;
+    }
+    let dim = curve.dim();
+    let p = curve.ctrlpts();
+    for (d, v) in chord.iter_mut().enumerate() {
+        *v = p[span * dim + d] - p[(span - 1) * dim + d];
+    }
+    let length = safe_norm(chord);
+    let dist = safe_norm(residual);
+    if !length.is_finite() || length == 0.0 || !dist.is_finite() {
+        return false;
+    }
+    let cosine = scaled_cos_dot(chord, residual, length, dist).abs();
+    // Near contact, rounding the rational point by a few ulps of the chord
+    // can dominate the cosine. Bound the tangential defect in length units.
+    // A distant target makes the angle arbitrarily small even for a
+    // quarter-chord error. Cap that allowance by the local chord as well.
+    let allowance = (KKT_ACTIVE_REL_TOL * dist.min(length)).max(4.0 * f64::EPSILON * length);
+    let defect = cosine * dist;
+    // A translated rational evaluation can round by several chord ulps.
+    // In this narrow band on a single segment, admit only the exact default
+    // solve. A nearby caller-supplied iterate still needs its envelope term.
+    // Unknown status requires confirmation even when the caller discards
+    // weight gradients, since their finite checks are still observable.
+    defect <= allowance
+        || (defect <= KKT_ACTIVE_REL_TOL * length
+            && curve.num_ctrlpts() == 2
+            && solved.unwrap_or_else(|| {
+                curve
+                    .project_point(target, None, None)
+                    .is_ok_and(|result| result.converged && result.u == u)
+            }))
+}
+
+// At fixed Euclidean fraction the inverse rational map has derivatives
+// (u-a)(b-u)/(b-a) times (1/w_left, -1/w_right). Retain exponent range
+// through the span factors, seed and weight division.
+fn add_line_parameter_weights(
+    curve: &NurbsCurve,
+    span: usize,
+    u: f64,
+    gu: f64,
+    grad: &mut [f64],
+) {
+    let w = curve.weights().unwrap();
+    let knots = curve.knots();
+    let left = u - knots[span];
+    let right = knots[span + 1] - u;
+    // Divide the larger interval first so its fraction lies in [1/2, 1].
+    let slope = left.min(right) * (left.max(right) / (knots[span + 1] - knots[span]));
+    let seeded = gu * slope;
+    if slope.is_normal() && seeded.is_normal() {
+        grad[span - 1] += seeded / w[span - 1];
+        grad[span] -= seeded / w[span];
+        return;
+    }
+    let s = ScaledF64::from_f64;
+    let a = s(curve.knots()[span]);
+    let b = s(curve.knots()[span + 1]);
+    let slope = s(gu).mul(s(u).sub(a)).mul(b.sub(s(u))).div(b.sub(a));
+    grad[span - 1] += slope.div(s(w[span - 1])).to_f64();
+    grad[span] -= slope.div(s(w[span])).to_f64();
+}
+
 pub fn project_curve_distance_vjp(
     curve: &NurbsCurve,
     targets: &[f64],
     params: &[f64],
     grad_dist: &[f64],
     squared: bool,
+) -> Result<ProjectDistanceVjp, NurbsError> {
+    project_curve_distance_vjp_saved(
+        curve, targets, params, grad_dist, squared, None,
+    )
+}
+
+/// Internal binding for immutable forward snapshots. Only default projections
+/// supply per-row convergence. Direct VJP callers have no such provenance.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_distance_vjp_saved(
+    curve: &NurbsCurve,
+    targets: &[f64],
+    params: &[f64],
+    grad_dist: &[f64],
+    squared: bool,
+    default_solve: Option<&[bool]>,
 ) -> Result<ProjectDistanceVjp, NurbsError> {
     let m = params.len();
     let dim = curve.dim();
@@ -595,6 +693,12 @@ pub fn project_curve_distance_vjp(
             }
 
             let gx_slot = &mut grad_x[local * dim..(local + 1) * dim];
+            if let Some(env) =
+                super::cubic_envelope::refined(curve, u, target, grad_dist[idx], squared, None)
+            {
+                env.accumulate(gx_slot, &mut grad_p, grad_w.as_deref_mut());
+                continue;
+            }
             let mut gc_vec = vec![0.0_f64; dim];
             accumulate_envelope_distance(
                 grad_dist[idx],
@@ -608,6 +712,11 @@ pub fn project_curve_distance_vjp(
             if gc_vec.iter().all(|&v| v == 0.0) {
                 continue;
             }
+            let invariant = p == 1
+                && regular_line_foot(
+                    curve, span, u, target, &r_vec, &mut c_alt,
+                    default_solve.and_then(|rows| rows.get(idx).copied()),
+                );
             r_vec.copy_from_slice(&gc_vec);
 
             match weights {
@@ -634,7 +743,9 @@ pub fn project_curve_distance_vjp(
                         let mut g_dot_diff = 0.0_f64;
                         for (d, &gc_d) in r_vec.iter().enumerate() {
                             grad_p[base + d] += rj * gc_d;
-                            g_dot_diff += gc_d * (ctrlpts[base + d] - c_pt[d]);
+                            if !invariant {
+                                g_dot_diff += gc_d * (ctrlpts[base + d] - c_pt[d]);
+                            }
                         }
                         if g_dot_diff != 0.0 {
                             gw[cidx] += scale_w((nb * g_dot_diff) / w0_val, w_div);
@@ -724,8 +835,8 @@ pub fn project_surface_distance_vjp(
     }
     for &v in params_v {
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });
@@ -789,7 +900,7 @@ pub fn project_surface_distance_vjp(
                 for &su_side in u_sides {
                     let cand_su = find_span_side(nu - 1, pu, u, knots_u, su_side)?;
                     for &sv_side in v_sides {
-                        let cand_sv = find_span_side(nv - 1, pv, v, knots_v, sv_side)?;
+                        let cand_sv = find_span_side(nv - 1, pv, v, knots_v, sv_side).map_err(NurbsError::on_v_axis)?;
                         let (w0_c, wd_c) = eval_surface_point_on_spans(
                             surface, u, v, cand_su, cand_sv, &mut bu, &mut lu, &mut ru, &mut bv,
                             &mut lv, &mut rv, &mut s_alt,
@@ -921,6 +1032,26 @@ pub fn project_surface_distance_vjp(
     })
 }
 
+// Recompute only range-sensitive rows. Keep the inverse Hessian in extended
+// exponent form until it has multiplied each tangent or residual component.
+#[cold]
+fn scaled_curve_adjoint(
+    gu: f64,
+    gy: Option<&[f64]>,
+    tangent: &[f64],
+    h_ref: f64,
+    h_s: f64,
+) -> ScaledF64 {
+    let s = ScaledF64::from_f64;
+    let mut rhs = s(gu);
+    if let Some(seed) = gy {
+        for (&g, &t) in seed.iter().zip(tangent) {
+            rhs = rhs.add(s(g).mul(s(t)));
+        }
+    }
+    rhs.div(s(-h_s)).div(s(h_ref)).div(s(h_ref))
+}
+
 pub fn project_curve_vjp(
     curve: &NurbsCurve,
     targets: &[f64],
@@ -929,6 +1060,25 @@ pub fn project_curve_vjp(
     grad_points: Option<&[f64]>,
     grad_dist: Option<&[f64]>,
     squared_dist: bool,
+) -> Result<CurveProjectVjp, NurbsError> {
+    project_curve_vjp_saved(
+        curve, targets, params, grad_u, grad_points, grad_dist, squared_dist, None,
+    )
+}
+
+/// Internal binding for immutable forward snapshots. Only default projections
+/// supply per-row convergence. Direct VJP callers have no such provenance.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_vjp_saved(
+    curve: &NurbsCurve,
+    targets: &[f64],
+    params: &[f64],
+    grad_u: Option<&[f64]>,
+    grad_points: Option<&[f64]>,
+    grad_dist: Option<&[f64]>,
+    squared_dist: bool,
+    default_solve: Option<&[bool]>,
 ) -> Result<CurveProjectVjp, NurbsError> {
     let m = params.len();
     let dim = curve.dim();
@@ -1043,30 +1193,59 @@ pub fn project_curve_vjp(
             gc1.fill(0.0);
             let gx_slot = &mut grad_x[local * dim..(local + 1) * dim];
 
+            let gy = grad_points.map(|gp| &gp[idx * dim..(idx + 1) * dim]);
+            let mut point_accumulated = false;
             if let Some(gd_slice) = grad_dist {
-                accumulate_envelope_distance(
-                    gd_slice[idx],
-                    &r_vec,
-                    target,
-                    &c0,
-                    squared_dist,
-                    &mut gc0,
-                    gx_slot,
-                );
+                // Combine only normal point seeds with the envelope. A
+                // tangential seed needs the original joint IFT transpose.
+                let normal = gy.filter(|v| dot(v, &c1) == 0.0);
+                if let Some(env) = super::cubic_envelope::refined(
+                    curve, u, target, gd_slice[idx], squared_dist, normal,
+                ) {
+                    env.accumulate(gx_slot, &mut grad_p, grad_w.as_deref_mut());
+                    point_accumulated = normal.is_some();
+                } else {
+                    accumulate_envelope_distance(
+                        gd_slice[idx],
+                        &r_vec,
+                        target,
+                        &c0,
+                        squared_dist,
+                        &mut gc0,
+                        gx_slot,
+                    );
+                }
             }
 
-            let mut bar_u_tot = grad_u.map_or(0.0, |gu| gu[idx]);
-            if let Some(gp_slice) = grad_points {
-                let gy = &gp_slice[idx * dim..(idx + 1) * dim];
+            let gu = grad_u.map_or(0.0, |g| g[idx]);
+            let mut bar_u_tot = gu;
+            let mut rescale = false;
+            let mut residual_factor = None;
+            if let Some(seed) = gy {
                 for d in 0..dim {
-                    gc0[d] += gy[d];
-                    bar_u_tot += gy[d] * c1[d];
+                    if !point_accumulated {
+                        gc0[d] += seed[d];
+                    }
+                    let term = seed[d] * c1[d];
+                    rescale |= !term.is_normal() && seed[d] != 0.0 && c1[d] != 0.0;
+                    bar_u_tot += term;
                 }
             }
 
             let mut is_clamped = !periodic
                 && ((u <= u_min + eps_u && cos_f > KKT_ACTIVE_REL_TOL)
                     || (u >= u_max - eps_u && cos_f < -KKT_ACTIVE_REL_TOL));
+
+            // A large normal residual can hide strict outward activity in
+            // the cosine. Compare the tangential length to the endpoint chord.
+            if p == 1 && !periodic && !is_clamped && (u == u_min || u == u_max) {
+                let first = if u == u_min { 0 } else { num_ctrlpts - 2 };
+                let base = first * dim;
+                let cp = curve.ctrlpts();
+                let chord = safe_dist(&cp[base..base + dim], &cp[base + dim..base + 2 * dim]);
+                let outward = if u == u_min { cos_f } else { -cos_f };
+                is_clamped = chord > 0.0 && outward * dist > KKT_ACTIVE_REL_TOL * chord;
+            }
 
             if !is_clamped {
                 if let Some(kink_u) =
@@ -1153,45 +1332,77 @@ pub fn project_curve_vjp(
                     let s_h_s = c1_s_sq + t_part_s.abs() + n_abs_s;
                     if !h_s.is_finite() || s_h_s == 0.0 || h_s <= SINGULAR_REL_TOL * s_h_s {
                         singular[local] = true;
-                    } else if bar_u_tot != 0.0 {
-                        let coeff = (-bar_u_tot / h_s) / h_ref;
-                        if !coeff.is_finite() {
-                            singular[local] = true;
-                        } else {
-                            let inv_scale = 1.0 / h_ref;
-                            let use_inv = inv_scale.is_finite();
+                    } else if rescale || bar_u_tot != 0.0 {
+                        let rhs = -bar_u_tot / h_s;
+                        let coeff = rhs / h_ref;
+                        rescale |= !rhs.is_normal() || !coeff.is_normal();
+                        if !rescale {
                             for d in 0..dim {
-                                let c1_sd = if use_inv {
-                                    c1[d] * inv_scale
-                                } else {
-                                    c1[d] / h_ref
-                                };
-                                let r_sd = if use_inv {
-                                    r_vec[d] * inv_scale
-                                } else {
-                                    r_vec[d] / h_ref
-                                };
-                                gx_slot[d] -= coeff * c1_sd;
-                                gc0[d] += coeff * c1_sd;
-                                gc1[d] = coeff * r_sd;
+                                let t = c1[d] / h_ref;
+                                let r = r_vec[d] / h_ref;
+                                diff_buf[d] = coeff * t;
+                                gc1[d] = coeff * r;
+                                if (c1[d] != 0.0 && (!t.is_normal() || !diff_buf[d].is_normal()))
+                                    || (r_vec[d] != 0.0 && (!r.is_normal() || !gc1[d].is_normal()))
+                                {
+                                    rescale = true;
+                                    break;
+                                }
                             }
+                        }
+                        if rescale {
+                            let factor = scaled_curve_adjoint(gu, gy, &c1, h_ref, h_s);
+                            for d in 0..dim {
+                                diff_buf[d] = factor.mul(ScaledF64::from_f64(c1[d])).to_f64();
+                            }
+                            // Delay rounding the residual term until the basis span
+                            // scale is known. A tiny gc1 can still give a normal VJP.
+                            gc1.copy_from_slice(&r_vec);
+                            residual_factor = Some(factor);
+                        }
+                        for d in 0..dim {
+                            gx_slot[d] -= diff_buf[d];
+                            gc0[d] += diff_buf[d];
                         }
                     }
                 }
             }
 
-            if gc0.iter().any(|&v| v != 0.0) || gc1.iter().any(|&v| v != 0.0) {
+            // Keep clamp/singularity diagnostics even for zero cotangents.
+            let active = gc0.iter().any(|&v| v != 0.0) || gc1.iter().any(|&v| v != 0.0);
+            let mut row_weights = grad_w.as_deref_mut();
+            if p == 1
+                && is_rat
+                && (active || gu != 0.0)
+                && !is_clamped
+                && !singular[local]
+            {
+                let span = find_span_from_hint(num_ctrlpts - 1, p, u, curve.knots(), hint);
+                if regular_line_foot(
+                    curve, span, u, target, &r_vec, &mut diff_buf,
+                    default_solve.and_then(|rows| rows.get(idx).copied()),
+                ) {
+                    // Point and envelope seeds cannot change the line foot via
+                    // weights. Separate gu before large terms can cancel it.
+                    if gu != 0.0 {
+                        add_line_parameter_weights(curve, span, u, gu, row_weights.unwrap());
+                    }
+                    row_weights = None;
+                }
+            }
+            if active {
                 accumulate_curve_ders1_ctrl_vjp(
                     curve,
                     u,
                     side_u,
                     &gc0,
                     &gc1,
+                    residual_factor,
                     &mut basis_scratch,
                     &mut nders,
                     &mut hint,
                     &mut grad_p,
-                    grad_w.as_deref_mut(),
+                    row_weights,
                 )?;
             }
         }
@@ -1282,8 +1493,8 @@ pub fn project_surface_vjp(
     }
     for &v in params_v {
         if !(v >= v_min && v <= v_max) {
-            return Err(NurbsError::ParameterOutOfDomain {
-                u: v,
+            return Err(NurbsError::ParameterVOutOfDomain {
+                v,
                 start: v_min,
                 end: v_max,
             });

@@ -199,7 +199,7 @@ fn test_constructor_validation_and_accessors() {
     ));
     assert!(matches!(
         s.eval(0.5, 1.1),
-        Err(NurbsError::ParameterOutOfDomain { .. })
+        Err(NurbsError::ParameterVOutOfDomain { .. })
     ));
 }
 
@@ -748,5 +748,103 @@ fn test_section_61_project_point_and_batch_parity() {
         assert!((batch.distances[k] - single.distance).abs() < 1e-12);
         assert!((batch.params_u[k] - single.u).abs() < 1e-11);
         assert!((batch.params_v[k] - single.v).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn wide_rational_batch_preserves_local_weight_scaling() {
+    // Compare the batch bounds shortcut with single-point local scans.
+    // At u=0 the far row has no support, even if it contains an extreme.
+    let params = [0.0, 0.25, 0.5, 0.75, 1.0];
+    for extreme in [2.0, 1e-250, 1e300] {
+        let mut controls: Vec<_> = (0..6 * 12).map(|i| (i as f64 - 20.0) / 8.0).collect();
+        controls[5 * 12] = extreme;
+        let surface = NurbsSurface::new(
+            1,
+            1,
+            3,
+            2,
+            12,
+            controls,
+            generate_uniform(1, 3).unwrap(),
+            generate_uniform(1, 2).unwrap(),
+            Some(vec![1.0, 0.5, 2.0, 1.25, 3.0, 1e20]),
+        )
+        .unwrap();
+        let batch = surface.eval_batch(&params, &params).unwrap();
+        for (&u, point) in params.iter().zip(batch.chunks_exact(12)) {
+            let expected = surface.eval(u, u).unwrap();
+            assert!(point.iter().all(|v| v.is_finite()));
+            // Dyadic knots and samples use the same exact basis coefficients.
+            assert_eq!(point, expected);
+        }
+    }
+}
+
+#[test]
+fn empty_grid_checks_remaining_axis_after_output_length() {
+    let s = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        1,
+        vec![0.0; 4],
+        vec![-2.0, -2.0, -1.0, -1.0],
+        vec![3.0, 3.0, 5.0, 5.0],
+        None,
+    )
+    .unwrap();
+    assert!(s.eval_grid(&[], &[]).unwrap().is_empty());
+    assert!(s.eval_grid(&[-2.0, -1.0], &[]).unwrap().is_empty());
+    assert!(s.eval_grid(&[], &[3.0, 5.0]).unwrap().is_empty());
+    assert!(matches!(
+        s.eval_grid_into(&[0.0], &[], &mut [0.0]),
+        Err(NurbsError::OutputBufferMismatch {
+            expected: 0,
+            actual: 1
+        })
+    ));
+    assert!(matches!(
+        s.eval_grid(&[-1.5, 0.0, 1.0], &[]),
+        Err(NurbsError::ParameterOutOfDomain {
+            u: 0.0,
+            start: -2.0,
+            end: -1.0
+        })
+    ));
+    assert!(matches!(
+        s.eval_grid(&[], &[4.0, f64::NAN, 6.0]),
+        Err(NurbsError::ParameterVOutOfDomain { v, start: 3.0, end: 5.0 }) if v.is_nan()
+    ));
+}
+
+#[test]
+fn surface_axis_errors() {
+    let ku = vec![-4., -4., 1., 1.];
+    let kv = vec![5., 5., 11., 11.];
+    let curve = crate::NurbsCurve::new(1, 1, vec![0., 1.], ku.clone(), None).unwrap();
+    let u_error = curve.eval(2.).unwrap_err();
+    assert!(matches!(u_error, NurbsError::ParameterOutOfDomain { .. }));
+    assert_eq!(
+        u_error.to_string(),
+        "parameter u = 2 is outside the valid domain [-4, 1]"
+    );
+    for weights in [None, Some(vec![1., 2., 3., 4.])] {
+        let s =
+            NurbsSurface::new(1, 1, 2, 2, 1, vec![0.; 4], ku.clone(), kv.clone(), weights).unwrap();
+        assert_eq!(s.eval(2., 7.).unwrap_err(), u_error);
+        for err in [
+            s.eval(0., 12.).unwrap_err(),
+            s.eval_batch(&[0.], &[12.]).unwrap_err(),
+            s.eval_grid(&[0.], &[12.]).unwrap_err(),
+            s.eval_ders_batch(&[0.], &[12.], 1).unwrap_err(),
+            s.basis_matrix_csr(&[0.], &[12.], 0, 0, true).unwrap_err(),
+        ] {
+            assert_eq!(
+                err.to_string(),
+                "parameter v = 12 is outside the valid domain [5, 11]"
+            );
+        }
     }
 }

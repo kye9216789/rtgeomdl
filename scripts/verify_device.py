@@ -44,9 +44,9 @@ def check_cuda_graph():
                 self.passed = True
 
     run = GraphRun()
-    path = Path(__file__).resolve().parents[1] / "tests/test_diff_torch.py"
+    path = Path(__file__).resolve().parents[1] / "tests"
     result = pytest.main([
-        "-q", "-rs", f"{path}::test_torch_triton_curve_layer_parity_autograd_compile_and_cudagraph",
+        "-q", "-rs", str(path), "-m", "cuda_graph",
     ], plugins=[run])
     if result or not run.passed:
         raise SystemExit(f"CUDA/Triton graph test did not pass (pytest status {result})")

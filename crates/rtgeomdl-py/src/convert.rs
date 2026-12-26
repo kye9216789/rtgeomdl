@@ -58,6 +58,7 @@ pub(crate) fn to_py_err(err: CoreNurbsError) -> PyErr {
     let msg = err.to_string();
     match err {
         CoreNurbsError::ParameterOutOfDomain { .. }
+        | CoreNurbsError::ParameterVOutOfDomain { .. }
         | CoreNurbsError::DegenerateDomain { .. }
         | CoreNurbsError::InvalidRange { .. } => DomainError::new_err(msg),
         CoreNurbsError::SingularSystem { .. } | CoreNurbsError::SchoenbergWhitney { .. } => {

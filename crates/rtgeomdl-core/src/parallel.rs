@@ -10,6 +10,19 @@ pub const WORK_PER_CHUNK: usize = MIN_PARALLEL_WORK / 2;
 #[cfg(any(feature = "parallel", test))]
 const MAX_CHUNKS_PER_THREAD: usize = 4;
 
+// A whole curve tile is already a substantial independent job. Let a
+// worker take as little as a quarter chunk when there is a full chunk of
+// aggregate work, without starting Rayon for tiny element-wise kernels.
+#[cfg(any(feature = "parallel", test))]
+#[inline]
+fn min_work(work_per_item: usize) -> usize {
+    if work_per_item >= WORK_PER_CHUNK / MAX_CHUNKS_PER_THREAD {
+        WORK_PER_CHUNK
+    } else {
+        MIN_PARALLEL_WORK
+    }
+}
+
 #[cfg(any(feature = "parallel", test))]
 #[inline]
 pub fn plan_chunks_with_threads(len: usize, work_per_item: usize, threads: usize) -> Option<usize> {
@@ -18,12 +31,15 @@ pub fn plan_chunks_with_threads(len: usize, work_per_item: usize, threads: usize
     }
 
     let total_work = len.saturating_mul(work_per_item);
-    if total_work < MIN_PARALLEL_WORK {
+    if total_work < min_work(work_per_item) {
         return None;
     }
 
     let max_chunks = threads.saturating_mul(MAX_CHUNKS_PER_THREAD).max(2);
-    let target_chunks = (total_work / WORK_PER_CHUNK).clamp(2, max_chunks);
+    let mut target_chunks = (total_work / WORK_PER_CHUNK).clamp(2, max_chunks);
+    if min_work(work_per_item) == WORK_PER_CHUNK {
+        target_chunks = target_chunks.max(threads.min(len));
+    }
     let chunk_size = len.div_ceil(target_chunks).max(1);
 
     if chunk_size >= len {
@@ -40,7 +56,7 @@ pub fn plan_parallel_chunk(len: usize, work_per_item: usize) -> Option<usize> {
         return None;
     }
     let total_work = len.saturating_mul(work_per_item);
-    if total_work < MIN_PARALLEL_WORK {
+    if total_work < min_work(work_per_item) {
         return None;
     }
     let threads = rayon::current_num_threads();
@@ -290,6 +306,17 @@ mod tests {
         let chunk = plan_chunks_with_threads(n, 44, threads).unwrap();
         assert_eq!(chunk, n.div_ceil(threads * MAX_CHUNKS_PER_THREAD));
         assert_eq!(n.div_ceil(chunk), 32);
+    }
+
+    #[test]
+    fn coarse_tiles_share_workers_across_the_elementwise_threshold() {
+        let tile = 44_544;
+        for count in [5, 6] {
+            assert_eq!(plan_chunks_with_threads(count, tile, 1), None);
+            assert_eq!(plan_chunks_with_threads(count, tile, 2), Some(3));
+            assert_eq!(plan_chunks_with_threads(count, tile, 4), Some(2));
+        }
+        assert_eq!(plan_chunks_with_threads(2, tile, 4), None);
     }
 
     #[test]

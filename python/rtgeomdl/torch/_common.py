@@ -15,7 +15,9 @@ from rtgeomdl._diff_common import (
 from rtgeomdl.interop import hodograph_matrix as _interop_hodograph_matrix
 
 _DENSE_BASIS_MAX_CTRL_F32 = 256
-_DENSE_BASIS_MAX_ELEMS_F32 = 1_048_576
+# The measured CPU crossover for 256 controls and three jet rows is near
+# 768 samples. Bound the automatic dense buffer to 2.25 MiB in FP32.
+_DENSE_BASIS_MAX_ELEMS_F32 = 589_824
 _DENSE_BASIS_FORCED_MAX_ELEMS = 4_194_304
 _BLOCK_BASIS_MAX_ELEMS = 2_097_152
 _BLOCK_BASIS_MAX_BLOCKS = 64
@@ -28,6 +30,18 @@ _BMM_BWD_MAX_CHUNKS = 4
 
 def _to_f64_numpy(tensor: Tensor) -> np.ndarray:
     return np.ascontiguousarray(tensor.detach().cpu().to(dtype=torch.float64).numpy())
+
+
+def _snapshot_f64(array: np.ndarray, source: Tensor) -> np.ndarray:
+    """Keep forward values when a contiguous conversion still borrows tensor storage."""
+    # A device/dtype conversion or a NumPy-owned contiguous buffer already
+    # isolates the values. Torch version counters miss external NumPy writes.
+    if source.dtype != torch.float64 or source.device.type != "cpu":
+        return array
+    # Batch reshaping can leave a view of a new, contiguous NumPy allocation.
+    if array.flags.owndata or (isinstance(array.base, np.ndarray) and array.base.flags.owndata):
+        return array
+    return array.copy()
 
 
 def _from_numpy_device_dtype(

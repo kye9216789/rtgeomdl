@@ -23,6 +23,7 @@ def test_optim_public_exports_and_zero_host_sync() -> None:
     expected = {
         "ALMConfig",
         "AugmentedLagrangianState",
+        "BatchedALMSession",
         "BatchedLBFGS",
         "ConvexHullBounds",
         "LBFGSConfig",
@@ -39,6 +40,23 @@ def test_optim_public_exports_and_zero_host_sync() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr == "item":
                 pytest.fail(f"Forbidden .item() host sync in {py_file.name}:{node.lineno}")
+        hot = {
+            "replay", "_execute", "_reset", "_project_initial", "_loss", "_inner", "_outer",
+            "penalty", "update_", "reset_", "step_", "_compute_direction", "_update_history_",
+            "_refresh_penalty_", "violations_and_energy", "_evaluate_bounds",
+            "violations", "smoothness_energy", "derivative_ctrlpts", "_inv_time_scales",
+            "scale_derivatives", "_select_buf", "_guard",
+        }
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef) or fn.name not in hot:
+                continue
+            forbidden = {"item", "cpu", "numpy", "tolist", "synchronize", "bool"}
+            if fn.name == "_update_history_":
+                forbidden.add("cat")
+            for call in ast.walk(fn):
+                if isinstance(call, ast.Call):
+                    name = getattr(call.func, "attr", getattr(call.func, "id", None))
+                    assert name not in forbidden, f"{py_file.name}:{call.lineno} {name}"
 
 
 def test_convex_hull_bounds_continuous_time_and_gradcheck() -> None:
@@ -429,7 +447,9 @@ def test_optim_validation_errors() -> None:
         ropt.solve_batched_alm(torch.zeros(4), lambda x: x, None)
 
 
+@pytest.mark.requires_capability("mps")
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+@pytest.mark.mps_parity
 def test_optim_mps_parity() -> None:
     knots = _clamped_uniform_knots(10, 3)
     q_lo = np.array([-1.5, -1.5])
@@ -475,6 +495,7 @@ def test_optim_mps_parity() -> None:
     torch.testing.assert_close(out_mps.cpu(), out_cpu, atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.requires_capability("cuda")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_optim_cuda_graph_bit_exact_with_out_of_box_project() -> None:
     knots = _clamped_uniform_knots(10, 3)
@@ -1081,3 +1102,326 @@ def test_alm_diagnostics_fp32_threshold(device, tol) -> None:
         alm_cfg=ropt.ALMConfig(outer_iters=1, inner_iters=0), feasibility_tol=tol,
     )
     assert info["diagnostics"]["feasible"].tolist() == [r <= tol for r in residuals]
+
+
+@pytest.mark.parametrize("jerk", [False, True])
+def test_rational_repeated_knot_directional_derivatives(jerk: bool) -> None:
+    knots = [0.0] * 4 + [0.375] * 3 + [1.0] * 4
+    bounds = ropt.ConvexHullBounds(
+        knots, 3, [-3.0], [3.0], [1.0], [2.0],
+        j_max=[4.0] if jerk else None, dtype=torch.float64,
+    )
+    rng = np.random.default_rng(237)
+    cp = torch.from_numpy(rng.normal(size=(7, 1))).requires_grad_()
+    log_w = torch.from_numpy(rng.uniform(-0.4, 0.4, 7)).requires_grad_()
+    duration = torch.tensor(1.7, dtype=torch.float64, requires_grad=True)
+    inputs = (cp, log_w, duration)
+
+    def evaluate(c, u, t):
+        g = bounds.violations(c, t, u.exp())
+        return torch.cat([g[k] for k in ("vel", "acc", "jerk") if k in g])
+
+    values = evaluate(*inputs)
+    cot = torch.from_numpy(rng.normal(size=values.shape))
+    grads = torch.autograd.grad(values @ cot, inputs)
+    for arg, grad in zip(inputs, grads, strict=True):
+        direction = torch.as_tensor(rng.standard_normal(arg.shape))
+        # Central difference near eps**(1/3) on this untied fixture.
+        h = 6e-6
+        plus, minus = [
+            evaluate(*(x + step * direction if x is arg else x for x in inputs))
+            for step in (h, -h)
+        ]
+        fd = ((plus - minus) @ cot) / (2 * h)
+        torch.testing.assert_close((grad * direction).sum(), fd, rtol=2e-8, atol=2e-8)
+
+
+def test_rational_arithmetic_masks_nonfinite_operands_and_overflow() -> None:
+    from rtgeomdl.optim.bounds import _safe_mul, _safe_pos_div
+
+    inf = float("inf")
+    largest = torch.finfo(torch.float64).max
+    for op, rhs in [
+        (_safe_mul, [0.0, inf, 2.0, 3.0]),
+        (_safe_pos_div, [1.0, inf, 0.5, 3.0]),
+    ]:
+        a = torch.tensor([inf, 1.0, largest, 6.0], dtype=torch.float64, requires_grad=True)
+        b = torch.tensor(rhs, dtype=torch.float64, requires_grad=True)
+        result, valid = op(a, b)
+        assert valid.tolist() == [False, False, False, True]
+        assert result.tolist() == [0.0, 0.0, 0.0, 18.0 if op is _safe_mul else 2.0]
+        for grad in torch.autograd.grad(result.sum(), (a, b)):
+            assert grad[:3].tolist() == [0.0] * 3
+
+
+_SESSION_DEVICES = ["cpu"]
+if torch.backends.mps.is_available():
+    _SESSION_DEVICES.append("mps")
+if torch.cuda.is_available():
+    _SESSION_DEVICES.append("cuda")
+
+
+@pytest.mark.parametrize("device", _SESSION_DEVICES)
+def test_alm_session_independent_replays(device):
+    obstacle = torch.tensor([-10.0], device=device)
+    a = torch.tensor([[9.0, 7.0], [float("nan"), 0.0]], device=device)
+    b = torch.tensor([[0.8, -1.4], [1.5, 0.4]], device=device, requires_grad=True)
+
+    def objective(x):
+        return (x - 0.25).square().sum(1)
+
+    def constraints(x):
+        return x[:, :1] - obstacle
+
+    cfg = ropt.ALMConfig(outer_iters=3, inner_iters=2, reset_lbfgs_on_outer=False)
+    session = ropt.BatchedALMSession(
+        a, objective, constraints, alm_cfg=cfg, use_cuda_graph=True, feasibility_tol=0.01
+    )
+    if device == "cuda":
+        with pytest.raises(RuntimeError, match="capture"):
+            session.replay(a)
+    session.warmup()
+    session.capture()
+    out_a, info = session.replay(a)
+    assert info == {} and not session.diagnostics()["finite"][1]
+    assert session.alm.mu[0, 0] > 0 and session.alm.rho[0, 0] > cfg.rho_init
+    assert session.opt.s_hist[0].abs().max() > 0
+    saved_a = out_a.clone()
+    obstacle.fill_(0.1)
+    session.capture()
+    events = None
+    if device == "cuda":
+        events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+    out_b, info = session.replay(b, compute_diagnostics=True, timing_events=events)
+    if events is not None:
+        events[1].synchronize()
+        assert events[0].elapsed_time(events[1]) > 0
+    assert session.capture_count == int(device == "cuda")
+    assert torch.isfinite(out_b).all()
+    assert not out_b.requires_grad
+    torch.testing.assert_close(out_a, saved_a, equal_nan=True, rtol=0, atol=0)
+    fresh, ref = ropt.solve_batched_alm(
+        b, objective, constraints, alm_cfg=cfg, feasibility_tol=0.01
+    )
+    assert torch.equal(out_b, fresh)
+    for key, value in ref["diagnostics"].items():
+        assert torch.equal(info["diagnostics"][key], value)
+
+
+def test_alm_session_validation_projection_and_empty():
+    x = torch.zeros(2, 1)
+    session = ropt.BatchedALMSession(
+        x, lambda z: z[:, 0], project_fn=lambda z: z.clamp(-1, 1),
+        alm_cfg=ropt.ALMConfig(inner_iters=0),
+    )
+    with pytest.raises(RuntimeError, match="replay"):
+        session.diagnostics()
+    for bad in (x.T, x.double(), x.to("meta")):
+        with pytest.raises(ValueError, match="x_init"):
+            session.replay(bad)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16), pytest.raises(RuntimeError, match="autocast"):
+        session.replay(x)
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="inference_mode"):
+        session.replay(x)
+    assert torch.equal(session.replay(x + 3)[0], x + 1)
+    empty = ropt.BatchedALMSession(x[:0], lambda z: pytest.fail("empty callback"))
+    assert empty.replay(x[:0], compute_diagnostics=True)[1]["diagnostics"]["finite"].numel() == 0
+
+
+@pytest.mark.parametrize("device", _SESSION_DEVICES)
+def test_bounds_warm_buffers_and_dense_session_safety(device, monkeypatch):
+    # One cubic rational Bezier span. Exercise snapshot promotion even on MPS.
+    bounds = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(4, 3), 3, [-1.0], [1.0], [1.0], [2.0],
+        j_max=[6.0], device=device, dtype=torch.float16,
+    )
+    bounds.warm_buffers(device, torch.float32)
+    assert ("D1", bounds.D1.device, torch.float32) in bounds._exact_cache
+    weights = torch.tensor([1.0, 1.05, 0.98, 1.02], device=device)
+    x = torch.tensor([[-0.3, -0.2, 0.1, 0.3], [4.0, 4.1, 4.2, 4.3]], device=device)
+    duration = 2.0
+
+    def constraints(z):
+        return torch.cat(tuple(bounds.violations(z.unsqueeze(-1), duration, weights).values()), -1)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected NumPy conversion after warm_buffers")
+
+    with monkeypatch.context() as m:
+        m.setattr(ropt.bounds, "_to_f64_numpy", unexpected)
+        m.setattr(torch, "from_numpy", unexpected)
+        session = ropt.BatchedALMSession(
+            x, lambda z: z.square().mean(1), constraints,
+            alm_cfg=ropt.ALMConfig(outer_iters=2, inner_iters=1), use_cuda_graph=True,
+        )
+        session.capture()
+        session.replay(-x)
+        result, info = session.replay(x, compute_diagnostics=True)
+        violations = bounds.violations(result.unsqueeze(-1), duration, weights)
+
+    # Independent Bernstein polynomials and quotient derivatives in FP64.
+    u = np.linspace(0.0, 1.0, 1024)
+    t = np.polynomial.Polynomial([0, 1])
+    basis = [math.comb(3, i) * t**i * (1 - t)**(3-i) for i in range(4)]
+    w = weights.cpu().double().numpy()
+    den = sum(v * p for v, p in zip(w, basis))
+    dense = []
+    for row in result.cpu().double().numpy():
+        num = sum(v * p for v, p in zip(row * w, basis))
+        derivs = []
+        for k in range(4):
+            value = num.deriv(k)(u)
+            for j in range(1, k + 1):
+                value -= math.comb(k, j) * den.deriv(j)(u) * derivs[k - j]
+            derivs.append(value / den(u))
+        dense.append([np.max(np.abs(d)) / duration**k for k, d in enumerate(derivs)])
+    residual = np.array(dense) - [1, 1, 2, 6]
+    hull = np.stack([violations[k].amax(1).cpu().numpy() for k in ("pos", "vel", "acc", "jerk")], 1)
+    # Position extrema here are endpoints. The single subtraction of the
+    # limit rounds to FP32 in violations. Keep derivative checks in FP64.
+    np.testing.assert_array_equal(residual[:, 0].astype(np.float32), hull[:, 0])
+    assert np.all(residual[:, 1:] <= hull[:, 1:])
+    assert (residual <= 0).all(1).tolist() == [True, False]
+    assert info["diagnostics"]["feasible"].tolist() == [True, False]
+
+
+@pytest.mark.parametrize("size", [1, 4])
+def test_history_shift_preserves_rejected_rows_and_storage(size):
+    opt = ropt.BatchedLBFGS(3, 2, ropt.LBFGSConfig(history_size=size), dtype=torch.float64)
+    histories = (opt.s_hist, opt.y_hist, opt.rho_hist, opt.valid_hist)
+    pointers = [h.data_ptr() for h in histories]
+    opt.has_prev.fill_(True)
+    for h in histories:
+        h.copy_(torch.arange(h.numel()).reshape_as(h) % 2)
+    # Positive curvature, negative curvature and an invalid row respectively.
+    x = torch.tensor([[1., 2.], [1., 2.], [float("nan"), 1.]], dtype=torch.float64)
+    g = torch.tensor([[2., 3.], [-2., -3.], [0., 0.]], dtype=torch.float64)
+    expected = [h.clone() for h in histories]
+    for ref, head in zip(expected, (x[0], g[0], 1 / 8, True), strict=True):
+        ref[0, 1:] = ref[0, :-1].clone()
+        ref[0, 0] = head
+    opt._update_history_(x, g, torch.isfinite(x).all(1))
+    for got, ref, ptr in zip(histories, expected, pointers, strict=True):
+        assert got.data_ptr() == ptr and torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_penalty_cache_mutation_and_backward(normalize):
+    cfg = ropt.ALMConfig(normalize_residuals=normalize, rho_init=3.0)
+    state = ropt.AugmentedLagrangianState(2, 3, cfg, dtype=torch.float64)
+    cache = (state._mu_over_rho, state._half_rho)
+    g = torch.linspace(-0.7, 1.1, 18, dtype=torch.float64).view(6, 3).requires_grad_()
+    for step in range(4):
+        if step == 1:
+            state.update_(g[:2].detach().abs())
+        elif step == 2:
+            state.mu.fill_(1.5)
+            state.rho[1].fill_(5.0)
+        elif step == 3:
+            state.reset_()
+        mu = state.mu.repeat_interleave(3, dim=0)
+        rho = state.rho.repeat_interleave(3, dim=0)
+        scaled = g * (1 / math.sqrt(3)) if normalize else g
+        ref = 0.5 * rho[:, 0] * F.relu(scaled + mu / rho).square().sum(-1)
+        got = state.penalty(g)
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        assert torch.autograd.gradcheck(state.penalty, (g,))
+        if step == 1:
+            state.reset_()
+        torch.testing.assert_close(torch.autograd.grad(got.sum(), g), torch.autograd.grad(ref.sum(), g))
+    assert cache[0] is state._mu_over_rho and cache[1] is state._half_rho
+
+
+def test_lbfgs_cached_gamma_and_two_loop_reference():
+    cfg = ropt.LBFGSConfig(history_size=3, max_step_inf=float("inf"))
+    opt = ropt.BatchedLBFGS(2, 5, cfg, dtype=torch.float64)
+    rng = torch.Generator().manual_seed(321)
+    for i in range(7):
+        x = torch.randn(2, 5, generator=rng, dtype=torch.float64)
+        g = x * torch.arange(1, 6)
+        opt._update_history_(x, g, torch.tensor([True, i != 4]))
+        s, y = opt.s_hist[:, 0], opt.y_hist[:, 0]
+        gamma = torch.where(opt.valid_hist[:, 0], (s*y).sum(1) / y.square().sum(1), 1.0)
+        torch.testing.assert_close(opt._gamma, gamma, rtol=0, atol=0)
+        # Independently build the inverse Hessian from oldest to newest.
+        eye = torch.eye(5, dtype=x.dtype)
+        h = gamma[:, None, None] * eye
+        for j in reversed(range(opt.m)):
+            u = opt.s_hist[:, j, :, None]
+            v = opt.y_hist[:, j, :, None]
+            rho = opt.rho_hist[:, j, None, None]
+            left = eye - rho * u @ v.mT
+            h = left @ h @ left.mT + rho * u @ u.mT
+        d, dg = opt._compute_direction(g)
+        torch.testing.assert_close(d, -(h @ g[..., None]).squeeze(-1), rtol=1e-13, atol=1e-14)
+        torch.testing.assert_close(dg, (d * g).sum(1))
+    opt.reset_()
+    assert torch.equal(opt._gamma, torch.ones_like(gamma))
+
+
+@pytest.mark.parametrize("name", ["_safe_mul", "_safe_pos_div"])
+def test_safe_broadcast_gradcheck_and_no_grad(name):
+    op = getattr(ropt.bounds, name)
+    a = torch.tensor([[0.5], [-1.75]], dtype=torch.float64, requires_grad=True)
+    b = torch.tensor([0.25, 1.5, 3.0], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda x, y: op(x, y)[0], (a, b))
+    assert torch.autograd.gradgradcheck(lambda x, y: op(x, y)[0], (a, b))
+    extreme = torch.tensor([0., 1e308, 1e-300, float("nan")], dtype=a.dtype, requires_grad=True)
+    rhs = torch.tensor([float("inf"), 2., 0., 1.], dtype=a.dtype, requires_grad=True)
+    val, ok = op(extreme, rhs)
+    with torch.no_grad():
+        torch.testing.assert_close(op(extreme, rhs), (val, ok))
+    assert (val[~ok] == 0).all()
+    for grad in torch.autograd.grad(val.sum(), (extreme, rhs)):
+        assert (grad[~ok] == 0).all()
+
+
+@pytest.mark.parametrize("device", _SESSION_DEVICES)
+@pytest.mark.parametrize("margin", [False, True])
+def test_combined_bounds_broadcast_and_gradients(device, margin):
+    b = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(6, 3), 3, [-2.], [2.], [3.], [7.], j_max=[10.],
+        device=device, dtype=torch.float32,
+    )
+    cp = torch.linspace(-.3, .7, 12, device=device).reshape(2, 6, 1).requires_grad_()
+    w = torch.tensor([1., 1.1, .9, .98, 1.05, 1.], device=device, requires_grad=True)
+    t = torch.tensor([1.2, 2.3], device=device, requires_grad=True)
+    got = b.violations_and_energy(cp, t, w, rational_safety_margin=margin)
+    ref = (b.violations(cp, t, w.expand(2, 6), rational_safety_margin=margin),
+           b.smoothness_energy(cp, t))
+    torch.testing.assert_close(got, ref)
+
+    def gradients(pair):
+        violations, energies = pair
+        loss = sum(v.sum() for v in (*violations.values(), *energies))
+        return torch.autograd.grad(loss, (cp, t, w))
+
+    torch.testing.assert_close(gradients(got), gradients(ref), atol=2e-4, rtol=2e-5)
+    for duration in (2., torch.tensor([0., -2.], device=device)):
+        torch.testing.assert_close(
+            b.violations_and_energy(cp, duration),
+            (b.violations(cp, duration), b.smoothness_energy(cp, duration)), equal_nan=True,
+        )
+
+
+def test_combined_bounds_gradcheck_and_weight_only_axes():
+    bounds = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(5, 3), 3, [-2.], [2.], [3.], [7.], dtype=torch.float32,
+    )
+    cp = torch.tensor([-.32, .11, .26, -.19, .41], dtype=torch.float64).view(5, 1).requires_grad_()
+    t = torch.tensor(1.6, dtype=torch.float64, requires_grad=True)
+    w = torch.tensor([[1., 1.1, .92, .95, 1.03]], dtype=torch.float64, requires_grad=True)
+
+    def evaluate(x, duration, weights):
+        v, energy = bounds.violations_and_energy(x, duration, weights)
+        return (*v.values(), *energy)
+
+    assert torch.autograd.gradcheck(evaluate, (cp, t, w))
+    for margin in (True, False):
+        weights = w.expand(3, 5)
+        got = bounds.violations_and_energy(cp.float(), 2., weights, rational_safety_margin=margin)
+        expected = (
+            bounds.violations(cp.float().expand(3, 5, 1), 2., weights, rational_safety_margin=margin),
+            bounds.smoothness_energy(cp.float(), 2.),
+        )
+        torch.testing.assert_close(got, expected)

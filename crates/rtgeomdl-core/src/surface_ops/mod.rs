@@ -198,7 +198,7 @@ impl HomogSurface {
         let pw_t = transpose_flat_grid(&self.pw, self.nu, self.nv, chunk_len);
         let ncomp = self.nu * chunk_len;
         let (out_pw_t, new_knots_v, new_degree_v, extra) =
-            op(&pw_t, ncomp, &self.knots_v, self.degree_v)?;
+            op(&pw_t, ncomp, &self.knots_v, self.degree_v).map_err(NurbsError::on_v_axis)?;
         let new_nv = out_pw_t.len() / ncomp;
         let out_pw = transpose_flat_grid(&out_pw_t, new_nv, self.nu, chunk_len);
         Ok((

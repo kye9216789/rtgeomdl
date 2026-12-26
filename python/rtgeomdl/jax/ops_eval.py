@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 from typing import Any
 
 import jax
@@ -10,6 +11,7 @@ import numpy.typing as npt
 
 from rtgeomdl._core import (
     NurbsCurve,
+    NurbsError,
     NurbsSurface,
     curve_eval_ders_vjp,
     curve_eval_ders_vjp_batch,
@@ -42,6 +44,8 @@ from rtgeomdl.jax._common import (
     _require_ndim,
     _snap_params_to_domain,
 )
+from rtgeomdl.jax._dynamic_curve import _dispatch
+from rtgeomdl.jax._dynamic_surface import _grid, _paired
 
 
 def _host_eval_curve(
@@ -280,120 +284,12 @@ def eval_curve(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 2)
-    n_ctrl, dim = p_shape[-2], p_shape[-1]
-    out_shape = (*batch, m, dim)
-    if batch and math.prod(batch) == 0:
+    out_shape = (*batch, m, p_shape[-1])
+    if m == 0 or math.prod(batch) == 0:
         _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg)
         return jnp.empty(out_shape, dtype=out_dtype)
 
-    if weights is None:
-
-        @jax.custom_vjp
-        def _fn(u_in: jax.Array, p_in: jax.Array) -> jax.Array:
-            def _host_fwd(u_h: Any, p_h: Any) -> np.ndarray:
-                u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
-                return _cast_out(
-                    _host_eval_curve(u_s, _host_f64(p_h), None, knots_np, deg, None, batch, True),
-                    out_dtype,
-                )
-
-            return _pure_callback(
-                _host_fwd, jax.ShapeDtypeStruct(out_shape, out_dtype), u_in, p_in
-            )
-
-        def _fwd(u_in: jax.Array, p_in: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
-            return _fn(u_in, p_in), (u_in, p_in)
-
-        def _bwd(
-            res: tuple[jax.Array, jax.Array], g_out: jax.Array
-        ) -> tuple[jax.Array, jax.Array]:
-            u_in, p_in = res
-
-            def _host_bwd(u_h: Any, p_h: Any, g_h: Any) -> tuple[np.ndarray, np.ndarray]:
-                u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
-                gu, gp, _ = _host_eval_curve_vjp(
-                    u_s, _host_f64(p_h), None, _host_f64(g_h), knots_np, deg, None, batch, True
-                )
-                return _cast_out(gu, u_in.dtype), _cast_out(gp, p_in.dtype)
-
-            return _pure_callback(
-                _host_bwd,
-                (
-                    jax.ShapeDtypeStruct((m,), u_in.dtype),
-                    jax.ShapeDtypeStruct(p_shape, p_in.dtype),
-                ),
-                u_in,
-                p_in,
-                g_out,
-            )
-
-        _fn.defvjp(_fwd, _bwd)
-        return _fn(u, ctrlpts)
-
-    assert w_shape is not None
-
-    @jax.custom_vjp
-    def _fn_rat(u_in: jax.Array, p_in: jax.Array, w_in: jax.Array) -> jax.Array:
-        def _host_fwd(u_h: Any, p_h: Any, w_h: Any) -> np.ndarray:
-            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
-            return _cast_out(
-                _host_eval_curve(
-                    u_s, _host_f64(p_h), _host_f64(w_h), knots_np, deg, None, batch, shared_w
-                ),
-                out_dtype,
-            )
-
-        return _pure_callback(
-            _host_fwd, jax.ShapeDtypeStruct(out_shape, out_dtype), u_in, p_in, w_in
-        )
-
-    def _fwd_rat(
-        u_in: jax.Array, p_in: jax.Array, w_in: jax.Array
-    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
-        return _fn_rat(u_in, p_in, w_in), (u_in, p_in, w_in)
-
-    def _bwd_rat(
-        res: tuple[jax.Array, jax.Array, jax.Array], g_out: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        u_in, p_in, w_in = res
-
-        def _host_bwd(
-            u_h: Any, p_h: Any, w_h: Any, g_h: Any
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-            u_s = _snap_params_to_domain(_host_f64(u_h), knots_np, deg, u_in.dtype)
-            gu, gp, gw = _host_eval_curve_vjp(
-                u_s,
-                _host_f64(p_h),
-                _host_f64(w_h),
-                _host_f64(g_h),
-                knots_np,
-                deg,
-                None,
-                batch,
-                shared_w,
-            )
-            assert gw is not None
-            return (
-                _cast_out(gu, u_in.dtype),
-                _cast_out(gp, p_in.dtype),
-                _cast_out(gw, w_in.dtype),
-            )
-
-        return _pure_callback(
-            _host_bwd,
-            (
-                jax.ShapeDtypeStruct((m,), u_in.dtype),
-                jax.ShapeDtypeStruct(p_shape, p_in.dtype),
-                jax.ShapeDtypeStruct(w_shape, w_in.dtype),
-            ),
-            u_in,
-            p_in,
-            w_in,
-            g_out,
-        )
-
-    _fn_rat.defvjp(_fwd_rat, _bwd_rat)
-    return _fn_rat(u, ctrlpts, weights)
+    return _run_curve(u, ctrlpts, weights, knots_np.tobytes(), deg, None)
 
 
 def eval_curve_ders(
@@ -420,14 +316,40 @@ def eval_curve_ders(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 2)
-    n_ctrl, dim = p_shape[-2], p_shape[-1]
     if k_order < 0:
         raise ValueError(f"order must be non-negative, got {k_order}")
-    out_shape = (*batch, m, k_order + 1, dim)
-    if batch and math.prod(batch) == 0:
+    out_shape = (*batch, m, k_order + 1, p_shape[-1])
+    if m == 0 or math.prod(batch) == 0:
         _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg, k_order)
         return jnp.empty(out_shape, dtype=out_dtype)
 
+    return _run_curve(u, ctrlpts, weights, knots_np.tobytes(), deg, k_order)
+
+
+@partial(jax.jit, static_argnums=(3, 4, 5))
+def _run_curve(u, ctrlpts, weights, raw_knots, deg, order):
+    # Cache the conditional for repeated eager calls. The key snapshots
+    # static knot bytes, never device samples, controls or weights.
+    knots = np.frombuffer(raw_knots, dtype=np.float64)
+
+    def native(x, p, w):
+        return _curve_callback(x, p, w, knots, deg, order)
+
+    return _dispatch(u, ctrlpts, weights, knots, deg, order, native)
+
+
+def _curve_callback(u, ctrlpts, weights, knots_np, deg, k_order):
+    m = u.shape[0]
+    p_shape = ctrlpts.shape
+    w_shape = None if weights is None else weights.shape
+    out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
+    batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 2)
+    tail = (m, p_shape[-1]) if k_order is None else (m, k_order + 1, p_shape[-1])
+    out_shape = (*batch, *tail)
+    # A pure callback can disappear when the caller discards its result.
+    # Reuse the effectful empty-output checks on the fallback branch only.
+    if any(isinstance(t, jax.core.Tracer) for t in (u, ctrlpts, weights)):
+        _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg, k_order)
     if weights is None:
 
         @jax.custom_vjp
@@ -568,11 +490,43 @@ def eval_surface(
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
     nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
     out_shape = (*batch, m, dim)
-    if batch and math.prod(batch) == 0:
+    if m == 0 or v.shape[0] == 0 or math.prod(batch) == 0:
         _check_empty_surface_jax(
             u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
         )
         return jnp.empty(out_shape, dtype=out_dtype)
+
+    return _run_paired(u, v, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv)
+
+
+@partial(jax.jit, static_argnums=(4, 5, 6, 7))
+def _run_paired(u, v, ctrlpts, weights, raw_u, raw_v, pu, pv):
+    ku_np = np.frombuffer(raw_u, dtype=np.float64)
+    kv_np = np.frombuffer(raw_v, dtype=np.float64)
+
+    def native(x, y, p, w):
+        return _paired_callback(x, y, p, w, ku_np, kv_np, pu, pv)
+
+    return _paired(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv, native)
+
+
+def _paired_callback(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv):
+    m = u.shape[0]
+    p_shape = ctrlpts.shape
+    w_shape = None if weights is None else weights.shape
+    batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
+    out_shape = (*batch, m, p_shape[-1])
+    out_dtype = _promote_jax_dtype(u, v, ctrlpts, weights)
+    if m == v.shape[0]:
+        _check_empty_surface_jax(
+            u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
+        )
+    else:
+        # Keep the native nonempty mismatch error even for dead results.
+        def mismatch(x, y):
+            raise ValueError(f"expected len(u) == len(v), got {len(x)} vs {len(y)}")
+
+        jax.debug.callback(mismatch, jax.lax.stop_gradient(u), jax.lax.stop_gradient(v))
 
     if weights is None:
 
@@ -758,12 +712,41 @@ def eval_surface_grid(
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
     nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
+    if dim == 0:
+        raise NurbsError("spatial dimension must be at least 1, got 0")
     out_shape = (*batch, mu, mv, dim)
-    if batch and math.prod(batch) == 0:
+    # A zero-sized pure_callback result can be elided even when the other
+    # axis still has parameters to validate.
+    if mu == 0 or mv == 0 or math.prod(batch) == 0:
         _check_empty_surface_jax(
             us, vs, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
         )
         return jnp.empty(out_shape, dtype=out_dtype)
+
+    return _run_grid(us, vs, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv)
+
+
+@partial(jax.jit, static_argnums=(4, 5, 6, 7))
+def _run_grid(us, vs, ctrlpts, weights, raw_u, raw_v, pu, pv):
+    ku_np = np.frombuffer(raw_u, dtype=np.float64)
+    kv_np = np.frombuffer(raw_v, dtype=np.float64)
+
+    def native(x, y, p, w):
+        return _grid_callback(x, y, p, w, ku_np, kv_np, pu, pv)
+
+    return _grid(us, vs, ctrlpts, weights, ku_np, kv_np, pu, pv, native)
+
+
+def _grid_callback(us, vs, ctrlpts, weights, ku_np, kv_np, pu, pv):
+    mu, mv = us.shape[0], vs.shape[0]
+    p_shape = ctrlpts.shape
+    w_shape = None if weights is None else weights.shape
+    batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
+    out_shape = (*batch, mu, mv, p_shape[-1])
+    out_dtype = _promote_jax_dtype(us, vs, ctrlpts, weights)
+    _check_empty_surface_jax(
+        us, vs, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, True
+    )
 
     if weights is None:
 

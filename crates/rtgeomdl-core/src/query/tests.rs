@@ -701,3 +701,79 @@ fn projection_independent_limits_contact_and_equal_distance() {
     assert!((result.u - expected_u).abs() < 1e-13);
     assert!((result.point[1].abs() - 1.).abs() < 1e-13);
 }
+
+#[test]
+fn last_step_open_pins_and_unresolved_interior() {
+    let curve = NurbsCurve::from_points(
+        2,
+        &[[0., 0.], [1., 1.5], [2., 0.]],
+        vec![0., 0., 0., 1., 1., 1.],
+        Some(vec![1., 2., 1.]),
+    )
+    .unwrap();
+    let run = |max_iter| {
+        curve
+            .project_points_batch(
+                &[-1., -0.2, 3., -0.2, 0.55, 0.25],
+                Some(&[0.2, 0.8, 0.92]),
+                Some(ProjectionOptions {
+                    max_iter,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+    };
+    let one = run(1);
+    let two = run(2);
+    assert_eq!(one.iterations, [1; 3]);
+    assert_eq!(one.params[..2], [0., 1.]);
+    assert_eq!(one.points[..4], two.points[..4]);
+    assert_eq!(one.distances[..2], two.distances[..2]);
+    assert_eq!(one.converged, [true, true, false]);
+}
+
+#[test]
+fn last_step_corner_and_wrapped_seam_require_both_sides() {
+    let curve = NurbsCurve::from_points(
+        1,
+        &[[0., 0.], [1., 0.], [0., 1.], [0., 0.]],
+        vec![0., 0., 0.25, 0.75, 1., 1.],
+        None,
+    )
+    .unwrap();
+    let opts = ProjectionOptions {
+        max_iter: 1,
+        ..Default::default()
+    };
+    for (target, expected, converged) in [
+        ([1.5, -0.5], 0.25, true),
+        ([-0.25, -0.25], 0., true),
+        ([0., 0.5], 0., false),
+    ] {
+        let r = curve
+            .project_point(&target, Some(0.125), Some(opts))
+            .unwrap();
+        assert_eq!(r.u, expected, "{target:?} {r:?}");
+        assert_eq!(r.converged, converged, "{target:?} {r:?}");
+        assert_eq!(r.iterations, 1);
+    }
+}
+
+#[test]
+fn distant_rational_line_uses_projected_fraction() {
+    let c = NurbsCurve::from_points(
+        1,
+        &[[1., 0.], [0., 0.]],
+        vec![2., 2., 6., 6.],
+        Some(vec![2., 6.]),
+    )
+    .unwrap();
+    for initial in [None, Some(4.)] {
+        for (x, expected) in [(0.75, 2.4), (1.25, 2.), (-0.25, 6.)] {
+            let a = c.project_point(&[x, 2f64.powi(42)], initial, None).unwrap();
+            assert!(a.converged);
+            assert!((a.u - expected).abs() < 1e-14);
+            assert!((a.point[0] - x.clamp(0., 1.)).abs() < 1e-14);
+        }
+    }
+}

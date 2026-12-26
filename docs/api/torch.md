@@ -15,16 +15,16 @@ For these development APIs, install from the source checkout with `pip install "
 | `basis_matrix_torch_csr` | Sparse CSR B-spline basis tensor for CPU and CUDA eager execution. |
 | `hodograph_matrix`, `hodograph_matrix_torch_csr` | Dense and CSR maps from polynomial control points to derivative control points. See [time scaling and bounds](optim.md). |
 
-### Tier 2 — Dynamic Evaluation, Projection & Linear LSQ (1st-Order AD Only)
+### Tier 2 — Dynamic Evaluation, Projection & Linear LSQ
 
 | Symbol | Description |
 | :--- | :--- |
-| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. |
-| `project_curve_distance`, `project_surface_distance` | Envelope-theorem distances with broadcast target and geometry batches. |
-| `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)`. |
-| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots. |
-| `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Differentiable linear B-spline LSQ reusing a prebuilt `CurveLsqDiffPlan` / `SurfaceLsqDiffPlan`. |
+| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
+| `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (CUDA fused Triton kernels for eligible paired `eval_surface`; 1st-order AD). |
+| `project_curve_distance`, `project_surface_distance` | Envelope-theorem distances with broadcast target and geometry batches (device-resident CUDA/MPS surface projection; 1st-order AD). |
+| `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)` (device-resident CUDA/MPS surface projection; 1st-order AD). |
+| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots (host-bridged, 1st-order AD). |
+| `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Device-resident linear B-spline LSQ on CPU/MPS/CUDA (`<= 64 MiB` per-axis operator cache) supporting arbitrary leading batch dims (incl. `B=0`) and `create_graph=True` on cached device paths. |
 
 ---
 
@@ -55,6 +55,34 @@ alone creates FP32 buffers, while `dtype=torch.float32` with
 The result uses `out_dtype` when supplied. Otherwise it uses the promoted
 dtype of the control points and optional weights. A leaf tensor's gradient
 uses the leaf's own dtype even when the output has higher precision.
+
+**Compiling fixed curves and surfaces.** For repeated FP64 evaluation,
+construct the layer on the input device with `dtype=torch.float64` or call
+`layer.double()` before compilation. Matching FP32 buffers and inputs also
+avoid mixed-precision basis transfers.
+
+If you need to keep FP32 buffers and use FP64 inputs, run one ordinary eager
+call on the final device before compiling. Use representative controls and
+weights with the same dtypes as the compiled call. Omit the weights argument
+for a nonrational layer.
+
+```python
+with torch.inference_mode():
+    layer(ctrl64, weights64)
+compiled = torch.compile(layer, fullgraph=True)
+points = compiled(ctrl64, weights64)
+```
+
+The eager call caches exact FP64 coefficients from the original setup for
+the selected dense, packed or banded basis. Gradients still work outside
+inference mode. This cache costs eight bytes per coefficient and is excluded
+from checkpoints. Repeat warmup after moving, converting or reloading the
+layer. A cold compiled call leaves the cache empty, so each execution can
+rebuild the basis and repeat host-to-device transfers on CUDA. Compiling
+with `fullgraph=True` alone does not prevent those transfers. Warming
+the cache after a compiled call can trigger recompilation and consume
+another graph specialization. Triton uses
+its own cache, and deterministic dense chunks are built separately.
 
 This quadratic has control values `[0, 0, 1]` over a span of length
 `h = 1/256`. Its second derivative is `2 / h**2 = 131072`, above the
@@ -128,7 +156,9 @@ Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_ord
 **Notes**
 
 - **Torch planning.** For `"auto"`, dense packing requires both `M <= 256` and `N * (K + 1) * M <= 1_048_576` in float32 accumulation. The float64 limits are 128 and 262,144 respectively. Otherwise the planner tries fixed-width BMM, variable-width blocks or chunked contraction. Calling `.float()` or `.double()` replans automatic layers.
-- **CPU curve backward.** Ordered, unpadded multi-item batches can pack one window at a time with nonempty contiguous gradients. For float64, flattened batch size times feature count must also reach the control count. Legacy batched cotangents (`is_grads_batched=True`) stay on BMM.
+- **CPU curve backward.** In eager execution, ordered, unpadded multi-item batches can pack one window at a time with nonempty contiguous gradients. For float64, flattened batch size times feature count must also reach the control count. Legacy batched cotangents (`is_grads_batched=True`) stay on BMM. Compiled CPU curves using fixed-width blocks retain the general packed BMM backward and produce contiguous block outputs to accommodate contiguous batched cotangents. This may require an output-sized copy.
+- **Compiled CPU VJPs.** On macOS arm64 with PyTorch 2.16.0 and `torch.compile(..., backend="aot_eager", fullgraph=True)`, dense and packed curves can raise a vmap `aten::copy_` error with `is_grads_batched=True`. Compare each seed’s strides with the output’s strides. The entire seed batch can be contiguous and still fail, or noncontiguous and succeed. Run `python scripts/diagnose_torch_batched_vjp.py` from the checkout for a pure PyTorch example.
+- **Serial alternative.** For each seed, recompute `y = compiled_layer(*inputs)` and call `torch.autograd.grad(y, inputs, grad_outputs=seed, retain_graph=False)` without `is_grads_batched`. CPU Inductor on macOS and Linux with PyTorch 2.16 showed a separate storage access error for batched VJPs even with matching strides. On Linux, reusing a retained graph also triggered a donated-buffer error for a rational curve.
 - **BMM backward.** Without permutation or padding, gradients contiguous after moving sample and derivative axes first can reuse storage. Otherwise, for flattened batch size above one, the packing targets are 8 MiB on CUDA and 64 MiB on CPU/MPS. The four-chunk limit means peak storage can exceed the target.
 - **Checkpoints (`persistent=False`):** `layer.state_dict()` is `{}`. Save `(knots, degree, params, deriv_order)` separately. Load `<= v0.3.2` checkpoints with `strict=False`.
 - **Autocast (`v0.3.4` / `v0.3.5`):** Forward and backward contractions disable ambient `torch.amp.autocast` internally across CPU, CUDA, and MPS, while bypassing `_NoAutocastMm` completely when outer autocast is inactive (`RTGEOMDL-155`).
@@ -225,7 +255,23 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 
 ## Tier 2: Dynamic Evaluation, Projection & Linear LSQ
 
-All Tier 2 PyTorch functions bridge to Rust `float64` VJP kernels and support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
+Tier 2 PyTorch functions use device-resident CUDA/MPS paths where eligible (and CPU/MPS/CUDA device residency for cached `*_with_plan` LSQ within `64 MiB` per axis) and otherwise bridge to Rust `float64` VJP kernels. Cached device-resident `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` support exact higher-order autograd (`create_graph=True`); oversized host fallback (`> 64 MiB`) and the other 10 Tier 2 ops support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
+
+### Forward values used by backward
+
+Tier 2 pullbacks use the values from the forward call. This includes parameters
+that do not require gradients themselves, batched geometry and knots, projection
+targets and automatic fit data. A later in-place write through a tensor, a view
+or its NumPy backing array cannot change these saved numerical values. The
+bridge snapshots borrowed CPU `float64` values where needed. Native geometry
+objects and dtype or device conversions already provide independent storage.
+Retained snapshots cost eight bytes per copied scalar until the graph releases
+them. Full projection also isolates returned parameters used in backward.
+
+Avoid concurrent writes during a call, resizing storage and changing tensor
+metadata. External NumPy writes bypass Torch version checks. The snapshot
+contract covers these Tier 2 operations only. Other operations in the same
+graph and Tier 1 layers may still observe such writes.
 
 ### Dynamic Evaluation
 
@@ -236,11 +282,71 @@ All Tier 2 PyTorch functions bridge to Rust `float64` VJP kernels and support **
 
 Evaluate curves or surfaces with differentiable evaluation parameters `(u, v)`, control points, and optional weights.
 
+On CUDA, eligible floating-point curves use local FP64 basis rows for each
+new parameter vector and accumulate gradients in FP64 before the leaf cast.
+The checked call reads one device predicate synchronously. Use host knots
+to avoid copying a CUDA knot tensor to the host on every call. The cache
+holds up to eight static knot plans keyed by contents, degree, device and
+stream. It never stores sample points.
+
+The device path covers degrees 1–8 and derivative orders 0–4, including
+rational derivatives above degree. It requires knot magnitudes at most
+`2^64`, positive spacings at least `2^-64`, control magnitudes at most
+`2^32`, and weights in `[2^-32, 2^32]`. These are dispatch bounds only.
+Other cases, including endpoint snapping, retain the host Rust path.
+Both paths support first-order loss differentiation only. Interior ties
+use the right span and the upper endpoint uses the last nonempty left
+span. A jump has no two-sided derivative. Extreme seeds, intermediate
+overflow, cancellation and leaf rounding can still limit accuracy.
+
+### Dynamic CUDA surfaces
+
+Paired evaluation gathers the active control patch per sample. Grids expand
+the two one-dimensional basis matrices and contract one axis at a time.
+A grid with sample counts `m,n` and net shape `U,V` uses axis matrices of
+size `m*U + n*V`, plus intermediates of size `m*V` or `n*U` per batch and
+channel. For rational UV derivatives, each transverse strip is normalized
+before differentiation. FP64 rational grid pullbacks separate small and
+large seeds into two scaled contractions to protect intermediate range.
+When any net's smallest weight is at most `sqrt(eps64) = 2^-26` times its largest,
+the checked grid call uses local origins in tiles of up to 4096 pairs.
+This screens ratios that can cost at least half the FP64 significand in
+quotient subtraction. Checked rational surfaces also use local patches
+when a nonzero FP64 control magnitude lies in `[2^-988, 2^-511)`.
+This reserves exponent range for small basis factors by scaling weight
+partials before contraction. A single such coordinate can trigger tiling
+for the entire grid batch. Tiling bounds temporary gathers, but tracked calls can retain coefficients
+for all pairs until backward. Other grids avoid per-point patches. Scattered work
+scales with the number of pairs times `(degree_u+1)*(degree_v+1)` per
+batch and channel. Scattered forward gathers process at most 32768 pairs
+at once. Saved coefficients are joined in sample order for one backward
+reduction, so retained storage and backward work still grow with sample
+count. Tracked inputs retain local coefficients or evaluated
+partials for backward. Each call recomputes both axes from the supplied UVs.
+
+Both modes reuse the curve knot plans, degree and magnitude bounds, and
+one synchronous validation decision. Lower-precision parameters within
+the native endpoint snap tolerance use the endpoint derivative. Invalid
+inputs retain native diagnostics. Rational FP64 nets with a nonzero control
+magnitude below `2^-988` use native execution. To bound temporary storage,
+grids also use native execution when `max(m,n)*max(U,V) > 8*(U*V+m*n)`.
+These bounds do not guarantee accuracy for nearly cancelling sums, extreme
+cotangents or poorly conditioned rational derivatives. Use a fixed layer
+when UVs stay constant and their gradients are unnecessary.
+
+For eligible paired `eval_surface` calls on CUDA where `u` and `v` do not
+require gradients (`2 <= degree_u + 1 <= 5`, `2 <= degree_v + 1 <= 5`,
+`D <= 8`, `batch <= 65535`, strided `float32`/`float64`, non-compiling,
+non-functorch, non-deterministic mode), `rtgeomdl.torch` dispatches fused Triton
+kernels (`_triton_scattered_surface`) without materializing per-sample control
+patches. When `torch.are_deterministic_algorithms_enabled()` is active,
+backward falls back to deterministic chunked/index-add reductions.
+
 **Parameters & Returns**
 
 - `u, v : Tensor, shape (N,)` (`eval_curve`, `eval_curve_ders`, `eval_surface`) or `us : Tensor, shape (Nu,)`, `vs : Tensor, shape (Nv,)` (`eval_surface_grid`) — Evaluation parameters (differentiable).
 - `ctrlpts : Tensor, shape (*batch, M, D)` or `(*batch, Nu, Nv, D)` — Supports arbitrary leading batch dims, including empty batches `B=0`.
-- `weights : Tensor, optional` — Shape `(*batch, M)` for curves or `(*batch, Nu, Nv)` for surfaces. Leading dimensions broadcast with those of `ctrlpts`. Shared, singleton and distinct per-item weights use Rust evaluation and backward kernels.
+- `weights : Tensor, optional` — Shape `(*batch, M)` for curves or `(*batch, Nu, Nv)` for surfaces. Leading dimensions broadcast with those of `ctrlpts`. Shared, singleton and distinct per-item weights are supported.
 - **Returns:** `Tensor` with the broadcast batch dimensions. The VJP reduces each gradient to its original input shape.
 
 **Raises**
@@ -267,6 +373,77 @@ For example, targets `(4, 1, N, D)` and curves `(3, M, D)` produce distances `(4
 **Raises**
 
 - `NotImplementedError` — When backward runs with `create_graph=True`.
+- `RuntimeError` — Curve projection and curve distance backward now reject a nonzero
+  cotangent on any row where the native solve did not converge. The error gives the
+  zero-based broadcast batch index and target row. Forward still returns its last
+  estimate. Unused outputs and rows with all-zero cotangents remain valid. Try
+  omitting or changing `init_u` or increasing `max_iter`. A converged result may
+  be a local choice, including a pinned endpoint.
+
+#### CUDA curve projection
+
+With default tolerances, 64 iterations allowed and no initial guess, eager
+`project_curve` and `project_curve_distance` can solve changing target batches
+on CUDA in float64. The bounded path accepts float32 or float64 open, clamped
+linear and quadratic Bézier curves on [0, 1], including two pieces joined at
+a knot of multiplicity equal to the degree in [0.125, 0.875]. It screens
+dimensions 1–4, up to 262144 broadcast targets, coordinates of magnitude at
+most 256, weights in [0.25, 4] and span chords of length at least 0.25.
+
+The linear solve is analytic. Quadratics use a Bernstein sign or monotonicity
+check and eight safeguarded-by-clamping Newton steps followed by a stationarity
+or strict endpoint check. A failed check, near contact, a winning join or a
+near tie sends the whole call to the native solver. Each accepted forward
+and first-order backward reads one scalar decision on the host. Nonfinite
+pullbacks delegate to native diagnostics.
+
+A separate cubic screen supports 5–16 controls on [0, 1], simple interior
+knots, spans at least 1/128 wide, at most 64 broadcast geometries and 8192
+total targets. The same weight, dimension and coordinate limits apply.
+Static knot operators split each span into four Bézier pieces. The search
+uses Bernstein signs and control boxes to exclude competitors, then checks
+the chosen root or endpoint. A single unresolved target sends the batch
+to native search, which can add overhead for large interior batches.
+Only static operators are cached, keyed by knot contents, device and stream.
+
+Explicit starts, custom settings and other layouts retain the native search.
+A local stationary point need not minimize distance globally. The Torch
+tuple omits native convergence flags. Native forward calls retain those flags
+for backward and reject seeded unresolved rows as described above. When an
+accepted CUDA solve needs native backward diagnostics, the bridge reuses the
+saved inputs and solved parameters without running another search.
+
+#### CUDA and MPS surface projection
+
+`project_surface` and `project_surface_distance` run **device-resident** on
+CUDA (`float64` working precision; fused Triton kernels for `1 <= degree_u,
+degree_v <= 3`, `dim in (2, 3)`, and non-deterministic mode) and Apple MPS
+(`float32` working precision), for degrees `1–8`, strided `float32`/`float64`
+inputs, and up to `262,144` total broadcast targets. Ineligible calls,
+compilation (`torch.compile`), and CPU tensors fall back to the native Rust
+solver.
+
+- **CUDA Graph capture & cross-stream cache:** Warm up once eagerly with the
+  same `(knots_u, knots_v, degree_u, degree_v, device, work_dtype)` before
+  capturing a CUDA Graph; attempting to capture without warmup raises
+  `RuntimeError`. Warmed grids are shared across CUDA streams via
+  `record_stream`, and grids used during capture are pinned separately in
+  `_CAPTURED_GRIDS`.
+- **Releasing captured surface-projection caches:** After stopping concurrent
+  projections, destroying every live CUDA Graph that references these grids,
+  and synchronizing outstanding work on each affected device, call the
+  internal module helper:
+
+```python
+from rtgeomdl.torch._surface_project import clear_surface_projection_cache
+
+clear_surface_projection_cache()
+```
+
+  Calling this helper while any affected device is actively capturing a CUDA
+  Graph raises `RuntimeError`. It is kept on `rtgeomdl.torch._surface_project`
+  (not exported in `rtgeomdl.torch.__all__`) to preserve the v0.4 public API
+  snapshot. Warm up again before capturing a new graph.
 
 ### Differentiable Linear Least-Squares Fitting
 
@@ -279,9 +456,9 @@ Fit control points to data points with exact analytic backpropagation through th
 
 **Parameters**
 
-- `points : Tensor, shape (N, D)` / `grid : Tensor, shape (Nu_pts, Nv_pts, D)` — Unbatched target points.
+- `points : Tensor, shape (..., N, D)` / `grid : Tensor, shape (..., Nu_pts, Nv_pts, D)` — Unbatched `(N, D)` / `(Nu_pts, Nv_pts, D)` for `fit_curve_lsq` and `fit_surface_lsq`; arbitrary leading batch dimensions including `B=0` for `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan`.
 - `method : {'chord', 'centripetal', 'uniform'}, default 'chord'` — Parameterization method when `params` is `None`.
-- `pin_endpoints : bool, default True` — Pin boundary control points to boundary data points.
+- `pin_endpoints : bool, default True` — Interpolate the first and last samples along each fitted axis. At exact clamped boundaries this pins the corresponding control points directly.
 - `smoothing_lambda : float, default 0.0` — Second-derivative fairness regularization weight.
 
 **Returns**
@@ -292,4 +469,5 @@ Fit control points to data points with exact analytic backpropagation through th
 
 **Notes**
 
-- `fit_curve_lsq` and `fit_surface_lsq` propagate the full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda`.
+- Within the `64 MiB` per-axis operator cache, `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` execute **device-resident** on CPU, Apple MPS, and CUDA with exact higher-order autograd (`create_graph=True`) and arbitrary leading batch dimensions (including `B=0`). Oversized plans (`> 64 MiB` per axis) fall back to the host Rust bridge and raise `NotImplementedError` on `create_graph=True`.
+- `fit_curve_lsq` and `fit_surface_lsq` are host-bridged and propagate the full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda` (1st-order AD only; `create_graph=True` raises `NotImplementedError`).

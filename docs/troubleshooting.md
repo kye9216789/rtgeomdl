@@ -125,11 +125,13 @@ ctrlpts, knots, params = fit_curve_lsq(points, degree=3, num_ctrlpts=8)
 
 ---
 
-## 8. Batched Inputs Rejected by `project_curve_distance` / `project_surface_distance`
+## 8. Incompatible projection batches
 
-**Cause:** `project_curve_distance`, `project_surface_distance`, `project_curve`, and `project_surface` accept a **single unbatched curve `(M, D)` or surface `(Nu, Nv, D)`** in both `rtgeomdl.torch` and `rtgeomdl.jax`.
-
-**Fix:** Pass `(M, D)` control points (and optional `(M,)` weights) with `targets` of shape `(N_targets, D)`.
+Torch and JAX projection and distance functions broadcast leading dimensions
+of targets, controls and optional weights. For example, targets `(B, N, D)`
+can share one curve `(M, D)` or use controls `(B, M, D)`. For independent
+target and geometry batches, insert singleton axes, such as `(B, 1, N, D)`
+and `(1, G, M, D)`. The resulting distances have shape `(B, G, N)`.
 
 ---
 

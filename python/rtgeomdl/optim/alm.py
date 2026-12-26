@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -116,6 +117,25 @@ class AugmentedLagrangianState:
         self._zeros_bc = torch.zeros((self.B, self.C), device=self.device, dtype=self.dtype)
         self._inf_b = torch.full((self.B,), float("inf"), device=self.device, dtype=self.dtype)
 
+        calc_dtype = _accum_dtype(self.dtype)
+        self._mu_over_rho = torch.empty_like(self.mu, dtype=calc_dtype)
+        self._half_rho = torch.empty_like(self.rho, dtype=calc_dtype)
+        self._refresh_penalty_()
+
+    def _state_versions(self) -> tuple[int, ...] | None:
+        # Version counters are host metadata. Inference tensors have none.
+        if self.mu.is_inference() or self.rho.is_inference():
+            return None
+        return id(self.mu), self.mu._version, id(self.rho), self.rho._version
+
+    @torch.no_grad()
+    def _refresh_penalty_(self) -> None:
+        # Captured inner and outer graphs must retain the same buffer addresses.
+        rho = self.rho.to(self._half_rho.dtype)
+        torch.div(self.mu.to(rho.dtype), rho, out=self._mu_over_rho)
+        torch.mul(rho, 0.5, out=self._half_rho)
+        self._versions = self._state_versions()
+
     @staticmethod
     def normalize_residual(g: Tensor) -> Tensor:
         _require_real_float_tensor(g, "g")
@@ -130,6 +150,7 @@ class AugmentedLagrangianState:
         self.mu.zero_()
         self.rho.fill_(self.cfg.rho_init)
         self.prev_viol.fill_(float("inf"))
+        self._refresh_penalty_()
 
     def penalty(self, g: Tensor) -> Tensor:
         _require_real_float_tensor(g, "g")
@@ -152,22 +173,32 @@ class AugmentedLagrangianState:
 
         def _impl() -> Tensor:
             calc_dtype = _accum_dtype(work_dtype)
-            if n_total == self.B:
-                mu_e = self.mu
-                rho_e = self.rho
+            if (
+                calc_dtype == self._mu_over_rho.dtype
+                and self._versions is not None
+                and self._versions == self._state_versions()
+                and not (self.mu.requires_grad or self.rho.requires_grad)
+            ):
+                shift = self._mu_over_rho
+                # Backward may run after a later reset or outer update.
+                half = self._half_rho
+                if g.requires_grad and torch.is_grad_enabled():
+                    half = half.clone()
             else:
-                k = n_total // self.B
-                mu_e = self.mu.unsqueeze(1).expand(self.B, k, self.C).reshape(n_total, self.C)
-                rho_e = self.rho.unsqueeze(1).expand(self.B, k, 1).reshape(n_total, 1)
+                rho = self.rho.to(calc_dtype)
+                shift = self.mu.to(calc_dtype) / rho
+                half = 0.5 * rho
 
-            g_c = g if g.dtype == calc_dtype else g.to(dtype=calc_dtype)
-            if self.dtype != calc_dtype:
-                mu_e = mu_e.to(dtype=calc_dtype)
-                rho_e = rho_e.to(dtype=calc_dtype)
-
+            g_c = g.to(calc_dtype)
+            if n_total != self.B:
+                g_c = g_c.unflatten(0, (self.B, n_total // self.B))
+                shift = shift.unsqueeze(1)
+                half = half.unsqueeze(1)
+            # update_ already stores normalized multipliers. Keep the original
+            # order of scaling before addition at the ReLU boundary.
             g_hat = g_c * self._resid_scale if self._resid_scale != 1.0 else g_c
-            shifted = F.relu(g_hat + mu_e / rho_e)
-            pen = 0.5 * rho_e.squeeze(-1) * shifted.pow(2).sum(dim=-1)
+            shifted = F.relu(g_hat + shift)
+            pen = (half.squeeze(-1) * shifted.square().sum(dim=-1)).reshape(n_total)
             return pen if calc_dtype == work_dtype else pen.to(dtype=work_dtype)
 
         if _autocast_disabled_active(self.device):
@@ -215,6 +246,7 @@ class AugmentedLagrangianState:
             self.prev_viol.copy_(
                 torch.where(g_fin, torch.minimum(max_viol_fin, self.prev_viol), self.prev_viol)
             )
+            self._refresh_penalty_()
             return max_viol
 
         if _autocast_disabled_active(self.device):
@@ -268,6 +300,256 @@ def _final_diagnostics(
     }
 
 
+class BatchedALMSession:
+    """Fixed-shape, single-stream solver for repeated independent problems.
+
+    Bind callbacks and a representative input, then call warmup(), capture()
+    and replay(x_init). CUDA graphs are opt-in. Keep captured tensors alive
+    and update problem data in place on the binding stream before replay.
+    Callback control flow, shapes, dtypes and addresses must remain fixed.
+    Diagnostics default to zero tolerance. Do not mutate solver storage.
+    """
+
+    def __init__(
+        self,
+        x_init: Tensor,
+        objective_fn: Callable[[Tensor], Tensor],
+        constraints_fn: Callable[[Tensor], Tensor] | None = None,
+        *,
+        project_fn: Callable[[Tensor], Tensor] | None = None,
+        lbfgs_cfg: LBFGSConfig | None = None,
+        alm_cfg: ALMConfig | None = None,
+        use_cuda_graph: bool = False,
+        warmup_iters: int = 2,
+        feasibility_tol: float | None = None,
+    ) -> None:
+        if feasibility_tol is not None:
+            feasibility_tol = _require_nonneg_finite_real(feasibility_tol, "feasibility_tol")
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError(
+                "solve_batched_alm requires autograd and cannot run inside torch.inference_mode(); "
+                "use torch.no_grad() instead"
+            )
+        if not callable(objective_fn):
+            raise TypeError(f"expected callable for `objective_fn`, got {type(objective_fn).__name__}")
+        if constraints_fn is not None and not callable(constraints_fn):
+            raise TypeError(
+                f"expected callable or None for `constraints_fn`, got {type(constraints_fn).__name__}"
+            )
+        if project_fn is not None and not callable(project_fn):
+            raise TypeError(f"expected callable or None for `project_fn`, got {type(project_fn).__name__}")
+        _require_real_float_tensor(x_init, "x_init")
+        if x_init.ndim != 2 or x_init.shape[1] < 1:
+            raise ValueError(f"expected 2D `x_init` of shape (B, D) with D >= 1, got {tuple(x_init.shape)}")
+        if x_init.device.type == "meta":
+            raise ValueError("solve_batched_alm does not support meta device")
+        if not isinstance(use_cuda_graph, bool):
+            raise TypeError(f"expected bool for `use_cuda_graph`, got {type(use_cuda_graph).__name__}")
+        n_warmup = _require_int_at_least(warmup_iters, 0, "warmup_iters")
+
+        device = x_init.device
+        dtype = x_init.dtype
+        bsz, dim = int(x_init.shape[0]), int(x_init.shape[1])
+        lcfg = lbfgs_cfg if lbfgs_cfg is not None else LBFGSConfig()
+        if not isinstance(lcfg, LBFGSConfig):
+            raise TypeError(f"expected LBFGSConfig or None for `lbfgs_cfg`, got {type(lcfg).__name__}")
+        if alm_cfg is not None:
+            if not isinstance(alm_cfg, ALMConfig):
+                raise TypeError(f"expected ALMConfig or None for `alm_cfg`, got {type(alm_cfg).__name__}")
+            acfg = alm_cfg
+        else:
+            acfg = ALMConfig() if constraints_fn is not None else ALMConfig(outer_iters=1, inner_iters=40)
+
+        _validate_lbfgs_cfg_dtype(lcfg, dtype)
+        _validate_alm_cfg_dtype(acfg, dtype)
+
+        self.x_buf = x_init.detach().clone()
+        self._objective = objective_fn
+        self._constraints = constraints_fn
+        self._project = project_fn
+        self._tol = feasibility_tol if feasibility_tol is not None else 0.0
+        self._warmup_iters = n_warmup
+        self._autocast = _autocast_disabled_active(device)
+        self._owner = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        self._warmed = False
+        self._solved = False
+        self.capture_count = 0
+        self.capture_ms = 0.0
+        self._inner_graph: torch.cuda.CUDAGraph | None = None
+        self._outer_graph: torch.cuda.CUDAGraph | None = None
+        self._outer_iters = acfg.outer_iters if constraints_fn is not None else 1
+        self._inner_iters = acfg.inner_iters if bsz else 0
+        self._stream = (
+            torch.cuda.Stream(device=device)
+            if use_cuda_graph and self._owner is not None and bsz
+            and (self._inner_iters or self._outer_iters > 1)
+            else None
+        )
+        self.alm: AugmentedLagrangianState | None = None
+        self.opt = BatchedLBFGS(bsz, dim, lcfg, dtype=dtype, device=device) if bsz else None
+        if bsz:
+            with self._guard(), torch.no_grad():
+                self._project_initial()
+                if constraints_fn is not None:
+                    g0 = constraints_fn(self.x_buf.clone())
+                    _require_real_float_tensor(g0, "constraints_fn(x)")
+                    if g0.ndim != 2 or g0.shape[0] != bsz or g0.device != device:
+                        raise ValueError(
+                            f"expected constraints_fn to return shape ({bsz}, C) on {device}"
+                        )
+                    self.alm = AugmentedLagrangianState(
+                        bsz, g0.shape[1], acfg, dtype=dtype, device=device
+                    )
+
+    def _guard(self):
+        device = self.x_buf.device
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError("BatchedALMSession requires autograd outside inference_mode")
+        if self._autocast != _autocast_disabled_active(device):
+            raise RuntimeError("autocast mode must match session initialization")
+        if self._owner is not None and torch.cuda.current_stream(device) != self._owner:
+            raise RuntimeError("use the CUDA stream that initialized this session")
+        if self._autocast:
+            return torch.amp.autocast(device_type=device.type, enabled=False)
+        return nullcontext()
+
+    def _project_initial(self) -> None:
+        if self._project is None:
+            return
+        x = self.x_buf
+        projected = self._project(x.clone())
+        if (
+            not isinstance(projected, Tensor)
+            or projected.shape != x.shape
+            or projected.device != x.device
+            or projected.dtype != x.dtype
+        ):
+            raise ValueError(
+                f"expected `project_fn` to return Tensor of shape {tuple(x.shape)}, "
+                f"device {x.device}, dtype {x.dtype}"
+            )
+        x.copy_(projected)
+
+    def _reset(self) -> None:
+        if self.opt is not None:
+            self.opt.reset_()
+        if self.alm is not None:
+            self.alm.reset_()
+
+    def _loss(self, x: Tensor) -> Tensor:
+        loss = self._objective(x)
+        if self.alm is not None and self._constraints is not None:
+            loss = loss + self.alm.penalty(self._constraints(x))
+        return loss
+
+    def _inner(self) -> None:
+        assert self.opt is not None
+        self.opt.step_(self.x_buf, self._loss, project_fn=self._project)
+
+    @torch.no_grad()
+    def _outer(self) -> None:
+        assert self.alm is not None and self._constraints is not None and self.opt is not None
+        self.alm.update_(self._constraints(self.x_buf.clone()))
+        if self.alm.cfg.reset_lbfgs_on_outer:
+            self.opt.reset_()
+
+    def warmup(self) -> None:
+        """Prime callbacks on a side stream once. Eager sessions need no setup."""
+        if self._stream is None or self._warmed:
+            return
+        assert self._owner is not None
+        with self._guard():
+            self._stream.wait_stream(self._owner)
+            with torch.cuda.stream(self._stream):
+                initial = self.x_buf.clone()
+                for _ in range(self._warmup_iters):
+                    if self._inner_iters:
+                        self._inner()
+                    if self._outer_iters > 1:
+                        self._outer()
+                self.x_buf.copy_(initial)
+                self._reset()
+            self._owner.wait_stream(self._stream)
+        self._warmed = True
+
+    def capture(self) -> None:
+        """Warm if needed and capture one reusable set of step graphs."""
+        if self._stream is None or self.capture_count:
+            return
+        self.warmup()
+        with self._guard(), torch.cuda.device(self.x_buf.device):
+            start = time.perf_counter()
+            if self._inner_iters:
+                self._inner_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self._inner_graph, stream=self._stream):
+                    self._inner()
+            if self._outer_iters > 1:
+                self._outer_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self._outer_graph, stream=self._stream):
+                    self._outer()
+            self.capture_ms = (time.perf_counter() - start) * 1000.0
+            self.capture_count += 1
+
+    def _execute(self) -> None:
+        if self.opt is None:
+            return
+        inner = self._inner_graph.replay if self._inner_graph is not None else self._inner
+        outer = self._outer_graph.replay if self._outer_graph is not None else self._outer
+        for i in range(self._outer_iters):
+            for _ in range(self._inner_iters):
+                inner()
+            if i + 1 < self._outer_iters:
+                outer()
+
+    def replay(
+        self,
+        x_init: Tensor,
+        *,
+        compute_diagnostics: bool = False,
+        timing_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None,
+    ) -> tuple[Tensor, dict[str, Any]]:
+        """Return an independent solution and optional info["diagnostics"].
+
+        Caller-owned CUDA timing events bracket the iterations only. Wait on
+        the end event and read elapsed time separately when results are needed.
+        """
+        _require_real_float_tensor(x_init, "x_init")
+        x = self.x_buf
+        if x_init.shape != x.shape or x_init.dtype != x.dtype or x_init.device != x.device:
+            raise ValueError(
+                f"expected x_init shape {tuple(x.shape)}, dtype {x.dtype}, device {x.device}"
+            )
+        if self._stream is not None and not self.capture_count:
+            raise RuntimeError("call capture() before CUDA graph replay")
+        if timing_events is not None and self._owner is None:
+            raise ValueError("timing_events require CUDA")
+        with self._guard():
+            self._solved = False
+            with torch.no_grad():
+                x.copy_(x_init)
+                if self.opt is not None:
+                    self._project_initial()
+                self._reset()
+            if timing_events is not None:
+                timing_events[0].record(self._owner)
+            self._execute()
+            if timing_events is not None:
+                timing_events[1].record(self._owner)
+            self._solved = True
+            result = x.clone()
+        return result, {"diagnostics": self.diagnostics()} if compute_diagnostics else {}
+
+    def diagnostics(self) -> dict[str, Tensor]:
+        """Evaluate the last solution before changing any callback inputs."""
+        if not self._solved:
+            raise RuntimeError("call replay() before diagnostics()")
+        with self._guard():
+            return _final_diagnostics(
+                self.x_buf, self._objective, self._constraints,
+                self.alm.C if self.alm is not None else 0, self._tol,
+            )
+
+
 def solve_batched_alm(
     x_init: Tensor,
     objective_fn: Callable[[Tensor], Tensor],
@@ -284,182 +566,35 @@ def solve_batched_alm(
     diagnostics in info["diagnostics"] for raw constraints g(x) <= 0.
     Feasibility does not imply convergence. See docs/api/optim.md.
     """
-    if feasibility_tol is not None:
-        feasibility_tol = _require_nonneg_finite_real(feasibility_tol, "feasibility_tol")
-    if torch.is_inference_mode_enabled():
-        raise RuntimeError(
-            "solve_batched_alm requires autograd and cannot run inside torch.inference_mode(); "
-            "use torch.no_grad() instead"
-        )
-    if not callable(objective_fn):
-        raise TypeError(f"expected callable for `objective_fn`, got {type(objective_fn).__name__}")
-    if constraints_fn is not None and not callable(constraints_fn):
-        raise TypeError(
-            f"expected callable or None for `constraints_fn`, got {type(constraints_fn).__name__}"
-        )
-    if project_fn is not None and not callable(project_fn):
-        raise TypeError(f"expected callable or None for `project_fn`, got {type(project_fn).__name__}")
-    _require_real_float_tensor(x_init, "x_init")
-    if x_init.ndim != 2 or x_init.shape[1] < 1:
-        raise ValueError(f"expected 2D `x_init` of shape (B, D) with D >= 1, got {tuple(x_init.shape)}")
-    if x_init.device.type == "meta":
-        raise ValueError("solve_batched_alm does not support meta device")
-    if not isinstance(use_cuda_graph, bool):
-        raise TypeError(f"expected bool for `use_cuda_graph`, got {type(use_cuda_graph).__name__}")
-    n_warmup = _require_int_at_least(warmup_iters, 0, "warmup_iters")
-
-    device = x_init.device
-    dtype = x_init.dtype
-    bsz, dim = int(x_init.shape[0]), int(x_init.shape[1])
-    lcfg = lbfgs_cfg if lbfgs_cfg is not None else LBFGSConfig()
-    if not isinstance(lcfg, LBFGSConfig):
-        raise TypeError(f"expected LBFGSConfig or None for `lbfgs_cfg`, got {type(lcfg).__name__}")
-    if alm_cfg is not None:
-        if not isinstance(alm_cfg, ALMConfig):
-            raise TypeError(f"expected ALMConfig or None for `alm_cfg`, got {type(alm_cfg).__name__}")
-        acfg = alm_cfg
-    else:
-        acfg = ALMConfig() if constraints_fn is not None else ALMConfig(outer_iters=1, inner_iters=40)
-
-    _validate_lbfgs_cfg_dtype(lcfg, dtype)
-    _validate_alm_cfg_dtype(acfg, dtype)
-
-    if bsz == 0:
-        info: dict[str, Any] = {
-            "capture_ms": 0.0,
-            "solve_ms": 0.0,
-            "total_inner_steps": 0.0,
-        }
-
-        if feasibility_tol is not None:
-            info["diagnostics"] = _final_diagnostics(
-                x_init, objective_fn, constraints_fn, 0, feasibility_tol
-            )
-        return x_init.detach().clone(), info
-
-    if use_cuda_graph and device.type != "cuda":
-        use_cuda_graph = False
-
-    def _run_guarded(fn: Callable[[], Any]) -> Any:
-        if _autocast_disabled_active(device):
-            with torch.amp.autocast(device_type=device.type, enabled=False):
-                return fn()
-        return fn()
-
-    x0 = x_init.detach().clone()
-    if project_fn is not None:
-        with torch.no_grad():
-            x0_proj = _run_guarded(lambda: project_fn(x0.clone()))
-        if (
-            not isinstance(x0_proj, Tensor)
-            or x0_proj.shape != x_init.shape
-            or x0_proj.device != device
-            or x0_proj.dtype != dtype
-        ):
-            raise ValueError(
-                f"expected `project_fn` to return Tensor of shape {tuple(x_init.shape)}, "
-                f"device {device}, dtype {dtype}"
-            )
-        x0 = x0_proj.detach().clone()
-    x_buf = x0.clone()
-    opt = BatchedLBFGS(bsz, dim, lcfg, dtype=dtype, device=device)
-
-    alm: AugmentedLagrangianState | None = None
-    if constraints_fn is not None:
-        with torch.no_grad():
-            g0 = _run_guarded(lambda: constraints_fn(x_buf.clone()))
-        _require_real_float_tensor(g0, "constraints_fn(x)")
-        if g0.ndim != 2 or g0.shape[0] != bsz or g0.device != device:
-            raise ValueError(
-                f"expected `constraints_fn` to return 2D Tensor of shape ({bsz}, C) on {device}"
-            )
-        alm = AugmentedLagrangianState(bsz, int(g0.shape[1]), acfg, dtype=dtype, device=device)
-
-        def total_loss(x: Tensor) -> Tensor:
-            return objective_fn(x) + alm.penalty(constraints_fn(x))
-    else:
-        total_loss = objective_fn
-
-    def do_one_inner() -> None:
-        opt.step_(x_buf, total_loss, project_fn=project_fn)
-
-    def do_one_outer_update() -> None:
-        with torch.no_grad():
-            if alm is not None and constraints_fn is not None:
-                alm.update_(_run_guarded(lambda: constraints_fn(x_buf.clone())))
-            if acfg.reset_lbfgs_on_outer and alm is not None:
-                opt.reset_()
-
-    n_out = acfg.outer_iters if alm is not None else 1
-    capture_ms = 0.0
-    if use_cuda_graph:
-        if n_warmup > 0 and (acfg.inner_iters > 0 or (alm is not None and n_out > 1)):
-            s = torch.cuda.Stream(device=device)
-            s.wait_stream(torch.cuda.current_stream(device=device))
-            with torch.cuda.stream(s):
-                for _ in range(n_warmup):
-                    if acfg.inner_iters > 0:
-                        do_one_inner()
-                    if alm is not None and n_out > 1:
-                        do_one_outer_update()
-            torch.cuda.current_stream(device=device).wait_stream(s)
-            torch.cuda.synchronize(device=device)
-
-        x_buf.copy_(x0)
-        opt.reset_()
-        if alm is not None:
-            alm.reset_()
-
-        t_cap0 = time.perf_counter()
-        g_inner: torch.cuda.CUDAGraph | None = None
-        if acfg.inner_iters > 0:
-            g_inner = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_inner):
-                do_one_inner()
-        g_outer: torch.cuda.CUDAGraph | None = None
-        if alm is not None and n_out > 1:
-            g_outer = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_outer):
-                do_one_outer_update()
-        torch.cuda.synchronize(device=device)
-        capture_ms = (time.perf_counter() - t_cap0) * 1000.0
-
-        x_buf.copy_(x0)
-        opt.reset_()
-        if alm is not None:
-            alm.reset_()
-        torch.cuda.synchronize(device=device)
-        t0 = time.perf_counter()
-        for o in range(n_out):
-            if g_inner is not None:
-                for _ in range(acfg.inner_iters):
-                    g_inner.replay()
-            if g_outer is not None and o < n_out - 1:
-                g_outer.replay()
-        torch.cuda.synchronize(device=device)
-        solve_ms = (time.perf_counter() - t0) * 1000.0
-    else:
-        if device.type == "cuda":
-            torch.cuda.synchronize(device=device)
-        t0 = time.perf_counter()
-        for o in range(n_out):
-            for _ in range(acfg.inner_iters):
-                do_one_inner()
-            if alm is not None and o < n_out - 1:
-                do_one_outer_update()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device=device)
-        solve_ms = (time.perf_counter() - t0) * 1000.0
-
-    info = {
-        "capture_ms": float(capture_ms),
-        "solve_ms": float(solve_ms),
-        "total_inner_steps": float(n_out * acfg.inner_iters),
+    session = BatchedALMSession(
+        x_init, objective_fn, constraints_fn, project_fn=project_fn,
+        lbfgs_cfg=lbfgs_cfg, alm_cfg=alm_cfg, use_cuda_graph=use_cuda_graph,
+        warmup_iters=warmup_iters, feasibility_tol=feasibility_tol,
+    )
+    session.capture()
+    # Binding already projected the initial point. Preserve one-shot callback
+    # counts and report completed CUDA work only at this timing boundary.
+    solve_ms = 0.0
+    if session.opt is not None:
+        with session._guard():
+            if x_init.is_cuda:
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record(session._owner)
+                session._execute()
+                end.record(session._owner)
+                end.synchronize()
+                solve_ms = start.elapsed_time(end)
+            else:
+                t0 = time.perf_counter()
+                session._execute()
+                solve_ms = (time.perf_counter() - t0) * 1000.0
+    session._solved = True
+    info: dict[str, Any] = {
+        "capture_ms": session.capture_ms,
+        "solve_ms": solve_ms,
+        "total_inner_steps": float(session._outer_iters * session._inner_iters),
     }
     if feasibility_tol is not None:
-        info["diagnostics"] = _run_guarded(
-            lambda: _final_diagnostics(
-                x_buf, objective_fn, constraints_fn, alm.C if alm is not None else 0, feasibility_tol
-            )
-        )
-    return x_buf.detach(), info
+        info["diagnostics"] = session.diagnostics()
+    return session.x_buf, info

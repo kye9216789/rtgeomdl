@@ -28,6 +28,8 @@ from rtgeomdl._diff_common import (
     validate_empty_curve_batch as _validate_empty_curve_batch,
     validate_empty_surface_batch as _validate_empty_surface_batch,
 )
+from rtgeomdl.torch._dynamic_curve import _try_curve
+from rtgeomdl.torch._dynamic_surface import _try_surface
 from rtgeomdl.torch._common import (
     _as_f64_1d,
     _broadcast_np_batch,
@@ -37,8 +39,36 @@ from rtgeomdl.torch._common import (
     _reject_higher_order_autograd,
     _require_same_device,
     _snap_params_to_domain,
+    _snapshot_f64,
     _to_f64_numpy,
 )
+
+
+def _can_pack_channels(values: np.ndarray) -> bool:
+    # Packing shares the scalar kernel's scaling and sparse-support decisions.
+    # Keep zeros (possible single-control axes), extreme exponents and wide
+    # ranges on the member-wise path. This conservative subset of the Rust
+    # cp_needs_weight_norm / wide_range limits also leaves headroom for shifts.
+    if not values.size:
+        return False
+    magnitudes = np.abs(values)
+    lo, hi = magnitudes.min(), magnitudes.max()
+    return 1e-100 <= lo and hi <= 1e100 and lo >= np.sqrt(np.finfo(float).eps) * hi
+
+
+def _pack_shared_channels(values: np.ndarray) -> np.ndarray:
+    # One rational basis for every batch member. Keep the coordinate
+    # channels adjacent so the scalar evaluator also sums shared VJPs.
+    return np.ascontiguousarray(
+        np.moveaxis(values, 0, -2).reshape(*values.shape[1:-1], values.shape[0] * values.shape[-1])
+    )
+
+
+def _unpack_shared_channels(values: np.ndarray, batch: tuple[int, ...], dim: int) -> np.ndarray:
+    expanded = values.reshape(*values.shape[:-1], math.prod(batch), dim)
+    return np.ascontiguousarray(
+        np.moveaxis(expanded, -2, 0).reshape(*batch, *values.shape[:-1], dim)
+    )
 
 
 class _EvalCurveFn(torch.autograd.Function):
@@ -65,7 +95,7 @@ class _EvalCurveFn(torch.autograd.Function):
         batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 2)
         n_ctrl, dim = p_np.shape[-2], p_np.shape[-1]
 
-        ctx.u_np = u_np
+        ctx.u_np = _snapshot_f64(u_np, u)
         ctx.u_ref = u
         ctx.p_ref = ctrlpts
         ctx.w_ref = weights
@@ -108,10 +138,10 @@ class _EvalCurveFn(torch.autograd.Function):
             *batch, u_np.shape[0], dim
         )
         ctx.curve = None
-        ctx.knots_np = knots_np
+        ctx.knots_np = knots_np.copy()
         ctx.degree = degree
-        ctx.p_b = p_b
-        ctx.w_in = w_in
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
@@ -191,7 +221,7 @@ class _EvalCurveDersFn(torch.autograd.Function):
         n_ctrl, dim = p_np.shape[-2], p_np.shape[-1]
         k1 = order + 1
 
-        ctx.u_np = u_np
+        ctx.u_np = _snapshot_f64(u_np, u)
         ctx.order = order
         ctx.u_ref = u
         ctx.p_ref = ctrlpts
@@ -231,14 +261,20 @@ class _EvalCurveDersFn(torch.autograd.Function):
                 )
             )
         )
+        ctx.curve = None
+        ctx.knots_np = knots_np.copy()
+        ctx.degree = degree
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
+        if shared_w and w_in is not None and b_size > 1 and _can_pack_channels(p_b):
+            ctx.curve = NurbsCurve(degree, _pack_shared_channels(p_b), knots_np, w_in)
+            raw = ctx.curve.eval_ders_batch(u_np, order)
+            return _from_numpy_device_dtype(
+                _unpack_shared_channels(raw, batch, dim), ctrlpts.device, out_dtype
+            )
         out_np = eval_ders_curves_batch(knots_np, degree, p_b, u_np, order, weights=w_in).reshape(
             *batch, u_np.shape[0], k1, dim
         )
-        ctx.curve = None
-        ctx.knots_np = knots_np
-        ctx.degree = degree
-        ctx.p_b = p_b
-        ctx.w_in = w_in
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
@@ -273,13 +309,21 @@ class _EvalCurveDersFn(torch.autograd.Function):
         k1 = ctx.order + 1
         n_ctrl, dim = ctx.p_shape[-2], ctx.p_shape[-1]
         g_b = np.ascontiguousarray(g_np.reshape(b_size, m, k1, dim))
-        vjp = curve_eval_ders_vjp_batch(
-            ctx.knots_np, ctx.degree, ctx.p_b, ctx.u_np, ctx.order, g_b, weights=ctx.w_in
-        )
+        packed = ctx.curve is not None and _can_pack_channels(g_b)
+        if packed:
+            vjp = curve_eval_ders_vjp(ctx.curve, ctx.u_np, ctx.order, _pack_shared_channels(g_b))
+        else:
+            vjp = curve_eval_ders_vjp_batch(
+                ctx.knots_np, ctx.degree, ctx.p_b, ctx.u_np, ctx.order, g_b, weights=ctx.w_in
+            )
         grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
         grad_p = None
         if ctx.needs_input_grad[1]:
-            gp_full = vjp.grad_ctrlpts.reshape(*batch, n_ctrl, dim)
+            gp_full = (
+                _unpack_shared_channels(vjp.grad_ctrlpts, batch, dim)
+                if packed
+                else vjp.grad_ctrlpts.reshape(*batch, n_ctrl, dim)
+            )
             grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
         if ctx.w_ref is not None and ctx.needs_input_grad[2] and vjp.grad_weights is not None:
@@ -323,8 +367,8 @@ class _EvalSurfaceFn(torch.autograd.Function):
         batch, _, _, shared_w = _broadcast_np_batch(p_np, w_np, 3)
         nu, nv, dim = p_np.shape[-3], p_np.shape[-2], p_np.shape[-1]
 
-        ctx.u_np = u_np
-        ctx.v_np = v_np
+        ctx.u_np = _snapshot_f64(u_np, u)
+        ctx.v_np = _snapshot_f64(v_np, v)
         ctx.u_ref = u
         ctx.v_ref = v
         ctx.p_ref = ctrlpts
@@ -376,16 +420,24 @@ class _EvalSurfaceFn(torch.autograd.Function):
                 )
             )
         )
+        ctx.surf = None
+        ctx.knots_u_np = knots_u_np.copy()
+        ctx.knots_v_np = knots_v_np.copy()
+        ctx.degree_u = degree_u
+        ctx.degree_v = degree_v
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
+        if shared_w and w_in is not None and b_size > 1 and _can_pack_channels(p_b):
+            ctx.surf = NurbsSurface(
+                degree_u, degree_v, _pack_shared_channels(p_b), knots_u_np, knots_v_np, w_in
+            )
+            raw = ctx.surf.eval_batch(u_np, v_np)
+            return _from_numpy_device_dtype(
+                _unpack_shared_channels(raw, batch, dim), ctrlpts.device, out_dtype
+            )
         out_np = eval_surfaces_batch(
             knots_u_np, knots_v_np, degree_u, degree_v, p_b, u_np, v_np, weights=w_in
         ).reshape(*batch, u_np.shape[0], dim)
-        ctx.surf = None
-        ctx.knots_u_np = knots_u_np
-        ctx.knots_v_np = knots_v_np
-        ctx.degree_u = degree_u
-        ctx.degree_v = degree_v
-        ctx.p_b = p_b
-        ctx.w_in = w_in
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
@@ -421,22 +473,30 @@ class _EvalSurfaceFn(torch.autograd.Function):
         m = ctx.u_np.shape[0]
         nu, nv, dim = ctx.p_shape[-3], ctx.p_shape[-2], ctx.p_shape[-1]
         g_b = np.ascontiguousarray(g_np.reshape(b_size, m, dim))
-        vjp = surface_eval_vjp_batch(
-            ctx.knots_u_np,
-            ctx.knots_v_np,
-            ctx.degree_u,
-            ctx.degree_v,
-            ctx.p_b,
-            ctx.u_np,
-            ctx.v_np,
-            g_b,
-            weights=ctx.w_in,
-        )
+        packed = ctx.surf is not None and _can_pack_channels(g_b)
+        if packed:
+            vjp = surface_eval_vjp(ctx.surf, ctx.u_np, ctx.v_np, _pack_shared_channels(g_b))
+        else:
+            vjp = surface_eval_vjp_batch(
+                ctx.knots_u_np,
+                ctx.knots_v_np,
+                ctx.degree_u,
+                ctx.degree_v,
+                ctx.p_b,
+                ctx.u_np,
+                ctx.v_np,
+                g_b,
+                weights=ctx.w_in,
+            )
         grad_u = _from_numpy_like(vjp.grad_u, ctx.u_ref) if ctx.needs_input_grad[0] else None
         grad_v = _from_numpy_like(vjp.grad_v, ctx.v_ref) if ctx.needs_input_grad[1] else None
         grad_p = None
         if ctx.needs_input_grad[2]:
-            gp_full = vjp.grad_ctrlpts.reshape(*batch, nu, nv, dim)
+            gp_full = (
+                _unpack_shared_channels(vjp.grad_ctrlpts, batch, dim)
+                if packed
+                else vjp.grad_ctrlpts.reshape(*batch, nu, nv, dim)
+            )
             grad_p = _from_numpy_like(_reduce_broadcast_grad(gp_full, ctx.p_shape), ctx.p_ref)
         grad_w = None
         if ctx.w_ref is not None and ctx.needs_input_grad[3] and vjp.grad_weights is not None:
@@ -481,8 +541,8 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
         nu, nv, dim = p_np.shape[-3], p_np.shape[-2], p_np.shape[-1]
         mu, mv = u_np.shape[0], v_np.shape[0]
 
-        ctx.u_np = u_np
-        ctx.v_np = v_np
+        ctx.u_np = _snapshot_f64(u_np, us)
+        ctx.v_np = _snapshot_f64(v_np, vs)
         ctx.u_ref = us
         ctx.v_ref = vs
         ctx.p_ref = ctrlpts
@@ -538,12 +598,12 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
             knots_u_np, knots_v_np, degree_u, degree_v, p_b, u_np, v_np, weights=w_in
         ).reshape(*batch, mu, mv, dim)
         ctx.surf = None
-        ctx.knots_u_np = knots_u_np
-        ctx.knots_v_np = knots_v_np
+        ctx.knots_u_np = knots_u_np.copy()
+        ctx.knots_v_np = knots_v_np.copy()
         ctx.degree_u = degree_u
         ctx.degree_v = degree_v
-        ctx.p_b = p_b
-        ctx.w_in = w_in
+        ctx.p_b = _snapshot_f64(p_b, ctrlpts)
+        ctx.w_in = _snapshot_f64(w_in, weights) if w_in is not None else None
         return _from_numpy_device_dtype(out_np, ctrlpts.device, out_dtype)
 
     @staticmethod
@@ -615,7 +675,12 @@ def eval_curve(
     degree: int,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalCurveFn.apply(u, ctrlpts, weights, _as_f64_1d(knots), int(degree))
+    k, p = _as_f64_1d(knots), int(degree)
+    if ctrlpts.is_cuda:
+        result = _try_curve(u, ctrlpts, weights, k, p, None)
+        if result is not None:
+            return result
+    return _EvalCurveFn.apply(u, ctrlpts, weights, k, p)
 
 
 def eval_curve_ders(
@@ -626,9 +691,12 @@ def eval_curve_ders(
     order: int = 1,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalCurveDersFn.apply(
-        u, ctrlpts, weights, _as_f64_1d(knots), int(degree), int(order)
-    )
+    k, p, d = _as_f64_1d(knots), int(degree), int(order)
+    if ctrlpts.is_cuda:
+        result = _try_curve(u, ctrlpts, weights, k, p, d)
+        if result is not None:
+            return result
+    return _EvalCurveDersFn.apply(u, ctrlpts, weights, k, p, d)
 
 
 def eval_surface(
@@ -641,16 +709,12 @@ def eval_surface(
     degree_v: int,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalSurfaceFn.apply(
-        u,
-        v,
-        ctrlpts,
-        weights,
-        _as_f64_1d(knots_u),
-        _as_f64_1d(knots_v),
-        int(degree_u),
-        int(degree_v),
-    )
+    args = (_as_f64_1d(knots_u), _as_f64_1d(knots_v), int(degree_u), int(degree_v))
+    if ctrlpts.is_cuda:
+        result = _try_surface(u, v, ctrlpts, weights, *args)
+        if result is not None:
+            return result
+    return _EvalSurfaceFn.apply(u, v, ctrlpts, weights, *args)
 
 
 def eval_surface_grid(
@@ -663,13 +727,9 @@ def eval_surface_grid(
     degree_v: int,
     weights: Tensor | None = None,
 ) -> Tensor:
-    return _EvalSurfaceGridFn.apply(
-        us,
-        vs,
-        ctrlpts,
-        weights,
-        _as_f64_1d(knots_u),
-        _as_f64_1d(knots_v),
-        int(degree_u),
-        int(degree_v),
-    )
+    args = (_as_f64_1d(knots_u), _as_f64_1d(knots_v), int(degree_u), int(degree_v))
+    if ctrlpts.is_cuda:
+        result = _try_surface(us, vs, ctrlpts, weights, *args, grid=True)
+        if result is not None:
+            return result
+    return _EvalSurfaceGridFn.apply(us, vs, ctrlpts, weights, *args)

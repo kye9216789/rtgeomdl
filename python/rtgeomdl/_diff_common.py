@@ -5,7 +5,10 @@ import math
 import numpy as np
 
 from rtgeomdl._core import (
+    DomainError,
     NurbsCurve,
+    _project_curve_vjp_saved,
+    _project_curve_distance_vjp_saved,
     NurbsError,
     NurbsSurface,
     basis_matrix_csr,
@@ -67,6 +70,18 @@ def extract_banded_basis(
     return col_indices, basis_vals, n_ctrl
 
 
+def extract_surface_v_basis(
+    knots: np.ndarray, degree: int, vs: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, int]:
+    try:
+        return extract_banded_basis(knots, degree, vs)
+    except DomainError as exc:
+        message = str(exc)
+        if not message.startswith("parameter u = "):
+            raise
+        raise DomainError(message.replace("parameter u = ", "parameter v = ", 1)) from None
+
+
 def build_dense_basis_chunk(
     col_idx_np: np.ndarray, basis_np: np.ndarray, n_ctrl: int
 ) -> np.ndarray:
@@ -117,8 +132,11 @@ def snap_params_to_domain(
     span_f = span if math.isfinite(span) else 0.0
     tol_lo = tol_scale * max(abs(u_min), span_f)
     tol_hi = tol_scale * max(abs(u_max), span_f)
-    lo_mask = (u_f64 < u_min) & (u_f64 >= u_min - tol_lo)
-    hi_mask = (u_f64 > u_max) & (u_f64 <= u_max + tol_hi)
+    # The expanded bounds can overflow to infinity. Leave nonfinite
+    # samples untouched for the caller's canonical domain validation.
+    finite = np.isfinite(u_f64)
+    lo_mask = finite & (u_f64 < u_min) & (u_f64 >= u_min - tol_lo)
+    hi_mask = finite & (u_f64 > u_max) & (u_f64 <= u_max + tol_hi)
     if not (np.any(lo_mask) or np.any(hi_mask)):
         return u_f64
     out = u_f64.copy()
@@ -339,7 +357,14 @@ def host_project_curve_forward(
     max_iter: int,
     batch: tuple[int, ...],
     shared_geom: bool,
+    *,
+    converged_out: np.ndarray | None = None,
+    default_rows: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[NurbsCurve]]:
+    # Only record convergence from the exact default solve used by the
+    # native supplied-parameter check. Alternate starts retain that check.
+    if init_u_np is not None or point_tol is not None or cosine_tol != 1e-12 or max_iter != 64:
+        default_rows = None
     m, dim = t_np.shape[-2], t_np.shape[-1]
     n_ctrl = p_np.shape[-2]
     if not batch:
@@ -351,6 +376,10 @@ def host_project_curve_forward(
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
+        if converged_out is not None:
+            converged_out[...] = np.asarray(proj.converged).reshape(*batch, m)
+        if default_rows is not None:
+            default_rows.append(np.asarray(proj.converged))
         params_np = np.ascontiguousarray(proj.params, dtype=np.float64)
         points_np = np.ascontiguousarray(proj.points, dtype=np.float64)
         dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64)
@@ -403,6 +432,10 @@ def host_project_curve_forward(
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
+        if converged_out is not None:
+            converged_out[...] = np.asarray(proj.converged).reshape(*batch, m)
+        if default_rows is not None:
+            default_rows.append(np.asarray(proj.converged))
         params_np = np.ascontiguousarray(proj.params, dtype=np.float64).reshape(*batch, m)
         points_np = np.ascontiguousarray(proj.points, dtype=np.float64).reshape(*batch, m, dim)
         dists_np = np.ascontiguousarray(proj.distances, dtype=np.float64).reshape(*batch, m)
@@ -442,6 +475,10 @@ def host_project_curve_forward(
             cosine_tol=cosine_tol,
             max_iter=max_iter,
         )
+        if converged_out is not None:
+            converged_out.reshape(b_size, m)[b] = proj.converged
+        if default_rows is not None:
+            default_rows.append(np.asarray(proj.converged))
         params_b[b] = proj.params
         points_b[b] = proj.points
         dists = np.asarray(proj.distances, dtype=np.float64)
@@ -471,6 +508,7 @@ def host_project_curve_backward(
     grad_points: np.ndarray | None,
     grad_dist: np.ndarray | None,
     distance_only: bool,
+    default_rows: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     t_shape = t_np.shape
     p_shape = p_np.shape
@@ -485,8 +523,20 @@ def host_project_curve_backward(
         gu_item: np.ndarray | None,
         gp_item: np.ndarray | None,
         gd_item: np.ndarray | None,
+        item: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        if distance_only:
+        if default_rows:
+            rows = default_rows[item]
+            if distance_only:
+                assert gd_item is not None
+                vjp = _project_curve_distance_vjp_saved(
+                    curve, t_item, u_item, gd_item, squared, rows
+                )
+            else:
+                vjp = _project_curve_vjp_saved(
+                    curve, t_item, u_item, gu_item, gp_item, gd_item, squared, rows
+                )
+        elif distance_only:
             assert gd_item is not None
             vjp = project_curve_distance_vjp(curve, t_item, u_item, gd_item, squared=squared)
         else:
@@ -607,6 +657,7 @@ def host_project_curve_backward(
             None if gu_b is None else gu_b[b],
             None if gp_b_in is None else gp_b_in[b],
             None if gd_b is None else gd_b[b],
+            item=b,
         )
         gt_out_b[b] = gt_i
         gp_out_b[b] = gp_i

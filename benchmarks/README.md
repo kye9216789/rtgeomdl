@@ -95,3 +95,5 @@ For pure-Rust `criterion` benchmarks (no Python/PyO3 overhead), run:
 ```bash
 cargo bench -p rtgeomdl-core
 ```
+
+See the [fixed-input transfer audit](residency.md#fixed-input-transfer-audit) for Torch and JAX trace collection and offline checks.

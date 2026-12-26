@@ -370,7 +370,7 @@ pub(super) fn assemble(
             continue;
         }
         let x = observation(u[i], surface.degree_u(), surface.knots_u())?;
-        let y = observation(v[i], surface.degree_v(), surface.knots_v())?;
+        let y = observation(v[i], surface.degree_v(), surface.knots_v()).map_err(NurbsError::on_v_axis)?;
         normal.sample(surface, u[i], &x, &y, Some(&points[3 * i..3 * i + 3]), w)?;
     }
     if lambda > 0. {

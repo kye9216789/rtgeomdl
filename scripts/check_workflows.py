@@ -1,0 +1,263 @@
+"""Check the CI and publication contracts offline, including negative mutations."""
+
+from copy import deepcopy
+from pathlib import Path
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1] / ".github/workflows"
+PUBLISHERS = ("publish-pypi", "publish-crates", "github-release")
+GATES = ("ci", "docs", "linux", "macos", "sdist")
+ML = "uv run --no-sync python scripts/require_tests.py cpu"
+BUILD = "uv run --no-sync maturin develop --release"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def blocking(job, name, condition=None):
+    require(job.get("if") == condition and job.get("continue-on-error", False) is False,
+            f"{name} must block on failure")
+    require("defaults" not in job and "shell" not in job, f"{name} must use default shell")
+
+
+def command(job, expected, condition=None):
+    # Match a complete run step. Echoes, comments, trailing || true and wrappers fail.
+    for step in job["steps"]:
+        if step.get("run", "").strip() == expected:
+            blocking(step, expected, condition)
+            return step
+    raise ValueError(f"missing required command: {expected}")
+
+
+def action(job, prefix, condition=None):
+    for step in job["steps"]:
+        if step.get("uses", "").startswith(prefix + "@"):
+            blocking(step, prefix, condition)
+            return step.get("with", {})
+    raise ValueError(f"missing action: {prefix}")
+
+
+def publishes(job):
+    """Recognize the two release actions and direct Cargo publish commands we use."""
+    for step in job.get("steps", []):
+        action_name = step.get("uses", "").partition("@")[0].lower()
+        if action_name in {"pypa/gh-action-pypi-publish", "softprops/action-gh-release"}:
+            return True
+        if any(line.split()[:2] == ["cargo", "publish"]
+               for line in step.get("run", "").splitlines()):
+            return True
+    return False
+
+
+def check(ci, release):
+    # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
+    events = ci.get("on", ci.get(True, {}))
+    require("workflow_call" in events, "CI must be reusable")
+    require("pull_request" in events and events["pull_request"] in (None, {}),
+            "CI must run on unfiltered pull requests")
+    require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
+    jobs = ci["jobs"]
+    require(not any(publishes(job) for job in jobs.values()), "CI cannot publish")
+    for name in ("rust", "audit", "python", "python-ml"):
+        blocking(jobs[name], name)
+        require("needs" not in jobs[name], f"unexpected prerequisite for {name}")
+    for name in ("rust", "python"):
+        require(jobs[name]["runs-on"] == "${{ matrix.os }}", f"{name} must run on matrix.os")
+        matrix = jobs[name]["strategy"]["matrix"]
+        require({"ubuntu-latest", "macos-latest"} <= set(matrix["os"]) and "exclude" not in matrix,
+                f"incomplete {name} matrix")
+    require("3.12" in jobs["python"]["strategy"]["matrix"]["python-version"], "missing CPython")
+    rust = jobs["rust"]
+    for flags in ("", " --no-default-features", " --no-default-features --features diff",
+                  " --no-default-features --features parallel"):
+        command(rust, "cargo test -p rtgeomdl-core" + flags)
+    command(rust, "python3 scripts/check_source.py")
+    command(rust, "cargo clippy --workspace --all-targets -- -D warnings")
+    command(rust, "cargo check -p rtgeomdl-py --features pyo3/extension-module")
+    for flags in ("", " --features diff", " --features parallel"):
+        command(rust, f"cargo clippy -p rtgeomdl-core --no-default-features{flags} --all-targets -- -D warnings")
+    doc = command(rust, "cargo doc --no-deps -p rtgeomdl-core")
+    require(doc.get("env", {}).get("RUSTDOCFLAGS") == "-D warnings", "rustdoc warnings")
+    require(action(jobs["audit"], "EmbarkStudios/cargo-deny-action").get("arguments") == "--all-features",
+            "cargo deny features")
+    command(rust, "cargo test --manifest-path fuzz/Cargo.toml --lib", "runner.os == 'Linux'")
+    command(jobs["audit"], "cargo package -p rtgeomdl-core")
+    command(jobs["python"], BUILD)
+    command(jobs["python"], "uv run --no-sync pytest -v")
+    command(jobs["python"], "uv run --no-sync python scripts/check_workflows.py")
+    ml = jobs["python-ml"]
+    command(ml, '''uv venv --clear --python 3.12
+uv sync --locked --no-install-project --extra dev
+uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
+uv pip install "jax[cpu]>=0.4.25"''')
+    for step in (BUILD, "uv run --no-sync python scripts/check_required_runner.py",
+                 "uv run --no-sync python -I scripts/verify_device.py cpu", ML):
+        command(ml, step)
+
+    report = action(ml, "actions/upload-artifact", "always()")
+    require(report.get("path") == "target/required-cpu.json"
+            and report.get("if-no-files-found") == "error", "required CPU report must be retained")
+
+    jobs = release["jobs"]
+    for name in (*GATES, "verify"):
+        blocking(jobs[name], name)
+        if name != "verify":
+            require("needs" not in jobs[name], f"unexpected prerequisite for {name}")
+    require(jobs["ci"]["uses"] == "./.github/workflows/ci.yml", "wrong reusable CI")
+    command(jobs["docs"], "uv run --no-sync mkdocs build --strict")
+    for name in ("linux", "macos", "sdist"):
+        settings = action(jobs[name], "PyO3/maturin-action")
+        require(settings.get("command", "build") == ("sdist" if name == "sdist" else "build"),
+                f"wrong build mode for {name}")
+        action(jobs[name], "actions/upload-artifact")
+    smoke = "\n".join((
+        'python -m venv "$RUNNER_TEMP/wheel-smoke"',
+        '"$RUNNER_TEMP/wheel-smoke/bin/python" -m pip install dist/*.whl',
+        '"$RUNNER_TEMP/wheel-smoke/bin/python" -I scripts/smoke_release.py',
+    ))
+    command(jobs["macos"], smoke)
+    command(jobs["linux"], smoke, "matrix.manylinux == 'manylinux_2_28'")
+    alpine = ('docker run --rm -v "$PWD:/checkout:ro" -w /checkout python:3.12-alpine ' + '\\'
+              + "\n  sh -ec 'python -m pip install --only-binary=:all: dist/*.whl; "
+              "python -I scripts/smoke_release.py'")
+    command(jobs["linux"], alpine, "matrix.manylinux == 'musllinux_1_2'")
+    verify = jobs["verify"]
+    require(set(GATES) <= set(verify.get("needs", [])), "missing verification dependency")
+    command(verify, "python -m pip wheel --no-deps --no-cache-dir --wheel-dir rebuilt dist/*.tar.gz")
+    command(verify, '''args=()
+if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+  args+=(--tag "$GITHUB_REF_NAME")
+fi
+python scripts/check_release.py --dist dist --rebuilt rebuilt "${args[@]}"''')
+    command(verify, '''python -m venv "$RUNNER_TEMP/sdist-smoke"
+"$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install rebuilt/*.whl
+"$RUNNER_TEMP/sdist-smoke/bin/python" -I scripts/smoke_release.py''')
+    publishers = {name for name, job in jobs.items() if publishes(job)}
+    require(set(PUBLISHERS) <= publishers, "missing publication step")
+    for name in publishers:
+        job = jobs[name]
+        blocking(job, name, "startsWith(github.ref, 'refs/tags/v')")
+        needs = job.get("needs", [])
+        require(needs == "verify" or isinstance(needs, list) and "verify" in needs,
+                f"{name} must depend on verify")
+
+
+class WorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ci, cls.release = [yaml.safe_load((ROOT / name).read_text())
+                               for name in ("ci.yml", "release.yml")]
+
+    def test_current(self):
+        check(self.ci, self.release)
+
+    def test_pull_request_and_runner_binding(self):
+        for trigger in ("missing", {"paths": ["docs/**"]}, {"types": ["closed"]}):
+            with self.subTest(trigger=trigger):
+                ci = deepcopy(self.ci)
+                events = ci.get("on", ci.get(True))
+                if trigger == "missing":
+                    del events["pull_request"]
+                else:
+                    events["pull_request"] = trigger
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+        for runner in ("macos-latest", "ubuntu-latest", "${{ matrix.other }}"):
+            with self.subTest(runner=runner):
+                ci = deepcopy(self.ci)
+                ci["jobs"]["rust"]["runs-on"] = runner
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+        for missing in ("ubuntu-latest", "macos-latest"):
+            with self.subTest(missing=missing):
+                ci = deepcopy(self.ci)
+                ci["jobs"]["rust"]["strategy"]["matrix"]["os"].remove(missing)
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+
+    def test_additional_publishers(self):
+        for name in PUBLISHERS:
+            with self.subTest(publisher=name):
+                release = deepcopy(self.release)
+                extra = release["jobs"]["extra"] = deepcopy(release["jobs"][name])
+                check(self.ci, release)
+                del extra["needs"]
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
+                extra["needs"] = "verify"
+                extra["if"] = "always()"
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
+                ci = deepcopy(self.ci)
+                ci["jobs"]["extra"] = deepcopy(self.release["jobs"][name])
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+
+    def test_required_report(self):
+        ci = deepcopy(self.ci)
+        report = action(ci["jobs"]["python-ml"], "actions/upload-artifact", "always()")
+        report["if-no-files-found"] = "ignore"
+        with self.assertRaises(ValueError):
+            check(ci, self.release)
+
+    def test_ml_invocation(self):
+        for changes in ({"run": "echo " + ML}, {"run": ML + " || true"}, {"run": "true"},
+                        {"if": "false"}, {"continue-on-error": True}, {"shell": "echo {0}"}):
+            with self.subTest(changes=changes):
+                ci = deepcopy(self.ci)
+                step = next(s for s in ci["jobs"]["python-ml"]["steps"] if s.get("run") == ML)
+                step.update(changes)
+                with self.assertRaises(ValueError):
+                    check(ci, self.release)
+
+    def test_jobs_cannot_skip_or_swallow_failures(self):
+        for original, names in ((self.ci, ("rust", "audit", "python", "python-ml")),
+                                (self.release, (*GATES, "verify", *PUBLISHERS))):
+            for name in names:
+                for changes in ({"if": "always()"}, {"continue-on-error": True}):
+                    with self.subTest(name=name, changes=changes):
+                        ci, release = deepcopy((self.ci, self.release))
+                        workflow = ci if original is self.ci else release
+                        workflow["jobs"][name].update(changes)
+                        with self.assertRaises(ValueError):
+                            check(ci, release)
+
+    def test_removed_and_softened_commands(self):
+        for name, text in (("docs", "mkdocs"), ("verify", "check_release.py"),
+                           ("verify", "smoke_release.py"), ("linux", "docker run"),
+                           ("macos", "smoke_release.py"), ("rust", "--features parallel"),
+                           ("audit", "cargo package"), ("python-ml", ML)):
+            for remove in (True, False):
+                with self.subTest(name=name, text=text, remove=remove):
+                    ci, release = deepcopy((self.ci, self.release))
+                    steps = (ci if name in ci["jobs"] else release)["jobs"][name]["steps"]
+                    step = next(s for s in steps if text in s.get("run", ""))
+                    if remove:
+                        steps.remove(step)
+                    else:
+                        step["continue-on-error"] = True
+                    with self.assertRaises(ValueError):
+                        check(ci, release)
+
+    def test_release_edges(self):
+        for name in GATES:
+            with self.subTest(missing=name):
+                release = deepcopy(self.release)
+                release["jobs"]["verify"]["needs"].remove(name)
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
+        for name in PUBLISHERS:
+            with self.subTest(bypass=name):
+                release = deepcopy(self.release)
+                release["jobs"][name]["needs"] = "linux"
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
+
+
+if __name__ == "__main__":
+    unittest.main()
