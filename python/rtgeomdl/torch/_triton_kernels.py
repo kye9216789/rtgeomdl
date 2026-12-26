@@ -78,18 +78,15 @@ def select_triton_curve_tile(
 
 
 def _unsupported_curve_transform(field: Tensor) -> bool:
-    # The library ops have batching rules and explicit forward-AD handling,
-    # but their generated autograd.Function cannot run inside func.grad.
     if not _is_functorch_tensor(field):
         return False
-    # An outer grad may be hidden by an inner vmap or JVP, even when
-    # requires_grad is false on the visible wrapper.
-    if torch._C._functorch.get_dynamic_layer_stack_depth() > 1:
+    transforms = torch._C._functorch
+    depth = transforms.get_dynamic_layer_stack_depth()
+    if depth > 1:
         return True
-    return not (
-        torch._C._functorch.is_batchedtensor(field)
-        or torch.autograd.forward_ad.unpack_dual(field).tangent is not None
-    )
+    if torch.autograd.forward_ad._current_level >= 0:
+        return depth != 0 and torch._functorch.eager_transforms.JVP_NESTING == 0
+    return not transforms.is_batchedtensor(field)
 
 
 def _triton_fallback_reason(

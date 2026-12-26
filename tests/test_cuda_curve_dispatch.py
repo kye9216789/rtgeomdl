@@ -160,3 +160,57 @@ def test_cuda_curve_graph_replay():
         x.copy_(torch.linspace(-1., 1., x.numel(), device=x.device).view_as(x))
     graph.replay()
     torch.testing.assert_close(captured, step(), rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=[
+        pytest.mark.requires_capability("mps"),
+        pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable"),
+    ]),
+    pytest.param("cuda", marks=[
+        pytest.mark.requires_capability("cuda"),
+        pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
+    ]),
+])
+def test_manual_dual_inside_curve_grad(device, monkeypatch):
+    from rtgeomdl.torch import layers
+
+    m = 129
+    knots = np.r_[0., np.linspace(0., 1., m), 1.]
+    samples = (np.arange(m - 1) + .25) / (m - 1)
+    layer = NurbsCurveLayer(knots, 1, samples, dtype=torch.float32, device=device)
+    x = torch.arange(m * 2, dtype=torch.float32, device=device).view(m, 2) / 128
+    direction = x.flip(0) - .5
+    ad = torch.autograd.forward_ad
+
+    def reference(t):
+        return .75 * t[:-1] + .25 * t[1:]
+
+    def evaluate(fn, t):
+        with ad.dual_level():
+            dual = ad.make_dual(t, direction)
+            assert tk._unsupported_curve_transform(dual)
+            primal, tangent = ad.unpack_dual(fn(dual))
+            return (primal * tangent).sum(), (primal, tangent)
+
+    def run(fn):
+        return torch.func.grad(lambda t: evaluate(fn, t), has_aux=True)(x)
+
+    monkeypatch.setattr(layers, "_contract_triton_1d", lambda *args: pytest.fail("nested Triton"))
+    torch.testing.assert_close(run(layer), run(reference), atol=0, rtol=0)
+
+
+def test_manual_dual_vmap_eligibility():
+    ad = torch.autograd.forward_ad
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+    def apply(t):
+        assert tk._unsupported_curve_transform(t)
+        return t.square()
+
+    with ad.dual_level():
+        dual = ad.make_dual(x, torch.ones_like(x))
+        assert not tk._unsupported_curve_transform(dual)
+        primal, tangent = ad.unpack_dual(torch.vmap(apply)(dual))
+        torch.testing.assert_close((primal, tangent), (x.square(), 2 * x))

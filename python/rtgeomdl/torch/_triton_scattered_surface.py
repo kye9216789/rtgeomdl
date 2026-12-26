@@ -10,6 +10,7 @@ import math
 import torch
 
 from ._common import _is_functorch_tensor, _reject_higher_order_autograd
+from ._kernels import _ScatteredSurfaceChunkedBwd
 from ._triton_kernels import _HAS_TRITON, _is_triton_available, tl, triton
 
 
@@ -112,6 +113,43 @@ def _launch(field, weights, rows, centered, grad=None):
     return (dp, dw) if back else y
 
 
+def _deterministic_transpose(grad, shape, rows):
+    a, b, i, j = rows
+    nu, nv = shape[-3:-1]
+    ids = i.unsqueeze(-1) * nv + j.unsqueeze(-2)
+    return _ScatteredSurfaceChunkedBwd.apply(grad, a, b, ids, nu, nv)
+
+
+def _deterministic_rational_backward(field, weights, rows, grad):
+    a, b, i, j = rows
+    points = field.flatten(-3, -2)
+    flat_weights = weights.flatten(-2)
+    dp = torch.zeros_like(points)
+    dw = torch.zeros_like(flat_weights)
+    lift = 2.**896
+    unit = 2.**-32
+    chunk = max(1, 1024 // (a.shape[1] * b.shape[1]))
+    for start in range(0, a.shape[0], chunk):
+        part = slice(start, start + chunk)
+        ids = (i[part, :, None] * field.shape[-2] + j[part, None, :]).flatten(1)
+        h = (a[part, :, None] * b[part, None, :]).flatten(1)
+        w = flat_weights[..., ids]
+        den = (h * w).sum(-1, keepdim=True)
+        r = h * (w / den)
+        g = grad[..., part, :]
+        dp.index_add_(-2, ids.flatten(), (r.unsqueeze(-1) * g.unsqueeze(-2)).flatten(-3, -2))
+        local = points[..., ids, :]
+        anchor = r.argmax(-1, keepdim=True).unsqueeze(-1).expand_as(local[..., :1, :])
+        centered = (local - local.gather(-2, anchor)) * lift
+        mean = (r.unsqueeze(-1) * centered).sum(-2, keepdim=True)
+        partial = (h / (den * unit)).unsqueeze(-1) * (centered - mean) * unit
+        large = g.abs() >= 1
+        product = partial * torch.where(large, g / lift, g).unsqueeze(-2)
+        terms = torch.where(large.unsqueeze(-2), product, product / lift)
+        dw.index_add_(-1, ids.flatten(), terms.sum(-1).flatten(-2))
+    return dp.view_as(field), dw.view_as(weights)
+
+
 class _Linear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, field, *rows):
@@ -121,7 +159,10 @@ class _Linear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        dp = _Transpose.apply(grad.contiguous(), ctx.shape, *ctx.saved_tensors)
+        if torch.are_deterministic_algorithms_enabled():
+            dp = _deterministic_transpose(grad, ctx.shape, ctx.saved_tensors)
+        else:
+            dp = _Transpose.apply(grad.contiguous(), ctx.shape, *ctx.saved_tensors)
         return dp, None, None, None, None
 
 
@@ -155,7 +196,13 @@ class _Centered(torch.autograd.Function):
     def backward(ctx, grad):
         _reject_higher_order_autograd("eval_surface", "NurbsSurfaceLayer")
         field, weights, *rows = ctx.saved_tensors
-        dp, dw = _launch(field, weights, rows, True, grad.contiguous())
+        if torch.are_deterministic_algorithms_enabled():
+            if weights is None:
+                dp, dw = _deterministic_transpose(grad, field.shape, rows), None
+            else:
+                dp, dw = _deterministic_rational_backward(field, weights, rows, grad)
+        else:
+            dp, dw = _launch(field, weights, rows, True, grad.contiguous())
         return dp, dw, None, None, None, None
 
 
