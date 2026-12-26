@@ -86,6 +86,7 @@ class _FixedBasisLayer(nn.Module):
 
 
 class NurbsCurveLayer(_FixedBasisLayer):
+    anchor_indices: Tensor
     col_indices: Tensor
     basis_vals: Tensor
     dense_basis: Tensor | None
@@ -121,6 +122,11 @@ class NurbsCurveLayer(_FixedBasisLayer):
         self.out_dtype = validated_out
         self.block_basis_mode = validated_block
         self._col_indices_np = col_idx_np
+        self._anchor_np = np.flatnonzero(basis_np[:, 0].max(axis=-1) > 0.98)
+        self._anchor_starts = tuple(col_idx_np[self._anchor_np, 0].tolist())
+        self.register_buffer(
+            "anchor_indices", _buffer_from_numpy(self._anchor_np, eff_dev), persistent=False
+        )
         self._basis_vals_f64 = basis_np
         self._dense_basis_f64: np.ndarray | None = None
         self._block_basis_f64: np.ndarray | None = None
@@ -305,6 +311,7 @@ class NurbsCurveLayer(_FixedBasisLayer):
         super()._apply(fn, recurse=recurse)
         self._triton_idx_cache.clear()
         self._triton_val_cache.clear()
+        self.anchor_indices = _restore_int_buffer(self.anchor_indices, self._anchor_np)
         self.col_indices = _restore_int_buffer(self.col_indices, self._col_indices_np)
         self.basis_vals = _restore_buffer_from_f64(self.basis_vals, self._basis_vals_f64)
         dev = self.basis_vals.device
@@ -529,15 +536,55 @@ class NurbsCurveLayer(_FixedBasisLayer):
         w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
         w_exp = _normalize_weights_torch(w_w, -1).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 2)
-        homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
-        out_h = self._contract_field(homog, guard_autocast, on_backward)
+        rows = self.anchor_indices.to(device=ctrl_b.device)
+        if rows.numel() and rows.numel() == self.num_samples:
+            res = self._anchor_curve(ctrl_b, w_b, rows)
+            if on_backward is not None and res.requires_grad:
+                def report(grad: Tensor) -> None:
+                    on_backward("banded", "local_anchor", _TRITON_IMPORT_FAILURE)
 
-        if self.deriv_order == 0:
-            res = out_h[..., :-1] / out_h[..., -1:]
-            return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)
-
-        res = _leibniz_derivs_torch(out_h[..., :-1], out_h[..., -1], self.deriv_order)
+                res.register_hook(report)
+        else:
+            points = ctrl_b.detach()
+            lo = points.amin(dim=-2, keepdim=True)
+            hi = points.amax(dim=-2, keepdim=True)
+            origin = torch.where(lo > 0, lo, torch.where(hi < 0, hi, 0.0))
+            origin = torch.where(torch.isfinite(lo) & torch.isfinite(hi), origin, 0.0)
+            homog = torch.cat([(ctrl_b - origin) * w_b, w_b], dim=-1)
+            out_h = self._contract_field(homog, guard_autocast, on_backward)
+            res = self._curve_quotient(out_h, origin)
+            if rows.numel():
+                local = self._anchor_curve(ctrl_b, w_b, rows)
+                res = res.index_copy(-3 if self.deriv_order else -2, rows, local)
         return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)
+
+    def _anchor_curve(self, ctrl: Tensor, weights: Tensor, rows: Tensor) -> Tensor:
+        basis = _select_buf(self, self.basis_vals, "_basis_vals_f64", ctrl.device, ctrl.dtype)
+        columns = self.col_indices.to(device=ctrl.device)
+        if rows.numel() != self.num_samples:
+            basis = basis.index_select(0, rows)
+            columns = columns.index_select(0, rows)
+        if _is_mps_deterministic(ctrl.device):
+            width = self.degree + 1
+            points = torch.stack([ctrl[..., i:i + width, :] for i in self._anchor_starts], -3)
+            w = torch.stack([weights[..., i:i + width, :] for i in self._anchor_starts], -3)
+        else:
+            points = ctrl[..., columns, :]
+            w = weights[..., columns, :]
+        choice = (basis[:, 0] * w.detach()[..., 0]).argmax(-1, keepdim=True)
+        origin = points.detach().gather(-2, choice.unsqueeze(-1).expand(*choice.shape, ctrl.shape[-1]))
+        origin = torch.where(torch.isfinite(origin), origin, 0.0)
+        homog = torch.cat([(points - origin) * w, w], dim=-1)
+        out_h = (basis.unsqueeze(-1) * homog.unsqueeze(-3)).sum(-2)
+        if not self.deriv_order:
+            out_h = out_h.squeeze(-2)
+        return self._curve_quotient(out_h, origin.squeeze(-2))
+
+    def _curve_quotient(self, out_h: Tensor, origin: Tensor) -> Tensor:
+        if not self.deriv_order:
+            return out_h[..., :-1] / out_h[..., -1:] + origin
+        result = _leibniz_derivs_torch(out_h[..., :-1], out_h[..., -1], self.deriv_order)
+        return result + torch.nn.functional.pad(origin.unsqueeze(-2), (0, 0, 0, self.deriv_order))
 
 
 class NurbsSurfaceLayer(_FixedBasisLayer):

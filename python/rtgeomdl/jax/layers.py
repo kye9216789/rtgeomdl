@@ -121,6 +121,29 @@ def make_curve_eval_fn(
     k_order = int(deriv_order)
     m_samples = int(col_idx_np.shape[0])
 
+    anchors = np.flatnonzero(basis_np[:, 0].max(axis=-1) > 0.98)
+    anchor_rows = _fixed_array(anchors, axis_size=m_samples)
+    anchor_cols = _fixed_array(col_idx_np[anchors], axis_size=n_ctrl)
+    anchor_basis = _fixed_array(basis_np[anchors])
+
+    def _quotient(out_h: jax.Array, origin: jax.Array) -> jax.Array:
+        if not k_order:
+            return out_h[..., :-1] / out_h[..., -1:] + origin
+        result = _leibniz_derivs_jax(out_h[..., :-1], out_h[..., -1], k_order)
+        return result.at[..., 0, :].add(origin)
+
+    def _anchor_curve(ctrl: jax.Array, weights: jax.Array) -> jax.Array:
+        basis = anchor_basis(ctrl)
+        columns = anchor_cols(ctrl)
+        points = jnp.take(ctrl, columns, axis=-2)
+        w = jnp.take(weights, columns, axis=-2)
+        choice = jnp.argmax(basis[:, 0] * w[..., 0], axis=-1)
+        origin = jax.lax.stop_gradient(jnp.take_along_axis(points, choice[..., None, None], axis=-2))
+        origin = jnp.where(jnp.isfinite(origin), origin, 0.0)
+        homog = jnp.concatenate([(points - origin) * w, w], axis=-1)
+        out_h = _einsum("mkj,...mjd->...mkd", basis, homog)
+        return _quotient(out_h if k_order else out_h[..., 0, :], origin[..., 0, :])
+
     def _contract(field: jax.Array) -> jax.Array:
         if indices is None:
             dense = coefficients(field)
@@ -162,11 +185,23 @@ def make_curve_eval_fn(
                 else (*ctrl_b.shape[:-2], 0, k_order + 1, ctrl_b.shape[-1])
             )
             return jnp.empty(shape, dtype=ret_dtype)
-        homog = jnp.concatenate([ctrl_b * w_b, w_b], axis=-1)
-        out_h = _contract(homog)
-        if k_order == 0:
-            return (out_h[..., :-1] / out_h[..., -1:]).astype(ret_dtype)
-        return _leibniz_derivs_jax(out_h[..., :-1], out_h[..., -1], k_order).astype(ret_dtype)
+        if anchors.size == m_samples:
+            return _anchor_curve(ctrl_b, w_b).astype(ret_dtype)
+        points = jax.lax.stop_gradient(ctrl_b)
+        lo = jnp.min(points, axis=-2, keepdims=True)
+        hi = jnp.max(points, axis=-2, keepdims=True)
+        origin = jnp.where(lo > 0, lo, jnp.where(hi < 0, hi, 0.0))
+        origin = jnp.where(jnp.isfinite(lo) & jnp.isfinite(hi), origin, 0.0)
+        homog = jnp.concatenate([(ctrl_b - origin) * w_b, w_b], axis=-1)
+        result = _quotient(_contract(homog), origin)
+        if anchors.size:
+            local = _anchor_curve(ctrl_b, w_b)
+            rows = anchor_rows(ctrl_b)
+            if k_order:
+                result = result.at[..., rows, :, :].set(local, unique_indices=True)
+            else:
+                result = result.at[..., rows, :].set(local, unique_indices=True)
+        return result.astype(ret_dtype)
 
     return eval_fn
 
