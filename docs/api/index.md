@@ -16,7 +16,7 @@ For the published package, replace `.` with `rtgeomdl` and retain the selected e
 | [Core Engine (`rtgeomdl`)](core.md) | `NurbsCurve`, `NurbsSurface`, `TriangleMesh`, fitting/projection result types, analytic VJP/JVP kernels, LSQ plans, and exceptions | `python -m pip install .` |
 | [PyTorch Bridge (`rtgeomdl.torch`)](torch.md) | Tier 1 layers on CPU/CUDA/MPS, eager sparse CSR on CPU/CUDA and Tier 2 dynamic eval, projection, and LSQ autograd ops | `python -m pip install ".[torch]"` |
 | [Batched Optimization (`rtgeomdl.optim`)](optim.md) | Trajectory bounds, L-BFGS, and constrained optimization with per-row diagnostics | `python -m pip install ".[torch]"` |
-| [JAX Bridge (`rtgeomdl.jax`)](jax.md) | Tier 1 pure-JAX evaluators (`make_curve_eval_fn`, `make_surface_eval_fn`, `basis_matrix_jax_bcoo`) and Tier 2 `pure_callback`/`custom_vjp` ops | `python -m pip install ".[jax]"` *(Linux GPU: `jax-cuda12` / `jax-cuda13`)* |
+| [JAX Bridge (`rtgeomdl.jax`)](jax.md) | Tier 1 pure-JAX evaluators (`make_curve_eval_fn`, `make_surface_eval_fn`, `basis_matrix_jax_bcoo`), device-resident fixed-plan LSQ and projection, and Tier 2 `pure_callback` fallbacks | `python -m pip install ".[jax]"` *(Linux GPU: `jax-cuda12` / `jax-cuda13`)* |
 | [SciPy Interop & Mesh Adapters](interop.md) | Sparse CSR `basis_matrix` helpers, bidirectional `BSpline`/`NdBSpline` converters, and `to_trimesh` / `to_meshio` / `to_pyvista` | `python -m pip install ".[scipy,mesh]"` *(+ `pyvista` separately)* |
 | [`geomdl` Compatibility (`rtgeomdl.compat`)](compat.md) | Drop-in `BSpline`, `NURBS`, `fitting`, `operations`, `knotvector`, `helpers`, and `exchange` JSON layer | `python -m pip install .` |
 
@@ -36,17 +36,26 @@ The table covers package exports, including constructors and configuration
 types. A tensor on an accelerator alone does not establish device residency.
 
 - **Host** covers Rust CPU kernels, NumPy objects, Python configuration and adapters.
-- **Host bridge** runs dynamic evaluation, projection and fitting on the CPU
+- **Host bridge** runs fallback dynamic evaluation, projection and fitting on the CPU
   in float64, including their first-order pullbacks. Torch converts tensors
   to NumPy and returns results on the input device. JAX uses host callbacks
-  even under JIT. Empty batches can take validation-only paths. Reusing an
-  LSQ plan does not move the solve to the accelerator.
-  The Torch curve and JAX curve and surface entries describe the fallback. Eligible
-  [dynamic JAX curves and surfaces](jax.md#dynamic-evaluation) use JAX operations and
-  a conditional validation branch. Eligible [dynamic CUDA
-  curves](torch.md#dynamic-evaluation) compute values and VJPs on device
-  after a synchronous validation check. Eligible [CUDA curve projections](torch.md#cuda-curve-projection)
-  also run on device with a scalar decision per pass.
+  even under JIT when a call falls back. Empty batches can take validation-only
+  paths. Within the `64 MiB` per-axis operator cache, `fit_curve_lsq_with_plan`
+  and `fit_surface_lsq_with_plan` run device-resident on CPU/MPS/CUDA (PyTorch,
+  supporting `create_graph=True`) and CPU/GPU (JAX, zero callbacks); oversized
+  fallback (`> 64 MiB`) and auto-parameterized `fit_*_lsq` remain host-bridged.
+  Eligible [dynamic JAX curves and surfaces](jax.md#dynamic-evaluation) use JAX
+  operations and a conditional validation branch, and eligible JAX curve and
+  surface projections run pure-JAX device-resident with custom IFT/envelope VJPs
+  (zero callbacks on non-empty batches). Eligible [dynamic CUDA
+  curves](torch.md#dynamic-evaluation) and surfaces compute values and VJPs on
+  device after a synchronous validation check (paired `eval_surface` uses fused
+  Triton kernels with deterministic-mode backward fallback). Eligible [CUDA
+  curve projections](torch.md#cuda-curve-projection) run on device with a scalar
+  decision per pass, and [surface projections](torch.md#cuda-and-mps-surface-projection)
+  (`project_surface`, `project_surface_distance`) run device-resident on CUDA
+  (fused Triton kernels, CUDA Graph capture-safe after warmup, cross-stream cache)
+  and MPS (`float32`).
 - **Host setup** builds an operator on the CPU before constructing framework
   tensors. Subsequent multiplies follow framework device and sparse support.
 - **Framework** describes the callable returned after JAX host basis setup.

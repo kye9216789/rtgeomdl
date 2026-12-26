@@ -68,15 +68,17 @@ Non-goals (not in `rtgeomdl`):
   - Pure JAX (`jax.jit`, `jax.vmap`, `jax.hessian`, no host callbacks).
 - **Tier 2 Dynamic Eval (`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`)**:
   - 1st-order AD only (`create_graph=True` in PyTorch raises `NotImplementedError`).
-  - Controls and weights broadcast over leading dimensions, including empty batches. Eligible Torch CUDA curves use device evaluation and VJPs after synchronous validation. Other dynamic calls retain the host bridge.
+  - Controls and weights broadcast over leading dimensions, including empty batches. Eligible Torch CUDA curves and surfaces use device evaluation and VJPs after synchronous validation (paired `eval_surface` uses fused Triton kernels with deterministic-mode backward fallback). Other dynamic calls retain the host bridge.
 - **Tier 2 Projection (`project_curve_distance`, `project_surface_distance`, `project_curve`, `project_surface`)**:
   - Broadcast targets `(..., N_targets, D)` with controls `(..., M, D)` or `(..., Nu, Nv, D)` and optional weights shaped like controls without the coordinate axis.
+  - PyTorch `project_surface` and `project_surface_distance` run device-resident on CUDA (fused Triton kernels, CUDA Graph capture-safe after warmup, cross-stream cache released via internal `rtgeomdl.torch._surface_project.clear_surface_projection_cache()`) and MPS (`float32`). JAX `project_curve*` / `project_surface*` run pure-JAX device-resident with custom IFT/envelope VJPs (zero callbacks on non-empty batches for eligible axes).
   - `project_curve` returns `(params, points, distances)`; `project_surface` returns `(params_u, params_v, points, distances)`.
   - `squared=False` returns Clarke zero subgradient (`0.0`) at $d \le 10^{-14} \cdot \text{scale}$.
 - **Tier 2 Linear LSQ (`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan`)**:
   - `fit_curve_lsq` returns **`(ctrlpts, knots, params)`** (`knots` before `params`).
   - `fit_surface_lsq` returns **`(ctrlpts, knots_u, knots_v, params_u, params_v)`**.
-  - Full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, knots, and `smoothing_lambda`. `*_with_plan` differentiates linearly at fixed `(params, knots)`.
+  - `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` run device-resident on CPU/MPS/CUDA (PyTorch) and CPU/GPU (JAX, zero callbacks, `custom_jvp`) within the `64 MiB` per-axis operator cache, support arbitrary leading batch dimensions (including `B=0`), and support `create_graph=True` on cached PyTorch paths.
+  - Oversized `*_with_plan` host fallback (`> 64 MiB`) and auto-parameterized `fit_*_lsq` remain host-bridged (1st-order AD only, unbatched). Full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, knots, and `smoothing_lambda`.
 
 ## Top Gotchas for AI Agents
 
@@ -85,7 +87,7 @@ Non-goals (not in `rtgeomdl`):
 3. **`block_basis` strict type (`RTGEOMDL-145`)**: Pass `"auto"`, `True`, or `False` (never `0` or `1`).
 4. **`float16` high-order overflow**: Rational `deriv_order >= 2` and non-rational `deg=7, order=4` can exceed `fp16` max `65,504`. `out_dtype=torch.float32` protects forward outputs only — if trainable `weights` are `float16`, `w.grad` can overflow to `inf`. Use `bfloat16` or `float32` master weights under `torch.amp.autocast` (autocast backward is safe in `v0.3.4`, `RTGEOMDL-143`).
 5. **Apple MPS limits**: No `float64` (`TypeError`), no sparse CSR (`basis_matrix_torch_csr` raises `NotImplementedError`), and `LBFGS(..., line_search_fn="strong_wolfe")` triggers host-sync overhead.
-6. **Tier 2 `create_graph=True`**: Raises `NotImplementedError` on all 12 Tier 2 PyTorch ops. Use Tier 1 for 2nd-order AD.
+6. **Tier 2 `create_graph=True`**: Cached device-resident `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` (`<= 64 MiB` per-axis operator cache) support exact higher-order autograd (`create_graph=True`). Oversized host fallback (`> 64 MiB`) and the other 10 host-bridged / implicit-differentiation Tier 2 PyTorch ops raise `NotImplementedError`. Use Tier 1 for general 2nd-order AD.
 7. **Empty projection batches** still validate inputs. Under JAX JIT, callback errors can surface at synchronization. Use `.block_until_ready()` when testing validation.
 8. **`fit_curve_lsq` return order**: Unpack as `ctrlpts, knots, params = fit_curve_lsq(...)`.
 9. **JAX Linux GPU & `B=0`**: `rtgeomdl[jax]` installs CPU-only `jaxlib` on Linux (use `jax-cuda12`/`jax-cuda13`). Inside `jax.jit`, invalid `B=0` raises `JaxRuntimeError`. Enable 64-bit with `jax.config.update("jax_enable_x64", True)`.
