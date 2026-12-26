@@ -37,8 +37,64 @@ def _is_triton_available() -> bool:
     return bool(_HAS_TRITON and _TRITON_ENABLED)
 
 
+def should_keep_curve_basis(n_ctrl: int, n_samples: int, dtype: torch.dtype) -> bool:
+    """Bound the extra fixed plan to 64 * 1024 * K1 coefficients.
+
+    Consumer GPUs have limited FP64 throughput. Keep sparse FP64 arithmetic
+    until a dense crossover is measured separately for that precision.
+    """
+    return dtype == torch.float32 and 0 < n_ctrl <= 64 and 0 < n_samples <= 1024
+
+
+def should_use_triton_curve(
+    bsz: int, n_ctrl: int, n_samples: int, dim: int, k1: int, dtype: torch.dtype
+) -> bool:
+    """Prefer sparse work for eligible plans outside the small FP32 regime.
+
+    Provisional occupancy proxy: at most two waves of 128 32-sample
+    programs and at most 1 MiB of output. Keep the decision identical at
+    warmup, compile and capture. No device queries or runtime autotuning.
+    Only take the dense route when the caller has a resident alternative.
+    """
+    if not should_keep_curve_basis(n_ctrl, n_samples, dtype) or bsz == 0 or dim == 0:
+        return True
+    return bsz * ((n_samples + 31) // 32) > 256 or bsz * n_samples * k1 * dim > 262144
+
+
+def select_triton_curve_tile(
+    bsz: int, n_ctrl: int, n_samples: int, dim: int, p1: int, *, backward: bool
+) -> tuple[int, int, int]:
+    """Return sample extent, channel extent and warps for a nonempty launch."""
+    block_d = min(64, 1 << (dim - 1).bit_length())
+    # Double forward parallelism below one approximate SM wave. Backward
+    # already has one program per control, so size it by mean CSR row length.
+    if backward:
+        short = n_samples * p1 <= 16 * n_ctrl
+    else:
+        short = bsz * ((n_samples + 31) // 32) < 128
+    if short and block_d <= 16:
+        return 16, block_d, 1 if block_d <= 4 else 2
+    return 32, block_d, 2 if block_d <= 16 else 4
+
+
+def _unsupported_curve_transform(field: Tensor) -> bool:
+    # The library ops have batching rules and explicit forward-AD handling,
+    # but their generated autograd.Function cannot run inside func.grad.
+    if not _is_functorch_tensor(field):
+        return False
+    # An outer grad may be hidden by an inner vmap or JVP, even when
+    # requires_grad is false on the visible wrapper.
+    if torch._C._functorch.get_dynamic_layer_stack_depth() > 1:
+        return True
+    return not (
+        torch._C._functorch.is_batchedtensor(field)
+        or torch.autograd.forward_ad.unpack_dual(field).tangent is not None
+    )
+
+
 def _triton_fallback_reason(
-    field: Tensor, n_ctrl: int, n_samples: int, k1: int, p1: int
+    field: Tensor, n_ctrl: int, n_samples: int, k1: int, p1: int, *,
+    has_basis_plan: bool = False,
 ) -> str | None:
     if field.device.type != "cuda":
         return "non_cuda"
@@ -46,15 +102,21 @@ def _triton_fallback_reason(
         return _TRITON_IMPORT_FAILURE or "triton_disabled"
     if field.dtype not in (torch.float32, torch.float64):
         return "unsupported_dtype"
-    if _is_functorch_tensor(field):
+    if _unsupported_curve_transform(field):
         return "functorch"
     if n_ctrl <= 0 or not 1 <= p1 <= _TRITON_MAX_P1 or not 1 <= k1 <= _TRITON_MAX_K1:
         return "unsupported_plan"
     bsz = math.prod(field.shape[:-2]) if field.ndim > 2 else 1
+    # The only smaller forward tile is used below 128 programs, so
+    # splitting it in two cannot approach the grid limit.
     grid_n = (n_samples + 31) // 32
     if (n_samples * p1 >= (1 << 31) or bsz * max(n_ctrl, grid_n) >= (1 << 31)
             or field.shape[-1] > 65535 * 64):
         return "grid_limit"
+    if has_basis_plan and not should_use_triton_curve(
+        bsz, n_ctrl, n_samples, field.shape[-1], k1, field.dtype
+    ):
+        return "small_curve"
     return None
 
 
@@ -208,9 +270,9 @@ if _HAS_TRITON:
         out = cp.new_empty((bsz, n_samples, k1, dim))
         if bsz == 0 or n_samples == 0 or dim == 0:
             return out
-        block_n = 32
-        block_d = min(64, max(1, triton.next_power_of_2(dim)))
-        num_warps = 2 if block_d <= 16 else 4
+        block_n, block_d, num_warps = select_triton_curve_tile(
+            bsz, n_ctrl, n_samples, dim, p1, backward=False
+        )
         grid_n = triton.cdiv(n_samples, block_n)
         grid_d = triton.cdiv(dim, block_d)
         with torch.cuda.device(cp.device):
@@ -277,6 +339,9 @@ if _HAS_TRITON:
             )
         cp_m = cp.movedim(cp_dim, 0)
         vsz, bsz, m, dim = cp_m.shape
+        # This batch axis was invisible to the layer's logical grid check.
+        if vsz * bsz * max(n_ctrl, (col_i32.shape[0] + 31) // 32) >= (1 << 31):
+            raise ValueError("batched Triton curve exceeds CUDA grid limit")
         out = _triton_curve_fwd_op(
             cp_m.reshape(vsz * bsz, m, dim),
             col_i32,
@@ -309,9 +374,9 @@ if _HAS_TRITON:
         if n_samples == 0:
             gcp.zero_()
             return gcp
-        block_d = min(64, max(1, triton.next_power_of_2(dim)))
-        block_s = 32
-        num_warps = 2 if block_d <= 16 else 4
+        block_s, block_d, num_warps = select_triton_curve_tile(
+            bsz, n_ctrl, n_samples, dim, p1, backward=True
+        )
         grid_d = triton.cdiv(dim, block_d)
         with torch.cuda.device(go.device):
             _triton_curve_bwd_kernel[(bsz * n_ctrl, grid_d)](
@@ -376,6 +441,8 @@ if _HAS_TRITON:
             )
         go_m = go.movedim(go_dim, 0)
         vsz, bsz, n_samples, k_dim, dim = go_m.shape
+        if vsz * bsz * n_ctrl >= (1 << 31):
+            raise ValueError("batched Triton curve backward exceeds CUDA grid limit")
         out = _triton_curve_bwd_op(
             go_m.reshape(vsz * bsz, n_samples, k_dim, dim),
             col_i32,
@@ -461,18 +528,17 @@ if _HAS_TRITON:
         k1: int,
         p1: int,
     ) -> Tensor:
-        if not torch.compiler.is_compiling():
-            if torch._C._functorch.is_legacy_batchedtensor(go):
-                return _legacy_batched_bwd(go, col_i32, basis, n_ctrl, k1, p1)
-            primal, tangent = torch.autograd.forward_ad.unpack_dual(go)
-            if tangent is not None:
-                gp = _call_triton_bwd_dual_safe(
-                    primal, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
-                )
-                gt = _call_triton_bwd_dual_safe(
-                    tangent, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
-                )
-                return torch.autograd.forward_ad.make_dual(gp, gt)
+        if not torch.compiler.is_compiling() and torch._C._functorch.is_legacy_batchedtensor(go):
+            return _legacy_batched_bwd(go, col_i32, basis, n_ctrl, k1, p1)
+        primal, tangent = torch.autograd.forward_ad.unpack_dual(go)
+        if tangent is not None:
+            gp = _call_triton_bwd_dual_safe(
+                primal, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+            )
+            gt = _call_triton_bwd_dual_safe(
+                tangent, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+            )
+            return torch.autograd.forward_ad.make_dual(gp, gt)
         return _triton_curve_bwd_op(
             go, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
         )
@@ -488,18 +554,17 @@ if _HAS_TRITON:
         k1: int,
         p1: int,
     ) -> Tensor:
-        if not torch.compiler.is_compiling():
-            if torch._C._functorch.is_legacy_batchedtensor(cp):
-                return _legacy_batched_fwd(cp, col_i32, basis, n_ctrl, k1, p1)
-            primal, tangent = torch.autograd.forward_ad.unpack_dual(cp)
-            if tangent is not None:
-                op = _call_triton_fwd_dual_safe(
-                    primal, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
-                )
-                ot = _call_triton_fwd_dual_safe(
-                    tangent, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
-                )
-                return torch.autograd.forward_ad.make_dual(op, ot)
+        if not torch.compiler.is_compiling() and torch._C._functorch.is_legacy_batchedtensor(cp):
+            return _legacy_batched_fwd(cp, col_i32, basis, n_ctrl, k1, p1)
+        primal, tangent = torch.autograd.forward_ad.unpack_dual(cp)
+        if tangent is not None:
+            op = _call_triton_fwd_dual_safe(
+                primal, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+            )
+            ot = _call_triton_fwd_dual_safe(
+                tangent, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
+            )
+            return torch.autograd.forward_ad.make_dual(op, ot)
         return _triton_curve_fwd_op(
             cp, col_i32, basis, row_ptr, sample_idx, cp_basis, n_ctrl, k1, p1
         )
