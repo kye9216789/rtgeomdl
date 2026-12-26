@@ -63,12 +63,14 @@ def _plan_device(x: jax.Array) -> Any:
     return None if isinstance(primal, jax.core.Tracer) else primal.device
 
 
+# Keep the placed curve and surface JVPs inline so eager transposes follow
+# the operator device. Stage only normalization and pinning to avoid eager
+# host transfers of scalar constants and indices under the transfer guard.
 def _make_curve_apply(
     op_arr: jax.Array,
     mask_arr: jax.Array,
     pinned: tuple[bool, bool],
 ) -> Callable[[jax.Array], jax.Array]:
-    @jax.jit
     def _fwd(x: jax.Array) -> jax.Array:
         center, scale, mask_b = _center_scale_curve(x, mask_arr)
         x_clean = jnp.where(mask_b, x, center)
@@ -76,7 +78,6 @@ def _make_curve_apply(
         out = _matmul(op_arr, norm) * scale + center
         return _restore_curve_pins(out, x, pinned)
 
-    @jax.jit
     def _tan(tx: jax.Array) -> jax.Array:
         return _matmul(op_arr, tx)
 
@@ -129,7 +130,6 @@ def _make_surface_apply(
     mask_arr: jax.Array,
     pinned: tuple[tuple[bool, bool], tuple[bool, bool]],
 ) -> Callable[[jax.Array], jax.Array]:
-    @jax.jit
     def _fwd(x: jax.Array) -> jax.Array:
         center, scale, mask_b = _center_scale_surface(x, mask_arr)
         x_clean = jnp.where(mask_b, x, center)
@@ -137,7 +137,6 @@ def _make_surface_apply(
         out = _matmul_surface(op_u_arr, op_v_arr, norm) * scale + center
         return _restore_surface_pins(out, x, pinned)
 
-    @jax.jit
     def _tan(tx: jax.Array) -> jax.Array:
         return _matmul_surface(op_u_arr, op_v_arr, tx)
 
@@ -330,6 +329,7 @@ def _get_surface_operators_np(
         return entry, cached, entry.mask, entry.pinned
 
 
+@jax.jit
 def _center_scale_curve(
     x: jax.Array, mask: jax.Array
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -342,6 +342,7 @@ def _center_scale_curve(
     return center, scale, mask_b
 
 
+@jax.jit
 def _center_scale_surface(
     x: jax.Array, mask: jax.Array
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -367,6 +368,7 @@ def _matmul_surface(op_u: jax.Array, op_v: jax.Array, x: jax.Array) -> jax.Array
     return jnp.swapaxes(p_t, -3, -2)
 
 
+@partial(jax.jit, static_argnames=("pinned",))
 def _restore_curve_pins(
     out: jax.Array, x: jax.Array, pinned: tuple[bool, bool]
 ) -> jax.Array:
@@ -378,6 +380,7 @@ def _restore_curve_pins(
     return out
 
 
+@partial(jax.jit, static_argnames=("pinned",))
 def _restore_surface_pins(
     out: jax.Array,
     x: jax.Array,
