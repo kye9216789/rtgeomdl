@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from functools import lru_cache
 import inspect
 from typing import Any, Callable
 
 import jax
+from jax.custom_batching import custom_vmap
 import jax.numpy as jnp
 from jax.experimental import sparse as jsparse
 import numpy as np
@@ -69,6 +71,49 @@ def _emit_project_array_check(arr: jax.Array, kind: str) -> None:
         jax.debug.callback(lambda x: _validate_positive_weights_f64(_host_f64(x)), arr)
     else:
         jax.debug.callback(lambda x: _validate_finite_f64(_host_f64(x), kind), arr)
+
+
+@lru_cache(maxsize=16)
+def _empty_vmap_guard(kinds: tuple[str, ...]) -> Callable[..., jax.Array]:
+    @custom_vmap
+    def _guard(*xs: jax.Array) -> jax.Array:
+        return jnp.bool_(True)
+
+    @_guard.def_vmap
+    def _guard_vmap(axis_size: int, in_batched: Any, *xs: jax.Array) -> tuple[jax.Array, bool]:
+        if axis_size == 0:
+            for x, batched, kind in zip(xs, in_batched, kinds):
+                if not batched:
+                    _emit_project_array_check(x, kind)
+        return _guard(*xs), False
+
+    return _guard
+
+
+def _check_device_project_args_jax(
+    entries: tuple[tuple[jax.Array | None, str], ...],
+) -> None:
+    present = [(val, kind) for val, kind in entries if val is not None]
+    traced: list[tuple[jax.Array, str]] = []
+    concrete: list[tuple[jax.Array, str]] = []
+    for val, kind in present:
+        unwrapped = _unwrap_ad_tracer(val)
+        if unwrapped.size == 0:
+            continue
+        if isinstance(unwrapped, jax.core.Tracer):
+            traced.append((unwrapped, kind))
+        else:
+            concrete.append((unwrapped, kind))
+    if not traced:
+        return
+    for val, kind in concrete:
+        if kind == "weights":
+            _validate_positive_weights_f64(_host_f64(val))
+        else:
+            _validate_finite_f64(_host_f64(val), kind)
+    if len(traced) >= 2:
+        kinds = tuple(kind for _, kind in traced)
+        _empty_vmap_guard(kinds)(*(val for val, _ in traced))
 
 
 def _emit_traced_project_checks(

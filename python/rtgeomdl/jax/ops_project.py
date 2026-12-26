@@ -19,6 +19,7 @@ from rtgeomdl.jax._common import (
     _as_f64_1d,
     _as_f64_nd,
     _cast_out,
+    _check_device_project_args_jax,
     _check_empty_project_curve_jax,
     _check_empty_project_surface_jax,
     _check_static_project_curve_jax,
@@ -108,6 +109,14 @@ def _project_curve_impl(
             knots_np, deg, p_shape[-2], dim, out_dtype, p_tol, c_tol, m_iter
         )
     ):
+        _check_device_project_args_jax(
+            (
+                (targets, "target_point"),
+                (ctrlpts, "ctrlpts"),
+                (weights, "weights"),
+                (init_traced, "init_u"),
+            )
+        )
         u0_arg = (
             init_traced
             if init_traced is not None
@@ -512,6 +521,13 @@ def _project_surface_impl(
     if _can_use_device_project_surface(
         ku_np, kv_np, pu, pv, p_shape[-3], p_shape[-2], dim, out_dtype, p_tol, c_tol, m_iter
     ):
+        _check_device_project_args_jax(
+            (
+                (targets, "target_point"),
+                (ctrlpts, "ctrlpts"),
+                (weights, "weights"),
+            )
+        )
         return _project_surface_device(
             targets,
             ctrlpts,
