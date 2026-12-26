@@ -44,7 +44,7 @@ fn rows(k: &[f64], span: usize, u: f64) -> [[Pair; 3]; 4] {
     for degree in 1..=3 {
         for i in 3 - degree..=3 {
             let mut out = [Pair::default(); 3];
-            for j in i..=(i + 1).min(3) {
+            for (j, row) in b.iter().enumerate().skip(i).take(2) {
                 if j == 3 - degree {
                     continue;
                 }
@@ -58,10 +58,10 @@ fn rows(k: &[f64], span: usize, u: f64) -> [[Pair; 3]; 4] {
                 };
                 let a = num / (hi - lo);
                 let d = Pair(sign, 0.) / (hi - lo);
-                for m in 0..3 {
-                    out[m] = out[m] + a * b[j][m];
+                for (m, value) in out.iter_mut().enumerate() {
+                    *value = *value + a * row[m];
                     if m > 0 {
-                        out[m] = out[m] + Pair(m as f64, 0.) * d * b[j][m - 1];
+                        *value = *value + Pair(m as f64, 0.) * d * row[m - 1];
                     }
                 }
             }

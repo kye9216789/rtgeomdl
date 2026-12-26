@@ -1785,6 +1785,8 @@ impl CurveLsqDiffPlan {
     }
 }
 
+type SurfaceOperatorMatrices = (Vec<f64>, Vec<f64>);
+
 impl SurfaceLsqDiffPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -2018,7 +2020,7 @@ impl SurfaceLsqDiffPlan {
     pub fn operator_matrices(
         &self,
         max_axis_bytes: usize,
-    ) -> Result<Option<(Vec<f64>, Vec<f64>)>, NurbsError> {
+    ) -> Result<Option<SurfaceOperatorMatrices>, NurbsError> {
         let Some(op_u) = self.plan_u.operator_matrix(max_axis_bytes)? else {
             return Ok(None);
         };

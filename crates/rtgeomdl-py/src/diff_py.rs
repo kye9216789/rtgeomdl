@@ -32,6 +32,8 @@ use rtgeomdl_core::{
     SurfaceProjectVjp as CoreSurfaceProjectVjp,
 };
 
+type PySurfaceOperatorMatrices<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>);
+
 #[pyclass(name = "CurveEvalVjp", module = "rtgeomdl._core", frozen)]
 pub struct PyCurveEvalVjp {
     grad_u: Py<PyArray1<f64>>,
@@ -756,7 +758,7 @@ impl PySurfaceLsqDiffPlan {
         &self,
         py: Python<'py>,
         max_axis_bytes: usize,
-    ) -> PyResult<Option<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)>> {
+    ) -> PyResult<Option<PySurfaceOperatorMatrices<'py>>> {
         let Some((op_u, op_v)) = py
             .detach(|| self.inner.operator_matrices(max_axis_bytes))
             .map_err(to_py_err)?
@@ -1172,6 +1174,14 @@ fn project_curve_distance_vjp(
     )
 }
 
+fn default_solve_rows<'a>(
+    mask: Option<&'a PyReadonlyArray1<'_, bool>>,
+) -> PyResult<Option<&'a [bool]>> {
+    mask.map(|a| a.as_array().to_slice().ok_or(numpy::AsSliceError))
+        .transpose()
+        .map_err(Into::into)
+}
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (curve, targets, params, grad_dist, squared, default_solve))]
@@ -1184,7 +1194,7 @@ fn _project_curve_distance_vjp_saved(
     squared: bool,
     default_solve: Option<PyReadonlyArray1<'_, bool>>,
 ) -> PyResult<PyCurveProjectDistanceVjp> {
-    let rows = default_solve.as_ref().map(|a| a.as_slice()).transpose()?;
+    let rows = default_solve_rows(default_solve.as_ref())?;
     let core = curve.as_core();
     let t_slice = as_c_slice_2d(&targets, "targets")?;
     let p_slice = as_c_slice_1d(&params, "params")?;
@@ -1260,7 +1270,7 @@ fn _project_curve_vjp_saved(
     squared_dist: bool,
     default_solve: Option<PyReadonlyArray1<'_, bool>>,
 ) -> PyResult<PyCurveProjectVjp> {
-    let rows = default_solve.as_ref().map(|a| a.as_slice()).transpose()?;
+    let rows = default_solve_rows(default_solve.as_ref())?;
     let core = curve.as_core();
     let t_slice = as_c_slice_2d(&targets, "targets")?;
     let p_slice = as_c_slice_1d(&params, "params")?;
