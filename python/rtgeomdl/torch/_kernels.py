@@ -48,12 +48,9 @@ def _build_bmm_basis(
     ci = col_idx_np if is_id else col_idx_np[perm]
     bv = basis_np if is_id else basis_np[perm]
     target_w = max(40, 2 * p1)
-    est = max(1, math.ceil(n_ctrl / max(1, target_w - p1)))
-    k_blk = est
-    for cand in range(est, min(m, est + 4) + 1):
-        if m % cand == 0:
-            k_blk = cand
-            break
+    # Keep the control support fixed across adjacent sample counts. A short
+    # final window costs at most one padded row per block on average.
+    k_blk = max(1, math.ceil(n_ctrl / max(1, target_w - p1)))
     cm = math.ceil(m / k_blk)
     k_blk = math.ceil(m / cm)
     if k_blk > _BLOCK_BASIS_MAX_BLOCKS or m < 8 * k_blk:
@@ -347,6 +344,35 @@ def _needs_batch_safe_bmm(grad_out: Tensor) -> bool:
     return torch.compiler.is_compiling() or torch._C._functorch.is_legacy_batchedtensor(grad_out)
 
 
+def _cpu_window_vjp(
+    grad_out: Tensor,
+    b_pack: Tensor,
+    n_ctrl: int,
+    k1: int,
+    meta: _BmmMeta,
+    sample_major: Tensor | None,
+) -> Tensor:
+    """Contract ordered sample windows, packing at most one window at a time."""
+    _, rows, width, starts = meta
+    axis = -2 if k1 == 1 else -3
+    batch = grad_out.shape[:axis]
+    dim = grad_out.shape[-1]
+    bd = math.prod(batch) * dim
+    result = grad_out.new_zeros((bd, n_ctrl))
+    # Splitting first bounds the transpose scratch even for sliced channels.
+    # A short last window consumes only the live prefix of its basis.
+    if sample_major is not None:
+        windows = sample_major.view(-1, bd).T.split(rows * k1, dim=1)
+    else:
+        windows = grad_out.movedim(-1, axis).split(rows, dim=axis + 1)
+    for start, basis, window in zip(starts, b_pack.unbind(), windows, strict=True):
+        g = window.reshape(bd, -1)
+        if g.shape[1] < basis.shape[0]:
+            basis = basis[: g.shape[1]]
+        result.narrow(1, start, width).addmm_(g, basis)
+    return result.view(*batch, dim, n_ctrl).transpose(-1, -2).contiguous()
+
+
 def _block_bmm_bwd_impl(
     grad_out: Tensor,
     b_pack: Tensor,
@@ -381,23 +407,28 @@ def _block_bmm_bwd_impl(
     bd = b_total * dim
     g_reordered = grad_out.movedim(-2, 0) if k1 == 1 else grad_out.movedim((-3, -2), (0, 1))
     if (
-        pad
-        and perm is None
-        and k1 > 1
+        perm is None
         and b_total > 1
         and grad_out.device.type == "cpu"
-        and grad_out.dtype == torch.float32
-        # Reject tracing before reading nbytes, which needs concrete sizes.
+        and not _needs_batch_safe_bmm(grad_out)
+        # Large windows may exceed the host budget. Keep the existing batch
+        # chunker unless the window split is at least as fine as its cap.
+        and (k_blk >= _BMM_BWD_MAX_CHUNKS or grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST)
+        and (not g_reordered.is_contiguous() or torch.get_num_threads() > 1)
+    ):
+        # For a threaded CPU, accumulate into overlapping control slices
+        # directly to avoid launching a parallel index_add for a small result.
+        sample_major = g_reordered if g_reordered.is_contiguous() else None
+        return _cpu_window_vjp(grad_out, b_pack, n_ctrl, k1, bmm_meta, sample_major)
+    if (
+        pad
+        and perm is None
+        and grad_out.device.type == "cpu"
         and not _needs_batch_safe_bmm(grad_out)
         and grad_out.nbytes <= _BMM_BWD_CHUNK_TARGET_BYTES_HOST
-        and (g_reordered.is_contiguous() or grad_out.is_contiguous())
+        and g_reordered.is_contiguous()
     ):
-        # Consume sample-major jets as-is. For batch-major cotangents,
-        # group samples within channels before the transposed product.
-        if g_reordered.is_contiguous():
-            g = g_reordered.view(n_samples * k1, bd)
-        else:
-            g = grad_out.movedim(-1, -3).contiguous().view(bd, n_samples * k1).T
+        g = g_reordered.view(n_samples * k1, bd)
         # A short final product avoids padding the entire cotangent.
         full = k_blk - 1
         stop = full * cm * k1
@@ -526,38 +557,8 @@ class _BlockBandedBmmFwd(torch.autograd.Function):
         return gf, None, None, None, None, None, None, None
 
 
-class _CpuBlockBmm(_BlockBandedBmmFwd):
-    """Keep the batched forward, pack contiguous output gradients one window at a time."""
-
-    @staticmethod
-    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
-        # Sample-major gradients already feed BMM directly. For batch-major
-        # gradients the full transpose can displace the working set from cache.
-        # Small FP64 products favor a single BMM. Use the aspect ratio of
-        # the packed control matrix to keep narrow products on that path.
-        if (
-            # is_grads_batched uses legacy vmap, which cannot slice the
-            # cotangent into windows. The original BMM supports this layout.
-            _needs_batch_safe_bmm(grad_out)
-            or not grad_out.is_contiguous()
-            or grad_out.numel() == 0
-            or (
-                grad_out.dtype == torch.float64
-                and grad_out.numel() < ctx.n_samples * ctx.k1 * ctx.n_ctrl
-            )
-        ):
-            return _BlockBandedBmmFwd.backward(ctx, grad_out)
-        basis, _ = ctx.saved_tensors
-        _, rows, width, starts = ctx.bmm_meta
-        size = rows * ctx.k1 * width
-        blocks = tuple(
-            (start, start + width, i * rows, (i + 1) * rows, i * size, size)
-            for i, start in enumerate(starts)
-        )
-        grad = _BlockBandedCurveBwd.apply(
-            grad_out, basis.flatten(), None, None, ctx.n_ctrl, ctx.n_samples, ctx.k1, blocks
-        )
-        return grad, None, None, None, None, None, None, None
+# Complete and partial windows now share the same layout-aware backward.
+_CpuBlockBmm = _BlockBandedBmmFwd
 
 
 class _BlockBandedBmmBwd(torch.autograd.Function):
