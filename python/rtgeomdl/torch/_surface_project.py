@@ -796,9 +796,8 @@ def _solve_uv_chunk(
         dist, cos_u, cos_v, u, v, u_min, u_max, v_min, v_max, su_d, sv_d, eff_point_tol, eff_cos_tol
     )
 
-    # Only eager CPU/Metal may read completion flags. CUDA keeps all decisions
-    # on device, including when the optional Triton path is unavailable.
-    poll = x.device.type in ("cpu", "mps") and not _is_compiling() and not _is_stream_capturing(x.device)
+    # Only eager CPU can poll without synchronizing an accelerator.
+    poll = x.device.type == "cpu" and not _is_compiling() and not _is_stream_capturing(x.device)
     done = torch.ones_like(converged) if poll else None
     for iteration in range(max_iter):
         if done is not None and iteration % 8 == 0 and torch.equal(converged, done):
@@ -1210,7 +1209,22 @@ def try_project_surface(
         best_pts = _eval_patch_point(
             best_u, best_v, u_axis, v_axis, p_flat, w_flat, best_batch_ids, shared_geom
         )
-    if not capture:
+    if capture:
+        # Graph replay cannot raise or fall back. Preserve the original input
+        # validity even though the solve used sanitized geometry and targets.
+        geom_ok = torch.isfinite(p_b).all(dim=(-3, -2, -1))
+        if w_b is not None:
+            geom_ok = geom_ok & (torch.isfinite(w_b) & (w_b > 0)).all(dim=(-2, -1))
+        inputs_ok = torch.isfinite(x_flat).all(dim=-1) & geom_ok[:, None]
+        valid = (
+            inputs_ok.reshape(total) & best_c & torch.isfinite(best_u)
+            & torch.isfinite(best_v) & torch.isfinite(best_pts).all(dim=-1)
+            & torch.isfinite(best_d)
+        )
+        # Save the failure in the distance, keeping the original UVs for
+        # basis indexing in the pullback.
+        best_d = best_d.masked_fill(~valid, float("nan"))
+    else:
         best_g_scale = (
             geom_scale.repeat_interleave(m) if not shared_geom else geom_scale.expand(total)
         )
@@ -1256,6 +1270,10 @@ def try_project_surface(
         best_batch_ids,
     )
     ctx.set_materialize_grads(False)
+    if capture:
+        best_u = best_u.masked_fill(~valid, float("nan"))
+        best_v = best_v.masked_fill(~valid, float("nan"))
+        best_pts = best_pts.masked_fill(~valid[:, None], float("nan"))
     d_out = best_d.square() if squared else best_d
     return (
         best_u.view(out_shape).to(out_dtype),
@@ -1547,8 +1565,21 @@ def surface_project_pull(
                 else:
                     gw_out = w_acc.view(*batch, nu, nv).sum_to_size(w_snap.shape)
 
+    capture = _is_stream_capturing(x_snap.device)
+    if capture:
+        bad = singular | ~torch.isfinite(dist) | ~torch.isfinite(gx).all(dim=-1)
+        gx = gx.masked_fill(bad[:, None], float("nan"))
+        # Control and weight gradients aggregate targets. Mark only the
+        # geometry batches that received a failed contribution.
+        bad_batch = bad.view(*batch, m).any(dim=-1)
+        if gp_out is not None:
+            bad_p = bad_batch.sum_to_size(p_snap.shape[:-3]) > 0
+            gp_out = gp_out.masked_fill(bad_p[..., None, None, None], float("nan"))
+        if gw_out is not None:
+            bad_w = bad_batch.sum_to_size(w_snap.shape[:-2]) > 0
+            gw_out = gw_out.masked_fill(bad_w[..., None, None], float("nan"))
     gx_out = gx.view(*batch, m, dim).sum_to_size(x_snap.shape)
-    if not _is_stream_capturing(x_snap.device):
+    if not capture:
         ok = torch.isfinite(gx_out).all() & (~singular.any())
         if gp_out is not None:
             ok = ok & torch.isfinite(gp_out).all()

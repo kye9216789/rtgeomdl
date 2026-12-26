@@ -766,6 +766,22 @@ def test_b9_eager_partial_vmap_zero_host_calls_and_invalid_weights(monkeypatch) 
     sw = jnp.array([[1.0, 1.2], [0.8, 1.1]], dtype=jnp.float32)
     st = jnp.array([[[0.3, 0.4, 0.1]], [[0.6, 0.7, 0.2]]], dtype=jnp.float32)
 
+    import sys
+
+    mapped = jax.vmap(
+        lambda x, p, w: rtj.project_curve_distance(x, p, seg_k, 1, w, init_u=seg_u0),
+        in_axes=(0, None, None),
+    )
+    mapped(seg_t, seg_p, seg_w).block_until_ready()
+    reads = []
+    orig_bool = type(seg_w).__bool__
+
+    def spy_bool(arr):
+        if sys._getframe(1).f_globals.get("__name__") == _jc.__name__:
+            reads.append(arr.shape)
+        return orig_bool(arr)
+
+    monkeypatch.setattr(type(seg_w), "__bool__", spy_bool)
     hf_calls = []
     np_calls = []
     orig_hf = _jc._host_f64
@@ -789,18 +805,22 @@ def test_b9_eager_partial_vmap_zero_host_calls_and_invalid_weights(monkeypatch) 
     _ = rtj.project_curve_distance(seg_t[0], seg_p, seg_k, 1, init_u=seg_u0)
     _ = jax.vmap(lambda ti: rtj.project_surface_distance(ti, sp, sk, sk, 1, 1))(st)
     _ = jax.vmap(lambda ti: rtj.project_surface_distance(ti, sp, sk, sk, 1, 1, sw))(st)
+    for _ in range(2):
+        mapped(seg_t, seg_p, seg_w).block_until_ready()
+    assert reads == []
     assert hf_calls == []
     assert np_calls == []
 
     monkeypatch.setattr(_jc, "_host_f64", orig_hf)
     monkeypatch.setattr(np, "asarray", orig_np)
 
-    for bad_w in ([-1.0, -1.0], [1.0, 0.0]):
+    monkeypatch.setattr(type(seg_w), "__bool__", orig_bool)
+    for bad_w in ([-1.0, -1.0], [1.0, 0.0], [np.inf, 1.0], [1.0, np.nan]):
         bw = jnp.array(bad_w, dtype=jnp.float32)
         with pytest.raises(rt.NurbsError, match="weight"):
-            rtj.project_curve_distance(seg_t[0], seg_p, seg_k, 1, bw)
-        with pytest.raises(rt.NurbsError, match="weight"):
-            jax.vmap(lambda ti: rtj.project_curve_distance(ti, seg_p, seg_k, 1, bw))(seg_t)
+            rtj.project_curve_distance(seg_t[0], seg_p, seg_k, 1, np.asarray(bw))
+        assert jnp.isnan(rtj.project_curve_distance(seg_t[0], seg_p, seg_k, 1, bw)).all()
+        assert jnp.isnan(mapped(seg_t, seg_p, bw)).all()
         fn_jit_bad = jax.jit(lambda x, cp, ww: rtj.project_curve_distance(x, cp, seg_k, 1, ww))
         _assert_zero_callbacks(fn_jit_bad, seg_t[0], seg_p, bw)
         assert bool(jnp.all(jnp.isnan(fn_jit_bad(seg_t[0], seg_p, bw))))
@@ -808,7 +828,8 @@ def test_b9_eager_partial_vmap_zero_host_calls_and_invalid_weights(monkeypatch) 
     for bad_sw in ([[-1.0, -1.0], [1.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]]):
         bsw = jnp.array(bad_sw, dtype=jnp.float32)
         with pytest.raises(rt.NurbsError, match="weight"):
-            rtj.project_surface_distance(st[0], sp, sk, sk, 1, 1, bsw)
+            rtj.project_surface_distance(st[0], sp, sk, sk, 1, 1, np.asarray(bsw))
+        assert jnp.isnan(rtj.project_surface_distance(st[0], sp, sk, sk, 1, 1, bsw)).all()
         fn_sjit_bad = jax.jit(
             lambda x, cp, ww: rtj.project_surface_distance(x, cp, sk, sk, 1, 1, ww)
         )
@@ -823,3 +844,22 @@ def test_b9_eager_partial_vmap_zero_host_calls_and_invalid_weights(monkeypatch) 
         in_axes=(0, None, None),
     )
     _assert_zero_callbacks(fn_vm_grad, seg_t, seg_p, seg_w)
+
+
+def test_unequal_corner_adjacent_grid_sample():
+    k = np.array([0., 0., .5, 1., 1.])
+    p = jnp.array([[0., 0.], [1., 0.], [1., 2.]])
+    x = jnp.array([[.94, .07], [.95, .06], [.96, .05]])
+    tol = 1e-12 if jax.config.x64_enabled else 1e-6
+
+    def project(t):
+        return rtj.project_curve(t, p, k, 1)
+
+    u, _, d = jax.jit(project)(x)
+    g = jax.jit(jax.grad(lambda t: project(t)[0].sum()))(x)
+    # The vertical leg is closer for every target, u = .5 + y / 4.
+    np.testing.assert_allclose(u, [.5175, .515, .5125], atol=tol, rtol=0)
+    np.testing.assert_allclose(d, [.06, .05, .04], atol=tol, rtol=0)
+    np.testing.assert_allclose(g, [[0., .25]] * 3, atol=tol, rtol=0)
+    local = rtj.project_curve(x, p, k, 1, init_u=jnp.full((3,), .45))
+    np.testing.assert_allclose(local[0], [.47, .475, .48], atol=tol, rtol=0)

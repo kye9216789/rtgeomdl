@@ -666,7 +666,6 @@ def _solve_curve_forward(
     b_size, m, dim = t_s.shape
     u_min = jnp.asarray(knots[degree], dtype=dtype)
     u_max = jnp.asarray(knots[n_ctrl], dtype=dtype)
-    dom_w = u_max - u_min
     cos_eff = jnp.asarray(max(cosine_tol, 4.0 * eps), dtype=dtype)
     d2_slack = jnp.asarray(16.0 * eps, dtype=dtype)
     damp_min = jnp.asarray(1e-14 if dtype == jnp.float64 else 1e-7, dtype=dtype)
@@ -721,11 +720,14 @@ def _solve_curve_forward(
     )
 
     if u0_s is None and kinks.size > 0:
-        kinks_j = jnp.asarray(kinks, dtype=dtype)
-        diffs = jnp.abs(u_init[:, None] - kinks_j[None, :])
-        nearest_idx = jnp.argmin(diffs, axis=-1)
-        at_kink = jnp.min(diffs, axis=-1) <= (4.0 * eps) * dom_w
-        kink_u = kinks_j[nearest_idx]
+        # Unequal edge lengths can make the sample beside a corner win
+        # even when the closest point lies across it. Compare grid indices
+        # because neighboring knot spans need not have the same width.
+        corner_ids = jnp.asarray(np.searchsorted(u_grid_np, kinks), dtype=idx0.dtype)
+        offsets = jnp.abs(idx0.reshape(-1, 1) - corner_ids[None, :])
+        nearest_idx = jnp.argmin(offsets, axis=-1)
+        near_kink = jnp.min(offsets, axis=-1) <= 1
+        kink_u = u_grid[corner_ids[nearest_idx]]
 
         def _refine_kink(cur: tuple[jax.Array, jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
             bu, bc, bd = cur
@@ -783,7 +785,7 @@ def _solve_curve_forward(
             ku = jnp.where(use_r, u_r, ku)
             kc = jnp.where(use_r[:, None], c_r, kc)
             kd = jnp.where(use_r, d_r, kd)
-            take = at_kink & (kd <= bd)
+            take = near_kink & (kd <= bd)
             return (
                 jnp.where(take, ku, bu),
                 jnp.where(take[:, None], kc, bc),
@@ -791,7 +793,7 @@ def _solve_curve_forward(
             )
 
         u_fin, c0_fin, dist_fin = jax.lax.cond(
-            jnp.any(at_kink),
+            jnp.any(near_kink),
             _refine_kink,
             lambda cur: cur,
             (u_fin, c0_fin, dist_fin),

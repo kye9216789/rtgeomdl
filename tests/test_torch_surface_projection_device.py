@@ -679,7 +679,9 @@ def test_cuda_fused_surface_projection(pu, pv, dtype, rational, distance_only):
         targets = targets.expand(2, -1, -1)
     kwargs = dict(squared=distance_only, distance_only=distance_only)
     ref = _run_op(targets, ctrl, w, ku, kv, pu, pv, **kwargs)
-    args = (targets.cuda(), ctrl.cuda(), None if w is None else w.cuda(), ku, kv, pu, pv)
+    # Keep stream-0 transfer nodes outside the captured backward graph.
+    leaves = tuple(None if t is None else t.detach().cuda().requires_grad_() for t in (targets, ctrl, w))
+    args = (*leaves, ku, kv, pu, pv)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with (
@@ -700,3 +702,85 @@ def test_cuda_fused_surface_projection(pu, pv, dtype, rational, distance_only):
         for group, expected in zip(got, ref, strict=True):
             for value, want in zip(group, expected, strict=True):
                 torch.testing.assert_close(value.cpu(), want, atol=tol, rtol=tol)
+    if rational:
+        with torch.no_grad():
+            leaves[2].fill_(-1)
+        graph.replay()
+        for group in replay:
+            for value in group:
+                assert torch.isnan(value).all()
+
+
+def test_capture_invalid_surface_rows(monkeypatch):
+    from rtgeomdl.torch import _surface_project as sp
+
+    monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+    monkeypatch.setattr(sp, "_is_stream_capturing", lambda _: True)
+    k = np.array([0., 0., 1., 1.])
+    plane = torch.tensor([[[0., 0., 0.], [0., 1., 0.]], [[1., 0., 0.], [1., 1., 0.]]], dtype=F64)
+    p = plane.repeat(7, 1, 1, 1)
+    p[5, 0, 0, 0] = torch.inf
+    x = torch.tensor([[[.3, .4, .1]]], dtype=F64).repeat(7, 1, 1)
+    x[6, 0, 2] = torch.nan
+    w = torch.ones(7, 2, 2, dtype=F64)
+    w[1] = -1
+    w[2, 0, 0] = 0
+    w[3, 1, 1] = torch.nan
+    w[4, 1, 0] = torch.inf
+    args = tuple(t.requires_grad_() for t in (x, p, w))
+    out, grads = _run_op(*args, k, k, 1, 1, squared=False, distance_only=False)
+    torch.testing.assert_close(out[-1][0, 0], x.new_tensor(.1))
+    for a in (*out, *grads):
+        assert torch.isfinite(a[0]).all()
+        assert torch.isnan(a[1:]).all()
+
+
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
+def test_mps_warmed_surface_no_equal():
+    k = np.array([0., 0., 1., 1.])
+    p = torch.tensor([[[0., 0., 0.], [0., 1., 0.]], [[1., 0., 0.], [1., 1., 0.]]],
+                     device="mps", dtype=F32, requires_grad=True)
+    x = p.new_tensor([[.3, .4, .1]])
+
+    def run():
+        d = ops.project_surface_distance(x, p, k, k, 1, 1)
+        return d, torch.autograd.grad(d.sum(), p)[0]
+
+    run()
+    with patch.object(torch, "equal", wraps=torch.equal) as spy:
+        d, g = run()
+        spy.assert_not_called()
+    torch.testing.assert_close(d.cpu(), torch.tensor([.1], dtype=F32))
+    torch.testing.assert_close(g[..., 2].cpu(), torch.tensor([[-.42, -.28], [-.18, -.12]], dtype=F32))
+
+
+def test_capture_failed_candidate_and_singular_pull(monkeypatch):
+    from rtgeomdl.torch import _surface_project as sp
+
+    monkeypatch.setattr(ops, "_surface_projection_device", lambda _: True)
+    monkeypatch.setattr(sp, "_is_stream_capturing", lambda _: True)
+    pick = sp._pick_best_candidate
+    multipliers = sp._hessian_multipliers
+
+    # Isolate failure propagation from the solver's convergence thresholds.
+    def fail_second(*args):
+        u, v, d, ok = pick(*args)
+        ok[1] = False
+        return u, v, d, ok
+
+    def singular_third(*args):
+        lu, lv, singular = multipliers(*args)
+        singular[2] = True
+        return lu, lv, singular
+
+    monkeypatch.setattr(sp, "_pick_best_candidate", fail_second)
+    monkeypatch.setattr(sp, "_hessian_multipliers", singular_third)
+    ku, kv, p, w = _build_surface(1, 1, 2, 2, rational=True, dtype=F64)
+    x = _region_targets(F64)["interior"].requires_grad_()
+    out, (gx, gp, gw) = _run_op(x, p, w, ku, kv, 1, 1, squared=False, distance_only=False)
+    for a in out:
+        assert torch.isfinite(a[[0, 2]]).all()
+        assert torch.isnan(a[1]).all()
+    assert torch.isfinite(gx[0]).all() and torch.isnan(gx[1:]).all()
+    assert torch.isnan(gp).all() and torch.isnan(gw).all()

@@ -84,14 +84,6 @@ def _is_dynamic_tracer(val: Any) -> bool:
     return isinstance(val, jax.core.Tracer) and type(val).__name__ != "BatchTracer"
 
 
-def _check_positive_weights_device(weights: jax.Array) -> None:
-    with jax.ensure_compile_time_eval():
-        w = jax.lax.stop_gradient(weights)
-        ok = bool(jnp.all(jnp.isfinite(w) & (w > 0)))
-    if not ok:
-        raise NurbsError("non-positive or non-finite weight encountered in weights")
-
-
 def _emit_project_array_check(arr: jax.Array, kind: str) -> None:
     if kind == "weights":
         jax.debug.callback(lambda x: _validate_positive_weights_f64(_host_f64(x)), arr)
@@ -140,23 +132,15 @@ def _check_device_project_args_jax(
             traced.append((unwrapped, kind))
         else:
             concrete.append((unwrapped, kind))
-    if not traced:
-        for val, kind in concrete:
-            if kind == "weights":
-                _check_positive_weights_device(val)
-        return
+    # Nonempty JAX weights are checked by the device kernel. Reading even a
+    # single validity bit here would synchronize every eager rational vmap.
     empty_bt = any(_has_empty_batch_tracer(val) for val, _ in traced)
     has_dyn_tr = any(_is_dynamic_tracer(val) for val, _ in traced)
-    if empty_bt or has_dyn_tr:
-        for val, kind in concrete:
-            if kind == "weights":
-                _check_positive_weights_device(val)
-            else:
-                _check_concrete_array_host(val, kind)
-    else:
-        for val, kind in concrete:
-            if kind == "weights":
-                _check_positive_weights_device(val)
+    for val, kind in concrete:
+        if kind == "weights" and isinstance(val, np.ndarray):
+            _validate_positive_weights_f64(val)
+        elif empty_bt or (has_dyn_tr and kind != "weights"):
+            _check_concrete_array_host(val, kind)
     if len(traced) >= 2:
         kinds = tuple(kind for _, kind in traced)
         _empty_vmap_guard(kinds)(*(val for val, _ in traced))

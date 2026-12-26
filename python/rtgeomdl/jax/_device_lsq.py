@@ -56,11 +56,11 @@ def _surface_active_mask(
     return np.ascontiguousarray(mask, dtype=np.bool_)
 
 
-def _default_device() -> Any:
-    configured = jax.config.jax_default_device
-    if configured is not None:
-        return configured
-    return jax.devices()[0]
+def _plan_device(x: jax.Array) -> Any:
+    # Eager AD exposes the primal through stop_gradient. Under staging,
+    # leave constants uncommitted so the executable follows its operands.
+    primal = jax.lax.stop_gradient(x) if isinstance(x, jax.core.Tracer) else x
+    return None if isinstance(primal, jax.core.Tracer) else primal.device
 
 
 def _make_curve_apply(
@@ -198,7 +198,7 @@ def _resolve_curve_apply(
     if entry is None:
         return _make_curve_apply_unplaced(op_np, mask_np, pinned, work_dtype)
     dt = np.dtype(work_dtype)
-    target_device = _default_device() if isinstance(points, jax.core.Tracer) else points.device
+    target_device = _plan_device(points)
     key = (target_device, dt)
     with _CACHE_LOCK:
         cached = entry.devices.get(key)
@@ -208,10 +208,9 @@ def _resolve_curve_apply(
     mask_arr = jax.device_put(mask_np, device=target_device)
     if isinstance(op_arr, jax.core.Tracer) or isinstance(mask_arr, jax.core.Tracer):
         return _make_curve_apply_unplaced(op_np, mask_np, pinned, work_dtype)
-    resolved_key = (op_arr.device, dt)
     fn = _make_curve_apply(op_arr, mask_arr, pinned)
     with _CACHE_LOCK:
-        return entry.devices.setdefault(resolved_key, fn)
+        return entry.devices.setdefault(key, fn)
 
 
 def _resolve_surface_apply(
@@ -226,7 +225,7 @@ def _resolve_surface_apply(
     if entry is None:
         return _make_surface_apply_unplaced(op_u_np, op_v_np, mask_np, pinned, work_dtype)
     dt = np.dtype(work_dtype)
-    target_device = _default_device() if isinstance(grid, jax.core.Tracer) else grid.device
+    target_device = _plan_device(grid)
     key = (target_device, dt)
     with _CACHE_LOCK:
         cached = entry.devices.get(key)
@@ -241,10 +240,9 @@ def _resolve_surface_apply(
         or isinstance(mask_arr, jax.core.Tracer)
     ):
         return _make_surface_apply_unplaced(op_u_np, op_v_np, mask_np, pinned, work_dtype)
-    resolved_key = (op_u_arr.device, dt)
     fn = _make_surface_apply(op_u_arr, op_v_arr, mask_arr, pinned)
     with _CACHE_LOCK:
-        return entry.devices.setdefault(resolved_key, fn)
+        return entry.devices.setdefault(key, fn)
 
 
 _CACHE_LOCK = threading.Lock()

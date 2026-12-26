@@ -584,3 +584,47 @@ def test_b2_jax_warmed_eager_grad_and_jit_no_reupload():
     gc.collect()
     assert ref_c() is None
     assert ref_s() is None
+
+
+def test_jax_fixed_plans_nondefault_device():
+    import os
+    import subprocess
+    import sys
+
+    pytest.importorskip("jax")
+    # Device count must be set before JAX initializes its CPU backend.
+    probe = """
+import jax
+import numpy as np
+import rtgeomdl as rt
+import rtgeomdl.jax as rtj
+
+t = np.linspace(0., 1., 17)
+k = np.r_[np.zeros(4), .5, np.ones(4)]
+curve = rt.CurveLsqDiffPlan(t, k, 3, 5)
+surface = rt.SurfaceLsqDiffPlan(t, t, k, k, 3, 3, 5, 5)
+for fn, plan, shape in (
+    (rtj.fit_curve_lsq_with_plan, curve, (17, 2)),
+    (rtj.fit_surface_lsq_with_plan, surface, (17, 17, 3)),
+):
+    def fit(x):
+        return fn(x, plan)
+
+    data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    def evaluate(device):
+        z = jax.device_put(data, device)
+        y = fit(z)
+        g = jax.grad(lambda x: fit(x).sum())(z)
+        update = z - g
+        gs = jax.grad(lambda x: (fit(x)**2).sum())(z)
+        outputs = (y, g, update, gs)
+        assert all(a.device == device for a in outputs)
+        return [np.asarray(a) for a in outputs]
+
+    for ref, got in zip(evaluate(jax.devices()[0]), evaluate(jax.devices()[1])):
+        np.testing.assert_allclose(got, ref, equal_nan=False)
+"""
+    subprocess.run(
+        [sys.executable, "-c", probe], check=True,
+        env=dict(os.environ, JAX_PLATFORMS="cpu", JAX_NUM_CPU_DEVICES="2"),
+    )
