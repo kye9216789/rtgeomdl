@@ -43,6 +43,7 @@ def test_optim_public_exports_and_zero_host_sync() -> None:
         hot = {
             "replay", "_execute", "_reset", "_project_initial", "_loss", "_inner", "_outer",
             "penalty", "update_", "reset_", "step_", "_compute_direction", "_update_history_",
+            "_refresh_penalty_", "violations_and_energy", "_evaluate_bounds",
             "violations", "smoothness_energy", "derivative_ctrlpts", "_inv_time_scales",
             "scale_derivatives", "_select_buf", "_guard",
         }
@@ -1302,3 +1303,125 @@ def test_history_shift_preserves_rejected_rows_and_storage(size):
     opt._update_history_(x, g, torch.isfinite(x).all(1))
     for got, ref, ptr in zip(histories, expected, pointers, strict=True):
         assert got.data_ptr() == ptr and torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_penalty_cache_mutation_and_backward(normalize):
+    cfg = ropt.ALMConfig(normalize_residuals=normalize, rho_init=3.0)
+    state = ropt.AugmentedLagrangianState(2, 3, cfg, dtype=torch.float64)
+    cache = (state._mu_over_rho, state._half_rho)
+    g = torch.linspace(-0.7, 1.1, 18, dtype=torch.float64).view(6, 3).requires_grad_()
+    for step in range(4):
+        if step == 1:
+            state.update_(g[:2].detach().abs())
+        elif step == 2:
+            state.mu.fill_(1.5)
+            state.rho[1].fill_(5.0)
+        elif step == 3:
+            state.reset_()
+        mu = state.mu.repeat_interleave(3, dim=0)
+        rho = state.rho.repeat_interleave(3, dim=0)
+        scaled = g * (1 / math.sqrt(3)) if normalize else g
+        ref = 0.5 * rho[:, 0] * F.relu(scaled + mu / rho).square().sum(-1)
+        got = state.penalty(g)
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        assert torch.autograd.gradcheck(state.penalty, (g,))
+        if step == 1:
+            state.reset_()
+        torch.testing.assert_close(torch.autograd.grad(got.sum(), g), torch.autograd.grad(ref.sum(), g))
+    assert cache[0] is state._mu_over_rho and cache[1] is state._half_rho
+
+
+def test_lbfgs_cached_gamma_and_two_loop_reference():
+    cfg = ropt.LBFGSConfig(history_size=3, max_step_inf=float("inf"))
+    opt = ropt.BatchedLBFGS(2, 5, cfg, dtype=torch.float64)
+    rng = torch.Generator().manual_seed(321)
+    for i in range(7):
+        x = torch.randn(2, 5, generator=rng, dtype=torch.float64)
+        g = x * torch.arange(1, 6)
+        opt._update_history_(x, g, torch.tensor([True, i != 4]))
+        s, y = opt.s_hist[:, 0], opt.y_hist[:, 0]
+        gamma = torch.where(opt.valid_hist[:, 0], (s*y).sum(1) / y.square().sum(1), 1.0)
+        torch.testing.assert_close(opt._gamma, gamma, rtol=0, atol=0)
+        # Independently build the inverse Hessian from oldest to newest.
+        eye = torch.eye(5, dtype=x.dtype)
+        h = gamma[:, None, None] * eye
+        for j in reversed(range(opt.m)):
+            u = opt.s_hist[:, j, :, None]
+            v = opt.y_hist[:, j, :, None]
+            rho = opt.rho_hist[:, j, None, None]
+            left = eye - rho * u @ v.mT
+            h = left @ h @ left.mT + rho * u @ u.mT
+        d, dg = opt._compute_direction(g)
+        torch.testing.assert_close(d, -(h @ g[..., None]).squeeze(-1), rtol=1e-13, atol=1e-14)
+        torch.testing.assert_close(dg, (d * g).sum(1))
+    opt.reset_()
+    assert torch.equal(opt._gamma, torch.ones_like(gamma))
+
+
+@pytest.mark.parametrize("name", ["_safe_mul", "_safe_pos_div"])
+def test_safe_broadcast_gradcheck_and_no_grad(name):
+    op = getattr(ropt.bounds, name)
+    a = torch.tensor([[0.5], [-1.75]], dtype=torch.float64, requires_grad=True)
+    b = torch.tensor([0.25, 1.5, 3.0], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda x, y: op(x, y)[0], (a, b))
+    assert torch.autograd.gradgradcheck(lambda x, y: op(x, y)[0], (a, b))
+    extreme = torch.tensor([0., 1e308, 1e-300, float("nan")], dtype=a.dtype, requires_grad=True)
+    rhs = torch.tensor([float("inf"), 2., 0., 1.], dtype=a.dtype, requires_grad=True)
+    val, ok = op(extreme, rhs)
+    with torch.no_grad():
+        torch.testing.assert_close(op(extreme, rhs), (val, ok))
+    assert (val[~ok] == 0).all()
+    for grad in torch.autograd.grad(val.sum(), (extreme, rhs)):
+        assert (grad[~ok] == 0).all()
+
+
+@pytest.mark.parametrize("device", _SESSION_DEVICES)
+@pytest.mark.parametrize("margin", [False, True])
+def test_combined_bounds_broadcast_and_gradients(device, margin):
+    b = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(6, 3), 3, [-2.], [2.], [3.], [7.], j_max=[10.],
+        device=device, dtype=torch.float32,
+    )
+    cp = torch.linspace(-.3, .7, 12, device=device).reshape(2, 6, 1).requires_grad_()
+    w = torch.tensor([1., 1.1, .9, .98, 1.05, 1.], device=device, requires_grad=True)
+    t = torch.tensor([1.2, 2.3], device=device, requires_grad=True)
+    got = b.violations_and_energy(cp, t, w, rational_safety_margin=margin)
+    ref = (b.violations(cp, t, w.expand(2, 6), rational_safety_margin=margin),
+           b.smoothness_energy(cp, t))
+    torch.testing.assert_close(got, ref)
+
+    def gradients(pair):
+        violations, energies = pair
+        loss = sum(v.sum() for v in (*violations.values(), *energies))
+        return torch.autograd.grad(loss, (cp, t, w))
+
+    torch.testing.assert_close(gradients(got), gradients(ref), atol=2e-4, rtol=2e-5)
+    for duration in (2., torch.tensor([0., -2.], device=device)):
+        torch.testing.assert_close(
+            b.violations_and_energy(cp, duration),
+            (b.violations(cp, duration), b.smoothness_energy(cp, duration)), equal_nan=True,
+        )
+
+
+def test_combined_bounds_gradcheck_and_weight_only_axes():
+    bounds = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(5, 3), 3, [-2.], [2.], [3.], [7.], dtype=torch.float32,
+    )
+    cp = torch.tensor([-.32, .11, .26, -.19, .41], dtype=torch.float64).view(5, 1).requires_grad_()
+    t = torch.tensor(1.6, dtype=torch.float64, requires_grad=True)
+    w = torch.tensor([[1., 1.1, .92, .95, 1.03]], dtype=torch.float64, requires_grad=True)
+
+    def evaluate(x, duration, weights):
+        v, energy = bounds.violations_and_energy(x, duration, weights)
+        return (*v.values(), *energy)
+
+    assert torch.autograd.gradcheck(evaluate, (cp, t, w))
+    for margin in (True, False):
+        weights = w.expand(3, 5)
+        got = bounds.violations_and_energy(cp.float(), 2., weights, rational_safety_margin=margin)
+        expected = (
+            bounds.violations(cp.float().expand(3, 5, 1), 2., weights, rational_safety_margin=margin),
+            bounds.smoothness_energy(cp.float(), 2.),
+        )
+        torch.testing.assert_close(got, expected)

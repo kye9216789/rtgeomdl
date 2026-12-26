@@ -117,6 +117,25 @@ class AugmentedLagrangianState:
         self._zeros_bc = torch.zeros((self.B, self.C), device=self.device, dtype=self.dtype)
         self._inf_b = torch.full((self.B,), float("inf"), device=self.device, dtype=self.dtype)
 
+        calc_dtype = _accum_dtype(self.dtype)
+        self._mu_over_rho = torch.empty_like(self.mu, dtype=calc_dtype)
+        self._half_rho = torch.empty_like(self.rho, dtype=calc_dtype)
+        self._refresh_penalty_()
+
+    def _state_versions(self) -> tuple[int, ...] | None:
+        # Version counters are host metadata. Inference tensors have none.
+        if self.mu.is_inference() or self.rho.is_inference():
+            return None
+        return id(self.mu), self.mu._version, id(self.rho), self.rho._version
+
+    @torch.no_grad()
+    def _refresh_penalty_(self) -> None:
+        # Captured inner and outer graphs must retain the same buffer addresses.
+        rho = self.rho.to(self._half_rho.dtype)
+        torch.div(self.mu.to(rho.dtype), rho, out=self._mu_over_rho)
+        torch.mul(rho, 0.5, out=self._half_rho)
+        self._versions = self._state_versions()
+
     @staticmethod
     def normalize_residual(g: Tensor) -> Tensor:
         _require_real_float_tensor(g, "g")
@@ -131,6 +150,7 @@ class AugmentedLagrangianState:
         self.mu.zero_()
         self.rho.fill_(self.cfg.rho_init)
         self.prev_viol.fill_(float("inf"))
+        self._refresh_penalty_()
 
     def penalty(self, g: Tensor) -> Tensor:
         _require_real_float_tensor(g, "g")
@@ -153,22 +173,32 @@ class AugmentedLagrangianState:
 
         def _impl() -> Tensor:
             calc_dtype = _accum_dtype(work_dtype)
-            if n_total == self.B:
-                mu_e = self.mu
-                rho_e = self.rho
+            if (
+                calc_dtype == self._mu_over_rho.dtype
+                and self._versions is not None
+                and self._versions == self._state_versions()
+                and not (self.mu.requires_grad or self.rho.requires_grad)
+            ):
+                shift = self._mu_over_rho
+                # Backward may run after a later reset or outer update.
+                half = self._half_rho
+                if g.requires_grad and torch.is_grad_enabled():
+                    half = half.clone()
             else:
-                k = n_total // self.B
-                mu_e = self.mu.unsqueeze(1).expand(self.B, k, self.C).reshape(n_total, self.C)
-                rho_e = self.rho.unsqueeze(1).expand(self.B, k, 1).reshape(n_total, 1)
+                rho = self.rho.to(calc_dtype)
+                shift = self.mu.to(calc_dtype) / rho
+                half = 0.5 * rho
 
-            g_c = g if g.dtype == calc_dtype else g.to(dtype=calc_dtype)
-            if self.dtype != calc_dtype:
-                mu_e = mu_e.to(dtype=calc_dtype)
-                rho_e = rho_e.to(dtype=calc_dtype)
-
+            g_c = g.to(calc_dtype)
+            if n_total != self.B:
+                g_c = g_c.unflatten(0, (self.B, n_total // self.B))
+                shift = shift.unsqueeze(1)
+                half = half.unsqueeze(1)
+            # update_ already stores normalized multipliers. Keep the original
+            # order of scaling before addition at the ReLU boundary.
             g_hat = g_c * self._resid_scale if self._resid_scale != 1.0 else g_c
-            shifted = F.relu(g_hat + mu_e / rho_e)
-            pen = 0.5 * rho_e.squeeze(-1) * shifted.pow(2).sum(dim=-1)
+            shifted = F.relu(g_hat + shift)
+            pen = (half.squeeze(-1) * shifted.square().sum(dim=-1)).reshape(n_total)
             return pen if calc_dtype == work_dtype else pen.to(dtype=work_dtype)
 
         if _autocast_disabled_active(self.device):
@@ -216,6 +246,7 @@ class AugmentedLagrangianState:
             self.prev_viol.copy_(
                 torch.where(g_fin, torch.minimum(max_viol_fin, self.prev_viol), self.prev_viol)
             )
+            self._refresh_penalty_()
             return max_viol
 
         if _autocast_disabled_active(self.device):
