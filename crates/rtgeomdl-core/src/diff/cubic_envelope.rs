@@ -158,11 +158,16 @@ pub(super) fn refined(
     }
     let h = speed2 + curvature;
     let dist = dist2.sqrt();
-    // Only correct a regular stationary foot within four parameter spacings.
+    // The solver rounds both the global parameter and the local span
+    // coordinate. Near zero a global ulp can be arbitrarily smaller than
+    // the span's FP64 resolution. Allow the existing four rounding units
+    // at the coarser scale, still requiring exact solver provenance below.
+    let spacing = f64::from_bits(u.to_bits() + 1) - u;
+    let radius = 4. * spacing.max(width * f64::EPSILON);
     if !(dist > 1e-7
         && speed2 > 1e-10
         && h > 1e-8 * (speed2 + dist * acc2.sqrt())
-        && g.0.abs() <= 4. * (f64::from_bits(u.to_bits() + 1) - u) * h)
+        && g.0.abs() <= radius * h)
     {
         return None;
     }

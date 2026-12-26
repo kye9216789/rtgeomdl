@@ -146,3 +146,32 @@ def test_small_point_seed_preserves_horizontal_distance_envelope():
         )
         np.testing.assert_allclose(v.grad_weights, 0.0, atol=2e-13, rtol=0)
         np.testing.assert_allclose(v.grad_targets[0, 0], 0.0, atol=2e-13, rtol=0)
+
+
+@pytest.mark.parametrize("slope,height", [(1.0, 200.0), (3.0, 0.0), (2.0, 200.0)])
+def test_cubic_reversed_span_roundoff(slope, height):
+    # Linux x86-64 supplied default feet were five global ulps from the
+    # rounded roots. The first span still has width 1/2 in either build.
+    axis = np.array([slope, 1.0])
+    p = np.arange(5.0, -1.0, -1.0)[:, None] * axis
+    p[-1, 1] = height
+    w = np.array([2.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    curve = rg.NurbsCurve(3, p, np.r_[[0.0] * 4, 0.5, 0.75, [1.0] * 4], w)
+    target = 4.25 * axis + 0.125 * np.array([-1.0, slope])
+    x = target[None]
+    projected = curve.project_points_batch(x)
+    assert projected.converged[0]
+    assert 0.0 < projected.params[0] < 0.5
+    # Every weight perturbation stays on the line, so the optimal
+    # distance derivative vanishes independently of the parameter.
+    for q in [2.0**52, -(2.0**52)]:
+        d = np.array([q])
+        for squared in (False, True):
+            only = rg.project_curve_distance_vjp(
+                curve, x, projected.params, d, squared=squared
+            )
+            full = rg.project_curve_vjp(
+                curve, x, projected.params, grad_dist=d, squared_dist=squared
+            )
+            for result in (only, full):
+                np.testing.assert_allclose(result.grad_weights, 0.0, atol=2e-13, rtol=0)
