@@ -294,30 +294,49 @@ def project_pull(ctx, gu, gy, gd):
         large = refine.any()
         status = int(ok.int() + large.int() * 2)
         if status >= 2:
-            from ._cubic_envelope import distance_dot
+            from ._cubic_envelope import distance_dot, split_normal
 
-            dot, corrected = distance_dot(
+            dot, residual = distance_dot(
                 ctx.knots_np, x, points, raw, u, tangent, h, width, active
             )
+            corrected = residual[0] + residual[1]
+            signed = None
+            if gy is not None:
+                g, signed = split_normal(residual, g, gd, ctx.squared, refine)
+                total = _dot(g, tangent)
+                if gu is not None:
+                    total = total + width * gu.double()
+                multiplier = (total / h).masked_fill(active, 0.0).unsqueeze(-1)
+                g1 = -multiplier * r
             direction = 2 * corrected if ctx.squared else corrected / dist.unsqueeze(-1)
             env = torch.where(
                 refine.unsqueeze(-1), gd.double().unsqueeze(-1) * direction, env
             )
             local_gx = multiplier * tangent - env
             gx = local_gx.sum_to_size(x.shape)
-            terms = row.unsqueeze(-1) * (g - local_gx).unsqueeze(-2) + dr.unsqueeze(
-                -1
-            ) * g1.unsqueeze(-2)
-            gp = terms.sum(-3).sum_to_size(points.shape)
             explicit = g - multiplier * tangent
+            control = g - local_gx
+            if signed is not None:
+                control = torch.where(signed != 0, explicit, control)
+            basis = row.unsqueeze(-1)
+            terms = basis * control.unsqueeze(-2) + dr.unsqueeze(-1) * g1.unsqueeze(-2)
+            if signed is not None:
+                # Scale before doubling. The sum of two reinforcing
+                # seeds can overflow even when each control fits.
+                reinforce = torch.where(signed > 0, env, 0.0)
+                terms = terms + 2 * (basis * reinforce.unsqueeze(-2))
+            gp = terms.sum(-3).sum_to_size(points.shape)
             base = row * _dot(explicit.unsqueeze(-2), delta)
             base += dr * _dot(g1.unsqueeze(-2), delta) - row * _dot(
                 g1, tangent
             ).unsqueeze(-1)
             normal = 2 * dot if ctx.squared else dot / dist.unsqueeze(-1)
+            weight_env = (row * normal) * gd.double().unsqueeze(-1)
+            if signed is not None:
+                weight_env = torch.where(signed < 0, 0.0, weight_env * (1 + signed))
             part = torch.where(
                 refine.unsqueeze(-1),
-                base + (row * normal) * gd.double().unsqueeze(-1),
+                base + weight_env,
                 part,
             )
             gw = (part / raw.unsqueeze(-2)).sum(-2).sum_to_size(raw.shape)

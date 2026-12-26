@@ -109,4 +109,40 @@ def distance_dot(knots, x, points, w, u, tangent, h, width, active):
     residual = _add(residual, (-step[..., None] * tangent, 0))
     centered = _add(delta, tuple(-t.unsqueeze(-2) for t in residual))
     dot = _sum(_mul(centered, tuple(t.unsqueeze(-2) for t in residual)), -1)
-    return dot[0] + dot[1], residual[0] + residual[1]
+    return dot[0] + dot[1], residual
+
+
+def split_normal(residual, point, gain, squared, refine):
+    """Remove one matching signed envelope before the implicit transpose.
+
+    A regular foot has zero normal motion from a parameter change. At a
+    pinned endpoint the parameter is fixed. Keep the actual rounded seed
+    difference, including its tangential part, even for a near match.
+    """
+    if squared:
+        direction = tuple(2 * v for v in residual)
+    else:
+        norm2 = _sum(_mul(residual, residual), -1)
+        length = norm2[0].sqrt()
+        diff = _add(norm2, _mul((-length, 0), (length, 0)))
+        low = (diff[0] + diff[1]) / (2 * length)
+        unit = residual[0] / length[..., None]
+        err = _add(residual, _mul((-unit, 0), (length[..., None], low[..., None])))
+        direction = unit, (err[0] + err[1]) / length[..., None]
+
+    # Scale by a power of two so the compensated product never splits
+    # an extreme seed and the sum of reinforcing seeds need not fit.
+    mantissa, exponent = torch.frexp(gain.double().unsqueeze(-1))
+    scale = torch.ldexp(torch.ones_like(mantissa), (exponent - 1).clamp_min(0))
+    env = _mul(direction, (2 * mantissa, 0))
+    scaled = point / scale
+    sign = torch.where((scaled * env[0]).sum(-1, keepdim=True) < 0, -1.0, 1.0)
+    diff = _add((scaled, 0), tuple(-sign * v for v in env))
+    remainder = diff[0] + diff[1]
+    # Restrict reassociation to seeds matching to at least half the
+    # significand. This is a routing test, not a zeroing tolerance.
+    close = remainder.abs().amax(-1, keepdim=True) <= (
+        torch.finfo(point.dtype).eps ** 0.5 * env[0].abs().amax(-1, keepdim=True)
+    )
+    use = refine[..., None] & close
+    return torch.where(use, remainder * scale, point), torch.where(use, sign, 0.0)
