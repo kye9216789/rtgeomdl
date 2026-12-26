@@ -175,3 +175,28 @@ def test_cubic_reversed_span_roundoff(slope, height):
             )
             for result in (only, full):
                 np.testing.assert_allclose(result.grad_weights, 0.0, atol=2e-13, rtol=0)
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+def test_reinforcing_cubic_seeds_scale_before_overflow(sign):
+    # On this horizontal line each control receives at most 6/7 of q,
+    # although the sum of the two normal contributions exceeds float64.
+    p = np.column_stack((np.arange(4.), np.zeros(4)))
+    curve = rg.NurbsCurve(3, p, np.repeat([0., 1.], 4), np.array([1., 2., 2., 1.]))
+    q = sign * 2.**1023
+    v = rg.project_curve_vjp(
+        curve, np.array([[1.5, .375]]), np.array([.5]),
+        grad_points=np.array([[0., -q]]), grad_dist=np.array([q]),
+    )
+    np.testing.assert_array_equal(v.grad_targets, [[0., q]])
+    np.testing.assert_array_equal(v.grad_weights, np.zeros(4))
+    np.testing.assert_array_equal(v.grad_ctrlpts[:, 0], np.zeros(4))
+    np.testing.assert_allclose(v.grad_ctrlpts[:, 1] / q, -np.array([1., 6., 6., 1.]) / 7,
+                               rtol=4e-16, atol=0.)
+
+    # Three such rows exceed the range even after the basis scaling.
+    with pytest.raises(ValueError, match="non-finite.*grad_ctrlpts"):
+        rg.project_curve_vjp(
+            curve, np.tile([1.5, .375], (3, 1)), np.full(3, .5),
+            grad_points=np.tile([0., -q], (3, 1)), grad_dist=np.full(3, q),
+        )

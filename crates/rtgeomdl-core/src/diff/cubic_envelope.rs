@@ -75,7 +75,7 @@ pub(super) struct Envelope {
     first: usize,
     row: [f64; 4],
     normal: [f64; 4],
-    combined: [f64; 4],
+    point: [f64; 4],
     weights: [f64; 4],
 }
 impl Envelope {
@@ -83,8 +83,15 @@ impl Envelope {
         let dim = x.len();
         for (d, g) in x.iter_mut().enumerate() {
             *g -= self.normal[d];
+            let combined = self.normal[d] + self.point[d];
             for i in 0..4 {
-                p[(self.first + i) * dim + d] += self.row[i] * self.combined[d];
+                // Cancel opposing seeds before scaling. For a sum outside
+                // f64 range, scale each finite contribution first instead.
+                p[(self.first + i) * dim + d] += if combined.is_finite() {
+                    self.row[i] * combined
+                } else {
+                    self.row[i] * self.normal[d] + self.row[i] * self.point[d]
+                };
             }
         }
         if let Some(w) = w {
@@ -183,14 +190,14 @@ pub(super) fn refined(
         first,
         row: [0.; 4],
         normal: [0.; 4],
-        combined: [0.; 4],
+        point: [0.; 4],
         weights: [0.; 4],
     };
     let mut norm2 = Pair::default();
     for d in 0..x.len() {
         r[d] = r[d] - step * vel[d];
         out.normal[d] = seed * if squared { 2. * r[d].0 } else { r[d].0 / dist };
-        out.combined[d] = out.normal[d] + point.map_or(0., |v| v[d]);
+        out.point[d] = point.map_or(0., |v| v[d]);
         norm2 = norm2 + r[d] * r[d];
     }
     // Keep the normalization residual when the two explicit seeds oppose.
