@@ -1217,6 +1217,17 @@ pub fn project_curve_vjp_saved(
                 && ((u <= u_min + eps_u && cos_f > KKT_ACTIVE_REL_TOL)
                     || (u >= u_max - eps_u && cos_f < -KKT_ACTIVE_REL_TOL));
 
+            // A large normal residual can hide strict outward activity in
+            // the cosine. Compare the tangential length to the endpoint chord.
+            if p == 1 && !periodic && !is_clamped && (u == u_min || u == u_max) {
+                let first = if u == u_min { 0 } else { num_ctrlpts - 2 };
+                let base = first * dim;
+                let cp = curve.ctrlpts();
+                let chord = safe_dist(&cp[base..base + dim], &cp[base + dim..base + 2 * dim]);
+                let outward = if u == u_min { cos_f } else { -cos_f };
+                is_clamped = chord > 0.0 && outward * dist > KKT_ACTIVE_REL_TOL * chord;
+            }
+
             if !is_clamped {
                 if let Some(kink_u) =
                     nearest_interior_kink(curve.knots(), u, u_min, u_max, eps_u, p)

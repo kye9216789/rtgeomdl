@@ -758,3 +758,22 @@ fn last_step_corner_and_wrapped_seam_require_both_sides() {
         assert_eq!(r.iterations, 1);
     }
 }
+
+#[test]
+fn distant_rational_line_uses_projected_fraction() {
+    let c = NurbsCurve::from_points(
+        1,
+        &[[1., 0.], [0., 0.]],
+        vec![2., 2., 6., 6.],
+        Some(vec![2., 6.]),
+    )
+    .unwrap();
+    for initial in [None, Some(4.)] {
+        for (x, expected) in [(0.75, 2.4), (1.25, 2.), (-0.25, 6.)] {
+            let a = c.project_point(&[x, 2f64.powi(42)], initial, None).unwrap();
+            assert!(a.converged);
+            assert!((a.u - expected).abs() < 1e-14);
+            assert!((a.point[0] - x.clamp(0., 1.)).abs() < 1e-14);
+        }
+    }
+}
