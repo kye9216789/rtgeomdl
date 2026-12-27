@@ -58,9 +58,29 @@ These modes additionally require device forward/backward and a passing MPS
 case or CUDA/Triton graph case. Missing hardware fails explicitly. MPS fallback
 is disabled. Hosted CPU CI does not certify accelerators.
 
-Archive `target/required-<device>.json` before rerunning. It records revision,
-dirty state, extension hash, versions and per-node outcomes. Executed counts
-include call-phase skips. Failed counts include setup and teardown failures.
+All targets require CPU encoder training. MPS and CUDA also require their
+own encoder training parameter, and CUDA requires fixed rational curve training.
+For CUDA release verification on Linux, install CUDA Torch with Triton and
+select the matching `--extra jax-cuda12` or `--extra jax-cuda13` in place of
+`--extra jax` above. Check that the JAX CUDA plugin matches the driver.
+Run both commands on the same clean checkout and build.
+
+```bash
+uv run --no-sync python scripts/require_tests.py cuda
+uv run --no-sync python scripts/require_jax_cuda_tests.py
+```
+
+The full suite uses JAX CPU. The companion runs the entire CUDA-only module
+in fresh processes with `JAX_PLATFORMS=cuda` and `JAX_ENABLE_X64=0` then `1`.
+It rejects local CPU devices and all skips. Both commands archive revisioned
+reports under `target/required-archive/`. The full suite also refreshes
+`target/required-<device>.json`. Append `--verify-report PATH --expected-sha
+"$(git rev-parse HEAD)"` to either command to check its device report or
+companion `summary.json` against the current checkout.
+
+Reports record revision, dirty state, extension hash, versions and per-node
+outcomes. Executed counts include call-phase skips. Use `phase_counts.call.passed`
+for passing calls. Failed counts include setup and teardown failures.
 Collection errors are separate. CI uploads the CPU report even on test failure.
 Release verification depends on reusable CI, strict docs, Linux and macOS
 wheels and the sdist rebuild. All three publication jobs require verification.

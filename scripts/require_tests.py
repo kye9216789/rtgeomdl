@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -40,9 +41,10 @@ def declared_tests(body, prefix):
             yield qualified
 
 
-def inventory():
-    files = {str(p) for pattern in DISCOVERY["python_files"]
-             for p in Path("tests").rglob(pattern)}
+def inventory(target=None):
+    files = {str(target)} if target else {
+        str(p) for pattern in DISCOVERY["python_files"] for p in Path("tests").rglob(pattern)
+    }
     declared = set()
     for path in sorted(files):
         tree = ast.parse(Path(path).read_bytes(), filename=path)
@@ -50,7 +52,79 @@ def inventory():
     return files, declared
 
 
+TRAINING = ("tests/test_dl_training_integration.py::"
+            "test_torch_encoder_to_nurbs_e2e_training_grad_accum_and_partial_freeze")
+CUDA_TRAINING = "tests/test_cuda_curve_training.py::test_cuda_fixed_rational_curve_training"
+PASSED = [["setup", "passed"], ["call", "passed"], ["teardown", "passed"]]
+
+
+def training_nodes(device, nodes):
+    expected = {f"{TRAINING}[cpu]": "cpu"}
+    if device in ("mps", "cuda"):
+        expected[f"{TRAINING}[{device}]"] = device
+    if device == "cuda":
+        expected[CUDA_TRAINING] = device
+    result = {}
+    for name, target in expected.items():
+        node = nodes.get(name, {})
+        binding = "capability" if name == CUDA_TRAINING else "device"
+        result[name] = (node.get(binding) == target and node.get("phases") == PASSED
+                        and "skip" not in node and "failure" not in node)
+    return result
+
+
+def phase_counts(nodes):
+    counts = {phase: dict(passed=0, failed=0, skipped=0) for phase, _ in PASSED}
+    for node in nodes.values():
+        for phase, outcome in node["phases"]:
+            counts[phase][outcome] += 1
+    return counts
+
+
+def provenance():
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    return dict(git_sha=sha, dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])),
+                timestamp_utc=datetime.now(timezone.utc).isoformat(), python_version=platform.python_version())
+
+
+def report_id(data, label):
+    stamp = data["timestamp_utc"].replace(":", "").replace("+0000", "Z")
+    return f"{data['git_sha'][:12]}_{label}_{stamp}"
+
+
+def check_report_path(path):
+    root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
+    resolved = path.resolve()
+    if resolved.is_relative_to(root) and subprocess.run(
+        ["git", "check-ignore", "-q", str(resolved)]
+    ).returncode:
+        raise ValueError(f"use a gitignored or external report path: {path}")
+
+
+def record_extension(data):
+    import rtgeomdl._core as core
+
+    data["extension"] = core.__file__
+    with open(core.__file__, "rb") as binary:
+        data["sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+
+
+def verify_report(data, expected_sha, device):
+    if (data.get("git_sha") != expected_sha or data.get("dirty") is not False
+            or data.get("target_device") != device or data.get("exit") != 0
+            or data.get("pytest_exit") != 0 or data.get("errors") != []):
+        raise ValueError("invalid revision, device or run status")
+    nodes = data["nodes"]
+    required = training_nodes(device, nodes)
+    if not all(required.values()) or required != data.get("required_nodes"):
+        raise ValueError("missing, misbound or incomplete training nodes")
+    if nodes != data["tests"] or phase_counts(nodes) != data["phase_counts"]:
+        raise ValueError("inconsistent node records")
+
+
 class Audit:
+    default_capability = "cpu"
+
     def __init__(self, unavailable, definitions):
         self.unavailable = unavailable
         self.errors = []
@@ -80,10 +154,12 @@ class Audit:
         self.declared.discard(item.nodeid.partition("[")[0])
         marker = item.get_closest_marker("requires_capability")
         params = getattr(getattr(item, "callspec", None), "params", {})
-        capability = marker.args[0] if marker else str(params.get("device", "cpu"))
+        capability = marker.args[0] if marker else str(params.get("device", self.default_capability))
         if item.get_closest_marker("cuda_graph"):
             capability = "cuda_graph"
         self.tests[item.nodeid] = dict(capability=capability, phases=[])
+        if "device" in params:
+            self.tests[item.nodeid]["device"] = str(params["device"])
         if item.get_closest_marker("mps_parity") and capability == "mps":
             self.tests[item.nodeid]["mps_parity"] = True
 
@@ -95,7 +171,8 @@ class Audit:
         if report.failed:
             test["failure"] = str(report.longrepr)
         if report.skipped:
-            reason = report.longrepr[2].removeprefix("Skipped: ")
+            reason = (report.longrepr[2].removeprefix("Skipped: ")
+                      if isinstance(report.longrepr, tuple) else str(report.longrepr))
             test["skip"] = reason
             capability = test["capability"]
             if capability == "cuda_graph":
@@ -113,7 +190,7 @@ class Audit:
             phases = test["phases"]
             calls = [status for when, status in phases if when == "call"]
             test["executed"] = bool(calls)
-            if phases == [["setup", "passed"], ["call", "passed"], ["teardown", "passed"]]:
+            if phases == PASSED:
                 passed.add(test["capability"])
                 if test.get("mps_parity"):
                     passed.add("mps_parity")
@@ -122,8 +199,8 @@ class Audit:
                 [["setup", "passed"], ["call", "skipped"], ["teardown", "passed"]],
             ):
                 self.errors.append(f"failed or incomplete: {node}: {phases}")
-        required = {"cuda": "cuda_graph", "mps": "mps_parity", "cpu": "cpu"}[device]
-        if required not in passed:
+        required = {"cuda": "cuda_graph", "mps": "mps_parity", "cpu": "cpu"}.get(device)
+        if required and required not in passed:
             self.errors.append(f"no passing test for {required}")
         return dict(collected=len(self.tests),
                     executed=sum(t["executed"] for t in self.tests.values()),
@@ -141,15 +218,12 @@ def run(device, data):
     import scipy
     import torch
     import jax
-    import rtgeomdl._core as core
     import rtgeomdl.torch
     import rtgeomdl.jax
 
     data["versions"] = {m.__name__: m.__version__ for m in
                         (pytest, geomdl, numpy, scipy, torch, jax)}
-    data["extension"] = core.__file__
-    with open(core.__file__, "rb") as binary:
-        data["sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+    record_extension(data)
     unavailable = {}
     if not torch.backends.mps.is_available():
         unavailable["mps"] = ["MPS unavailable", "MPS not available", "Metal unavailable",
@@ -176,38 +250,65 @@ def run(device, data):
     return run_suite(device, unavailable, data, definitions=definitions)
 
 
-def run_suite(device, unavailable, data, *, definitions=None):
+def run_suite(device, unavailable, data, *, definitions=None, require_training=None):
+    if require_training is None:
+        require_training = Path.cwd() == Path(__file__).resolve().parents[1]
+    audit = Audit(unavailable, definitions or inventory())
+    run_pytest(audit, data, device, ["tests"])
+    data["tests"] = audit.tests
+    data["required_nodes"] = training_nodes(device, audit.tests) if require_training else {}
+    for node, verified in data["required_nodes"].items():
+        if not verified:
+            audit.errors.append(f"required training node missing, misbound or incomplete: {node}")
+    print(data["counts"], *audit.errors, sep="\n")
+    return int(bool(data["pytest_exit"] or audit.errors))
+
+
+def run_pytest(audit, data, device, args):
     import pytest
 
-    audit = Audit(unavailable, definitions or inventory())
     # Do not let inherited arguments load plugins, replace config or narrow discovery.
     with patch.dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"):
         for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
             if os.environ.pop(name, "").strip():
                 audit.errors.append(f"unset {name} for required validation")
-        status = pytest.main(["-ra", "--strict-markers", "tests"], plugins=[audit])
-    data.update(pytest_exit=int(status), tests=audit.tests, errors=audit.errors,
-                counts=audit.finish(device))
-    print(data["counts"], *audit.errors, sep="\n")
-    return int(bool(status or audit.errors))
+        status = pytest.main(["-ra", "--strict-markers", *args], plugins=[audit])
+    data.update(pytest_exit=int(status), nodes=audit.tests, errors=audit.errors,
+                counts=audit.finish(device), phase_counts=phase_counts(audit.tests))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("device", choices=["cpu", "mps", "cuda"])
-    device = parser.parse_args().device
+    parser.add_argument("--archive-dir", type=Path, default=Path("target/required-archive"))
+    parser.add_argument("--verify-report", type=Path)
+    parser.add_argument("--expected-sha")
+    args = parser.parse_args()
+    device = args.device
+    if args.verify_report:
+        if not args.expected_sha:
+            parser.error("--verify-report requires --expected-sha")
+        verify_report(json.loads(args.verify_report.read_text()), args.expected_sha, device)
+        return 0
     path = Path(f"target/required-{device}.json")
-    path.parent.mkdir(exist_ok=True)
-    data = dict(device=device, python=sys.version, platform=platform.platform(),
-                revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])))
+    data = provenance()
+    data.update(device=device, target_device=device, python=sys.version, platform=platform.platform(),
+                revision=data["git_sha"], exit=1)
+    archive = args.archive_dir / (report_id(data, device) + ".json")
+    for output_path in (path, archive):
+        check_report_path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         data["exit"] = run(device, data)
     except Exception as exc:
         data["error"] = repr(exc)
         raise
     finally:
-        path.write_text(json.dumps(data, indent=2))
+        encoded = json.dumps(data, indent=2)
+        with archive.open("x") as output:
+            output.write(encoded)
+        path.write_text(encoded)
+        print("Archived", archive)
     return data["exit"]
 
 
