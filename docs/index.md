@@ -16,7 +16,7 @@ install the latest compatible release.
 
 ### New in 0.5.0
 
-- [GPU-resident dynamic evaluation, projection, and batched fixed-plan LSQ](differentiable.md) across Torch (CPU/MPS/CUDA/Triton) and JAX (`JAX_PLATFORMS=cuda`), with `torch.compile(fullgraph=True)` support on fixed layers, fixed-plan LSQ, and bounds.
+- [GPU execution](differentiable.md) for eligible PyTorch dynamic curve and surface evaluation and curve projection on CUDA, plus surface projection and cached batched fixed-plan LSQ on CUDA and Apple MPS. JAX supports eligible operations with `JAX_PLATFORMS=cuda`. PyTorch supports `torch.compile(fullgraph=True)` on fixed layers, cached fixed-plan LSQ and selected bounds helpers.
 - [Reusable `BatchedALMSession` and fused `ConvexHullBounds`](api/optim.md) (`violations_and_energy`, `warm_buffers`) with warmed CUDA Graph replay (`8.3×–12.4×` speedup over eager replay on RTX 4090).
 - Stabilized FP32 rational curve/surface weight VJPs, deterministic MPS surface projection backward, and updated minimum floors (`torch>=2.4`, `jax>=0.4.38`).
 

@@ -22,7 +22,7 @@ Non-goals (not in `rtgeomdl`):
 - `eval_ders_curves_batch(knots, degree, ctrlpts_batch, params, order)` takes C-contiguous float64 controls `(B,M,D)` and shared samples `(N,)`, returning `(B,N,order+1,D)`. Optional weights have shape `(M,)` or `(B,M)`. Use disjoint writable C-contiguous float64 storage for `out=`.
 - `eval_surfaces_batch` evaluates paired samples and `eval_surfaces_grid_batch` evaluates the Cartesian product. Batched pullbacks include `curve_eval_vjp_batch`, `curve_eval_ders_vjp_batch`, `surface_eval_vjp_batch` and `surface_eval_grid_vjp_batch`.
 - `fit_scattered_surface` fits a B-spline surface. `fit_rational_surface` also fits positive control weights and defaults to `reparameterize=False`. Both return `ScatteredSurfaceFitResult`. Check residuals at the returned parameters before using the surface.
-- `rtgeomdl.optim` requires Torch. It exports `hodograph_matrix`, `ConvexHullBounds`, `BatchedLBFGS`, `LBFGSConfig`, `AugmentedLagrangianState`, `ALMConfig` and `solve_batched_alm`. Constraints use `g <= 0`. Request `feasibility_tol` and inspect each row of `info["diagnostics"]["feasible"]`. The fixed schedule cannot establish convergence.
+- `rtgeomdl.optim` requires Torch. It exports `hodograph_matrix`, `ConvexHullBounds`, `BatchedLBFGS`, `LBFGSConfig`, `AugmentedLagrangianState`, `ALMConfig`, `BatchedALMSession` and `solve_batched_alm`. Constraints use `g <= 0`. Request `feasibility_tol` and inspect each row of `info["diagnostics"]["feasible"]`. The fixed schedule cannot establish convergence.
 - `NurbsCurveLayer(...)` accepts `on_backward=` at eager call time to report backend selection. CUDA fusion is optional. Consult `api/torch.md` for fallback conditions.
 
 ## Registry installation and extras
@@ -37,7 +37,7 @@ Non-goals (not in `rtgeomdl`):
 - Docs: `pip install "rtgeomdl[docs]"` (`mkdocs-material>=9.5`, `mkdocstrings[python]>=0.26`)
 - Rust core: `cargo add rtgeomdl-core` (`default = ["parallel", "diff"]`; `--no-default-features` disables both Rayon and `diff`; `--no-default-features --features diff` keeps analytic differentiation single-threaded / `wasm32`)
 
-## Development API contracts
+## API contracts (v0.5.0)
 
 ### Core Python / NumPy FFI (`import rtgeomdl as rg`)
 - `NurbsCurve` and `NurbsSurface` constructors accept real ArrayLike inputs including lists and own their control and knot storage. NumPy arrays passed to these constructors must be C-contiguous float64 even though the constructors copy their values. For APIs borrowing NumPy buffers, follow the individual signature. Use `np.ascontiguousarray(x, dtype=np.float64)` where C-contiguous float64 is required.
@@ -72,14 +72,14 @@ Non-goals (not in `rtgeomdl`):
 - **Tier 2 Projection (`project_curve_distance`, `project_surface_distance`, `project_curve`, `project_surface`)**:
   - Broadcast targets `(..., N_targets, D)` with controls `(..., M, D)` or `(..., Nu, Nv, D)` and optional weights shaped like controls without the coordinate axis.
   - PyTorch `project_surface` and `project_surface_distance` run device-resident on CUDA (fused Triton kernels, CUDA Graph capture-safe after warmup, cross-stream cache released via internal `rtgeomdl.torch._surface_project.clear_surface_projection_cache()`) and MPS (`float32`, including deterministic mode via chunked `scatter_` + `sum`). Eager public `project_surface` performs 1 validation scalar sync (`_check_device_ok`).
-  - JAX `project_curve*` / `project_surface*` run pure-JAX device-resident with custom IFT/envelope VJPs (zero callbacks on non-empty batches for eligible axes). Concrete eager non-finite targets raise `NurbsError`; traced calls (`jit`/`grad`/`vmap`) anchor invalid rows at the first control point and mask outputs to `NaN` with isolated finite shared control/weight gradients.
+  - JAX `project_curve*` and `project_surface*` use custom IFT/envelope VJPs. Concrete eager calls reject nonfinite targets with `NurbsError`. Only eligible nonempty device projection handles traced invalid rows without callbacks, using a detached first control point to mask outputs to `NaN` and isolate shared control and weight gradients. Ineligible geometry (e.g. degree 9) uses host `pure_callback`, which rejects nonfinite targets and requires a local CPU.
   - `project_curve` returns `(params, points, distances)`; `project_surface` returns `(params_u, params_v, points, distances)`.
   - `squared=False` returns Clarke zero subgradient (`0.0`) at $d \le 10^{-14} \cdot \text{scale}$.
 - **Tier 2 Linear LSQ (`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan`)**:
   - `fit_curve_lsq` returns **`(ctrlpts, knots, params)`** (`knots` before `params`).
   - `fit_surface_lsq` returns **`(ctrlpts, knots_u, knots_v, params_u, params_v)`**.
   - `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` run device-resident on CPU/MPS/CUDA (PyTorch, `torch.compile(fullgraph=True)` and `create_graph=True`) and CPU/GPU (JAX, zero callbacks, `custom_jvp`) within the `64 MiB` per-axis operator cache, supporting arbitrary leading batch dimensions (including `B=0`).
-  - Oversized `*_with_plan` host fallback (`> 64 MiB`) and auto-parameterized `fit_*_lsq` remain host-bridged (1st-order AD only, unbatched). Full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, knots, and `smoothing_lambda`.
+  - Explicit parameters and knots on all axes select the fixed-plan solver. Oversized operators (`> 64 MiB` per axis) and fits that infer parameters or knots use a first-order host bridge. JAX host fallbacks require a local CPU (`JAX_PLATFORMS=cuda,cpu` or `cpu`). CPU-free `JAX_PLATFORMS=cuda` rejects oversized plans, fits that infer parameters or knots, and ineligible projection geometry.
 - **Batched Optimization (`rtgeomdl.optim`)**:
   - `BatchedALMSession` (with CUDA Graph capture/replay, `8.3×–12.4×` speedup over eager replay on RTX 4090, `< 1` replay break-even, CUPTI `HtoD=0/DtoH=0/sync=0`), `ConvexHullBounds.warm_buffers`, `ConvexHullBounds.violations_and_energy` (`fullgraph=True`), and `ConvexHullBounds.scale_derivatives` (use finite positive device tensor durations for `fullgraph=True`; changing Python floats fail at `bounds.py:673`).
 
@@ -90,8 +90,8 @@ Non-goals (not in `rtgeomdl`):
 3. **`block_basis` strict type (`RTGEOMDL-145`)**: Pass `"auto"`, `True`, or `False` (never `0` or `1`).
 4. **`float16` high-order overflow**: Rational `deriv_order >= 2` and non-rational `deg=7, order=4` can exceed `fp16` max `65,504`. `out_dtype=torch.float32` protects forward outputs only — if trainable `weights` are `float16`, `w.grad` can overflow to `inf`. Use `bfloat16` or `float32` master weights under `torch.amp.autocast` (autocast backward is safe in `v0.3.4`, `RTGEOMDL-143`).
 5. **Apple MPS limits**: No `float64` (`TypeError`), no sparse CSR (`basis_matrix_torch_csr` raises `NotImplementedError`), and `LBFGS(..., line_search_fn="strong_wolfe")` triggers host-sync overhead.
-6. **Tier 2 `create_graph=True`**: Cached device-resident `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` (`<= 64 MiB` per-axis operator cache) support exact higher-order autograd (`create_graph=True`). Oversized host fallback (`> 64 MiB`) and the other 10 host-bridged / implicit-differentiation Tier 2 PyTorch ops raise `NotImplementedError`. Use Tier 1 for general 2nd-order AD.
-7. **Empty projection batches** still validate inputs. Under JAX JIT, callback errors can surface at synchronization. Use `.block_until_ready()` when testing validation.
+6. **Tier 2 PyTorch autograd.** Cached fixed-plan LSQ (`<= 64 MiB` per axis) supports `create_graph=True`. This includes `fit_curve_lsq` with explicit `params` and `knots` and `fit_surface_lsq` with both on each axis. PyTorch raises `NotImplementedError` for higher-order derivatives through `eval_*`, `project_*` and host LSQ paths (inferred parameters or knots, or oversized plans).
+7. **Empty JAX evaluation and projection batches** return empty arrays for valid inputs. Remaining inputs still undergo validation. Traced checks use `jax.debug.callback` with a local CPU and can fail at synchronization. CPU-free JAX rejects dynamic checks requiring a CPU. Cached LSQ accepts `B=0` without callbacks.
 8. **`fit_curve_lsq` return order**: Unpack as `ctrlpts, knots, params = fit_curve_lsq(...)`.
 9. **JAX Linux GPU & `B=0`**: `rtgeomdl[jax]` installs CPU-only `jaxlib` on Linux (use `jax-cuda12`/`jax-cuda13`). Inside `jax.jit`, invalid `B=0` raises `JaxRuntimeError`. Enable 64-bit with `jax.config.update("jax_enable_x64", True)`.
 10. **Contiguity & `float64`**: Wrap slices/transposes with `np.ascontiguousarray(arr, dtype=np.float64)`.

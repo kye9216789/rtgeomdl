@@ -11,12 +11,21 @@ Execution, AD order, invalid-target handling, and callback behavior depend on wh
 | Aspect | `JAX_PLATFORMS=cuda` (CPU-free) | `cuda,cpu` / `cpu` (CPU-enabled) |
 | :--- | :--- | :--- |
 | **Tier 1 fixed layers** (`make_*_eval_fn`) | Pure JAX; **JVP + VJP** (higher-order AD); `0` callbacks | Pure JAX; **JVP + VJP** (higher-order AD); `0` callbacks |
-| **Tier 2 dynamic eval** (`eval_*`) | Supported CPU-free paths: `custom_jvp` + transpose (**JVP + VJP**), invalid outputs masked to `NaN`; `0` callbacks | Checked `custom_vjp` (**reverse-only**; forward AD rejected on all 13 host dynamic calls) with `lax.cond` host fallback (`pure_callback`) |
-| **Tier 2 projection** (`project_*`) | Pure-JAX device-resident (**reverse-only** `custom_vjp`); `0` callbacks on eligible non-empty batches | Pure-JAX device-resident on eligible non-empty batches; ineligible/empty validation uses `pure_callback` |
-| **Invalid target points** (`NaN`/`±Inf`) | Concrete eager calls raise **`NurbsError`**; traced calls (`jit`/`grad`/`vmap`) are **callback-free**, anchoring invalid rows at the first control point (translation-invariant detached anchor) and masking outputs to `NaN` with isolated finite shared control/weight gradients | Concrete eager calls raise **`NurbsError`**; traced calls anchor invalid rows and mask outputs to `NaN` with isolated finite shared gradients |
+| **Tier 2 dynamic eval** (`eval_*`) | Supported CPU-free paths: `custom_jvp` + transpose (**JVP + VJP**), invalid outputs masked to `NaN`; `0` callbacks | Checked `custom_vjp` (**reverse-only**; host dynamic evaluation rejects forward AD) with `lax.cond` host fallback (`pure_callback`) |
+| **Tier 2 projection** (`project_*`) | Eligible nonempty batches use callback-free, reverse-only `custom_vjp`. Ineligible geometry is rejected. | Same device path for eligible nonempty batches. Ineligible geometry (e.g. degree 9) uses host `pure_callback`. |
+| **Nonfinite projection targets** | Concrete eager calls raise `NurbsError`. Traced targets on the eligible nonempty device path use the mask described below. | Same eager checks and device mask. Host projection rejects nonfinite targets, even under `jit`. |
 | **Tier 2 fixed-plan LSQ** (`fit_*_lsq_with_plan`) | Pure JAX within `64 MiB` per-axis operator cache (`jax.lax.Precision.HIGHEST`, **`custom_jvp`**, JVP + VJP); `0` callbacks; oversized plans require CPU and raise | Pure JAX within `64 MiB` per-axis cache (**`custom_jvp`**, JVP + VJP); oversized `> 64 MiB` plans fall back to host `pure_callback` (`custom_vjp`, reverse-only) |
-| **Auto-fit LSQ** (`fit_*_lsq`) | Unsupported without CPU (raises) | Host `pure_callback`, unbatched, reverse-only `custom_vjp` |
-| **Empty batches** (`B=0` / `N=0`) | Concrete eager validation raises directly; traced validation may raise when a callback backend is required | Concrete eager raises `DomainError`/`NurbsError`; traced validation runs via `jax.debug.callback` and raises `JaxRuntimeError` |
+| **LSQ with inferred parameters or knots** (`fit_*_lsq`) | Raises without a local CPU | Host `pure_callback`, unbatched, reverse-only `custom_vjp` |
+| **Empty evaluation or projection** (`B=0` / `N=0`) | Valid concrete inputs return empty results. Dynamic validation requiring a CPU callback raises. | Valid inputs return empty results. Traced checks on remaining inputs use `jax.debug.callback`. |
+
+For eligible nonempty device projection only, traced nonfinite targets are
+replaced by a detached first control point before solving. The device path
+masks those rows to `NaN` without callbacks and isolates shared control and
+weight gradients from invalid rows. Host projection can surface `NurbsError`
+inside a runtime error at synchronization. The wrapper depends on the transform.
+
+With explicit parameters and knots on every axis, `fit_*_lsq` follows the
+fixed-plan row. Cached LSQ accepts `B=0` without validation callbacks.
 
 ### Reproducible GPU Verification Commands
 
@@ -47,9 +56,9 @@ uv run --no-sync python scripts/require_jax_cuda_tests.py
 | :--- | :--- |
 | `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
 | `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
-| `project_curve_distance`, `project_surface_distance` | Pure-JAX device-resident envelope-theorem point-to-NURBS distance (zero callbacks on eligible non-empty batches) with host fallback (1st-order AD). |
+| `project_curve_distance`, `project_surface_distance` | Pure-JAX device-resident envelope-theorem point-to-NURBS distance (zero callbacks on eligible non-empty batches) with host fallback only when a local CPU is available (1st-order AD). |
 | `project_curve`, `project_surface` | Pure-JAX device-resident 4-state KKT-IFT foot-point projection (zero callbacks on eligible non-empty batches) returning `(params, points, distances)` or `(params_u, params_v, points, distances)` (1st-order AD). |
-| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots (host `pure_callback`, 1st-order AD). |
+| `fit_curve_lsq`, `fit_surface_lsq` | Explicit parameters and knots on all axes select fixed-plan LSQ. Inferring either requires a local CPU for the reverse-only implicit VJP. |
 | `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Pure-JAX device-resident linear B-spline LSQ (`custom_jvp`, zero callbacks within `64 MiB` per-axis operator cache) supporting arbitrary leading batch dims including `B=0`. |
 
 ---
@@ -161,7 +170,8 @@ reverse AD).
 **Notes**
 
 - Accepts arbitrary leading batch dims `(*batch, ...)` and empty batches `B=0`. Shared, singleton and per-item weights broadcast over control batches.
-- On concrete eager `B=0` inputs, invalid domains or weights raise `DomainError`/`NurbsError` directly. Inside `jax.jit`/`jax.grad`/`jax.vmap`, validation runs through `jax.debug.callback` and raises `JaxRuntimeError`.
+- Valid empty inputs return empty arrays. For a 2D curve, zero samples give `(0, 2)` and an empty control batch with one sample gives `(0, 1, 2)`. Zero targets give `(0,)` for unbatched curve distance.
+- Remaining inputs still undergo validation. Invalid domains, controls or weights can raise `DomainError` or `NurbsError` eagerly. With a local CPU, traced checks use `jax.debug.callback` (`debug_callback` in the JAX expression). Failures may surface at synchronization. CPU-free `JAX_PLATFORMS=cuda` rejects checks that require this callback.
 
 ### Projection Distance & Full KKT-IFT Projection
 
@@ -179,8 +189,10 @@ For eligible non-empty batches (clamped knot vectors, degrees `1–8`, `float32`
 or `float64`, valid finite tolerances and `max_iter >= 1`, plus finite `init_u`
 if supplied), `project_curve`, `project_curve_distance`, `project_surface`,
 and `project_surface_distance` run **pure-JAX device-resident** on CPU and GPU
-with custom IFT/envelope VJPs and **zero host callbacks**. Ineligible inputs
-and empty-batch validation use the host `pure_callback` fallback. On TF32-capable
+with custom IFT/envelope VJPs and **zero host callbacks**. Ineligible geometry
+such as degree 9 requires a local CPU (`JAX_PLATFORMS=cuda,cpu` or `cpu`)
+for host `pure_callback` and is rejected in CPU-free `JAX_PLATFORMS=cuda`.
+Empty batches follow the separate validation rules above. On TF32-capable
 GPUs, call `jax.config.update("jax_enable_x64", True)` when `float64` precision
 is needed.
 
@@ -200,7 +212,8 @@ is needed.
 **Execution & Batching**
 
 - `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` run **pure-JAX device-resident** on CPU and GPU (**zero host callbacks**) within the `64 MiB` per-axis operator cache, using `jax.lax.Precision.HIGHEST` and `jax.custom_jvp` (compatible with `jax.jit`, `jax.vmap`, forward- and reverse-mode AD). Both accept arbitrary leading batch dimensions including `B=0`.
-- Oversized `*_with_plan` operators (`> 64 MiB` per axis) and auto-parameterized `fit_curve_lsq` / `fit_surface_lsq` (unbatched) fall back to host `pure_callback` with 1st-order `custom_vjp`.
+- `fit_curve_lsq` and `fit_surface_lsq` delegate to the fixed-plan solver when both parameters and knots are supplied for every axis.
+- Oversized operators (`> 64 MiB` on any axis) and fits that infer parameters or knots require a local CPU (`JAX_PLATFORMS=cuda,cpu` or `cpu`) for host `pure_callback` with first-order, reverse-only `custom_vjp`. CPU-free `JAX_PLATFORMS=cuda` rejects these paths.
 
 **Returns**
 

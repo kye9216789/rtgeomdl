@@ -56,8 +56,10 @@ and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
 
-The [0.5.0 changes](CHANGELOG.md) include GPU-resident dynamic evaluation,
-projection, and batched fixed-plan least-squares fitting, reusable
+The [0.5.0 changes](CHANGELOG.md) include PyTorch dynamic curve and surface
+evaluation and curve projection on CUDA. Eligible surface projection and
+cached batched fixed-plan least-squares fitting run on CUDA and Apple MPS.
+Other additions include reusable
 `BatchedALMSession` with CUDA Graph replay, `torch.compile(fullgraph=True)`
 support across fixed layers, fixed-plan LSQ, and bounds, and stabilized FP32
 rational weight VJPs. See [Differentiable NURBS](docs/differentiable.md) for

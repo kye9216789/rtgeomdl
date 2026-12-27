@@ -23,7 +23,7 @@ For these `v0.5.0` APIs, install from the source checkout with `pip install ".[t
 | `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (CUDA fused Triton kernels for eligible paired `eval_surface`; 1st-order AD). |
 | `project_curve_distance`, `project_surface_distance` | Envelope-theorem distances with broadcast target and geometry batches (device-resident CUDA/MPS surface projection; 1st-order AD). |
 | `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)` (device-resident CUDA/MPS surface projection; 1st-order AD). |
-| `fit_curve_lsq`, `fit_surface_lsq` | Differentiable linear B-spline LSQ with exact implicit VJP through auto-parameterization and knots (host-bridged, 1st-order AD). |
+| `fit_curve_lsq`, `fit_surface_lsq` | Explicit parameters and knots on all axes select fixed-plan LSQ. Inferring either uses a first-order implicit VJP on the host. |
 | `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan` | Device-resident linear B-spline LSQ on CPU/MPS/CUDA (`<= 64 MiB` per-axis operator cache) supporting arbitrary leading batch dims (incl. `B=0`) and `create_graph=True` on cached device paths. |
 
 ---
@@ -255,7 +255,7 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 
 ## Tier 2: Dynamic Evaluation, Projection & Linear LSQ
 
-Tier 2 PyTorch functions use device-resident CUDA/MPS paths where eligible (and CPU/MPS/CUDA device residency for cached `*_with_plan` LSQ within `64 MiB` per axis) and otherwise bridge to Rust `float64` VJP kernels. Cached device-resident `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` support exact higher-order autograd (`create_graph=True`); oversized host fallback (`> 64 MiB`) and the other 10 Tier 2 ops support **1st-order autograd only** (`create_graph=True` raises `NotImplementedError`).
+Tier 2 PyTorch functions use device-resident CUDA/MPS paths where eligible and otherwise bridge to Rust `float64` VJP kernels. Cached fixed-plan LSQ (`<= 64 MiB` per axis) supports `create_graph=True`. This includes `fit_curve_lsq` with explicit `params` and `knots` and `fit_surface_lsq` with both on each axis. PyTorch raises `NotImplementedError` for higher-order derivatives through `eval_*`, `project_*` and host LSQ paths (inferred parameters or knots, or oversized plans).
 
 ### Forward values used by backward
 
@@ -428,14 +428,19 @@ solver.
   CUPTI). Warmed side-stream `torch.cuda.CUDAGraph` replay bypasses that sync
   and delivers `2.9×–9.5×` speedups vs eager on RTX 4090 (`19.7×` vs `v0.4.1` at
   `rat N=4096`).
-- **Deterministic Apple MPS support (`v0.5.0`):** Under
-  `torch.use_deterministic_algorithms(True)`, MPS surface projection backward
-  replaces `index_add_` with chunked `scatter_` + `sum`, adding `+11.3%` to
-  `+46.0%` overhead (median `+28.9%` at `poly N=4096`) while matching default
-  outputs identically. Batched MPS backtracking uses exact dyadic halving.
-  For lowest eager latency on Apple Silicon when GPU residency is not required,
-  use CPU (`project_surface` eager MPS runs `301–1,021 ms` on `a4315b55` before
-  the `f474a6a1` batched-backtracking refactor; Metal fusion is deferred to `v0.6`).
+- **Deterministic Apple MPS support (`v0.5.0`).** With
+  `torch.use_deterministic_algorithms(True)`, backward replaces `index_add_`
+  with chunked `scatter_` and `sum`. Before batched backtracking (`a4315b55`),
+  default eager timings across `project_surface` and `project_surface_distance`
+  ranged from `301–1,021 ms`. Full `project_surface` started at `322.36 ms`.
+  Deterministic overhead across 16 pairs was `+11.3%` to `+46.0%` (median
+  `+28.1%`, polynomial `project_surface` at `N=4096` `+28.9%`). Forward
+  outputs matched in these samples.
+- **Batched MPS backtracking.** In a separate default-mode polynomial
+  forward-only comparison (`a4315b55` to `98974c8e`), median latency fell
+  from `321 to 153 ms` at `N=1` and `715 to 611 ms` at `N=4096`.
+  The follow-up `f474a6a1` made dyadic halving exact. Prefer CPU for low
+  eager latency when GPU residency is optional.
 - **CUDA Graph capture & cross-stream cache:** Warm up once eagerly with the
   same `(knots_u, knots_v, degree_u, degree_v, device, work_dtype)` before
   capturing a CUDA Graph; attempting to capture without warmup raises
@@ -483,4 +488,4 @@ Fit control points to data points with exact analytic backpropagation through th
 **Notes**
 
 - Within the `64 MiB` per-axis operator cache, `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` execute **device-resident** on CPU, Apple MPS, and CUDA with exact higher-order autograd (`create_graph=True`) and arbitrary leading batch dimensions (including `B=0`). Oversized plans (`> 64 MiB` per axis) fall back to the host Rust bridge and raise `NotImplementedError` on `create_graph=True`.
-- `fit_curve_lsq` and `fit_surface_lsq` are host-bridged and propagate the full exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda` (1st-order AD only; `create_graph=True` raises `NotImplementedError`).
+- `fit_curve_lsq` with `params` and `knots` and `fit_surface_lsq` with `params_u`, `params_v`, `knots_u` and `knots_v` delegate to the corresponding `*_with_plan` solver. If any are omitted, the host bridge propagates first-order implicit gradients through auto-parameterization and generated knots. This path rejects `create_graph=True`.

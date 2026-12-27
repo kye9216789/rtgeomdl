@@ -107,9 +107,9 @@ Use `validate_weights=True` only in eager debugging or tests.
 
 ## 6. `NotImplementedError: ... create_graph=True is not supported`
 
-**Cause:** Oversized `fit_*_lsq_with_plan` host fallbacks (`> 64 MiB` per-axis operator cache) and the other 10 host-bridged / implicit-differentiation Tier 2 PyTorch functions (`eval_*`, `project_*`, `fit_*_lsq`) support 1st-order autograd only.
+**Cause.** PyTorch dynamic evaluation, projection and host LSQ paths support first-order autograd only. LSQ uses the host when parameters or knots are inferred or an operator exceeds `64 MiB` on any axis.
 
-**Fix:** Use Tier 1 (`NurbsCurveLayer` / `NurbsSurfaceLayer` in PyTorch; `make_curve_eval_fn` / `make_surface_eval_fn` in JAX) for general 2nd-order derivatives or Hessian-vector products, or keep fixed-plan LSQ operators within the `64 MiB` per-axis cache for `create_graph=True`.
+**Fix.** For higher-order LSQ derivatives, use a cached `*_with_plan` operator (`<= 64 MiB` per axis) or supply both `params` and `knots` to `fit_curve_lsq` (both axes for `fit_surface_lsq`) to select the same solver. For fixed-grid evaluation use `NurbsCurveLayer` or `NurbsSurfaceLayer`.
 
 ---
 
@@ -147,7 +147,7 @@ and `(1, G, M, D)`. The resulting distances have shape `(B, G, N)`.
 
 - **JAX runs on CPU on a Linux NVIDIA GPU host:** `pip install "rtgeomdl[jax]"` installs CPU-only `jaxlib`. Install `pip install "rtgeomdl[jax-cuda12]"` or `pip install "rtgeomdl[jax-cuda13]"`.
 - **`check_grads` fails in `x32`:** JAX defaults to `float32`. Call `jax.config.update("jax_enable_x64", True)` before constructing arrays.
-- **`JaxRuntimeError` on `B=0` inside `jax.jit`:** Traced `B=0` inputs validate domain and singleton weights via `jax.debug.callback`, which XLA wraps in `JaxRuntimeError`. Inspect the chained cause message for the underlying `DomainError` or `NurbsError`.
+- **Validation errors on empty batches inside `jax.jit`.** Valid empty evaluation and projection inputs return empty arrays. With a local CPU, `jax.debug.callback` can report invalid remaining inputs at synchronization. Inspect the chained exception for domain, control or weight errors. CPU-free `JAX_PLATFORMS=cuda` rejects dynamic checks that require a CPU callback.
 
 ---
 
