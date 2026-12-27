@@ -1006,3 +1006,43 @@ def _check_deterministic_projection(device, distance_only, rational, monkeypatch
                     assert torch.equal(got.contiguous().view(torch.int64), want.contiguous().view(torch.int64))
     finally:
         torch.set_deterministic_debug_mode(previous)
+
+
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
+@pytest.mark.parametrize("distance_only", [False, True])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("count", [1, 3])
+def test_mps_deterministic_surface_backward(distance_only, rational, count):
+    k = _clamped_uniform_knots(2, 1)
+    targets = [[0.31, 0.64, 0.27], [-0.2, 0.2, 0.1], [1.2, 1.1, -0.3]]
+    controls = [[[0, 0, 0], [0, 1, 0]], [[1, 0, 0], [1, 1, 0]]]
+    x = torch.tensor(targets[:count], dtype=F32, device="mps", requires_grad=True)
+    p = torch.tensor(controls, dtype=F32, device="mps", requires_grad=True)
+    w = None
+    if rational:
+        w = x.new_tensor([[1, 1.2], [0.8, 1.1]], requires_grad=True)
+    seed = x.new_tensor([1.0] if count == 1 else [0.9, -0.4, 0.2])
+
+    def gradients():
+        if distance_only:
+            d = ops.project_surface_distance(x, p, k, k, 1, 1, w)
+        else:
+            u, v, _, d = ops.project_surface(x, p, k, k, 1, 1, w)
+            if rational:
+                d = d + 0.3 * u - 0.2 * v
+        return torch.autograd.grad(d, (x, p, w) if rational else (x, p), seed)
+
+    mode = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(False)
+        expected = gradients()
+        torch.use_deterministic_algorithms(True)
+        actual = gradients()
+        repeated = gradients()
+    finally:
+        torch.set_deterministic_debug_mode(mode)
+    for got, ref, again in zip(actual, expected, repeated, strict=True):
+        assert got.device.type == "mps"
+        torch.testing.assert_close(got, ref, atol=1e-6, rtol=0)
+        torch.testing.assert_close(got, again, atol=0, rtol=0)

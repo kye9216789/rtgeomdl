@@ -863,3 +863,32 @@ def test_unequal_corner_adjacent_grid_sample():
     np.testing.assert_allclose(g, [[0., .25]] * 3, atol=tol, rtol=0)
     local = rtj.project_curve(x, p, k, 1, init_u=jnp.full((3,), .45))
     np.testing.assert_allclose(local[0], [.47, .475, .48], atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("surface", [False, True])
+def test_nonfinite_projection_targets_eager_and_jit(surface):
+    k = np.array([0.0, 0.0, 1.0, 1.0])
+    p = jnp.array([[[0., 0., 0.], [0., 1., 0.]], [[1., 0., 0.], [1., 1., 0.]]])
+    tol = 1e-12 if jax.config.x64_enabled else 1e-6
+
+    def project(t):
+        if surface:
+            return rtj.project_surface(t, p, k, k, 1, 1)
+        return rtj.project_curve(t, p[:, 0], k, 1)
+
+    compiled = jax.jit(project)
+    for bad in (np.nan, np.inf):
+        t = jnp.array([[0.31, 0.64, 0.27], [-0.2, bad, 0.1], [1.2, 1.1, -0.3]])
+        with pytest.raises(rt.NurbsError, match="target_point"):
+            project(t)
+        _assert_zero_callbacks(compiled, t)
+        *params, points, dist = compiled(t)
+        for value in (*params, points, dist):
+            assert np.isnan(np.asarray(value[1])).all()
+        finite = np.asarray(t)[::2]
+        expected = np.zeros_like(finite)
+        expected[:, :len(params)] = np.clip(finite[:, :len(params)], 0, 1)
+        for i, param in enumerate(params):
+            np.testing.assert_allclose(param[::2], expected[:, i], atol=tol, rtol=0)
+        np.testing.assert_allclose(points[::2], expected, atol=tol, rtol=0)
+        np.testing.assert_allclose(dist[::2], np.linalg.norm(finite - expected, axis=1), atol=tol, rtol=0)

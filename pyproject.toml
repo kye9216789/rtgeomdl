@@ -41,13 +41,13 @@ mesh = [
     "trimesh>=4.0",
 ]
 torch = [
-    "torch>=2.2",
+    "torch>=2.4",
 ]
 jax = [
-    "jax>=0.4.25",
+    "jax>=0.4.38",
 ]
 jax-cuda12 = [
-    "jax[cuda12]>=0.4.25; sys_platform == 'linux'",
+    "jax[cuda12]>=0.4.38; sys_platform == 'linux'",
 ]
 jax-cuda13 = [
     "jax[cuda13]>=0.8.0; sys_platform == 'linux'",

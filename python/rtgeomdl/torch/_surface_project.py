@@ -13,7 +13,7 @@ from torch import Tensor
 import torch.nn.functional as F
 
 from . import _triton_surface_project as _fused
-from ._common import _to_f64_numpy
+from ._common import _is_mps_deterministic, _to_f64_numpy
 from ._dynamic_basis import _LocalBasis
 from ._dynamic_surface import _product as _separable_product
 from ._layer_policy import _is_compiling
@@ -22,6 +22,7 @@ _MAX_TOTAL_TARGETS = 262_144
 _MAX_GRID_SAMPLES = 2_048
 _MAX_GRID_CACHE = 32
 _DIST_CHUNK_PAIRS = 262_144
+_MAX_DENSE_GRAD_ROWS = 262_144
 _SOLVE_CHUNK_LANES = 65_536
 _TOP_K = 4
 _MAX_LINE_SEARCH = 16
@@ -1396,6 +1397,29 @@ def _hessian_multipliers(
     return lam_u, lam_v, singular
 
 
+def _accumulate_patch_grad(
+    ids: Tensor, local: Tensor, geometries: int, controls: int
+) -> Tensor:
+    acc = local.new_zeros((geometries * controls, *local.shape[2:]))
+    if not _is_mps_deterministic(local.device):
+        return acc.index_add_(0, ids, local.flatten(0, 1))
+    if not local.numel():
+        return acc
+    queries = local.shape[0] // geometries
+    width = local.shape[1]
+    values = local.reshape(geometries, queries, width, -1)
+    indices = ids.reshape(geometries, queries, width, 1).remainder(controls)
+    out = acc.view(geometries, controls, -1)
+    chunk = max(1, _MAX_DENSE_GRAD_ROWS // (geometries * controls))
+    for start in range(0, queries, chunk):
+        rows = values[:, start : start + chunk]
+        cols = indices[:, start : start + chunk].expand_as(rows)
+        dense = local.new_zeros((geometries, rows.size(1), controls, rows.size(3)))
+        dense.scatter_(2, cols, rows)
+        out.add_(dense.sum(dim=1))
+    return acc
+
+
 def surface_project_pull(
     ctx: Any,
     grad_u: Tensor | None,
@@ -1537,8 +1561,7 @@ def surface_project_pull(
                         + a10.unsqueeze(-1) * gsu.unsqueeze(-2)
                         + a01.unsqueeze(-1) * gsv.unsqueeze(-2)
                     )
-                p_acc = gs.new_zeros((g_b * nu * nv, dim))
-                p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
+                p_acc = _accumulate_patch_grad(gather_ids, gp_loc, g_b, nu * nv)
                 if shared_geom:
                     gp_out = p_acc.reshape(p_snap.shape)
                 else:
@@ -1561,8 +1584,7 @@ def surface_project_pull(
                         + dru.unsqueeze(-1) * gsu.unsqueeze(-2)
                         + drv.unsqueeze(-1) * gsv.unsqueeze(-2)
                     )
-                p_acc = gs.new_zeros((g_b * nu * nv, dim))
-                p_acc.index_add_(0, gather_ids, gp_loc.reshape(-1, dim))
+                p_acc = _accumulate_patch_grad(gather_ids, gp_loc, g_b, nu * nv)
                 if shared_geom:
                     gp_out = p_acc.reshape(p_snap.shape)
                 else:
@@ -1578,8 +1600,7 @@ def surface_project_pull(
                         - r_w * (_dot(gsu, su) + _dot(gsv, sv)).unsqueeze(-1)
                     )
                 gw_loc = part / w_loc
-                w_acc = gs.new_zeros((g_b * nu * nv,))
-                w_acc.index_add_(0, gather_ids, gw_loc.reshape(-1))
+                w_acc = _accumulate_patch_grad(gather_ids, gw_loc, g_b, nu * nv)
                 if shared_geom:
                     gw_out = w_acc.reshape(w_snap.shape)
                 else:
