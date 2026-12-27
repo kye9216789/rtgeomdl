@@ -51,17 +51,23 @@
 
 ## Installation
 
-To build **rtgeomdl 0.4.1** from source, use Python 3.12
+To build **rtgeomdl 0.5.0** from source, use Python 3.12
 and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
 
-The [0.4.0 changes](CHANGELOG.md) include [surface fitting and batched evaluation](docs/api/core.md),
-[broadcast projection](docs/differentiable.md) and [constrained optimization](docs/api/optim.md).
+The [0.5.0 changes](CHANGELOG.md) include PyTorch dynamic curve and surface
+evaluation and curve projection on CUDA. Eligible surface projection and
+cached batched fixed-plan least-squares fitting run on CUDA and Apple MPS.
+Other additions include reusable
+`BatchedALMSession` with CUDA Graph replay, `torch.compile(fullgraph=True)`
+support across fixed layers, fixed-plan LSQ, and bounds, and stabilized FP32
+rational weight VJPs. See [Differentiable NURBS](docs/differentiable.md) for
+device eligibility, break-even tables, and residency guarantees.
 The unpinned registry commands below select the latest compatible release.
 
 > [!IMPORTANT]
-> **Supported Python & Platforms (`v0.4.x`):** `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels target **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
+> **Supported Python & Platforms (`v0.5.x`):** `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels target **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**. Tested on macOS arm64 M1 Pro (Python `3.12.9`, PyTorch `2.16.0`, JAX `0.12.1`) and Linux RTX 4090 (Python `3.12.3`, PyTorch `2.16.0+cu132`, Triton `3.9.0`, JAX `0.12.1`, driver `610.88`), plus isolated floor smokes at `torch 2.4.0` and `jax 0.4.38`.
 
 ### Python
 
@@ -72,10 +78,10 @@ pip install rtgeomdl
 Install optional extras as needed:
 
 ```bash
-pip install "rtgeomdl[torch]"        # PyTorch >= 2.2 (CPU, CUDA, Apple MPS)
-pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU; installs CPU-only jaxlib on Linux)
-pip install "rtgeomdl[jax-cuda12]"   # JAX with NVIDIA CUDA 12 on Linux
-pip install "rtgeomdl[jax-cuda13]"   # JAX with NVIDIA CUDA 13 on Linux
+pip install "rtgeomdl[torch]"        # PyTorch >= 2.4 (CPU, CUDA, Apple MPS)
+pip install "rtgeomdl[jax]"          # JAX >= 0.4.38 (CPU; installs CPU-only jaxlib on Linux)
+pip install "rtgeomdl[jax-cuda12]"   # JAX >= 0.4.38 with NVIDIA CUDA 12 on Linux
+pip install "rtgeomdl[jax-cuda13]"   # JAX >= 0.8.0 with NVIDIA CUDA 13 on Linux
 pip install "rtgeomdl[scipy]"        # SciPy >= 1.13 BSpline/NdBSpline converters & CSR matrices
 pip install "rtgeomdl[mesh]"         # trimesh >= 4.0 and meshio >= 5.3 (install pyvista separately)
 pip install "rtgeomdl[docs]"         # MkDocs Material and mkdocstrings[python]

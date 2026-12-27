@@ -499,3 +499,75 @@ def test_transformed_surface_without_compiler_predicate(monkeypatch):
     monkeypatch.delattr(torch.compiler, "is_compiling", raising=False)
     for value, ref in zip(grad(*values), expected, strict=True):
         torch.testing.assert_close(value, ref)
+
+
+@pytest.mark.parametrize("device", ["cpu", MPS])
+@pytest.mark.parametrize("contrast", [1.0, 1024.0, 1e30])
+def test_clustered_anchor_dominance(device, contrast, monkeypatch):
+    torch = torch_device(device)
+    from rtgeomdl.torch import NurbsSurfaceLayer
+
+    u, v = np.linspace(0, 0.001, 97), np.linspace(0, 0.001, 49)
+    args = KINK, KINK, 3, 3, u, v
+    p, w, g = inputs()
+    p += 1e4
+    w[1, 0] = contrast
+    if contrast == 1e30:
+        w[0, 0] = 1e-30
+    layer = NurbsSurfaceLayer(
+        *args, grid=True, device=device, dtype=torch.float32, validate_weights=device == "mps"
+    )
+    a, b = (torch.tensor(z, device=device, requires_grad=True) for z in (p, w))
+    seed = torch.zeros((len(u), len(v), 3), device=device)
+    seed[-1, -1] = torch.tensor(g[0, 0], device=device)
+    calls = []
+    factor = layer._factored_anchors
+
+    def tracked(*args):
+        calls.append(True)
+        return factor(*args)
+
+    def evaluate_layer():
+        y = layer(a, b)
+        return y, *torch.autograd.grad(y, (a, b), seed)
+
+    monkeypatch.setattr(layer, "_factored_anchors", tracked)
+    actual = evaluate_layer()
+    assert len(calls) == int(contrast == 1.0)
+    monkeypatch.setattr(layer, "_runs_u", [])
+    tiled = evaluate_layer()
+    for value, baseline in zip(actual, tiled, strict=True):
+        torch.testing.assert_close(value, baseline, rtol=1e-6, atol=1e-8)
+    expected = reference((*args[:4], u[-1:], v[-1:]), p, w, g[:1, :1])
+    for value, ref in zip((actual[0][-1:, -1:], *actual[1:]), expected, strict=True):
+        np.testing.assert_allclose(value.detach().cpu().numpy(), ref, atol=1.16e-6 * np.max(abs(ref)), rtol=0)
+
+
+@pytest.mark.parametrize("device", [MPS, CUDA])
+@pytest.mark.parametrize("extreme", [False, True])
+def test_clustered_surface_no_host_scalar(device, extreme):
+    torch = torch_device(device)
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from rtgeomdl.torch import NurbsSurfaceLayer
+
+    class CountScalars(TorchDispatchMode):
+        calls = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten._local_scalar_dense.default:
+                self.calls += 1
+            return func(*args, **(kwargs or {}))
+
+    s = np.linspace(0, 0.001, 97)
+    layer = NurbsSurfaceLayer(
+        KINK, KINK, 3, 3, s, s, device=device, dtype=torch.float32, validate_weights=False
+    )
+    p, w, _ = inputs()
+    if extreme:
+        w[0, 0], w[1, 0] = 1e-30, 1e30
+    a, b = (torch.tensor(z, device=device, requires_grad=True) for z in (p, w))
+    with CountScalars() as forward:
+        y = layer(a, b)
+    with CountScalars() as backward:
+        torch.autograd.grad(y.sum(), (a, b))
+    assert (forward.calls, backward.calls) == (0, 0)

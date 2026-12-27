@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import numpy.typing as npt
 
+from rtgeomdl._core import NurbsError
 from rtgeomdl._diff_common import (
     broadcast_project_shapes as _broadcast_project_shapes,
     host_project_curve_backward as _host_project_curve_backward,
@@ -19,6 +20,7 @@ from rtgeomdl.jax._common import (
     _as_f64_1d,
     _as_f64_nd,
     _cast_out,
+    _check_concrete_array_host,
     _check_device_project_args_jax,
     _check_empty_project_curve_jax,
     _check_empty_project_surface_jax,
@@ -39,6 +41,36 @@ from rtgeomdl.jax._device_project import (
     project_curve_device as _project_curve_device,
     project_surface_device as _project_surface_device,
 )
+
+
+def _prepare_projection_targets(
+    targets: jax.Array, ctrlpts: jax.Array, *inputs: jax.Array | None, surface: bool
+) -> tuple[jax.Array, jax.Array | None]:
+    traced = any(isinstance(x, jax.core.Tracer) for x in (targets, ctrlpts, *inputs))
+    if not traced and isinstance(targets, np.ndarray):
+        _check_concrete_array_host(targets, "target_point")
+        return targets, None
+    valid = jnp.all(jnp.isfinite(targets), axis=-1)
+    if traced or isinstance(valid, jax.core.Tracer):
+        p0 = ctrlpts[..., 0, 0, :] if surface else ctrlpts[..., 0, :]
+        anchor = jax.lax.stop_gradient(jnp.where(jnp.isfinite(p0), p0, 0.0))
+        return jnp.where(valid[..., None], targets, anchor[..., None, :]), valid
+    if not bool(jnp.all(valid)):
+        raise NurbsError("non-finite value encountered in target_point")
+    return targets, None
+
+
+def _mask_projection_rows(result: Any, valid: jax.Array | None) -> Any:
+    if valid is None:
+        return result
+    if not isinstance(result, tuple):
+        return jnp.where(valid, result, jnp.nan)
+    *params, points, dist = result
+    return (
+        *(jnp.where(valid, value, jnp.nan) for value in params),
+        jnp.where(valid[..., None], points, jnp.nan),
+        jnp.where(valid, dist, jnp.nan),
+    )
 
 
 def _prepare_init_u_jax(
@@ -111,7 +143,7 @@ def _project_curve_impl(
     ):
         _check_device_project_args_jax(
             (
-                (targets, "target_point"),
+                (jax.lax.stop_gradient(targets), "target_point"),
                 (ctrlpts, "ctrlpts"),
                 (weights, "weights"),
                 (init_traced, "init_u"),
@@ -122,7 +154,10 @@ def _project_curve_impl(
             if init_traced is not None
             else (None if init_static is None else jnp.asarray(init_static, dtype=out_dtype))
         )
-        return _project_curve_device(
+        targets, valid = _prepare_projection_targets(
+            targets, ctrlpts, weights, init_traced, surface=False
+        )
+        result = _project_curve_device(
             targets,
             ctrlpts,
             knots_np,
@@ -138,6 +173,7 @@ def _project_curve_impl(
             shared_geom=shared_geom,
             out_dtype=out_dtype,
         )
+        return _mask_projection_rows(result, valid)
     _check_static_project_curve_jax(
         targets, ctrlpts, weights, init_static, init_traced, knots_np, deg, p_tol, c_tol, m_iter
     )
@@ -523,12 +559,13 @@ def _project_surface_impl(
     ):
         _check_device_project_args_jax(
             (
-                (targets, "target_point"),
+                (jax.lax.stop_gradient(targets), "target_point"),
                 (ctrlpts, "ctrlpts"),
                 (weights, "weights"),
             )
         )
-        return _project_surface_device(
+        targets, valid = _prepare_projection_targets(targets, ctrlpts, weights, surface=True)
+        result = _project_surface_device(
             targets,
             ctrlpts,
             ku_np,
@@ -545,6 +582,7 @@ def _project_surface_impl(
             shared_geom=shared_geom,
             out_dtype=out_dtype,
         )
+        return _mask_projection_rows(result, valid)
     _check_static_project_surface_jax(
         targets, ctrlpts, weights, ku_np, kv_np, pu, pv, p_tol, c_tol, m_iter
     )

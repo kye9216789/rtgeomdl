@@ -2,10 +2,10 @@
 
 `rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
 
-This guide covers rtgeomdl 0.4.1. For fixed grids, Tier 1 supports
+This guide covers **rtgeomdl 0.5.0**. For fixed grids, Tier 1 supports
 higher-order differentiation. For variable sample locations, projection and
 linear least squares, Tier 2 provides first-order derivatives, with device-resident
-paths for eligible CUDA/MPS/JAX workloads and host fallback otherwise. Within
+paths for eligible CUDA/MPS/JAX workloads and host fallback where available. Within
 the `64 MiB` per-axis operator cache, `fit_curve_lsq_with_plan` and
 `fit_surface_lsq_with_plan` run device-resident and support exact higher-order
 autograd (`create_graph=True` on PyTorch; `custom_jvp` on JAX).
@@ -29,10 +29,10 @@ For the source APIs below, run `python -m pip install ".[torch]"` or
 and Rust installed. The following commands install the latest compatible release.
 
 ```bash
-pip install "rtgeomdl[torch]"        # PyTorch >= 2.2 (CPU, CUDA, Apple MPS)
-pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU; installs CPU-only jaxlib on Linux)
-pip install "rtgeomdl[jax-cuda12]"   # JAX on Linux NVIDIA CUDA 12
-pip install "rtgeomdl[jax-cuda13]"   # JAX on Linux NVIDIA CUDA 13
+pip install "rtgeomdl[torch]"        # PyTorch >= 2.4 (CPU, CUDA, Apple MPS)
+pip install "rtgeomdl[jax]"          # JAX >= 0.4.38 (CPU; installs CPU-only jaxlib on Linux)
+pip install "rtgeomdl[jax-cuda12]"   # JAX >= 0.4.38 on Linux NVIDIA CUDA 12
+pip install "rtgeomdl[jax-cuda13]"   # JAX >= 0.8.0 on Linux NVIDIA CUDA 13
 ```
 
 Neither `torch` nor `jax` is a required dependency. The NumPy bindings include analytic VJP/JVP functions. Rust users need the `diff` feature, which is enabled by default.
@@ -48,7 +48,7 @@ Neither `torch` nor `jax` is a required dependency. The NumPy bindings include a
 | Differentiate w.r.t. evaluation parameters `(u, v)` | **Tier 2 Eval:**<br>`eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid` | `u`, `v`, `ctrlpts`, `weights` | Torch: checked CUDA curves and surfaces (fused Triton for eligible paired `eval_surface`, deterministic backward fallback) or host Rust `f64` VJP<br>JAX: [checked dynamic curves and surfaces](api/jax.md#dynamic-evaluation) or host callbacks | 1st (`create_graph=True` raises `NotImplementedError`) | Batch dimensions broadcast, including empty batches. Shared and per-item weights are supported. |
 | Point-to-NURBS distance loss (Chamfer, obstacle clearance) | **Tier 2 Distance:**<br>`project_curve_distance`, `project_surface_distance` | `targets`, `ctrlpts`, `weights` | Torch: CUDA curve projection; CUDA (fused Triton, CUDA Graph capture-safe) and MPS (`float32`) surface projection; host fallback otherwise<br>JAX: pure-JAX device-resident (zero callbacks on eligible non-empty batches) or host callback | 1st | **Broadcast batch dimensions**; Envelope theorem; Clarke zero subgradient at $d = 0$ if `squared=False` |
 | Foot-point coordinates $C(u^*)$ or parameters $(u^*, v^*)$ in loss | **Tier 2 Projection:**<br>`project_curve`, `project_surface` | `targets`, `ctrlpts`, `weights` | Torch: CUDA curve projection; CUDA (fused Triton, CUDA Graph capture-safe) and MPS (`float32`) surface projection; host fallback otherwise<br>JAX: pure-JAX device-resident (zero callbacks on eligible non-empty batches) or host callback | 1st | **Broadcast batch dimensions**; 4-state KKT-IFT with zero-`NaN` boundary, kink, and focal-point masking |
-| Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | `*_with_plan`: device-resident on CPU/MPS/CUDA (PyTorch) and CPU/GPU (JAX, zero callbacks) within `64 MiB` per-axis cache<br>`fit_*_lsq` and `> 64 MiB` fallback: host Rust bridge | 1st & 2nd on cached `*_with_plan` (`create_graph=True`); 1st on host fallback & `fit_*_lsq` | `fit_curve_lsq` returns `(ctrlpts, knots, params)` with exact implicit VJP through `chord`/`centripetal`/`uniform` auto-parameterization and knots; `*_with_plan` supports arbitrary leading batches (incl. `B=0`) at fixed `(params, knots)` |
+| Differentiable linear B-spline LSQ fitting | **Tier 2 LSQ:**<br>`fit_curve_lsq`, `fit_surface_lsq`, `*_with_plan` | `points` / `grid` | Cached fixed plans run on CPU/MPS/CUDA (PyTorch) and CPU/GPU (JAX). Inferred parameters or knots and oversized operators require the host. | Higher-order on cached plans, first-order on the host bridge | Supply parameters and knots on every axis to select a fixed plan. `*_with_plan` accepts arbitrary leading batches including `B=0`. |
 | Framework-free optimization (SciPy `L-BFGS-B`, IPOPT, Rust) | **Core VJP/JVP:**<br>`curve_eval_vjp`, `project_curve_distance_vjp`, `CurveLsqDiffPlan`, etc. | `u`, `v`, `ctrlpts`, `weights`, `targets`, `points` | Pure Rust / NumPy CPU `float64` | 1st (JVP + VJP) | No PyTorch or JAX dependency |
 
 ---
@@ -84,18 +84,18 @@ require a compatible prebuilt plan and workload.
 | Capability | Tier 1 PyTorch | Tier 1 JAX | Tier 2 PyTorch | Tier 2 JAX |
 | :--- | :---: | :---: | :---: | :---: |
 | CPU `float32` / `float64` | Yes | Yes (`x32` / `x64`) | Yes | Yes (`x32` / `x64`) |
-| NVIDIA CUDA | Native | Native (`jax-cuda12`/`13`) | Device-resident: checked `eval_*` (Triton scattered `eval_surface`), `project_curve*`, `project_surface*` (Triton), cached `fit_*_lsq_with_plan`; host `f64` fallback | Pure-JAX device-resident: checked `eval_*`, `project_curve*`, `project_surface*`, cached `fit_*_lsq_with_plan`; host `pure_callback` fallback |
-| Apple Silicon MPS | Native (`fp32`/`fp16`/`bf16`; no `fp64`) | N/A | Device-resident `project_surface*` and cached `fit_*_lsq_with_plan` (`fp32`); host bridge otherwise | N/A |
+| NVIDIA CUDA | Native | Native (`jax-cuda12`/`13`) | Device-resident: checked `eval_*` (Triton scattered `eval_surface`), `project_curve*`, `project_surface*` (Triton), cached `fit_*_lsq_with_plan`; host `f64` fallback | Pure-JAX device-resident: checked `eval_*`, `project_curve*`, `project_surface*`, cached `fit_*_lsq_with_plan`; host `pure_callback` only with a local CPU |
+| Apple Silicon MPS | Native (`fp32`/`fp16`/`bf16`; no `fp64`) | N/A | Device-resident `project_surface*` (incl. deterministic mode) and cached `fit_*_lsq_with_plan` (`fp32`); host bridge otherwise | N/A |
 | `torch.cuda.graph` | Yes (`validate_weights=False`) | N/A | `project_surface*` (after warmup) & cached `fit_*_lsq_with_plan`; No for others | N/A |
-| `torch.compile(fullgraph=True)` | Yes (`validate_weights=False`) | N/A | Graph break | N/A |
+| `torch.compile(fullgraph=True)` | Yes (`validate_weights=False`) | N/A | Cached `fit_*_lsq_with_plan` (`<= 64 MiB` per axis); `ConvexHullBounds.violations_and_energy` & `scale_derivatives` (device tensor duration); graph break otherwise | N/A |
 | `torch.func.vmap` / `jax.vmap` | Yes (`validate_weights=False`) | Native | No | Mapped curves, surfaces, projections, and cached `fit_*_lsq_with_plan`; sequential callbacks otherwise |
 | `torch.amp.autocast` (fwd + bwd inside block) | Yes (`v0.3.4`, CPU/CUDA/MPS) | N/A | Host `f64` (except device-resident ops) | N/A |
-| 2nd-order AD (`create_graph=True`, `jax.hessian`) | Yes | Yes | Cached `fit_*_lsq_with_plan` (`<= 64 MiB`): Yes<br>Host fallback (`> 64 MiB`) & other 10 ops: raises `NotImplementedError` | Cached `fit_*_lsq_with_plan`: `custom_jvp`<br>Other Tier 2 ops: No (1st-order `custom_vjp`) |
-| Arbitrary leading batch `(*batch, ...)` & `B=0` | Yes | Yes | `eval_*`: Yes<br>`project_*`: Yes<br>`fit_*_with_plan`: Yes (`B=0` included)<br>`fit_*_lsq`: No | `eval_*`: Yes (`B=0` invalid raises `JaxRuntimeError` in `jit`)<br>`project_*`: Yes<br>`fit_*_with_plan`: Yes (`B=0` included)<br>`fit_*_lsq`: No |
+| 2nd-order AD (`create_graph=True`, `jax.hessian`) | Yes | Yes | Yes for cached fixed plans, including `fit_*_lsq` with explicit parameters and knots on all axes. Other paths raise `NotImplementedError`. | Cached fixed plans (including explicit `fit_*_lsq`) use `custom_jvp`. Host fits and projection use first-order `custom_vjp`. |
+| Arbitrary leading batch `(*batch, ...)` & `B=0` | Yes | Yes | `eval_*`: Yes<br>`project_*`: Yes<br>`fit_*_with_plan`: Yes (`B=0` included)<br>`fit_*_lsq`: No | `eval_*`: Yes (traced empty validation requires a local CPU)<br>`project_*`: Yes<br>`fit_*_with_plan`: Yes (`B=0` included)<br>`fit_*_lsq`: No |
 
 ---
 
-## Operational Contracts (development)
+## Operational Contracts (`v0.5.0`)
 
 ### 1. `block_basis` Dispatch and Automatic Re-Planning (`RTGEOMDL-145`)
 
@@ -144,14 +144,15 @@ with torch.amp.autocast(ctrl.device.type, dtype=torch.float16):
 loss.backward()
 ```
 
-### 4. Positive Weights and `validate_weights` (`RTGEOMDL-133`)
+### 4. Positive Weights and `validate_weights` (`RTGEOMDL-133`, `RTGEOMDL-363`)
 
 Every rational weight must satisfy $0 < w_i < \infty$.
 
 - **`validate_weights=False` (default):** Skips the weight-validation synchronization. Compatible with `torch.cuda.graph`, `torch.compile(fullgraph=True)`, and `torch.func.vmap`/`jvp`. Enforce positivity via `weights = F.softplus(raw_w) + 1e-4`.
 - **`validate_weights=True` (eager-only):** Runs a single-pass `torch.aminmax(weights)` check and raises `ValueError` if any weight is `<= 0`, `NaN`, or `Inf`.
   - Raises `RuntimeError` immediately before syncing if invoked inside `torch.cuda.graph` capture, `torch.compile`, or `torch.func` transforms (`vmap`/`jvp`).
-  - Adds host-sync overhead in eager mode: `1.33×` (`+0.32 ms`) on Apple MPS and `1.04×–1.43×` on CUDA eager.
+  - Adds host-sync overhead on ordinary eager layers (`1.33×` / `+0.32 ms` on Apple MPS; `1.04×–1.43×` on CUDA eager).
+  - **Apple MPS clustered surface grids (`v0.5.0`):** Because `validate_weights=False` skips host weight checks, MPS callers on clustered rational grids use tiled evaluation (`347.58 ms` on `384²` clustered grids). Explicitly passing `validate_weights=True` unlocks the host-checked factored fast path (**`3.14 ms` median, `p95=3.17 ms`** on `f474a6a1`). CPU retains the fast factored path (**`~6.4 ms`**) in both modes. `make_surface_eval_fn` (JAX) has no validation flag.
 
 ### 5. Tier 2 Batching, Return Order, and Platform Limits
 
@@ -161,9 +162,57 @@ Every rational weight must satisfy $0 < w_i < \infty$.
   - `fit_curve_lsq` returns `(ctrlpts, knots, params)`.
   - `fit_surface_lsq` returns `(ctrlpts, knots_u, knots_v, params_u, params_v)`.
   - Both propagate exact implicit gradients through `chord`, `centripetal`, and `uniform` auto-parameterization, auto-generated knots, and `smoothing_lambda`.
-- **Tier 2 `create_graph=True`:** Cached device-resident `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` (`<= 64 MiB` per-axis operator cache) support exact higher-order autograd (`create_graph=True`). Oversized host fallback (`> 64 MiB`) and the other 10 host-bridged / implicit-differentiation Tier 2 PyTorch ops raise `NotImplementedError`. Use Tier 1 for general 2nd-order AD.
-- **JAX `B=0` validation inside `jax.jit`:** Concrete eager `B=0` inputs raise `DomainError` or `NurbsError` directly; traced `B=0` inputs inside `jax.jit`/`jax.grad`/`jax.vmap` validate via `jax.debug.callback` and raise `JaxRuntimeError`.
+- **Tier 2 `create_graph=True`.** Cached fixed-plan LSQ (`<= 64 MiB` per axis) supports `create_graph=True`. This includes `fit_curve_lsq` with explicit `params` and `knots` and `fit_surface_lsq` with both on each axis. PyTorch raises `NotImplementedError` for higher-order derivatives through `eval_*`, `project_*` and host LSQ paths (inferred parameters or knots, or oversized plans).
+- **`torch.compile(fullgraph=True)` scope:** Verified across fixed layers (`validate_weights=False`), cached `fit_curve_lsq_with_plan` / `fit_surface_lsq_with_plan`, `ConvexHullBounds.violations_and_energy`, and `ConvexHullBounds.scale_derivatives` when durations are finite positive device tensors. Changing Python `float` durations in `scale_derivatives` fail `fullgraph=True` on the `math.isfinite` guard at `python/rtgeomdl/optim/bounds.py:673`.
+- **JAX projection.** Concrete eager calls reject nonfinite targets with `NurbsError`. Only eligible nonempty device projection handles traced invalid rows without callbacks, using a detached first control point to mask outputs to `NaN` and isolate shared control and weight gradients. Ineligible geometry (e.g. degree 9) uses host `pure_callback`, which rejects nonfinite targets and requires a local CPU. See [JAX mode and transform semantics](api/jax.md#jax-mode-transform-semantics-v050) for empty-batch validation.
 - **Apple MPS limits:** MPS does not support `torch.float64` (`TypeError`) or sparse CSR (`basis_matrix_torch_csr` raises `NotImplementedError`). PyTorch's `LBFGS(..., line_search_fn="strong_wolfe")` triggers repeated host syncs on MPS; use Adam/AdamW on MPS or run L-BFGS on CPU/CUDA.
+
+### 6. GPU Usage, Break-Even & Residency Guide (`v0.5.0`)
+
+Measured on **macOS arm64 M1 Pro** (`Python 3.12.9`, `PyTorch 2.16.0`, `JAX 0.12.1`, `PYTORCH_ENABLE_MPS_FALLBACK=0`) and **Linux RTX 4090** (`Python 3.12.3`, `PyTorch 2.16.0+cu132`, `Triton 3.9.0`, `JAX 0.12.1`, driver `610.88`), plus isolated floor smokes at `torch 2.4.0` and `jax 0.4.38`. Note that a `64 MiB` per-axis operator admission limit governs fixed-plan LSQ device caching; it is not a cap on total cached memory. JAX host fallbacks require a local CPU (`JAX_PLATFORMS=cuda,cpu` or `cpu`). CPU-free `JAX_PLATFORMS=cuda` rejects oversized plans, fits that infer parameters or knots, and ineligible projection geometry.
+
+#### Measured Speedup & Break-Even Summary (`RTGEOMDL-230`)
+
+| Workload | Platform & Mode | Result | Break-Even / Guidance |
+| :--- | :--- | :--- | :--- |
+| Batched fixed-plan LSQ (`B=16 / 64`) | Apple M1 Pro MPS (`fp32`) | **`18.55×–94.83×`** vs stacked `v0.4.1` host loop (`curve B=64`: `60.47 → 0.64 ms`) | Eager won at both sampled sizes. `torch.compile(fullgraph=True)` broke even after ~7,022 iterations (curve `B=16`) and ~10,781 (surface `B=64`). No observed break-even for curve `B=64` or surface `B=16`. |
+| Batched fixed-plan LSQ (`B=16 / 64`) | RTX 4090 CUDA (`fp32`) | **`3.51×–13.03×`** vs stacked `v0.4.1` host loop (`surface B=64`: `15.14 → 1.16 ms`) | Eager won at both sampled sizes. Compile break-even was ~5,017–24,663 iterations cold (`B=16`) and 2.8–10.9 with reused graphs (`B=64`). |
+| `BatchedALMSession(use_cuda_graph=True)` | RTX 4090 CUDA (`fp32`) | **`8.34×–12.41×`** vs eager replay (`0.00e+00` diff) | Break-even **`< 1` replay** (`0.02–0.07` replays); CUPTI `HtoD=0 / DtoH=0 / sync=0` |
+| Surface projection (`CUDA Graph`) | RTX 4090 CUDA (FP32 inputs, FP64 working precision) | **`2.9×–9.5×`** vs eager (`19.7×` vs `v0.4.1` at `rat N=4096`: `29.89 → 1.52 ms`) | Warm once eagerly before capture; eager beats CPU at `N >= 1024` (`rat`) / `N=4096` (`poly`) |
+| Dynamic eval (`N=32..4096`) | RTX 4090 CUDA (`fp32`) | Flat `~2.0–5.2 ms` eager dispatch (`1.46×` faster than `v0.4.1` at `curve N=16384`) | Use Rust CPU for small `N <= 4096` unless GPU residency is required |
+| Eager `project_surface` and `project_surface_distance` (`N=1..4096`) | Apple M1 Pro MPS (`fp32`) | `301–1,021 ms` default / `385–1,234 ms` deterministic (`a4315b55`; deterministic overhead `+11.3%–46.0%`) | Prefer explicit CPU (`0.16–12.30 ms`) when GPU residency is not required. |
+| 500-iter MPS & CUDA leak soak | M1 Pro MPS & RTX 4090 CUDA | **`Δ 0 B`** live memory across all tested loops | Zero observed leaks over 500 consecutive iterations |
+
+#### Calibrated CUPTI Residency Proof (RTX 4090, Single Session)
+
+| Region | `HtoD` | `DtoH` | `sync` | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `CALIB` (positive control) | `1` | `1` | `3` | Confirms profiler captures transfers & syncs |
+| `WORK_TRAIN_100` (100-step fixed rational training) | `0` | `0` | `0` | Zero-transfer capturable Adam loop |
+| `WORK_COMPILED_PIPE` (`fullgraph=True` LSQ+Layer+Bounds) | `0` | `0` | `0` | Zero-transfer compiled pipeline |
+| `WORK_ALM_GRAPH` (`BatchedALMSession(use_cuda_graph=True)`) | `0` | `0` | `0` | Zero-transfer CUDA Graph replay (`DtoD=2`) |
+| `WORK_PROJ_PUBLIC` (eager `project_surface`) | `0` | `1` | `1` | Honest count: eager `_check_device_ok` scalar validation sync |
+
+#### Known Precision & Overhead Trade-Offs
+
+- **FP32 rational centering overhead (`F3`).** Non-rational layers bypass rational weight centering. Compared with `v0.4.1`, CPU overhead was `+30.8%` to `+109.0%` for ordinary and tiny rational layers and `+30.5%` for the `16×256` surface. MPS results varied by shape (`curve_ord +36.4%`, `surf_tiny +45.8%`, `surf_rect_16x256 +37.9%`, `surf_384_uniform -36.8%`).
+- **FP32 surface projection sensitivity on MPS (`F4`, `RTGEOMDL-364`):** `project_surface_poly_N4096` on Apple MPS FP32 shows `err_gt=4.06e-2` (`rel=1.51e-2`) and `err_gp=1.26e-2` (`rel=1.05e-4`) in both default and deterministic modes, while CPU FP32 achieves `rel_err_gp=5.01e-8` and RTX 4090 CUDA achieves `err_gp=4.81e-8`. Tracked for post-release refinement in `RTGEOMDL-364`.
+
+#### Explicitly Deferred from `v0.5.0` (P2 / Post-Release)
+
+- **`RTGEOMDL-226`** (GPU rational surface batch fitting — nonlinear LM damping/retry not covered by fixed linear plans).
+- **`RTGEOMDL-228`** (GPU uniform tessellation — one-sided seam/break topology and readback costs require a consumer workload).
+- **`RTGEOMDL-142`** (post-release planning target for `cp310-abi3` / multi-Python wheels — `cp312` retained for `v0.5.0`).
+- **`RTGEOMDL-364`** (FP32 near-contact surface projection unit-normal refinement on MPS).
+- **Metal kernel fusion for eager MPS projection** and **`optim` ALM/L-BFGS kernel-launch reduction** are post-release planning targets.
+
+#### Reproducible Device Gate Commands
+
+```bash
+uv run --no-sync python scripts/require_tests.py mps
+uv run --no-sync python scripts/require_tests.py cuda
+uv run --no-sync python scripts/require_jax_cuda_tests.py
+```
 
 ---
 

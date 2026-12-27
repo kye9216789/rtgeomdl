@@ -93,8 +93,8 @@ def check(ci, release):
     ml = jobs["python-ml"]
     command(ml, '''uv venv --clear --python 3.12
 uv sync --locked --no-install-project --extra dev
-uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
-uv pip install "jax[cpu]>=0.4.25"''')
+uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
+uv pip install "jax[cpu]>=0.4.38"''')
     for step in (BUILD, "uv run --no-sync python scripts/check_required_runner.py",
                  "uv run --no-sync python -I scripts/verify_device.py cpu", ML):
         command(ml, step)

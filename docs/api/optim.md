@@ -1,7 +1,7 @@
 # Batched constrained optimization (`rtgeomdl.optim`)
 
-This API was introduced in 0.4.0. The retry example requires the 0.4.1 checkout. From the repository
-root, run `python -m pip install ".[torch]"`.
+This API was introduced in 0.4.0 and extended in `0.5.0` with `BatchedALMSession`, `ConvexHullBounds.warm_buffers`, `ConvexHullBounds.violations_and_energy`, and `torch.compile(fullgraph=True)` support. From the repository
+root, run `python -m pip install ".[torch]"` (`torch >= 2.4`).
 
 The solver runs batched L-BFGS
 with an augmented Lagrangian for inequalities expressed as `g(x) <= 0`.
@@ -17,7 +17,13 @@ of length `param_span` in positive time `duration`, order `k` scales by
 `(param_span / duration)**k`. Apply
 `ConvexHullBounds.scale_derivatives(ders, duration, param_span=...)` to
 sampled derivatives shaped `(..., N, K+1, D)`. Position is unchanged.
-Avoid applying the factor twice.
+Avoid applying the factor twice. For `torch.compile(fullgraph=True)` with
+changing durations, pass a **finite positive device `Tensor`** duration;
+changing Python `float` durations specialize and fail `fullgraph=True` on
+the `math.isfinite` guard in `python/rtgeomdl/optim/bounds.py:673`.
+
+Call `bounds.warm_buffers(device, dtype)` once after moving the module to
+prime polynomial and rational buffers before CUDA Graph capture.
 
 Construct `ConvexHullBounds(knots, degree, q_lower, q_upper, v_max, a_max)`
 with per-coordinate limits and optional `j_max`. Call
@@ -120,6 +126,8 @@ BatchedALMSession(
 ```
 
 Fixed-shape, single-stream reusable session for repeated independent problems on the same CUDA stream (or eager CPU/MPS). Call `warmup()`, `capture()`, and then `replay(x_init, *, compute_diagnostics=False, timing_events=None)`. Keep captured callback tensors alive and update problem data in place on the binding stream before `replay()`.
+
+On RTX 4090 CUDA (`RTGEOMDL-230`), `BatchedALMSession(use_cuda_graph=True)` delivered **`8.34×–12.41×`** speedup over eager replay (`B=16/32`, `outer=4/8`, `inner=15/25`) with exact `0.00e+00` diff, break-even **`< 1` replay** (`0.02–0.07`), and calibrated CUPTI **`HtoD=0 / DtoH=0 / sync=0`** during replay.
 
 - `warmup() -> None` — Runs `warmup_iters` iterations on a side stream once when CUDA Graph capture is enabled; no-op in eager mode.
 - `capture() -> None` — Calls `warmup()` if needed and captures reusable inner and outer `torch.cuda.CUDAGraph` instances.

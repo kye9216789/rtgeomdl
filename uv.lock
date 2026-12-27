@@ -1137,8 +1137,8 @@ torch = [
 [package.metadata]
 requires-dist = [
     { name = "geomdl", marker = "extra == 'dev'", specifier = ">=5.3" },
-    { name = "jax", marker = "extra == 'jax'", specifier = ">=0.4.25" },
-    { name = "jax", extras = ["cuda12"], marker = "sys_platform == 'linux' and extra == 'jax-cuda12'", specifier = ">=0.4.25" },
+    { name = "jax", marker = "extra == 'jax'", specifier = ">=0.4.38" },
+    { name = "jax", extras = ["cuda12"], marker = "sys_platform == 'linux' and extra == 'jax-cuda12'", specifier = ">=0.4.38" },
     { name = "jax", extras = ["cuda13"], marker = "sys_platform == 'linux' and extra == 'jax-cuda13'", specifier = ">=0.8.0" },
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.7,<2.0" },
     { name = "meshio", marker = "extra == 'mesh'", specifier = ">=5.3" },
@@ -1149,7 +1149,7 @@ requires-dist = [
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
     { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.13" },
     { name = "scipy", marker = "extra == 'scipy'", specifier = ">=1.13" },
-    { name = "torch", marker = "extra == 'torch'", specifier = ">=2.2" },
+    { name = "torch", marker = "extra == 'torch'", specifier = ">=2.4" },
     { name = "trimesh", marker = "extra == 'mesh'", specifier = ">=4.0" },
 ]
 provides-extras = ["dev", "docs", "jax", "jax-cuda12", "jax-cuda13", "mesh", "scipy", "torch"]

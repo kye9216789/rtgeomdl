@@ -8,23 +8,23 @@ Pure-Rust NURBS curve and tensor-product surface engine with Python/NumPy bindin
 
 ## Installation
 
-**This guide covers rtgeomdl 0.4.1.** From the repository
+**This guide covers rtgeomdl 0.5.0.** From the repository
 root with Python 3.12 and Rust installed, run `python -m pip install .` or
 `python -m pip install ".[torch]"` for optimization. For Rust, point a local
 path dependency at `crates/rtgeomdl-core`. The registry commands below
 install the latest compatible release.
 
-### New in 0.4.0
+### New in 0.5.0
 
-- [Fit a surface](api/core.md) to scattered samples or jointly estimate NURBS controls and weights. Inspect the fitted parameters and residuals.
-- [Evaluate and project batches](differentiable.md) with shared or per-item weights. Dynamic projection supports first-order differentiation.
-- [Solve constrained batches](api/optim.md) in Torch and check feasibility per row before using the result.
+- [GPU execution](differentiable.md) for eligible PyTorch dynamic curve and surface evaluation and curve projection on CUDA, plus surface projection and cached batched fixed-plan LSQ on CUDA and Apple MPS. JAX supports eligible operations with `JAX_PLATFORMS=cuda`. PyTorch supports `torch.compile(fullgraph=True)` on fixed layers, cached fixed-plan LSQ and selected bounds helpers.
+- [Reusable `BatchedALMSession` and fused `ConvexHullBounds`](api/optim.md) (`violations_and_energy`, `warm_buffers`) with warmed CUDA Graph replay (`8.3×–12.4×` speedup over eager replay on RTX 4090).
+- Stabilized FP32 rational curve/surface weight VJPs, deterministic MPS surface projection backward, and updated minimum floors (`torch>=2.4`, `jax>=0.4.38`).
 
 ### Published packages
 
 === "Python"
 
-    !!! note "Supported Python Version and Platforms (`v0.4.x`)"
+    !!! note "Supported Python Version and Platforms (`v0.5.x`)"
         `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels target **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
 
     ```bash
@@ -34,10 +34,10 @@ install the latest compatible release.
     Install optional extras as needed:
 
     ```bash
-    pip install "rtgeomdl[torch]"        # PyTorch >= 2.2 (CPU, CUDA, Apple MPS)
-    pip install "rtgeomdl[jax]"          # JAX >= 0.4.25 (CPU; installs CPU-only jaxlib on Linux)
-    pip install "rtgeomdl[jax-cuda12]"   # JAX with NVIDIA CUDA 12 on Linux
-    pip install "rtgeomdl[jax-cuda13]"   # JAX with NVIDIA CUDA 13 on Linux
+    pip install "rtgeomdl[torch]"        # PyTorch >= 2.4 (CPU, CUDA, Apple MPS)
+    pip install "rtgeomdl[jax]"          # JAX >= 0.4.38 (CPU; installs CPU-only jaxlib on Linux)
+    pip install "rtgeomdl[jax-cuda12]"   # JAX >= 0.4.38 with NVIDIA CUDA 12 on Linux
+    pip install "rtgeomdl[jax-cuda13]"   # JAX >= 0.8.0 with NVIDIA CUDA 13 on Linux
     pip install "rtgeomdl[scipy]"        # SciPy >= 1.13 BSpline/NdBSpline converters & CSR matrices
     pip install "rtgeomdl[mesh]"         # trimesh >= 4.0 and meshio >= 5.3
     pip install "rtgeomdl[docs]"         # MkDocs Material and mkdocstrings[python]

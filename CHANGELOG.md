@@ -2,6 +2,33 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- **GPU-resident operations.** PyTorch runs eligible dynamic curve and surface evaluation and curve projection on CUDA. Eligible surface projection and batched fixed-plan LSQ run on CUDA and Apple MPS. Cached LSQ also runs on CPU (`64 MiB` per axis). JAX supports eligible evaluation, projection and cached LSQ with `JAX_PLATFORMS=cuda`.
+- **`torch.compile(fullgraph=True)` Support Beyond Fixed Layers:** Verified fullgraph compilation across fixed layers (`validate_weights=False`), cached fixed-plan LSQ (`fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`), `ConvexHullBounds.violations_and_energy`, and `ConvexHullBounds.scale_derivatives` with finite positive device tensor durations.
+- **Reusable `BatchedALMSession` & Fused `ConvexHullBounds` Helpers:** Added `BatchedALMSession` (with warmed CUDA Graph capture/replay, `8.3×–12.4×` speedup over eager replay on RTX 4090 with `< 1` replay break-even and zero CUPTI `HtoD`/`DtoH`/`sync` during replay), `ConvexHullBounds.violations_and_energy`, and `ConvexHullBounds.warm_buffers`.
+- **FP32 Rational Curve & Surface Weight VJP Stabilization (`RTGEOMDL-358`, `RTGEOMDL-359`):** Added centered/anchored rational contractions across `NurbsCurveLayer`, `NurbsSurfaceLayer`, and `make_surface_eval_fn` with `O(Nu+Nv)` separable surface plans and guarded clustered-anchor factoring (`RTGEOMDL-363`).
+- **Pre-Gate Device Protection & Isolated XLA GPU Runner (`RTGEOMDL-360`):** Added mandatory device training-node verification, canonical skip-reason enforcement, revisioned report archiving under `target/required-archive/`, and `scripts/require_jax_cuda_tests.py` companion verification for `JAX_PLATFORMS=cuda` across `JAX_ENABLE_X64=0` and `1`.
+
+### Changed
+
+- **Minimum ML Dependency Floors:** Raised optional dependency floors to `torch>=2.4`, `jax>=0.4.38`, and `jax[cuda12]>=0.4.38` (`jax[cuda13]>=0.8.0` on Linux) after isolated floor checks showed `torch 2.2.0` lacks the `device` argument on `torch.is_autocast_enabled` and `jax 0.4.25` lacks `jax.extend.core.Primitive`. CPython `3.12` (`cp312`) packaging is retained.
+- **Deterministic MPS surface projection.** With `torch.use_deterministic_algorithms(True)`, backward replaces `index_add_` with chunked `scatter_` and `sum`.
+- **Batched MPS backtracking and weight checks (`RTGEOMDL-363`).** Exact dyadic steps match sequential halving bitwise. Fixed layers skip host weight checks with `validate_weights=False`. On clustered MPS grids, `validate_weights=True` enables the factored path (`3.14 ms` vs `348 ms` unchecked on `384²`).
+- **JAX projection of nonfinite targets (`RTGEOMDL-362`).** Concrete eager calls raise `NurbsError`. Only eligible nonempty device projection handles traced invalid rows without callbacks, using a detached first control point to mask outputs to `NaN` and isolate shared control and weight gradients. Ineligible geometry (e.g. degree 9) uses host `pure_callback`, which rejects nonfinite targets. This fallback requires a local CPU and fails under CPU-free `JAX_PLATFORMS=cuda`.
+- **Explicit Surface Projection Cache Release (`RTGEOMDL-353`):** Shared warmed CUDA surface-projection grids across streams via `record_stream`, pinned captured grids separately, and exposed internal `rtgeomdl.torch._surface_project.clear_surface_projection_cache()`.
+- **Expanded Verification & Tested Platforms:** Verified on macOS arm64 M1 Pro (Python `3.12.9`, PyTorch `2.16.0`, JAX `0.12.1`) and Linux RTX 4090 (Python `3.12.3`, PyTorch `2.16.0+cu132`, Triton `3.9.0`, JAX `0.12.1`, driver `610.88`), plus isolated floor smokes at `torch 2.4.0` and `jax 0.4.38`.
+
+### Explicitly Deferred from v0.5.0 (P2 / Post-Release)
+
+- **`RTGEOMDL-226` (GPU rational surface batch fitting):** Deferred; nonlinear LM iterations, damping, and retry control flow are not covered by fixed linear plans.
+- **`RTGEOMDL-228` (GPU uniform tessellation):** Deferred; one-sided seam/break topology and readback costs require a demand-led consumer workload.
+- **`RTGEOMDL-142` (`cp310-abi3` / multi-Python wheels):** Post-release planning target; active wheels remain `cp312-cp312` on Linux and macOS.
+- **`RTGEOMDL-364` (FP32 near-contact surface projection precision on MPS):** Deferred; `project_surface_poly_N4096` on Apple MPS FP32 shows `err_gt=4.06e-2` (`rel=1.51e-2`) / `err_gp=1.26e-2` (`rel=1.05e-4`) vs CPU FP32 `rel_err_gp=5.01e-8` and RTX 4090 CUDA `err_gp=4.81e-8`.
+- **Metal kernel fusion for eager MPS projection** and **`optim` ALM/L-BFGS kernel-launch reduction:** Post-release planning target.
+
 ## [0.4.1] - 2026-12-24
 
 - Improve curve fitting gradients for subnormal coordinates and numerical stability in parameterization, quadrature and rational derivatives.

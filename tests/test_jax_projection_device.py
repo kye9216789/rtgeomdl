@@ -863,3 +863,138 @@ def test_unequal_corner_adjacent_grid_sample():
     np.testing.assert_allclose(g, [[0., .25]] * 3, atol=tol, rtol=0)
     local = rtj.project_curve(x, p, k, 1, init_u=jnp.full((3,), .45))
     np.testing.assert_allclose(local[0], [.47, .475, .48], atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("surface", [False, True])
+def test_nonfinite_projection_targets_eager_and_jit(surface):
+    k = np.array([0.0, 0.0, 1.0, 1.0])
+    p = jnp.array([[[0., 0., 0.], [0., 1., 0.]], [[1., 0., 0.], [1., 1., 0.]]])
+    tol = 1e-12 if jax.config.x64_enabled else 1e-6
+
+    def project(t):
+        if surface:
+            return rtj.project_surface(t, p, k, k, 1, 1)
+        return rtj.project_curve(t, p[:, 0], k, 1)
+
+    compiled = jax.jit(project)
+    for bad in (np.nan, np.inf):
+        t = jnp.array([[0.31, 0.64, 0.27], [-0.2, bad, 0.1], [1.2, 1.1, -0.3]])
+        with pytest.raises(rt.NurbsError, match="target_point"):
+            project(t)
+        _assert_zero_callbacks(compiled, t)
+        *params, points, dist = compiled(t)
+        for value in (*params, points, dist):
+            assert np.isnan(np.asarray(value[1])).all()
+        finite = np.asarray(t)[::2]
+        expected = np.zeros_like(finite)
+        expected[:, :len(params)] = np.clip(finite[:, :len(params)], 0, 1)
+        for i, param in enumerate(params):
+            np.testing.assert_allclose(param[::2], expected[:, i], atol=tol, rtol=0)
+        np.testing.assert_allclose(points[::2], expected, atol=tol, rtol=0)
+        np.testing.assert_allclose(dist[::2], np.linalg.norm(finite - expected, axis=1), atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("surface", [False, True])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("distance_only,squared", [(False, False), (True, False), (True, True)])
+def test_projection_invalid_row_isolation(surface, rational, distance_only, squared, monkeypatch):
+    k = np.array([0., 0., 1., 1.])
+    p = jnp.array([[[0., 0., 0.], [0., 1., 0.]], [[1., 0., 0.], [1., 1., 0.]]])
+    w = jnp.array([[1., 1.2], [.8, 1.1]])
+    if not surface:
+        p, w = p[:, 0], w[:, 0]
+    geometry = (p, w) if rational else (p,)
+    clean = jnp.array([[.31, .44, .2], [.62, .22, .3]])
+
+    def project(t, c, *weights):
+        if surface:
+            if distance_only:
+                return rtj.project_surface_distance(t, c, k, k, 1, 1, *weights, squared=squared)
+            return rtj.project_surface(t, c, k, k, 1, 1, *weights)
+        if distance_only:
+            return rtj.project_curve_distance(t, c, k, 1, *weights, squared=squared)
+        return rtj.project_curve(t, c, k, 1, *weights)
+
+    def loss(t, *args):
+        out = project(t, *args)
+        return (out if distance_only else out[-1])[0], out
+
+    argnums = tuple(range(1 + len(geometry)))
+    evaluate = jax.jit(jax.value_and_grad(loss, argnums, has_aux=True))
+    _assert_zero_callbacks(evaluate, clean, *geometry)
+    (expected, _), reference = evaluate(clean, *geometry)
+    for bad in (np.nan, np.inf, -np.inf):
+        t = clean.at[1, 1].set(bad)
+        for concrete in (t, np.asarray(t)):
+            with pytest.raises(rt.NurbsError, match="target_point"):
+                project(concrete, *geometry)
+        (value, outputs), grads = evaluate(t, *geometry)
+        for output in jax.tree_util.tree_leaves(outputs):
+            assert np.isnan(np.asarray(output[1])).all()
+        np.testing.assert_array_equal(value, expected)
+        np.testing.assert_array_equal(grads[0][1], 0.)
+        for grad, ref in zip(grads, reference):
+            assert np.isfinite(grad).all()
+            np.testing.assert_array_equal(grad, ref)
+
+    closed = jax.jit(lambda c: project(t, c, *geometry[1:]))(p)
+    for output in jax.tree_util.tree_leaves(closed):
+        assert np.isnan(np.asarray(output[1])).all()
+
+    def forbid_read(arr):
+        pytest.fail("host scalar read during partial vmap")
+
+    monkeypatch.setattr(type(clean), "__bool__", forbid_read)
+    jax.vmap(project, (None, 0) + (None,) * int(rational))(clean, p[None], *geometry[1:])
+
+
+@pytest.mark.parametrize("surface", [False, True])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("distance_only", [False, True])
+@pytest.mark.parametrize("squared", [False, True])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_translated_projection_invalid_rows(surface, rational, batched, distance_only, squared, dtype):
+    if dtype == jnp.float64 and not jax.config.x64_enabled:
+        pytest.skip("x64 disabled")
+    h = 1e-10
+    z = 1e30 if dtype == jnp.float32 else 1e300
+    k = np.array([0., 0., 1., 1.])
+    p = jnp.array([[[0., 0., z], [0., h, z]], [[h, 0., z], [h, h, z]]], dtype=dtype)
+    w = jnp.array([[1., 1.2], [.8, 1.1]], dtype=dtype)
+    clean = jnp.array([[.31 * h, 1.2 * h, z], [.62 * h, .22 * h, z]], dtype=dtype)
+    if surface:
+        fn = rtj.project_surface_distance if distance_only else rtj.project_surface
+        knots_degrees = (k, k, 1, 1)
+    else:
+        fn = rtj.project_curve_distance if distance_only else rtj.project_curve
+        knots_degrees = (k, 1)
+        p, w = p[:, 0], w[:, 0]
+    if batched:
+        p = jnp.stack((p, p.at[..., 0].add(.1 * h)))
+        w = jnp.stack((w, w))
+    geometry = (p, w) if rational else (p,)
+    options = {"squared" if distance_only else "squared_dist": squared}
+
+    def loss(t, c, *weights):
+        out = fn(t, c, *knots_degrees, *weights, **options)
+        dist = out if distance_only else out[-1]
+        return dist[..., 0].sum(), out
+
+    argnums = tuple(range(1 + len(geometry)))
+    evaluate = jax.jit(jax.value_and_grad(loss, argnums, has_aux=True))
+    _assert_zero_callbacks(evaluate, clean, *geometry)
+    (expected, _), reference = evaluate(clean, *geometry)
+    for bad in (np.nan, np.inf, -np.inf):
+        t = clean.at[1, 1].set(bad)
+        (value, outputs), grads = evaluate(t, *geometry)
+        np.testing.assert_array_equal(value, expected)
+        for output in jax.tree_util.tree_leaves(outputs):
+            rows = np.asarray(output) if batched else np.asarray(output)[None]
+            assert np.isfinite(rows[:, 0]).all()
+            assert np.isnan(rows[:, 1]).all()
+        np.testing.assert_array_equal(grads[0][1], 0.)
+        for grad, ref, arg in zip(grads, reference, (t, *geometry), strict=True):
+            assert grad.shape == arg.shape
+            assert np.isfinite(grad).all()
+            np.testing.assert_array_equal(grad, ref)
