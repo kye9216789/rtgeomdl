@@ -1,6 +1,5 @@
-"""Run the focused JAX CUDA suite in separate x32 and x64 interpreters."""
-
 import argparse
+from contextlib import redirect_stdout
 from importlib import metadata
 import json
 import os
@@ -9,7 +8,8 @@ import subprocess
 import sys
 
 from require_tests import (
-    Audit, PASSED, check_report_path, inventory, phase_counts, provenance, record_extension, report_id, run_pytest,
+    Audit, check_report_path, exact_fields, inventory, provenance, record_extension,
+    report_id, run_pytest, verify_nodes, verify_run,
 )
 
 TARGET = "tests/test_jax_cuda_only_tier2.py"
@@ -22,6 +22,9 @@ class CudaAudit(Audit):
     def pytest_collection_finish(self, session):
         super().pytest_collection_finish(session)
         self.session = session
+        selected = [item.nodeid for item in session.items]
+        if len(selected) != len(self.tests) or set(selected) != self.tests.keys():
+            self.errors.append("CUDA selection differs from collection")
         if self.errors or self.files or self.declared or not self.tests:
             session.shouldstop = "incomplete CUDA collection"
 
@@ -41,9 +44,12 @@ def driver_version():
 
 
 def check_environment(env, mode):
-    if (env["JAX_PLATFORMS"] != "cuda" or env["jax_enable_x64"] is not (mode == "1")
-            or not env["devices"] or any(d["platform"] not in ("gpu", "cuda") for d in env["devices"])
-            or env["cpu_count"] != 0):
+    if (not isinstance(env, dict) or env.get("JAX_PLATFORMS") != "cuda"
+            or env.get("jax_enable_x64") is not (mode == "1")
+            or not isinstance(env.get("devices"), list) or not env["devices"]
+            or any(not isinstance(d, dict) or d.get("platform") not in ("gpu", "cuda")
+                   for d in env["devices"])
+            or not exact_fields(env.get("cpu_count"), 0)):
         raise ValueError(f"expected CUDA-only JAX with x64={mode}: {env}")
 
 
@@ -56,6 +62,11 @@ def probe(env, mode):
     try:
         env["cpu_count"] = len(jax.local_devices(backend="cpu"))
     except RuntimeError as exc:
+        message = str(exc).lower()
+        if "cpu" not in message or not any(reason in message for reason in (
+            "unknown backend", "no visible", "not in the list of known backends", "not available"
+        )):
+            raise
         env.update(cpu_count=0, cpu_backend_error=str(exc))
     check_environment(env, mode)
     x = jax.device_put(jax.numpy.asarray(1.5), devices[0])
@@ -65,8 +76,8 @@ def probe(env, mode):
 
 
 def check_computation(env, mode):
-    if (env["dtype"] != ("float64" if mode == "1" else "float32")
-            or env["on_gpu"] is not True or env["value"] != 3.0):
+    if (env.get("dtype") != ("float64" if mode == "1" else "float32")
+            or env.get("on_gpu") is not True or env.get("value") != 3.0):
         raise ValueError(f"CUDA computation failed: {env}")
 
 
@@ -90,31 +101,64 @@ def child(mode, path):
     return data["exit"]
 
 
+def child_environment(mode):
+    env = dict(os.environ, JAX_PLATFORMS="cuda", JAX_ENABLE_X64=mode)
+    for key in ("JAX_PLATFORM_NAME", "XLA_BACKEND"):
+        env.pop(key, None)
+    return env
+
+
+def collect_manifest():
+    import pytest
+
+    audit = CudaAudit({}, inventory(TARGET))
+    with redirect_stdout(sys.stderr):
+        status = pytest.main(["--collect-only", "--strict-markers", "-p", "no:cacheprovider",
+                              "-p", "no:terminal", TARGET], plugins=[audit])
+    if status or audit.errors or audit.files or audit.declared or not audit.tests:
+        raise ValueError(f"incomplete CUDA collection: {status}, {audit.errors}, {audit.declared}")
+    print(json.dumps(sorted(audit.tests)))
+
+
+def collected_ids(mode):
+    env = child_environment(mode)
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+        env.pop(key, None)
+    result = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--collect", mode],
+                            env=env, text=True, capture_output=True)
+    if result.returncode:
+        raise ValueError(f"CUDA collection failed x64={mode}: {result.stderr}")
+    return set(json.loads(result.stdout))
+
+
 def verify_stage(stage, mode, sha, declared):
-    if (stage["git_sha"] != sha or stage["dirty"] is not False or stage["target_file"] != TARGET
-            or stage["mode"] != mode or stage["exit"] != 0 or stage["pytest_exit"] != 0
-            or stage["errors"] != []):
+    verify_run(stage, sha)
+    if stage.get("target_file") != TARGET or stage.get("mode") != mode or not declared:
         raise ValueError(f"invalid CUDA stage x64={mode}")
-    check_environment(stage["environment"], mode)
+    check_environment(stage.get("environment"), mode)
     check_computation(stage["environment"], mode)
-    nodes = stage["nodes"]
-    if (not nodes or not declared or {name.partition("[")[0] for name in nodes} != declared
-            or any(n["phases"] != PASSED or "skip" in n or "failure" in n for n in nodes.values())
-            or stage["phase_counts"] != phase_counts(nodes)
-            or stage["counts"] != dict(collected=len(nodes), executed=len(nodes), failed=0, skipped=0)):
+    nodes = verify_nodes(stage, declared, {})
+    if set(nodes) != collected_ids(mode):
         raise ValueError(f"incomplete CUDA execution x64={mode}")
 
 
+def verify_extensions(stages):
+    if any(stages["0"][key] != stages["1"][key] for key in ("extension", "sha256")):
+        raise ValueError("CUDA stages used different extensions")
+
+
 def verify_jax_cuda_report(data, expected_sha):
-    stages = data["stages"]
-    if (data["git_sha"] != expected_sha or data["dirty"] is not False or data["exit"] != 0
-            or data["target_file"] != TARGET or set(stages) != set(MODES)):
+    if (not isinstance(data, dict) or data.get("git_sha") != expected_sha
+            or data.get("dirty") is not False or not exact_fields(data.get("exit"), 0)
+            or "error" in data or data.get("target_file") != TARGET
+            or not isinstance(data.get("stages"), dict) or set(data["stages"]) != set(MODES)):
         raise ValueError("invalid CUDA summary revision, status or modes")
+    stages = data["stages"]
     _, declared = inventory(TARGET)
     for mode in MODES:
         verify_stage(stages[mode], mode, expected_sha, declared)
-    if stages["0"]["sha256"] != stages["1"]["sha256"]:
-        raise ValueError("CUDA stages used different extensions")
+    verify_extensions(stages)
 
 
 def run(report_dir):
@@ -124,18 +168,20 @@ def run(report_dir):
     check_report_path(summary)
     directory.mkdir(parents=True)
     try:
+        if data["dirty"]:
+            raise ValueError("dirty checkout")
         _, declared = inventory(TARGET)
         for mode in MODES:
             path = directory / f"x64-{mode}.json"
             result = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), "--child", mode, "--output", str(path)],
-                env=dict(os.environ, JAX_PLATFORMS="cuda", JAX_ENABLE_X64=mode),
+                env=child_environment(mode),
             )
             if path.exists():
                 data["stages"][mode] = json.loads(path.read_text())
             result.check_returncode()
             verify_stage(data["stages"][mode], mode, data["git_sha"], declared)
-        verify_jax_cuda_report(dict(data, exit=0), data["git_sha"])
+        verify_extensions(data["stages"])
         data["exit"] = 0
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         data["error"] = repr(exc)
@@ -147,20 +193,28 @@ def run(report_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--collect", choices=MODES, help=argparse.SUPPRESS)
     parser.add_argument("--report-dir", type=Path, default=Path("target/required-archive"))
     parser.add_argument("--verify-report", type=Path)
     parser.add_argument("--expected-sha")
     parser.add_argument("--child", choices=MODES, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.collect:
+        return collect_manifest()
     if args.child:
+        if not args.output:
+            parser.error("--child requires --output")
         check_report_path(args.output)
         return child(args.child, args.output)
     if args.verify_report:
         if not args.expected_sha:
             parser.error("--verify-report requires --expected-sha")
-        verify_jax_cuda_report(json.loads(args.verify_report.read_text()), args.expected_sha)
+        try:
+            verify_jax_cuda_report(json.loads(args.verify_report.read_text()), args.expected_sha)
+        except ValueError as exc:
+            parser.error(str(exc))
         return 0
     return run(args.report_dir)
 

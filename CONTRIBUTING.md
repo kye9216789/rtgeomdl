@@ -60,6 +60,8 @@ is disabled. Hosted CPU CI does not certify accelerators.
 
 All targets require CPU encoder training. MPS and CUDA also require their
 own encoder training parameter, and CUDA requires fixed rational curve training.
+Parametrize encoder training directly. The runner checks the resolved device
+argument at call time and rejects indirect fixtures.
 For CUDA release verification on Linux, install CUDA Torch with Triton and
 select the matching `--extra jax-cuda12` or `--extra jax-cuda13` in place of
 `--extra jax` above. Check that the JAX CUDA plugin matches the driver.
@@ -76,7 +78,10 @@ It rejects local CPU devices and all skips. Both commands archive revisioned
 reports under `target/required-archive/`. The full suite also refreshes
 `target/required-<device>.json`. Append `--verify-report PATH --expected-sha
 "$(git rev-parse HEAD)"` to either command to check its device report or
-companion `summary.json` against the current checkout.
+companion `summary.json` against the current checkout. Start the companion
+from a clean checkout. Verification collects the focused module in both
+precision modes to compare all parameter IDs, so it needs the Python test
+dependencies and extension. Collection alone does not require a CUDA device.
 
 Reports record revision, dirty state, extension hash, versions and per-node
 outcomes. Executed counts include call-phase skips. Use `phase_counts.call.passed`

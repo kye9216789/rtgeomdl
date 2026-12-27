@@ -1,19 +1,20 @@
-"""Exercise the required runner in isolated, temporary pytest projects."""
-
 from contextlib import chdir
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
-from require_tests import CUDA_TRAINING, TRAINING, verify_report
+from require_tests import (
+    CUDA_TRAINING, TRAINING, check_report_path, node_counts, phase_counts, verify_report,
+)
 from require_jax_cuda_tests import TARGET, verify_jax_cuda_report
 
 
 def check_definitions(scripts):
-    """Exercise the CLI inside the checkout so it can record Git provenance."""
     cases = {
         "function": "def test_same(): assert False\ndef test_same(): pass",
         "method": "class TestGroup:\n    def test_same(self): assert False\n    def test_same(self): pass",
@@ -35,7 +36,8 @@ def check_definitions(scripts):
             path = Path(root, "tests/nested/test_scope.py")
             path.parent.mkdir(parents=True)
             path.write_text("from pathlib import Path\nPath('imported').touch()\n" + source)
-            result = subprocess.run([sys.executable, str(scripts / "require_tests.py"), "cpu"],
+            result = subprocess.run([sys.executable, str(scripts / "require_tests.py"), "cpu",
+                                     "--allow-missing-training-nodes"],
                                     cwd=root, capture_output=True, text=True)
             data = json.loads(Path(root, "target/required-cpu.json").read_text())
             if label == "valid":
@@ -112,7 +114,9 @@ def check_training(scripts):
             if label == "skip" and data["phase_counts"]["call"]["skipped"] != 1:
                 raise RuntimeError("lost call skip")
             print("training", label, result.returncode)
-    data.update(git_sha="abc", dirty=False, target_device=device, exit=0)
+    data.update(git_sha="abc", revision="abc", dirty=False, device=device, target_device=device,
+                exit=0, extension="fixture.so", sha256="a" * 64, unavailable={})
+    check_report(data)
     verify_report(data, "abc", device)
     expect_rejection(verify_report, dict(data, dirty=True), "abc", device)
     expect_rejection(verify_report, data, "def", device)
@@ -122,16 +126,104 @@ def check_training(scripts):
     expect_rejection(verify_report, data, "abc", device)
 
 
+def recount(data):
+    data["counts"] = node_counts(data["nodes"])
+    data["phase_counts"] = phase_counts(data["nodes"])
+
+
+def check_report(data):
+    data["tests"] = data["nodes"]
+    declared = {name.partition("[")[0] for name in data["nodes"]}
+    args = ("abc", "cuda", declared)
+    verify_report(data, *args)
+    for key, value in (
+        ("exit", False), ("pytest_exit", False), ("revision", "wrong"), ("device", "cpu"),
+        ("sha256", ""), ("extension", ""), ("error", None), ("unavailable", {"cuda": []}),
+        ("nodes", None), ("counts", dict(data["counts"], failed=False)),
+    ):
+        expect_rejection(verify_report, dict(data, **{key: value}), *args)
+    bad = deepcopy(data)
+    bad["phase_counts"]["call"]["failed"] = False
+    expect_rejection(verify_report, bad, *args)
+    for change in (dict(indirect=True), dict(resolved_device="mps")):
+        bad = deepcopy(data)
+        bad["nodes"][f"{TRAINING}[cpu]"].update(change)
+        expect_rejection(verify_report, bad, *args)
+    graph = "tests/test_control.py::test_graph"
+    for change in (dict(capability="cpu"), dict(failure="failure"), dict(executed=1),
+                   dict(skip="invalid"), dict(phases=None)):
+        bad = deepcopy(data)
+        bad["nodes"][graph].update(change)
+        expect_rejection(verify_report, bad, *args)
+    bad = deepcopy(data)
+    del bad["nodes"]["tests/test_control.py::test_cpu"]
+    recount(bad)
+    expect_rejection(verify_report, bad, *args)
+    for setup in (True, False):
+        sample = deepcopy(data)
+        sample["unavailable"] = {"mps": ["MPS unavailable"]}
+        parity = sample["nodes"]["tests/test_control.py::test_parity[mps]"]
+        parity.update(executed=not setup, skip="MPS unavailable")
+        parity["phases"][int(not setup)][1] = "skipped"
+        if setup:
+            parity["phases"].pop(1)
+        recount(sample)
+        verify_report(sample, *args)
+        parity["skip"] = "other"
+        expect_rejection(verify_report, sample, *args)
+    print("report provenance, counts, coverage, inventory and skips")
+
+
+def init_fixture():
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "add", "."], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+                    "commit", "--no-gpg-sign", "-qm", "fixture"], check=True)
+
+
+def check_training_cli(scripts):
+    module, name = TRAINING.split("::")
+    with tempfile.TemporaryDirectory() as root, chdir(root):
+        Path("tests").mkdir()
+        Path("tests/test_control.py").write_text("def test_cpu(): pass")
+        Path(".gitignore").write_text("target/\n__pycache__/\n")
+        init_fixture()
+        subprocess.run(["git", "worktree", "add", "-q", "--detach", "linked"], check=True)
+        with chdir("linked"):
+            for label in ("missing", "indirect"):
+                if label == "indirect":
+                    Path(module).write_text(
+                        "import pytest\n@pytest.fixture\ndef device(request): return 'mps'\n"
+                        "@pytest.mark.parametrize('device', ['cpu'], indirect=True)\n"
+                        f"def {name}(device): assert device == 'mps'"
+                    )
+                result = subprocess.run([sys.executable, str(scripts / "require_tests.py"), "cpu"],
+                                        text=True, capture_output=True)
+                data = json.loads(Path("target/required-cpu.json").read_text())
+                node = f"{TRAINING}[cpu]"
+                if (result.returncode != 1 or data["pytest_exit"] or data["required_nodes"] != {node: False}
+                        or not any("required training node" in e for e in data["errors"])):
+                    raise RuntimeError(f"{label}: {result.stdout} {result.stderr}")
+                if label == "indirect":
+                    record = data["nodes"][node]
+                    if record["indirect"] is not True or record["resolved_device"] != "mps":
+                        raise RuntimeError(f"lost runtime binding: {record}")
+                print("linked worktree", label, result.returncode)
+
+
 FAKE_JAX = """
 import os
 from types import SimpleNamespace
-case = os.environ["CASE"]
+case = os.environ.get("CASE", "pass")
+assert not {"JAX_PLATFORM_NAME", "XLA_BACKEND"}.intersection(os.environ)
 class Device:
     platform = "gpu"
     device_kind = "synthetic"
 device = Device()
 config = SimpleNamespace(jax_enable_x64=(os.environ["JAX_ENABLE_X64"] == "1") != (case == "precision"))
 def local_devices(backend=None):
+    if backend == "cpu" and case == "unexpected": raise RuntimeError("unexpected device failure")
+    if backend == "cpu" and case == "absent": raise RuntimeError("Unknown backend cpu")
     return [] if backend == "cpu" and case != "cpu" else [device]
 numpy = SimpleNamespace(asarray=float)
 def device_put(x, d): return x
@@ -151,28 +243,46 @@ def check_companion(scripts, root):
     Path("jax.py").write_text(FAKE_JAX)
     Path(".gitignore").write_text("target/\n__pycache__/\n")
     Path(TARGET).write_text(
-        "import os, pytest\ncase = os.environ['CASE']\n"
-        "@pytest.mark.xfail(case == 'xfail', reason='fixture')\ndef test_cuda_only():\n"
+        "import os, pytest\ncase = os.environ.get('CASE', 'pass')\n"
+        "@pytest.mark.xfail(case == 'xfail', reason='fixture')\n"
+        "@pytest.mark.parametrize('value', [1, 2])\ndef test_cuda_only(value):\n"
         "    if case == 'skip': pytest.skip('CUDA unavailable')\n"
         "    assert case != 'xfail'\n"
         "def test_future(): pass\ntest_future.__test__ = case != 'hidden'\n"
     )
     Path("tests/conftest.py").write_text(
         "import os\ndef pytest_collection_modifyitems(config, items):\n"
-        "    if os.environ['CASE'] == 'deselect': config.hook.pytest_deselected(items=[items.pop()])"
+        "    if os.environ.get('CASE', 'pass') == 'deselect': config.hook.pytest_deselected(items=[items.pop()])"
     )
-    subprocess.run(["git", "init", "-q"], check=True)
-    subprocess.run(["git", "add", "."], check=True)
-    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
-                    "commit", "--no-gpg-sign", "-qm", "fixture"], check=True)
+    init_fixture()
+    alias = Path("target/alias")
+    alias.parent.mkdir()
+    alias.symlink_to(Path.cwd(), target_is_directory=True)
+    with patch("subprocess.check_output", return_value=str(alias.absolute())):
+        expect_rejection(check_report_path, alias / TARGET)
+        check_report_path(alias / "target/report.json")
+    cmd = [sys.executable, str(scripts / "require_jax_cuda_tests.py")]
+    invalid = subprocess.run([*cmd, "--child", "0"], text=True, capture_output=True)
+    if invalid.returncode != 2 or "--child requires --output" not in invalid.stderr:
+        raise RuntimeError(invalid.stderr)
+    Path("dirty").touch()
+    result = subprocess.run(cmd, text=True, capture_output=True)
+    summary, = Path("target/required-archive").glob("*/summary.json")
+    if (result.returncode != 1 or "dirty checkout" not in result.stderr
+            or json.loads(summary.read_text())["stages"] or list(summary.parent.glob("x64-*"))):
+        raise RuntimeError(f"dirty checkout did not stop before launch: {result.stderr}")
+    Path("dirty").unlink()
+    print("companion paths, child guard and dirty checkout")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     for case, reason in (("skip", "unexpected skip"), ("xfail", "unexpected xfail"),
                          ("deselect", "deselected:"), ("hidden", "missing definition"),
-                         ("cpu", "cpu_count"), ("precision", "expected CUDA-only"), ("pass", "")):
+                         ("cpu", "cpu_count"), ("precision", "expected CUDA-only"),
+                         ("unexpected", "unexpected device failure"), ("absent", ""), ("pass", "")):
         directory = Path("target", case)
         result = subprocess.run(
             [sys.executable, str(scripts / "require_jax_cuda_tests.py"), "--report-dir", str(directory)],
-            env=dict(os.environ, PYTHONPATH=str(root), CASE=case), text=True, capture_output=True,
+            env=dict(os.environ, PYTHONPATH=str(root), CASE=case, JAX_PLATFORM_NAME="cpu",
+                     XLA_BACKEND="cpu"), text=True, capture_output=True,
         )
         summary, = directory.glob("*/summary.json")
         data = json.loads(summary.read_text())
@@ -186,6 +296,32 @@ def check_companion(scripts, root):
     expect_rejection(verify_jax_cuda_report, dict(data, dirty=True), sha)
     expect_rejection(verify_jax_cuda_report, data, "wrong")
     expect_rejection(verify_jax_cuda_report, dict(data, stages={"0": data["stages"]["0"]}), sha)
+    expect_rejection(verify_jax_cuda_report, dict(data, exit=False), sha)
+    for key, value in (("exit", False), ("pytest_exit", False), ("extension", ""),
+                       ("sha256", ""), ("sha256", "b" * 64), ("environment", None)):
+        bad = deepcopy(data)
+        bad["stages"]["0"][key] = value
+        expect_rejection(verify_jax_cuda_report, bad, sha)
+    for field in ("environment", "counts", "phase_counts", "executed", "removed", "bare"):
+        bad = deepcopy(data)
+        stage = bad["stages"]["0"]
+        nodes = stage["nodes"]
+        if field == "environment":
+            stage[field]["cpu_count"] = False
+        elif field == "counts":
+            stage[field]["failed"] = False
+        elif field == "phase_counts":
+            stage[field]["setup"]["failed"] = False
+        elif field == "executed":
+            next(iter(nodes.values()))["executed"] = False
+        elif field == "removed":
+            del nodes[f"{TARGET}::test_cuda_only[1]"]
+            recount(stage)
+        else:
+            stage["nodes"] = {k.partition("[")[0]: v for k, v in nodes.items()}
+            recount(stage)
+        expect_rejection(verify_jax_cuda_report, bad, sha)
+    print("companion rejects inconsistent evidence and stripped parameter IDs")
     node = next(iter(data["stages"]["1"]["nodes"].values()))
     node["phases"].pop()
     expect_rejection(verify_jax_cuda_report, data, sha)
@@ -195,9 +331,10 @@ def main():
     scripts = Path(__file__).resolve().parent
     check_definitions(scripts)
     check_training(scripts)
+    check_training_cli(scripts)
     with tempfile.TemporaryDirectory() as root, chdir(root):
         check_companion(scripts, root)
-    probe = "from require_tests import run_suite; raise SystemExit(run_suite('cpu', {}, {}))"
+    probe = "from require_tests import run_suite; raise SystemExit(run_suite('cpu', {}, {}, require_training=False))"
     siblings = "def test_ok(): pass\ndef test_broken(): assert False"
     xpass = "@pytest.mark.xfail\ndef test_new(): pass"
     cases = [
