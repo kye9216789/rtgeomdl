@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import gc
+from threading import Barrier
 from unittest.mock import patch
 import weakref
 
@@ -269,10 +271,13 @@ def test_torch_translation_extreme_and_compile():
     def fn(x):
         return ops.fit_curve_lsq_with_plan(x, plan)
 
-    compiled = torch.compile(fn)
-    with patch.object(ops, "_to_f64_numpy", side_effect=AssertionError("unexpected D2H")):
-        out = compiled(pts)
-        (grad,) = torch.autograd.grad(out.sum(), pts)
+    try:
+        compiled = torch.compile(fn, fullgraph=True)
+        with patch.object(ops, "_to_f64_numpy", side_effect=AssertionError("unexpected D2H")):
+            out = compiled(pts)
+            (grad,) = torch.autograd.grad(out.sum(), pts)
+    finally:
+        torch._dynamo.reset()
     ref_out = fn(pts)
     (ref_grad,) = torch.autograd.grad(ref_out.sum(), pts)
     torch.testing.assert_close(out, ref_out, rtol=1e-12, atol=1e-12)
@@ -628,3 +633,136 @@ for fn, plan, shape in (
         [sys.executable, "-c", probe], check=True,
         env=dict(os.environ, JAX_PLATFORMS="cpu", JAX_NUM_CPU_DEVICES="2"),
     )
+
+
+def _torch_plan(surface, smoothing=0.01):
+    t = np.linspace(0.0, 1.0, 12)
+    k = np.r_[np.zeros(4), 0.5, np.ones(4)]
+    if surface:
+        return rt.SurfaceLsqDiffPlan(t, np.linspace(0.0, 1.0, 9), k, k, 3, 3, 5, 5, smoothing_lambda=smoothing)
+    return rt.CurveLsqDiffPlan(t, k, 3, 5, smoothing_lambda=smoothing)
+
+
+@pytest.mark.parametrize("surface", [False, True], ids=["curve", "surface"])
+def test_torch_concurrent_plan_cache(surface):
+    torch = pytest.importorskip("torch")
+    from rtgeomdl.torch import _device_lsq as lsq
+
+    lookup = lsq._get_surface_operators if surface else lsq._get_curve_operator
+    cache = lsq._SURFACE_CACHE if surface else lsq._CURVE_CACHE
+    plan = _torch_plan(surface)
+    ref = weakref.ref(plan)
+    barrier = Barrier(8)
+
+    def get(i):
+        dtype = torch.float64 if i % 2 else torch.float32
+        barrier.wait(timeout=10)
+        return lookup(plan, torch.device("cpu"), dtype)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(get, range(8)))
+    assert len(cache[plan].devices) == 2
+    for i, (op, mask, pinned) in enumerate(results):
+        expected, expected_mask, expected_pins = results[i % 2]
+        assert op is expected and mask is expected_mask and pinned == expected_pins
+        assert (op[0] if surface else op).dtype == (torch.float64 if i % 2 else torch.float32)
+    del plan
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=[pytest.mark.requires_capability("mps"), pytest.mark.mps_parity]),
+    pytest.param("cuda", marks=pytest.mark.requires_capability("cuda")),
+])
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("surface", [False, True], ids=["curve", "surface"])
+def test_torch_fixed_plan_fullgraph(device, backend, surface):
+    torch = pytest.importorskip("torch")
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from rtgeomdl.torch import ops_project_fit as ops
+
+    fit = ops.fit_surface_lsq_with_plan if surface else ops.fit_curve_lsq_with_plan
+    plan = _torch_plan(surface)
+    shape = (12, 9, 2) if surface else (12, 2)
+    dtype = torch.float32 if device == "mps" else torch.float64
+    try:
+        compiled = torch.compile(fit, backend=backend, fullgraph=True)
+        for batch in (2, 0):
+            x = torch.arange(batch * np.prod(shape), device=device, dtype=dtype).reshape(batch, *shape)
+            x = x.sin().requires_grad_()
+            expected = fit(x, plan)
+            with patch.object(ops, "_to_f64_numpy", side_effect=AssertionError("unexpected D2H")):
+                actual = compiled(x, plan)
+                grad, = torch.autograd.grad(actual.square().sum(), x, create_graph=True)
+            reference, = torch.autograd.grad(expected.square().sum(), x, create_graph=True)
+            tol = 0.0
+            if backend == "inductor":
+                tol = 1e-12 if dtype == torch.float64 else 1e-5
+            torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+            torch.testing.assert_close(grad, reference, rtol=tol, atol=tol)
+            assert grad.requires_grad
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("surface", [False, True], ids=["curve", "surface"])
+def test_torch_cold_fullgraph_plan_identity(surface):
+    torch = pytest.importorskip("torch")
+    import rtgeomdl.torch as rtt
+
+    fit = rtt.fit_surface_lsq_with_plan if surface else rtt.fit_curve_lsq_with_plan
+    shape = (12, 9, 2) if surface else (12, 2)
+    x = torch.arange(np.prod(shape), dtype=torch.float64).reshape(shape).sin().requires_grad_()
+    try:
+        compiled = torch.compile(fit, backend="aot_eager", fullgraph=True)
+        for plan in (_torch_plan(surface), _torch_plan(surface, 1.0)):
+            actual = compiled(x, plan)
+            expected = fit(x, plan)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x),
+                rtol=0, atol=0,
+            )
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=[pytest.mark.requires_capability("mps"), pytest.mark.mps_parity]),
+    pytest.param("cuda", marks=pytest.mark.requires_capability("cuda")),
+])
+@pytest.mark.parametrize("surface", [False, True], ids=["curve", "surface"])
+def test_torch_fullgraph_plan_gc_during_compile(device, surface):
+    torch = pytest.importorskip("torch")
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from rtgeomdl.torch import ops_project_fit as ops
+
+    fit = ops.fit_surface_lsq_with_plan if surface else ops.fit_curve_lsq_with_plan
+    shape = (12, 9, 2) if surface else (12, 2)
+    x = torch.arange(np.prod(shape), device=device, dtype=torch.float32).reshape(shape).sin()
+    prior = [_torch_plan(surface)]
+    ref = weakref.ref(prior[0])
+    fit(x, prior[0])
+
+    def release_prior(graph, inputs):
+        prior.clear()
+        gc.collect()
+        return graph.forward
+
+    try:
+        compiled = torch.compile(fit, backend=release_prior, fullgraph=True)
+        for plan in (_torch_plan(surface, 0.1), _torch_plan(surface, 1.0)):
+            expected = fit(x, plan)
+            torch.testing.assert_close(compiled(x, plan), expected, rtol=0, atol=0)
+            assert ref() is None
+    finally:
+        torch._dynamo.reset()

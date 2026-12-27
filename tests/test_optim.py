@@ -448,7 +448,7 @@ def test_optim_validation_errors() -> None:
 
 
 @pytest.mark.requires_capability("mps")
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
 @pytest.mark.mps_parity
 def test_optim_mps_parity() -> None:
     knots = _clamped_uniform_knots(10, 3)
@@ -496,7 +496,7 @@ def test_optim_mps_parity() -> None:
 
 
 @pytest.mark.requires_capability("cuda")
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_optim_cuda_graph_bit_exact_with_out_of_box_project() -> None:
     knots = _clamped_uniform_knots(10, 3)
     bounds = ropt.ConvexHullBounds(
@@ -988,12 +988,21 @@ def test_optim_r2_atomic_apply_load_state_sync_fp16_alm_and_unclamped_knots() ->
             torch.use_deterministic_algorithms(prev_det)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
+_DEVICES = [
+    "cpu",
+    pytest.param("mps", marks=[
+        pytest.mark.requires_capability("mps"),
+        pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable"),
+    ]),
+    pytest.param("cuda", marks=[
+        pytest.mark.requires_capability("cuda"),
+        pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
+    ]),
+]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_translated_polynomial_derivative_bounds(device: str) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
-    if device == "mps" and not torch.backends.mps.is_available():
-        pytest.skip("MPS not available")
     knots = [0.0] * 4 + [0.3, 0.7] + [1.0] * 4
     bounds = ropt.ConvexHullBounds(
         knots, 3, [-2e4], [2e4], [0.0], [0.0], j_max=[16.9], dtype=torch.float32, device=device
@@ -1085,11 +1094,7 @@ def test_alm_diagnostics_mixed_after_iterations() -> None:
     assert info["diagnostics"]["feasible"].tolist() == [True, False]
 
 
-@pytest.mark.parametrize("device", [
-    "cpu",
-    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")),
-    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")),
-])
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("tol", [
     1 - 2**-24, 1 - 2**-26, math.nextafter(1.0, 0.0), 1.0,
     math.nextafter(1.0, math.inf), 1 + 2**-23, 1e100,
@@ -1154,14 +1159,7 @@ def test_rational_arithmetic_masks_nonfinite_operands_and_overflow() -> None:
             assert grad[:3].tolist() == [0.0] * 3
 
 
-_SESSION_DEVICES = ["cpu"]
-if torch.backends.mps.is_available():
-    _SESSION_DEVICES.append("mps")
-if torch.cuda.is_available():
-    _SESSION_DEVICES.append("cuda")
-
-
-@pytest.mark.parametrize("device", _SESSION_DEVICES)
+@pytest.mark.parametrize("device", _DEVICES)
 def test_alm_session_independent_replays(device):
     obstacle = torch.tensor([-10.0], device=device)
     a = torch.tensor([[9.0, 7.0], [float("nan"), 0.0]], device=device)
@@ -1228,7 +1226,7 @@ def test_alm_session_validation_projection_and_empty():
     assert empty.replay(x[:0], compute_diagnostics=True)[1]["diagnostics"]["finite"].numel() == 0
 
 
-@pytest.mark.parametrize("device", _SESSION_DEVICES)
+@pytest.mark.parametrize("device", _DEVICES)
 def test_bounds_warm_buffers_and_dense_session_safety(device, monkeypatch):
     # One cubic rational Bezier span. Exercise snapshot promotion even on MPS.
     bounds = ropt.ConvexHullBounds(
@@ -1376,7 +1374,7 @@ def test_safe_broadcast_gradcheck_and_no_grad(name):
         assert (grad[~ok] == 0).all()
 
 
-@pytest.mark.parametrize("device", _SESSION_DEVICES)
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("margin", [False, True])
 def test_combined_bounds_broadcast_and_gradients(device, margin):
     b = ropt.ConvexHullBounds(
@@ -1425,3 +1423,217 @@ def test_combined_bounds_gradcheck_and_weight_only_axes():
             bounds.smoothness_energy(cp.float(), 2.),
         )
         torch.testing.assert_close(got, expected)
+
+
+def _assert_fullgraph(fn, inputs, backend):
+    def evaluate(f):
+        outputs = f(*inputs)
+        loss = sum(v.sum() for v in torch.utils._pytree.tree_leaves(outputs))
+        return outputs, torch.autograd.grad(loss, inputs)
+
+    try:
+        expected = evaluate(fn)
+        actual = evaluate(torch.compile(fn, backend=backend, fullgraph=True))
+        torch.testing.assert_close(actual, expected)
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_bounds_fullgraph(device, backend, rational, scaled):
+    dtype = torch.float32 if device == "mps" else torch.float64
+    bounds = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(5, 3), 3, [-2.], [2.], [3.], [7.], j_max=[10.],
+        device=device, dtype=torch.float32,
+    )
+    bounds.warm_buffers(device, dtype)
+    inputs = [torch.arange(10, device=device, dtype=dtype).cos().reshape(2, 5, 1).requires_grad_()]
+    if scaled:
+        inputs.append(torch.tensor([1.2, 2.3], device=device, dtype=dtype, requires_grad=True))
+    if rational:
+        inputs.append(torch.tensor([1., 1.1, .92, .95, 1.03], device=device, dtype=dtype, requires_grad=True))
+
+    def evaluate(cp, *args):
+        duration = args[0] if scaled else 1.0
+        weights = args[-1] if rational else None
+        return (
+            bounds.derivative_ctrlpts(cp, duration),
+            bounds.smoothness_energy(cp, duration),
+            bounds.violations(cp, duration, weights),
+            bounds.violations_and_energy(cp, duration, weights),
+        )
+
+    _assert_fullgraph(evaluate, inputs, backend)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_fit_layer_bounds_fullgraph(device, backend):
+    import rtgeomdl as rt
+
+    dtype = torch.float32 if device == "mps" else torch.float64
+    knots = _clamped_uniform_knots(5, 3)
+    plan = rt.CurveLsqDiffPlan(np.linspace(0., 1., 12), knots, 3, 5)
+    layer = rtt.NurbsCurveLayer(
+        knots, 3, np.linspace(0., 1., 5), deriv_order=2, device=device, dtype=dtype,
+    )
+    bounds = ropt.ConvexHullBounds(knots, 3, [-2.], [2.], [3.], [7.], device=device, dtype=dtype)
+    x = torch.arange(24, device=device, dtype=dtype).cos().reshape(2, 12, 1).requires_grad_()
+
+    def pipeline(points):
+        cp = rtt.fit_curve_lsq_with_plan(points, plan)
+        samples = layer(cp)
+        return samples, bounds.violations_and_energy(samples[..., 0, :])
+
+    _assert_fullgraph(pipeline, (x,), backend)
+
+
+def test_safe_square_mask_and_higher_derivatives():
+    square = ropt.bounds._safe_square
+    x = torch.tensor([0., -2., 3.5], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda a: square(a)[0], (x,))
+    assert torch.autograd.gradgradcheck(lambda a: square(a)[0], (x,))
+    bad = torch.tensor([1e308, float("nan"), float("inf")], dtype=x.dtype, requires_grad=True)
+    val, ok = square(bad)
+    assert not ok.any()
+    assert torch.equal(val, torch.zeros_like(val))
+    grad, = torch.autograd.grad(val, bad, torch.full_like(val, float("nan")))
+    assert torch.equal(grad, torch.zeros_like(grad))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+def test_bounds_changing_duration_fullgraph(device, backend):
+    dtype = torch.float32 if device == "mps" else torch.float64
+    b = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(5, 3), 3, [-2.], [2.], [3.], [7.], j_max=[10.],
+        device=device, dtype=dtype,
+    )
+    p = torch.arange(5, device=device, dtype=dtype).cos()[:, None]
+    w = torch.tensor([1., 1.1, .92, .95, 1.03], device=device, dtype=dtype)
+    try:
+        compiled = torch.compile(b.violations_and_energy, backend=backend, fullgraph=True)
+        for t in (1., 2., p.new_tensor(1.25), 3., 2, 4):
+            torch.testing.assert_close(compiled(p, t, w), b.violations_and_energy(p, t, w))
+        for t in (0., -1., math.inf, -math.inf, math.nan):
+            with pytest.raises(ValueError):
+                b.violations_and_energy(p, t, w)
+            with pytest.raises((ValueError, torch._dynamo.exc.Unsupported), match="duration|Observed exception"):
+                compiled(p, t, w)
+            tensor = p.new_tensor(t)
+            actual = compiled(p, tensor, w)
+            torch.testing.assert_close(actual, b.violations_and_energy(p, tensor, w), equal_nan=True)
+            assert all(((actual[0][k] > 0) | actual[0][k].isnan()).all() for k in ("vel", "acc", "jerk"))
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_weight_span_inductor(device):
+    dtype = torch.float32 if device == "mps" else torch.float64
+    b = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(5, 3), 3, [-2.], [2.], [3.], [7.], device=device, dtype=dtype,
+    )
+    p = torch.zeros((5, 1), device=device, dtype=dtype)
+    info = torch.finfo(dtype)
+    w = torch.tensor(
+        [[1., 1.1, .92, .95, 1.03], [info.tiny, 1., 1., 1., info.max]]
+        + [[bad, 1., 1., 1., 1.] for bad in (0., -0., -1., math.inf, math.nan)],
+        device=device, dtype=dtype, requires_grad=True,
+    )
+
+    def span(weights):
+        return b.violations(p, 1., weights, rational_safety_margin=False)["w_span"]
+
+    try:
+        actual = torch.compile(span, backend="inductor", fullgraph=True)(w)
+        expected = w.new_tensor([
+            math.log(1.1 / .92) - .25, math.log(info.max) - math.log(info.tiny) - .25,
+            1., 1., 2., math.inf, math.nan,
+        ])
+        torch.testing.assert_close(actual.flatten(), expected, equal_nan=True)
+        grad, = torch.autograd.grad(actual[:2].sum(), w)
+        torch.testing.assert_close(grad[:2], w.new_tensor([
+            [0., 1 / 1.1, -1 / .92, 0., 0.], [-1 / info.tiny, 0., 0., 0., 1 / info.max],
+        ]))
+        if device == "cpu":
+            def step(weights):
+                return b.violations(p, 1., weights, rational_safety_margin=False)["w_step"]
+
+            for fn in (span, step):
+                assert torch.autograd.gradcheck(fn, (w[:1],))
+                assert torch.autograd.gradgradcheck(fn, (w[:1],))
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_weight_log_precision(device):
+    b = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(5, 3), 3, [-2.], [2.], [3.], [7.], device=device, dtype=torch.float32,
+    )
+    p = torch.zeros((5, 1), device=device, dtype=torch.float32)
+    rows = []
+    for scale in (1e30, 1e-30):
+        rows.extend([
+            [scale * math.exp(i * .250002 / 4) for i in range(5)],
+            [scale * (1 + i * 5e-7) for i in range(5)],
+            [scale * math.exp(i * .080002) for i in range(5)],
+        ])
+    info = torch.finfo(p.dtype)
+    rows.append([info.tiny, 1., 1., 1., info.max])
+    w = p.new_tensor(rows, requires_grad=True)
+    ref = w.detach().cpu().double()
+    span = (ref[:, -1] / ref[:, 0]).log() - .25
+    step = (ref[:, 1:] / ref[:, :-1]).log() - .08
+
+    def evaluate(weights):
+        out = b.violations(p, 1., weights, rational_safety_margin=False)
+        return out["w_span"].flatten(), out["w_step"]
+
+    try:
+        for fn in (evaluate, torch.compile(evaluate, backend="inductor", fullgraph=True)):
+            actual, adjacent = fn(w)
+            torch.testing.assert_close(actual[:-1].cpu().double(), span[:-1], atol=1e-7, rtol=0)
+            torch.testing.assert_close(adjacent[:-1].cpu().double(), step[:-1], atol=1e-7, rtol=0)
+            torch.testing.assert_close(actual[-1].cpu().double(), span[-1], atol=1e-5, rtol=1e-7)
+            torch.testing.assert_close(adjacent[-1].cpu().double(), step[-1], atol=1e-5, rtol=1e-7)
+            for loss in (actual.sum(), adjacent.sum()):
+                grad, = torch.autograd.grad(loss, w, retain_graph=True)
+                expected = w.new_tensor([[-1., 0., 0., 0., 1.]]).expand_as(w)
+                torch.testing.assert_close((w * grad)[:-1], expected[:-1], atol=5e-7, rtol=5e-7)
+                assert torch.isfinite(grad[-1]).all()
+                torch.testing.assert_close(grad[-1, 0], w.new_tensor(-1 / info.tiny))
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_weight_log_upper_gradient(device):
+    b = ropt.ConvexHullBounds(
+        _clamped_uniform_knots(5, 3), 3, [-2.], [2.], [3.], [7.], device=device, dtype=torch.float32,
+    )
+    p = torch.zeros((5, 1), device=device, dtype=torch.float32)
+    tiny = torch.finfo(p.dtype).tiny
+    highs = (1.25, 2., 3., 3.99, 4., 5.)
+    w = p.new_tensor(
+        [[tiny, high, 1., 1., 1.] for high in highs] + [[1e-35, 1e-20, 2e-35, 3e-35, 4e-35]],
+        requires_grad=True,
+    )
+    seed = p.new_tensor([1.] * len(highs) + [1e-25])
+    expected = p.new_tensor([1 / high for high in highs] + [1e-5])
+
+    def evaluate(weights):
+        out = b.violations(p, 1., weights, rational_safety_margin=False)
+        return out["w_span"][:, 0], out["w_step"][:, 0]
+
+    try:
+        for fn in (evaluate, torch.compile(evaluate, backend="inductor", fullgraph=True)):
+            for value in fn(w):
+                grad, = torch.autograd.grad(value, w, seed, retain_graph=True)
+                torch.testing.assert_close(grad[:, 1], expected, rtol=2e-6, atol=0)
+    finally:
+        torch._dynamo.reset()

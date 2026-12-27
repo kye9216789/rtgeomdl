@@ -14,14 +14,13 @@ from rtgeomdl.torch._common import _accum_dtype, _is_functorch_tensor, _promote_
 from rtgeomdl.torch._layer_policy import _is_compiling
 
 MAX_OPERATOR_BYTES = 64 * 1024 * 1024
-_MISSING = object()
 
 
 @dataclass
 class _PlanCache:
-    host: Any = _MISSING
-    mask: np.ndarray | None = None
-    pinned: Any = None
+    host: Any
+    mask: np.ndarray | None
+    pinned: Any
     devices: dict[tuple[torch.device, torch.dtype], Any] = field(default_factory=dict)
 
 
@@ -105,17 +104,24 @@ def _get_curve_operator(
         mask_np = _curve_active_mask(host_op, pinned)
         return _upload_operator(host_op, device, dtype), _upload_mask(mask_np, device), pinned
 
+    return _populate_curve_operator(plan, device, dtype)
+
+
+@torch.compiler.assume_constant_result
+def _populate_curve_operator(
+    plan: CurveLsqDiffPlan,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[Tensor, Tensor, tuple[bool, bool]] | None:
     key = (device, dtype)
     with _CACHE_LOCK:
         entry = _CURVE_CACHE.get(plan)
         if entry is None:
-            entry = _PlanCache()
+            host = plan._operator_matrix(MAX_OPERATOR_BYTES)
+            pinned = plan._pinned_rows()
+            mask = None if host is None else _curve_active_mask(host, pinned)
+            entry = _PlanCache(host, mask, pinned)
             _CURVE_CACHE[plan] = entry
-        if entry.host is _MISSING:
-            entry.host = plan._operator_matrix(max_bytes)
-            entry.pinned = plan._pinned_rows()
-            if entry.host is not None:
-                entry.mask = _curve_active_mask(entry.host, entry.pinned)
         if entry.host is None or entry.mask is None:
             return None
         cached = entry.devices.get(key)
@@ -130,7 +136,7 @@ def _get_curve_operator(
     uploaded_mask = _upload_mask(mask_np, device)
     if _can_cache_device_tensor(uploaded) and _can_cache_device_tensor(uploaded_mask):
         with _CACHE_LOCK:
-            entry.devices.setdefault(key, (uploaded, uploaded_mask))
+            uploaded, uploaded_mask = entry.devices.setdefault(key, (uploaded, uploaded_mask))
     return uploaded, uploaded_mask, pinned
 
 
@@ -155,17 +161,24 @@ def _get_surface_operators(
             pinned,
         )
 
+    return _populate_surface_operators(plan, device, dtype)
+
+
+@torch.compiler.assume_constant_result
+def _populate_surface_operators(
+    plan: SurfaceLsqDiffPlan,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[tuple[Tensor, Tensor], Tensor, tuple[tuple[bool, bool], tuple[bool, bool]]] | None:
     key = (device, dtype)
     with _CACHE_LOCK:
         entry = _SURFACE_CACHE.get(plan)
         if entry is None:
-            entry = _PlanCache()
+            host = plan._operator_matrices(MAX_OPERATOR_BYTES)
+            pinned = plan._pinned_rows()
+            mask = None if host is None else _surface_active_mask(*host, pinned)
+            entry = _PlanCache(host, mask, pinned)
             _SURFACE_CACHE[plan] = entry
-        if entry.host is _MISSING:
-            entry.host = plan._operator_matrices(max_axis_bytes)
-            entry.pinned = plan._pinned_rows()
-            if entry.host is not None:
-                entry.mask = _surface_active_mask(entry.host[0], entry.host[1], entry.pinned)
         if entry.host is None or entry.mask is None:
             return None
         cached = entry.devices.get(key)
@@ -179,14 +192,15 @@ def _get_surface_operators(
     op_u = _upload_operator(op_u_np, device, dtype)
     op_v = _upload_operator(op_v_np, device, dtype)
     uploaded_mask = _upload_mask(mask_np, device)
+    ops = (op_u, op_v)
     if (
         _can_cache_device_tensor(op_u)
         and _can_cache_device_tensor(op_v)
         and _can_cache_device_tensor(uploaded_mask)
     ):
         with _CACHE_LOCK:
-            entry.devices.setdefault(key, ((op_u, op_v), uploaded_mask))
-    return (op_u, op_v), uploaded_mask, pinned
+            ops, uploaded_mask = entry.devices.setdefault(key, (ops, uploaded_mask))
+    return ops, uploaded_mask, pinned
 
 
 def _center_scale_curve(x: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:

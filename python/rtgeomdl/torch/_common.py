@@ -14,6 +14,11 @@ from rtgeomdl._diff_common import (
 )
 from rtgeomdl.interop import hodograph_matrix as _interop_hodograph_matrix
 
+try:
+    from torch.compiler import is_compiling as _is_compiling
+except ImportError:
+    from torch._dynamo import is_compiling as _is_compiling
+
 _DENSE_BASIS_MAX_CTRL_F32 = 256
 # The measured CPU crossover for 256 controls and three jet rows is near
 # 768 samples. Bound the automatic dense buffer to 2.25 MiB in FP32.
@@ -326,7 +331,7 @@ def _is_mps_deterministic(dev: torch.device) -> bool:
 
 
 def _is_functorch_tensor(tensor: Tensor) -> bool:
-    if torch.compiler.is_compiling():
+    if _is_compiling():
         return bool(
             torch._C._functorch.peek_interpreter_stack() is not None
             or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None

@@ -233,6 +233,22 @@ def make_curve_eval_fn(
     return eval_fn
 
 
+def _surface_rows(
+    u: np.ndarray, v: np.ndarray, grid: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    pu, pv = u.max(axis=1), v.max(axis=1)
+    eu = (pu == 1.0) & (np.count_nonzero(u, axis=1) == 1)
+    ev = (pv == 1.0) & (np.count_nonzero(v, axis=1) == 1)
+    if grid:
+        return (
+            np.flatnonzero(eu), np.flatnonzero(ev),
+            np.flatnonzero((pu > 0.98) & ~eu), np.flatnonzero((pv > 0.98) & ~ev),
+        )
+    i = j = np.flatnonzero(pu * pv > 0.98)
+    exact = eu[i] & ev[j]
+    return i[exact], j[exact], i[~exact], j[~exact]
+
+
 def make_surface_eval_fn(
     knots_u: npt.ArrayLike,
     knots_v: npt.ArrayLike,
@@ -264,6 +280,78 @@ def make_surface_eval_fn(
     if not dense:
         u_indices = _fixed_array(u_idx_np, axis_size=nu)
         v_indices = _fixed_array(v_idx_np, axis_size=nv)
+
+    u, v = u_vals_np[:, 0], v_vals_np[:, 0]
+    a, b, i, j = _surface_rows(u, v, is_grid)
+    exact_u = _fixed_array(u_idx_np[a, u[a].argmax(1)], axis_size=nu)
+    exact_v = _fixed_array(v_idx_np[b, v[b].argmax(1)], axis_size=nv)
+    width = u.shape[1] * v.shape[1]
+    count = mu * mv if is_grid else mu
+    if is_grid:
+        ru, rv = np.concatenate((a, i)), np.concatenate((b, j))
+        rows_u, rows_v = _fixed_array(ru, axis_size=mu), _fixed_array(rv, axis_size=mv)
+        local_u = _fixed_array(u_idx_np[ru], axis_size=nu)
+        local_v = _fixed_array(v_idx_np[rv], axis_size=nv)
+        basis_u, basis_v = _fixed_array(u[ru]), _fixed_array(v[rv])
+        shared = np.unique(u_idx_np[ru, 0]).size == np.unique(v_idx_np[rv, 0]).size == 1
+    else:
+        local_u = _fixed_array(np.repeat(u_idx_np[i], v.shape[1], axis=1), axis_size=nu)
+        local_v = _fixed_array(np.tile(v_idx_np[j], (1, u.shape[1])), axis_size=nv)
+        local_basis = _fixed_array((u[i, :, None] * v[j, None, :]).reshape(i.size, width))
+        merge_rows = _fixed_array(np.concatenate((a, i)), axis_size=count)
+
+    def _local_quotient(points: jax.Array, w: jax.Array, basis: jax.Array) -> jax.Array:
+        magnitude = jax.lax.stop_gradient(jnp.abs(w[..., 0]))
+        weighted = basis * jax.lax.stop_gradient(w[..., 0])
+        choice = jnp.argmax(weighted, axis=-1)
+        detached = jax.lax.stop_gradient(points)
+        origin = jnp.take_along_axis(detached, choice[..., None, None], axis=-2)
+        mass = jnp.sum(jnp.abs(weighted), axis=-1, keepdims=True)
+        basis = jnp.where(magnitude > mass, jnp.abs(weighted) / mass, basis)
+        extreme = jnp.abs(detached) > jnp.finfo(points.dtype).max / 8
+        boost = jnp.where(jnp.any(extreme, axis=(-2, -1), keepdims=True), 4, 1).astype(points.dtype)
+        scale = boost * boost
+        origin = origin / scale
+        w = w / jnp.maximum(magnitude, mass)[..., None] * boost
+        homog = jnp.concatenate([(points / scale - origin) * w, w], axis=-1)
+        out = _einsum("...mk,...mkd->...md", basis, homog)
+        return (out[..., :-1] / out[..., -1:] + origin[..., 0, :]) * scale[..., 0, :]
+
+    def _grid_anchors(ctrl: jax.Array, weights: jax.Array):
+        if not ru.size or not rv.size:
+            return None, None
+        rows, cols = rows_u(ctrl), rows_v(ctrl)
+        if count > np.iinfo(np.int32).max:
+            if not jax.config.jax_enable_x64:
+                raise OverflowError("surface grid requires 64-bit JAX indexing")
+            rows, cols = rows.astype(jnp.int64), cols.astype(jnp.int64)
+        values, indices = [], []
+        if a.size and b.size:
+            exact = ctrl[..., exact_u(ctrl)[:, None], exact_v(ctrl), :]
+            exact = exact.reshape(*ctrl.shape[:-3], a.size * b.size, ctrl.shape[-1])
+            if a.size * b.size == count:
+                return exact, None
+            values.append(exact)
+            indices.append((rows[:a.size, None] * mv + cols[:b.size]).reshape(-1))
+        bu, bv = basis_u(ctrl), basis_v(ctrl)
+        ui, vi = local_u(ctrl), local_v(ctrl)
+        tile = max(1, 65_536 // width)
+        for lo, hi, left in ((a.size, ru.size, 0), (0, a.size, b.size)):
+            n = rv.size - left
+            size = (hi - lo) * n
+            for offset in range(0, size, tile):
+                pair = jnp.arange(offset, min(size, offset + tile), dtype=rows.dtype)
+                r, c = lo + pair // n, left + pair % n
+                basis = (bu[r, :, None] * bv[c, None, :]).reshape(pair.size, width)
+                if shared:
+                    ix, iy = ui[:1, :, None], vi[:1, None, :]
+                else:
+                    ix, iy = ui[r, :, None], vi[c, None, :]
+                points = ctrl[..., ix, iy, :].reshape(*ctrl.shape[:-3], ix.shape[0], width, ctrl.shape[-1])
+                w = weights[..., ix, iy, :].reshape(*weights.shape[:-3], ix.shape[0], width, 1)
+                values.append(_local_quotient(points, w, basis))
+                indices.append(rows[r] * mv + cols[c])
+        return jnp.concatenate(values, axis=-2), jnp.concatenate(indices)
 
     def _contract(field: jax.Array) -> jax.Array:
         u_val, v_val = u_basis(field), v_basis(field)
@@ -310,8 +398,36 @@ def make_surface_eval_fn(
             dim = ctrl_b.shape[-1]
             out_shape = (*batch_shape, mu, mv, dim) if is_grid else (*batch_shape, mu, dim)
             return jnp.empty(out_shape, dtype=ret_dtype)
-        homog = jnp.concatenate([ctrl_b * w_b, w_b], axis=-1)
-        out_h = _contract(homog)
-        return (out_h[..., :-1] / out_h[..., -1:]).astype(ret_dtype)
+        if is_grid:
+            local, merge = _grid_anchors(ctrl_b, w_b)
+        else:
+            local = None
+            merge = merge_rows(ctrl_b)
+            if a.size:
+                local = ctrl_b[..., exact_u(ctrl_b), exact_v(ctrl_b), :]
+            if i.size:
+                rows, cols = local_u(ctrl_b), local_v(ctrl_b)
+                near = _local_quotient(
+                    ctrl_b[..., rows, cols, :], w_b[..., rows, cols, :], local_basis(ctrl_b)
+                )
+                local = near if local is None else jnp.concatenate((local, near), axis=-2)
+        flat_shape = (*ctrl_b.shape[:-3], count, ctrl_b.shape[-1])
+        if local is not None and merge is None:
+            return local.reshape(*ctrl_b.shape[:-3], mu, mv, ctrl_b.shape[-1]).astype(ret_dtype)
+        if local is not None and local.shape[-2] == count:
+            result = jnp.empty(flat_shape, dtype=acc_dtype)
+        else:
+            points = ctrl_b.reshape(*ctrl_b.shape[:-3], nu * nv, ctrl_b.shape[-1])
+            origin = _curve_box_origin(points)
+            safe = jnp.all(jnp.isfinite(jax.lax.stop_gradient(points) - origin), axis=-2, keepdims=True)
+            origin = jnp.where(safe, origin, 0.0)
+            homog = jnp.concatenate([(ctrl_b - origin[..., None, :]) * w_b, w_b], axis=-1)
+            out = _contract(homog).reshape(*flat_shape[:-1], ctrl_b.shape[-1] + 1)
+            result = out[..., :-1] / out[..., -1:] + origin
+        if local is not None:
+            result = result.at[..., merge, :].set(local, unique_indices=True)
+        if is_grid:
+            result = result.reshape(*ctrl_b.shape[:-3], mu, mv, ctrl_b.shape[-1])
+        return result.astype(ret_dtype)
 
     return eval_fn
