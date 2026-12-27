@@ -44,15 +44,17 @@ from rtgeomdl.jax._device_project import (
 
 
 def _prepare_projection_targets(
-    targets: jax.Array, *inputs: jax.Array | None
+    targets: jax.Array, ctrlpts: jax.Array, *inputs: jax.Array | None, surface: bool
 ) -> tuple[jax.Array, jax.Array | None]:
-    traced = any(isinstance(x, jax.core.Tracer) for x in (targets, *inputs))
+    traced = any(isinstance(x, jax.core.Tracer) for x in (targets, ctrlpts, *inputs))
     if not traced and isinstance(targets, np.ndarray):
         _check_concrete_array_host(targets, "target_point")
         return targets, None
     valid = jnp.all(jnp.isfinite(targets), axis=-1)
     if traced or isinstance(valid, jax.core.Tracer):
-        return jnp.where(valid[..., None], targets, 0.0), valid
+        p0 = ctrlpts[..., 0, 0, :] if surface else ctrlpts[..., 0, :]
+        anchor = jax.lax.stop_gradient(jnp.where(jnp.isfinite(p0), p0, 0.0))
+        return jnp.where(valid[..., None], targets, anchor[..., None, :]), valid
     if not bool(jnp.all(valid)):
         raise NurbsError("non-finite value encountered in target_point")
     return targets, None
@@ -152,7 +154,9 @@ def _project_curve_impl(
             if init_traced is not None
             else (None if init_static is None else jnp.asarray(init_static, dtype=out_dtype))
         )
-        targets, valid = _prepare_projection_targets(targets, ctrlpts, weights, init_traced)
+        targets, valid = _prepare_projection_targets(
+            targets, ctrlpts, weights, init_traced, surface=False
+        )
         result = _project_curve_device(
             targets,
             ctrlpts,
@@ -560,7 +564,7 @@ def _project_surface_impl(
                 (weights, "weights"),
             )
         )
-        targets, valid = _prepare_projection_targets(targets, ctrlpts, weights)
+        targets, valid = _prepare_projection_targets(targets, ctrlpts, weights, surface=True)
         result = _project_surface_device(
             targets,
             ctrlpts,
