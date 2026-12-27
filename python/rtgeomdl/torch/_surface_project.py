@@ -840,7 +840,7 @@ def _solve_uv_chunk(
         width = _MAX_TRIAL_PATCH_ELEMENTS // max(1, patch_size * x.shape[0])
         if width > 1:
             trials = torch.arange(max_ls - 1, device=x.device, dtype=torch.int32)
-            alphas = torch.exp2(-(trials.to(x.dtype) + 1))
+            alphas = (1 << (trials + 1)).to(x.dtype).reciprocal()
             for start in range(0, max_ls - 1, width):
                 alpha_batch = alphas[start:start + width]
                 ids = batch_ids if shared_geom else batch_ids.repeat_interleave(alpha_batch.numel())

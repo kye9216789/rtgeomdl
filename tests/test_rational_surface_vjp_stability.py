@@ -514,7 +514,9 @@ def test_clustered_anchor_dominance(device, contrast, monkeypatch):
     w[1, 0] = contrast
     if contrast == 1e30:
         w[0, 0] = 1e-30
-    layer = NurbsSurfaceLayer(*args, grid=True, device=device, dtype=torch.float32)
+    layer = NurbsSurfaceLayer(
+        *args, grid=True, device=device, dtype=torch.float32, validate_weights=device == "mps"
+    )
     a, b = (torch.tensor(z, device=device, requires_grad=True) for z in (p, w))
     seed = torch.zeros((len(u), len(v), 3), device=device)
     seed[-1, -1] = torch.tensor(g[0, 0], device=device)
@@ -539,3 +541,33 @@ def test_clustered_anchor_dominance(device, contrast, monkeypatch):
     expected = reference((*args[:4], u[-1:], v[-1:]), p, w, g[:1, :1])
     for value, ref in zip((actual[0][-1:, -1:], *actual[1:]), expected, strict=True):
         np.testing.assert_allclose(value.detach().cpu().numpy(), ref, atol=1.16e-6 * np.max(abs(ref)), rtol=0)
+
+
+@pytest.mark.parametrize("device", [MPS, CUDA])
+@pytest.mark.parametrize("extreme", [False, True])
+def test_clustered_surface_no_host_scalar(device, extreme):
+    torch = torch_device(device)
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from rtgeomdl.torch import NurbsSurfaceLayer
+
+    class CountScalars(TorchDispatchMode):
+        calls = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten._local_scalar_dense.default:
+                self.calls += 1
+            return func(*args, **(kwargs or {}))
+
+    s = np.linspace(0, 0.001, 97)
+    layer = NurbsSurfaceLayer(
+        KINK, KINK, 3, 3, s, s, device=device, dtype=torch.float32, validate_weights=False
+    )
+    p, w, _ = inputs()
+    if extreme:
+        w[0, 0], w[1, 0] = 1e-30, 1e30
+    a, b = (torch.tensor(z, device=device, requires_grad=True) for z in (p, w))
+    with CountScalars() as forward:
+        y = layer(a, b)
+    with CountScalars() as backward:
+        torch.autograd.grad(y.sum(), (a, b))
+    assert (forward.calls, backward.calls) == (0, 0)

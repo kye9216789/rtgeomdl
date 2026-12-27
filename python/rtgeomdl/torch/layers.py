@@ -1328,6 +1328,7 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
             not self._runs_u or not self._runs_v
             or self.u_dense is None or self.v_dense is None
             or ctrl.device.type not in ("cpu", "mps")
+            or (ctrl.device.type == "mps" and not self.validate_weights)
             or _is_compiling() or _is_functorch_tensor(ctrl) or _is_functorch_tensor(w)
         ):
             return False

@@ -1072,3 +1072,34 @@ def test_mps_surface_trial_batches(monkeypatch):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
         torch.set_deterministic_debug_mode(mode)
+
+
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
+@pytest.mark.parametrize("waviness", [0.35, 1.55])
+def test_mps_backtracking_matches_sequential_halving(waviness, monkeypatch):
+    from rtgeomdl.torch import _surface_project as sp
+
+    ku, kv, p, w = _build_surface(
+        3, 3, 8, 8, rational=True, dtype=F32, device="mps", waviness=waviness
+    )
+    targets = [[0.5872915, 2.2289877, 0.5036487]]
+    if waviness > 1:
+        targets = np.random.default_rng(363).uniform(
+            [-0.3, -0.3, -0.75], [2.3, 2.3, 0.75], (128, 3)
+        )
+    x = torch.tensor(targets, dtype=F32, device="mps", requires_grad=True)
+
+    def solve():
+        out, grads = _run_op(x, p, w, ku, kv, 3, 3, squared=False, distance_only=False)
+        return tuple(t.detach().cpu().view(torch.int32) for t in (*out, *grads))
+
+    mode = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(True)
+        actual = solve()
+        monkeypatch.setattr(sp, "_MAX_TRIAL_PATCH_ELEMENTS", 0)
+        expected = solve()
+    finally:
+        torch.set_deterministic_debug_mode(mode)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
