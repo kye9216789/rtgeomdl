@@ -1046,3 +1046,29 @@ def test_mps_deterministic_surface_backward(distance_only, rational, count):
         assert got.device.type == "mps"
         torch.testing.assert_close(got, ref, atol=1e-6, rtol=0)
         torch.testing.assert_close(got, again, atol=0, rtol=0)
+
+
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
+def test_mps_surface_trial_batches(monkeypatch):
+    from rtgeomdl.torch import _surface_project as sp
+
+    ku, kv, ctrl, w = _build_surface(3, 3, 8, 8, rational=True, dtype=F32, device="mps")
+    x = _region_targets(F32, "mps")["interior"].requires_grad_()
+    p = torch.stack((ctrl, ctrl + 0.08))
+    weights = torch.stack((w, w.flip(0)))
+    targets = torch.stack((x, x + 0.1))
+
+    def solve(limit):
+        monkeypatch.setattr(sp, "_MAX_TRIAL_PATCH_ELEMENTS", limit)
+        return _run_op(targets, p, weights, ku, kv, 3, 3, squared=False, distance_only=False)
+
+    mode = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(True)
+        expected = solve(0)
+        for width in (3, 11):
+            actual = solve(width * targets.numel() * 4 * 16)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        torch.set_deterministic_debug_mode(mode)

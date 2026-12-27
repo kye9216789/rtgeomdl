@@ -702,6 +702,17 @@ class NurbsCurveLayer(_FixedBasisLayer):
         return result + torch.nn.functional.pad(origin.unsqueeze(-2), (0, 0, 0, self.deriv_order))
 
 
+def _anchor_runs(
+    rows: np.ndarray, indices: np.ndarray, basis: np.ndarray, exact: int,
+) -> list[tuple[int, int, int]]:
+    dominant = indices[rows, basis[rows].argmax(1)]
+    cuts = np.flatnonzero(np.diff(dominant)) + 1
+    if cuts.size > 7:
+        return []
+    bounds = sorted({0, exact, rows.size, *cuts.tolist()})
+    return [(a, b, int(dominant[a])) for a, b in zip(bounds, bounds[1:])]
+
+
 def _surface_rows(
     u: np.ndarray, v: np.ndarray, grid: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -836,6 +847,14 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
             self._candidate_u = ui[self._surface_indices["rows_u"], 0].tolist()
             self._candidate_v = vi[self._surface_indices["rows_v"], 0].tolist()
             self._shared_patch = len(set(self._candidate_u)) == len(set(self._candidate_v)) == 1
+            self._runs_u: list[tuple[int, int, int]] = []
+            self._runs_v: list[tuple[int, int, int]] = []
+            count = len(self._candidate_u) * len(self._candidate_v) - a.size * b.size
+            if count >= 4096 and self.num_ctrlpts_u * self.num_ctrlpts_v <= 256:
+                self._runs_u = _anchor_runs(self._surface_indices["rows_u"], ui, u, a.size)
+                self._runs_v = _anchor_runs(self._surface_indices["rows_v"], vi, v, b.size)
+                if count < 1024 * len(self._runs_u) * len(self._runs_v):
+                    self._runs_u, self._runs_v = [], []
         else:
             nv = self.num_ctrlpts_v
             exact = exact_u * nv + exact_v
@@ -1303,6 +1322,44 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
         basis = (u[:, :, None] * v[:, None, :]).flatten(1)
         return (field.flatten(-3, -2)[..., cols, :] * basis[..., None]).sum(-2)
 
+    def _can_factor_anchors(self, ctrl: Tensor, w: Tensor) -> bool:
+        """Each peak exceeds .98², so even fourfold contrast preserves its dominance."""
+        if (
+            not self._runs_u or not self._runs_v
+            or self.u_dense is None or self.v_dense is None
+            or ctrl.device.type not in ("cpu", "mps")
+            or _is_compiling() or _is_functorch_tensor(ctrl) or _is_functorch_tensor(w)
+        ):
+            return False
+        weights = w.detach()
+        safe = ((weights >= 0.5) & (weights <= 2.0)).all()
+        return bool(safe & (ctrl.detach().abs() <= torch.finfo(ctrl.dtype).max / 16).all())
+
+    def _factored_anchors(
+        self, ctrl: Tensor, w: Tensor, ru: Tensor, rv: Tensor, guard: bool,
+        values: list[Tensor], indices: list[Tensor],
+    ) -> tuple[Tensor, Tensor]:
+        u = _select_buf(self, self.u_dense, "_u_dense_f64", ctrl.device, ctrl.dtype).index_select(0, ru)
+        v = _select_buf(self, self.v_dense, "_v_dense_f64", ctrl.device, ctrl.dtype).index_select(0, rv)
+        for a, b, i in self._runs_u:
+            for c, d, j in self._runs_v:
+                if b <= len(self._exact_u) and d <= len(self._exact_v):
+                    continue
+                origin = ctrl[..., i:i + 1, j:j + 1, :].detach()
+                scaled = w / w[..., i:i + 1, j:j + 1, :].detach()
+                field = torch.cat([(ctrl - origin) * scaled, scaled], -1)
+                if self.num_ctrlpts_u * (d - c) <= (b - a) * self.num_ctrlpts_v:
+                    tmp = _matmul_left2d_no_autocast(v[c:d], field, guard)
+                    out = _matmul_left2d_no_autocast(u[a:b], tmp.flatten(-2), guard)
+                    out = out.unflatten(-1, (d - c, field.shape[-1]))
+                else:
+                    tmp = _matmul_left2d_no_autocast(u[a:b], field.flatten(-2), guard)
+                    tmp = tmp.unflatten(-1, (self.num_ctrlpts_v, field.shape[-1]))
+                    out = _matmul_left2d_no_autocast(v[c:d], tmp, guard)
+                values.append((out[..., :-1] / out[..., -1:] + origin).flatten(-3, -2))
+                indices.append((ru[a:b, None] * self.num_samples_v + rv[c:d]).flatten())
+        return torch.cat(values, -2), torch.cat(indices)
+
     def _grid_anchors(
         self, ctrl: Tensor, w: Tensor, guard_autocast: bool,
     ) -> tuple[Tensor | None, Tensor | None]:
@@ -1328,6 +1385,8 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
             indices.append((ru[:eu, None] * self.num_samples_v + rv[:ev]).flatten())
             if eu == ru.numel() and ev == rv.numel():
                 return values[0], indices[0]
+        if self._can_factor_anchors(ctrl, w):
+            return self._factored_anchors(ctrl, w, ru, rv, guard_autocast, values, indices)
         u = _select_buf(self, self.u_vals, "_u_vals_f64", dev, ctrl.dtype)
         v = _select_buf(self, self.v_vals, "_v_vals_f64", dev, ctrl.dtype)
         ui, vi = self.u_indices.to(dev), self.v_indices.to(dev)
