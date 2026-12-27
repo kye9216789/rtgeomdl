@@ -702,7 +702,31 @@ class NurbsCurveLayer(_FixedBasisLayer):
         return result + torch.nn.functional.pad(origin.unsqueeze(-2), (0, 0, 0, self.deriv_order))
 
 
+def _surface_rows(
+    u: np.ndarray, v: np.ndarray, grid: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    pu, pv = u.max(axis=1), v.max(axis=1)
+    eu = (pu == 1.0) & (np.count_nonzero(u, axis=1) == 1)
+    ev = (pv == 1.0) & (np.count_nonzero(v, axis=1) == 1)
+    if grid:
+        return (
+            np.flatnonzero(eu), np.flatnonzero(ev),
+            np.flatnonzero((pu > 0.98) & ~eu), np.flatnonzero((pv > 0.98) & ~ev),
+        )
+    i = j = np.flatnonzero(pu * pv > 0.98)
+    exact = eu[i] & ev[j]
+    return i[exact], j[exact], i[~exact], j[~exact]
+
+
 class NurbsSurfaceLayer(_FixedBasisLayer):
+    rows_u: Tensor
+    rows_v: Tensor
+    exact_u: Tensor
+    exact_v: Tensor
+    exact_controls: Tensor
+    anchor_controls: Tensor
+    anchor_basis: Tensor
+    merge_indices: Tensor
     _scatter_basis: Tensor | None
     _scatter_windows: Tensor | None
     _scatter_order: Tensor | None
@@ -786,6 +810,7 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
             _buffer_from_numpy(self._v_vals_f64, eff_dev, buf_dtype),
             persistent=False,
         )
+        self._install_surface_rows(eff_dev, buf_dtype)
         self._install_grid_plans(self.u_vals.device, buf_dtype)
 
         self.register_buffer("_scatter_basis", None, persistent=False)
@@ -793,6 +818,42 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
         self.register_buffer("_scatter_order", None, persistent=False)
         if not self.grid:
             self._install_scatter_basis()
+
+    def _install_surface_rows(self, dev: torch.device, dtype: torch.dtype) -> None:
+        u, v = self._u_vals_f64, self._v_vals_f64
+        ui, vi = self._u_indices_np, self._v_indices_np
+        a, b, i, j = _surface_rows(u, v, self.grid)
+        self._sample_count = self.num_samples_u * (self.num_samples_v if self.grid else 1)
+        self._u_starts = ui[:, 0].tolist()
+        self._v_starts = vi[:, 0].tolist()
+        exact_u, exact_v = ui[a, u[a].argmax(1)], vi[b, v[b].argmax(1)]
+        if self.grid:
+            self._surface_indices = {
+                "exact_u": exact_u, "exact_v": exact_v,
+                "rows_u": np.concatenate((a, i)), "rows_v": np.concatenate((b, j)),
+            }
+            self._exact_u, self._exact_v = exact_u.tolist(), exact_v.tolist()
+            self._candidate_u = ui[self._surface_indices["rows_u"], 0].tolist()
+            self._candidate_v = vi[self._surface_indices["rows_v"], 0].tolist()
+            self._shared_patch = len(set(self._candidate_u)) == len(set(self._candidate_v)) == 1
+        else:
+            nv = self.num_ctrlpts_v
+            exact = exact_u * nv + exact_v
+            columns = ui[i, :, None] * nv + vi[j, None, :]
+            width = u.shape[1] * v.shape[1]
+            self._anchor_basis_f64 = (u[i, :, None] * v[j, None, :]).reshape(i.size, width)
+            self._exact_flat = exact.tolist()
+            self._anchor_starts = list(zip(ui[i, 0].tolist(), vi[j, 0].tolist(), strict=True))
+            self._surface_indices = {
+                "exact_controls": exact,
+                "anchor_controls": columns.reshape(i.size, width),
+                "merge_indices": np.concatenate((a, i)),
+            }
+            self.register_buffer(
+                "anchor_basis", _buffer_from_numpy(self._anchor_basis_f64, dev, dtype), persistent=False
+            )
+        for name, indices in self._surface_indices.items():
+            self.register_buffer(name, _buffer_from_numpy(indices, dev), persistent=False)
 
     def _install_scatter_basis(self) -> None:
         # Keep the original workload bounds and rebuild from FP64 on moves.
@@ -944,7 +1005,12 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
         if dev.type != "meta" and self.u_vals.dtype != new_plan_dtype:
             self.u_vals = _buffer_from_numpy(self._u_vals_f64, dev, new_plan_dtype)
             self.v_vals = _buffer_from_numpy(self._v_vals_f64, dev, new_plan_dtype)
+        for name, indices in self._surface_indices.items():
+            setattr(self, name, _restore_int_buffer(getattr(self, name), indices))
         if not self.grid:
+            self.anchor_basis = _restore_plan_buffer(
+                self.anchor_basis, self._anchor_basis_f64, new_plan_dtype
+            )
             self._install_scatter_basis()
             return self
         if (
@@ -1164,6 +1230,180 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
             return torch.einsum("ma,mb,...mabd->...md", u_val, v_val, gath)
         return _ScatteredSurfaceChunkedFwd.apply(field, u_val, v_val, flat_idx)
 
+    def _stack_surface_patches(self, field: Tensor, starts: list[tuple[int, int]]) -> Tensor:
+        return torch.stack([
+            field[..., i:i + self.degree_u + 1, j:j + self.degree_v + 1, :].flatten(-3, -2)
+            for i, j in starts
+        ], -3)
+
+    def _anchor_surface(self, ctrl: Tensor, weights: Tensor, guard_autocast: bool) -> Tensor:
+        basis = _select_buf(self, self.anchor_basis, "_anchor_basis_f64", ctrl.device, ctrl.dtype)
+        if _is_mps_deterministic(ctrl.device):
+            points = self._stack_surface_patches(ctrl, self._anchor_starts)
+            w = self._stack_surface_patches(weights, self._anchor_starts)
+        else:
+            columns = self.anchor_controls.to(device=ctrl.device)
+            points = ctrl.flatten(-3, -2)[..., columns, :]
+            w = weights.flatten(-3, -2)[..., columns, :]
+        return self._local_quotient(points, w, basis, guard_autocast)
+
+    @staticmethod
+    def _local_quotient(points: Tensor, w: Tensor, basis: Tensor, guard_autocast: bool) -> Tensor:
+        magnitude = w.detach()[..., 0].abs()
+        weighted = basis * w.detach()[..., 0]
+        choice = weighted.argmax(-1, keepdim=True)
+        patch = points.detach().expand(*choice.shape[:-1], *points.shape[-2:])
+        origin = patch.gather(-2, choice.unsqueeze(-1).expand(*choice.shape, points.shape[-1]))
+        mass = weighted.abs().sum(-1, keepdim=True)
+        basis = torch.where(magnitude > mass, weighted.abs() / mass, basis)
+        extreme = points.detach().abs() > torch.finfo(points.dtype).max / 8
+        boost = torch.where(extreme.any(-1, True).any(-2, True), 4.0, 1.0).to(points.dtype)
+        scale = boost * boost
+        origin = origin / scale
+        w = w / torch.maximum(magnitude, mass).unsqueeze(-1) * boost
+        homog = torch.cat([(points / scale - origin) * w, w], dim=-1)
+        if _is_compiling() or _is_functorch_tensor(homog):
+            out = (basis.unsqueeze(-1) * homog).sum(-2)
+        else:
+            batch = basis.expand(*homog.shape[:-1]).reshape(-1, 1, basis.shape[-1])
+            field = homog.flatten(0, -3)
+            product = _AnchorBmm.apply(batch, field) if guard_autocast else torch.bmm(batch, field)
+            out = product.reshape(*homog.shape[:-2], homog.shape[-1])
+        return (out[..., :-1] / out[..., -1:] + origin.squeeze(-2)) * scale.squeeze(-2)
+
+    def _transformed_surface(self, field: Tensor) -> Tensor:
+        u = _select_buf(self, self.u_vals, "_u_vals_f64", field.device, field.dtype)
+        v = _select_buf(self, self.v_vals, "_v_vals_f64", field.device, field.dtype)
+        ui = self.u_indices.to(device=field.device)
+        vi = self.v_indices.to(device=field.device)
+        deterministic = _is_mps_deterministic(field.device) and self._sample_count > 0
+        if self.grid:
+            v_first = self.num_samples_u * self.num_ctrlpts_v > self.num_ctrlpts_u * self.num_samples_v
+            if v_first:
+                field = field.transpose(-3, -2)
+                u, v, ui, vi = v, u, vi, ui
+            if deterministic:
+                first, second = (self._v_starts, self._u_starts) if v_first else (self._u_starts, self._v_starts)
+                rows = torch.stack([field[..., i:i + u.shape[1], :, :] for i in first], -4)
+            else:
+                rows = field[..., ui, :, :]
+            tmp = (rows * u[..., None, None]).sum(-3)
+            if deterministic:
+                cols = torch.stack([tmp[..., j:j + v.shape[1], :] for j in second], -3)
+            else:
+                cols = tmp[..., vi, :]
+            out = (cols * v[..., None]).sum(-2)
+            return out.transpose(-3, -2) if v_first else out
+        if deterministic:
+            starts = list(zip(self._u_starts, self._v_starts, strict=True))
+            patches = self._stack_surface_patches(field, starts)
+            basis = (u[:, :, None] * v[:, None, :]).flatten(1)
+            return (patches * basis[..., None]).sum(-2)
+        cols = (ui[:, :, None] * self.num_ctrlpts_v + vi[:, None, :]).flatten(1)
+        basis = (u[:, :, None] * v[:, None, :]).flatten(1)
+        return (field.flatten(-3, -2)[..., cols, :] * basis[..., None]).sum(-2)
+
+    def _grid_anchors(
+        self, ctrl: Tensor, w: Tensor, guard_autocast: bool,
+    ) -> tuple[Tensor | None, Tensor | None]:
+        dev = ctrl.device
+        ru, rv = self.rows_u.to(dev), self.rows_v.to(dev)
+        if not ru.numel() or not rv.numel():
+            return None, None
+        eu, ev = len(self._exact_u), len(self._exact_v)
+        deterministic = _is_mps_deterministic(dev)
+        values, indices = [], []
+        if eu and ev:
+            if deterministic and eu * self.num_ctrlpts_v <= self.num_ctrlpts_u * ev:
+                rows = torch.stack([ctrl[..., i, :, :] for i in self._exact_u], -3)
+                exact = torch.stack([rows[..., j, :] for j in self._exact_v], -2)
+            elif deterministic:
+                cols = torch.stack([ctrl[..., j, :] for j in self._exact_v], -2)
+                exact = torch.stack([cols[..., i, :, :] for i in self._exact_u], -3)
+            else:
+                exact = ctrl[..., self.exact_u.to(dev)[:, None], self.exact_v.to(dev), :]
+            if eu * ev == self._sample_count:
+                return (exact + w[..., :1, :1, :] * 0.0).flatten(-3, -2), None
+            values.append(exact.flatten(-3, -2))
+            indices.append((ru[:eu, None] * self.num_samples_v + rv[:ev]).flatten())
+            if eu == ru.numel() and ev == rv.numel():
+                return values[0], indices[0]
+        u = _select_buf(self, self.u_vals, "_u_vals_f64", dev, ctrl.dtype)
+        v = _select_buf(self, self.v_vals, "_v_vals_f64", dev, ctrl.dtype)
+        ui, vi = self.u_indices.to(dev), self.v_indices.to(dev)
+        width = u.shape[1] * v.shape[1]
+        tile = max(1, 65_536 // width)
+        for lo, hi, left in ((eu, ru.numel(), 0), (0, eu, ev)):
+            n = rv.numel() - left
+            count = (hi - lo) * n
+            for offset in range(0, count, tile):
+                stop = min(count, offset + tile)
+                pair = torch.arange(offset, stop, device=dev)
+                a, b = ru[lo + pair // n], rv[left + pair % n]
+                basis = (u[a, :, None] * v[b, None, :]).flatten(1)
+                if self._shared_patch:
+                    i, j = self._candidate_u[0], self._candidate_v[0]
+                    patch = (..., slice(i, i + u.shape[1]), slice(j, j + v.shape[1]), slice(None))
+                    points = ctrl[patch].flatten(-3, -2).unsqueeze(-3)
+                    weights = w[patch].flatten(-3, -2).unsqueeze(-3)
+                elif deterministic:
+                    starts = [(self._candidate_u[lo + k // n], self._candidate_v[left + k % n])
+                              for k in range(offset, stop)]
+                    points = self._stack_surface_patches(ctrl, starts)
+                    weights = self._stack_surface_patches(w, starts)
+                else:
+                    columns = (ui[a, :, None] * self.num_ctrlpts_v + vi[b, None, :]).flatten(1)
+                    points = ctrl.flatten(-3, -2)[..., columns, :]
+                    weights = w.flatten(-3, -2)[..., columns, :]
+                values.append(self._local_quotient(points, weights, basis, guard_autocast))
+                indices.append(a * self.num_samples_v + b)
+        return torch.cat(values, -2), torch.cat(indices)
+
+    def _rational_surface(self, ctrl: Tensor, w: Tensor, guard_autocast: bool) -> Tensor:
+        if self.grid:
+            local, merge = self._grid_anchors(ctrl, w, guard_autocast)
+        else:
+            local = self._scatter_anchors(ctrl, w, guard_autocast)
+            merge = self.merge_indices.to(ctrl.device)
+        if local is not None and local.shape[-2] == self._sample_count:
+            result = local if merge is None else torch.empty_like(local).index_copy(-2, merge, local)
+        else:
+            points = ctrl.flatten(-3, -2)
+            origin = _safe_curve_origin(points, _curve_box_origin(points))
+            homog = torch.cat([(ctrl - origin.unsqueeze(-2)) * w, w], dim=-1)
+            if guard_autocast and (_is_compiling() or _is_functorch_tensor(homog)):
+                out = self._transformed_surface(homog)
+            else:
+                out = self._contract_tensor(homog, guard_autocast)
+            result = out[..., :-1] / out[..., -1:] + (origin.unsqueeze(-2) if self.grid else origin)
+            if local is None:
+                return result
+            if self.grid:
+                result = result.flatten(-3, -2)
+            assert merge is not None
+            if _is_compiling() or _is_functorch_tensor(result):
+                result = result.index_copy(-2, merge, local)
+            else:
+                result.index_copy_(-2, merge, local)
+        if self.grid:
+            return result.unflatten(-2, (self.num_samples_u, self.num_samples_v))
+        return result
+
+    def _scatter_anchors(self, ctrl: Tensor, w: Tensor, guard_autocast: bool) -> Tensor | None:
+        local = None
+        if self._exact_flat:
+            flat = ctrl.flatten(-3, -2)
+            if _is_mps_deterministic(ctrl.device):
+                local = torch.stack([flat[..., i, :] for i in self._exact_flat], -2)
+            else:
+                local = flat.index_select(-2, self.exact_controls.to(device=ctrl.device))
+        if self._anchor_starts:
+            near = self._anchor_surface(ctrl, w, guard_autocast)
+            local = near if local is None else torch.cat((local, near), -2)
+        if local is not None and not self._anchor_starts and local.shape[-2] == self._sample_count:
+            return local + w[..., :1, 0, :] * 0.0
+        return local
+
     def forward(self, ctrlpts: Tensor, weights: Tensor | None = None) -> Tensor:
         dev = ctrlpts.device
         if dev.type in ("cpu", "cuda", "mps") and torch.is_autocast_enabled(dev.type):
@@ -1198,7 +1438,5 @@ class NurbsSurfaceLayer(_FixedBasisLayer):
         w_w = weights if weights.dtype == acc_dtype else weights.to(dtype=acc_dtype)
         w_exp = _normalize_weights_torch(w_w, (-2, -1)).unsqueeze(-1)
         ctrl_b, w_b = _broadcast_ctrl_and_weight(ctrl_w, w_exp, 3)
-        homog = torch.cat([ctrl_b * w_b, w_b], dim=-1)
-        out_h = self._contract_tensor(homog, guard_autocast)
-        res = out_h[..., :-1] / out_h[..., -1:]
+        res = self._rational_surface(ctrl_b, w_b, guard_autocast)
         return res if res.dtype == ret_dtype else res.to(dtype=ret_dtype)
