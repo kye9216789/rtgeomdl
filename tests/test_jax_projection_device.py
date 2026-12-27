@@ -892,3 +892,57 @@ def test_nonfinite_projection_targets_eager_and_jit(surface):
             np.testing.assert_allclose(param[::2], expected[:, i], atol=tol, rtol=0)
         np.testing.assert_allclose(points[::2], expected, atol=tol, rtol=0)
         np.testing.assert_allclose(dist[::2], np.linalg.norm(finite - expected, axis=1), atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("surface", [False, True])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize("distance_only,squared", [(False, False), (True, False), (True, True)])
+def test_projection_invalid_row_isolation(surface, rational, distance_only, squared, monkeypatch):
+    k = np.array([0., 0., 1., 1.])
+    p = jnp.array([[[0., 0., 0.], [0., 1., 0.]], [[1., 0., 0.], [1., 1., 0.]]])
+    w = jnp.array([[1., 1.2], [.8, 1.1]])
+    if not surface:
+        p, w = p[:, 0], w[:, 0]
+    geometry = (p, w) if rational else (p,)
+    clean = jnp.array([[.31, .44, .2], [.62, .22, .3]])
+
+    def project(t, c, *weights):
+        if surface:
+            if distance_only:
+                return rtj.project_surface_distance(t, c, k, k, 1, 1, *weights, squared=squared)
+            return rtj.project_surface(t, c, k, k, 1, 1, *weights)
+        if distance_only:
+            return rtj.project_curve_distance(t, c, k, 1, *weights, squared=squared)
+        return rtj.project_curve(t, c, k, 1, *weights)
+
+    def loss(t, *args):
+        out = project(t, *args)
+        return (out if distance_only else out[-1])[0], out
+
+    argnums = tuple(range(1 + len(geometry)))
+    evaluate = jax.jit(jax.value_and_grad(loss, argnums, has_aux=True))
+    _assert_zero_callbacks(evaluate, clean, *geometry)
+    (expected, _), reference = evaluate(clean, *geometry)
+    for bad in (np.nan, np.inf, -np.inf):
+        t = clean.at[1, 1].set(bad)
+        for concrete in (t, np.asarray(t)):
+            with pytest.raises(rt.NurbsError, match="target_point"):
+                project(concrete, *geometry)
+        (value, outputs), grads = evaluate(t, *geometry)
+        for output in jax.tree_util.tree_leaves(outputs):
+            assert np.isnan(np.asarray(output[1])).all()
+        np.testing.assert_array_equal(value, expected)
+        np.testing.assert_array_equal(grads[0][1], 0.)
+        for grad, ref in zip(grads, reference):
+            assert np.isfinite(grad).all()
+            np.testing.assert_array_equal(grad, ref)
+
+    closed = jax.jit(lambda c: project(t, c, *geometry[1:]))(p)
+    for output in jax.tree_util.tree_leaves(closed):
+        assert np.isnan(np.asarray(output[1])).all()
+
+    def forbid_read(arr):
+        pytest.fail("host scalar read during partial vmap")
+
+    monkeypatch.setattr(type(clean), "__bool__", forbid_read)
+    jax.vmap(project, (None, 0) + (None,) * int(rational))(clean, p[None], *geometry[1:])

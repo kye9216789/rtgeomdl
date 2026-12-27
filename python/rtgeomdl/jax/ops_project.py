@@ -43,23 +43,26 @@ from rtgeomdl.jax._device_project import (
 )
 
 
-def _projection_target_mask(targets: jax.Array, distance_only: bool) -> jax.Array | None:
-    if distance_only:
-        return None
-    if isinstance(targets, np.ndarray):
+def _prepare_projection_targets(
+    targets: jax.Array, *inputs: jax.Array | None
+) -> tuple[jax.Array, jax.Array | None]:
+    traced = any(isinstance(x, jax.core.Tracer) for x in (targets, *inputs))
+    if not traced and isinstance(targets, np.ndarray):
         _check_concrete_array_host(targets, "target_point")
-        return None
+        return targets, None
     valid = jnp.all(jnp.isfinite(targets), axis=-1)
-    if isinstance(targets, jax.core.Tracer) or isinstance(valid, jax.core.Tracer):
-        return valid
+    if traced or isinstance(valid, jax.core.Tracer):
+        return jnp.where(valid[..., None], targets, 0.0), valid
     if not bool(jnp.all(valid)):
         raise NurbsError("non-finite value encountered in target_point")
-    return None
+    return targets, None
 
 
 def _mask_projection_rows(result: Any, valid: jax.Array | None) -> Any:
     if valid is None:
         return result
+    if not isinstance(result, tuple):
+        return jnp.where(valid, result, jnp.nan)
     *params, points, dist = result
     return (
         *(jnp.where(valid, value, jnp.nan) for value in params),
@@ -138,7 +141,7 @@ def _project_curve_impl(
     ):
         _check_device_project_args_jax(
             (
-                (targets, "target_point"),
+                (jax.lax.stop_gradient(targets), "target_point"),
                 (ctrlpts, "ctrlpts"),
                 (weights, "weights"),
                 (init_traced, "init_u"),
@@ -149,7 +152,7 @@ def _project_curve_impl(
             if init_traced is not None
             else (None if init_static is None else jnp.asarray(init_static, dtype=out_dtype))
         )
-        valid = _projection_target_mask(targets, distance_only)
+        targets, valid = _prepare_projection_targets(targets, ctrlpts, weights, init_traced)
         result = _project_curve_device(
             targets,
             ctrlpts,
@@ -552,12 +555,12 @@ def _project_surface_impl(
     ):
         _check_device_project_args_jax(
             (
-                (targets, "target_point"),
+                (jax.lax.stop_gradient(targets), "target_point"),
                 (ctrlpts, "ctrlpts"),
                 (weights, "weights"),
             )
         )
-        valid = _projection_target_mask(targets, distance_only)
+        targets, valid = _prepare_projection_targets(targets, ctrlpts, weights)
         result = _project_surface_device(
             targets,
             ctrlpts,

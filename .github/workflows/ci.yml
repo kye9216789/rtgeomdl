@@ -103,8 +103,8 @@ jobs:
         run: |
           uv venv --clear --python 3.12
           uv sync --locked --no-install-project --extra dev
-          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
-          uv pip install "jax[cpu]>=0.4.25"
+          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
+          uv pip install "jax[cpu]>=0.4.38"
       - name: Build release extension
         run: uv run --no-sync maturin develop --release
       - name: Exercise required runner failure modes
