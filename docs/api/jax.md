@@ -1,6 +1,33 @@
 # JAX Bridge (`rtgeomdl.jax`)
 
-Install with `pip install "rtgeomdl[jax]"` (CPU, `jax >= 0.4.25`), or `pip install "rtgeomdl[jax-cuda12]"` / `"rtgeomdl[jax-cuda13]"` for Linux NVIDIA GPUs. See [Differentiable NURBS](../differentiable.md) for `x32`/`x64` notes and tutorials.
+Install with `pip install "rtgeomdl[jax]"` (CPU, `jax >= 0.4.38`), or `pip install "rtgeomdl[jax-cuda12]"` (`jax[cuda12] >= 0.4.38`) / `"rtgeomdl[jax-cuda13]"` (`jax[cuda13] >= 0.8.0`) for Linux NVIDIA GPUs. See [Differentiable NURBS](../differentiable.md) for `x32`/`x64` notes, break-even tables, and tutorials.
+
+---
+
+## JAX Mode & Transform Semantics (`v0.5.0`)
+
+Execution, AD order, invalid-target handling, and callback behavior depend on whether a local CPU backend is visible (`JAX_PLATFORMS=cuda` vs `cuda,cpu` / `cpu`):
+
+| Aspect | `JAX_PLATFORMS=cuda` (CPU-free) | `cuda,cpu` / `cpu` (CPU-enabled) |
+| :--- | :--- | :--- |
+| **Tier 1 fixed layers** (`make_*_eval_fn`) | Pure JAX; **JVP + VJP** (higher-order AD); `0` callbacks | Pure JAX; **JVP + VJP** (higher-order AD); `0` callbacks |
+| **Tier 2 dynamic eval** (`eval_*`) | Supported CPU-free paths: `custom_jvp` + transpose (**JVP + VJP**), invalid outputs masked to `NaN`; `0` callbacks | Checked `custom_vjp` (**reverse-only**; forward AD rejected on all 13 host dynamic calls) with `lax.cond` host fallback (`pure_callback`) |
+| **Tier 2 projection** (`project_*`) | Pure-JAX device-resident (**reverse-only** `custom_vjp`); `0` callbacks on eligible non-empty batches | Pure-JAX device-resident on eligible non-empty batches; ineligible/empty validation uses `pure_callback` |
+| **Invalid target points** (`NaN`/`±Inf`) | Concrete eager calls raise **`NurbsError`**; traced calls (`jit`/`grad`/`vmap`) are **callback-free**, anchoring invalid rows at the first control point (translation-invariant detached anchor) and masking outputs to `NaN` with isolated finite shared control/weight gradients | Concrete eager calls raise **`NurbsError`**; traced calls anchor invalid rows and mask outputs to `NaN` with isolated finite shared gradients |
+| **Tier 2 fixed-plan LSQ** (`fit_*_lsq_with_plan`) | Pure JAX within `64 MiB` per-axis operator cache (`jax.lax.Precision.HIGHEST`, **`custom_jvp`**, JVP + VJP); `0` callbacks; oversized plans require CPU and raise | Pure JAX within `64 MiB` per-axis cache (**`custom_jvp`**, JVP + VJP); oversized `> 64 MiB` plans fall back to host `pure_callback` (`custom_vjp`, reverse-only) |
+| **Auto-fit LSQ** (`fit_*_lsq`) | Unsupported without CPU (raises) | Host `pure_callback`, unbatched, reverse-only `custom_vjp` |
+| **Empty batches** (`B=0` / `N=0`) | Concrete eager validation raises directly; traced validation may raise when a callback backend is required | Concrete eager raises `DomainError`/`NurbsError`; traced validation runs via `jax.debug.callback` and raises `JaxRuntimeError` |
+
+### Reproducible GPU Verification Commands
+
+On Linux with CUDA Torch, Triton, and `jax-cuda12`/`jax-cuda13` installed on a clean checkout:
+
+```bash
+uv run --no-sync python scripts/require_tests.py cuda
+uv run --no-sync python scripts/require_jax_cuda_tests.py
+```
+
+`require_tests.py cuda` forces CPU for JAX fallback tests; the companion `require_jax_cuda_tests.py` runs `tests/test_jax_cuda_only_tier2.py` in fresh processes with `JAX_PLATFORMS=cuda` and `JAX_ENABLE_X64=0` then `1`, rejecting any local CPU device and any skip. Both archive revisioned JSON reports under `target/required-archive/`.
 
 ---
 
@@ -121,11 +148,15 @@ The reverse pass also uses the corresponding strips with U and V exchanged.
 It sums over the opposite sample axis and all broadcast batches.
 
 Other inputs, including samples requiring endpoint snapping, use the CPU
-float64 callback. The fallback validates even when a traced result is unused.
-One out-of-range batch or mapped lane selects the fallback for the whole
-call. Both branches can appear in a compiled graph. Check actual callback
+float64 callback when a local CPU backend is enabled (or mask/reject in
+CPU-free `JAX_PLATFORMS=cuda` mode; see the mode table above). The fallback
+validates even when a traced result is unused. One out-of-range batch or
+mapped lane selects the fallback for the whole call on CPU-enabled paths.
+Both branches can appear in a compiled graph. Check actual callback
 execution and backend transfers separately.
-Dynamic evaluation supports first-order reverse AD only.
+CPU-enabled host dynamic evaluation uses reverse-only `custom_vjp`;
+supported CPU-free dynamic paths use `custom_jvp` and transpose (forward +
+reverse AD).
 
 **Notes**
 

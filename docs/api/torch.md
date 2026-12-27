@@ -1,6 +1,6 @@
 # PyTorch Bridge (`rtgeomdl.torch`)
 
-For these development APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.2`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams and end-to-end training guides.
+For these `v0.5.0` APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.4`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams, break-even tables, and end-to-end training guides.
 
 ---
 
@@ -35,7 +35,7 @@ For these development APIs, install from the source checkout with `pip install "
 For an installed release, use `python -m pip install "rtgeomdl[torch]"`.
 If imports or APIs differ from this page, [check the interpreter and loaded
 extension](../troubleshooting.md#1-installation-fails-or-python-imports-a-different-build).
-The Torch extra requires Torch 2.2 or later. Accelerator availability also
+The Torch extra requires Torch 2.4 or later. Accelerator availability also
 depends on the installed Torch build and host.
 
 | Device | First check | If it fails |
@@ -137,7 +137,7 @@ Evaluate batched B-spline or rational NURBS curves and derivatives `0..deriv_ord
 - `deriv_order : int, default 0` — Highest derivative order $K \ge 0$ to compute.
 - `dtype : torch.dtype, default torch.float64` — Initial buffer dtype (`float16`/`bfloat16` store buffers at `float32` accumulation precision).
 - `device : torch.device or str, optional` — Target device. If `None`, resolves PyTorch's active default device.
-- `validate_weights : bool, default False` — If `True`, checks `w > 0` and finiteness via `torch.aminmax` in eager mode only.
+- `validate_weights : bool, default False` — If `True`, checks `w > 0` and finiteness via `torch.aminmax` in eager mode only (zero-sync default is `False`; on Apple MPS clustered surface grids, passing `True` unlocks the host-checked factored fast path: `3.14 ms` vs `347.58 ms` unchecked on `384²`).
 - `out_dtype : torch.dtype, optional` — Cast forward output to this floating-point dtype (e.g., `torch.float32` for high-order `float16` derivatives).
 - `block_basis : {'auto', True, False}, default 'auto'` — Torch fallback planning preference. Eligible CUDA curves may use Triton first.
 
@@ -423,6 +423,19 @@ inputs, and up to `262,144` total broadcast targets. Ineligible calls,
 compilation (`torch.compile`), and CPU tensors fall back to the native Rust
 solver.
 
+- **Residency & sync note (eager vs CUDA Graph):** Eager public `project_surface`
+  performs one validation scalar sync (`_check_device_ok`, `DtoH=1, sync=1` on
+  CUPTI). Warmed side-stream `torch.cuda.CUDAGraph` replay bypasses that sync
+  and delivers `2.9×–9.5×` speedups vs eager on RTX 4090 (`19.7×` vs `v0.4.1` at
+  `rat N=4096`).
+- **Deterministic Apple MPS support (`v0.5.0`):** Under
+  `torch.use_deterministic_algorithms(True)`, MPS surface projection backward
+  replaces `index_add_` with chunked `scatter_` + `sum`, adding `+11.3%` to
+  `+46.0%` overhead (median `+28.9%` at `poly N=4096`) while matching default
+  outputs identically. Batched MPS backtracking uses exact dyadic halving.
+  For lowest eager latency on Apple Silicon when GPU residency is not required,
+  use CPU (`project_surface` eager MPS runs `301–1,021 ms` on `a4315b55` before
+  the `f474a6a1` batched-backtracking refactor; Metal fusion is deferred to `v0.6`).
 - **CUDA Graph capture & cross-stream cache:** Warm up once eagerly with the
   same `(knots_u, knots_v, degree_u, degree_v, device, work_dtype)` before
   capturing a CUDA Graph; attempting to capture without warmup raises

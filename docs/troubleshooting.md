@@ -107,9 +107,9 @@ Use `validate_weights=True` only in eager debugging or tests.
 
 ## 6. `NotImplementedError: ... create_graph=True is not supported`
 
-**Cause:** All 12 Tier 2 PyTorch functions (`eval_*`, `project_*`, `fit_*_lsq*`) bridge to Rust `float64` VJP kernels and support 1st-order autograd only.
+**Cause:** Oversized `fit_*_lsq_with_plan` host fallbacks (`> 64 MiB` per-axis operator cache) and the other 10 host-bridged / implicit-differentiation Tier 2 PyTorch functions (`eval_*`, `project_*`, `fit_*_lsq`) support 1st-order autograd only.
 
-**Fix:** Use Tier 1 (`NurbsCurveLayer` / `NurbsSurfaceLayer` in PyTorch; `make_curve_eval_fn` / `make_surface_eval_fn` in JAX) for 2nd-order derivatives or Hessian-vector products.
+**Fix:** Use Tier 1 (`NurbsCurveLayer` / `NurbsSurfaceLayer` in PyTorch; `make_curve_eval_fn` / `make_surface_eval_fn` in JAX) for general 2nd-order derivatives or Hessian-vector products, or keep fixed-plan LSQ operators within the `64 MiB` per-axis cache for `create_graph=True`.
 
 ---
 
