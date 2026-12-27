@@ -162,9 +162,13 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: dist
+      - name: Stage only Python distributions
+        run: |
+          mkdir packages
+          cp dist/*.whl dist/*.tar.gz packages/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist
+          packages-dir: packages
 
   publish-crates:
     name: Publish rtgeomdl-core to crates.io
@@ -208,7 +212,19 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: dist
+      - name: Generate and verify distribution checksums
+        run: |
+          cd dist
+          export LC_ALL=C
+          files=(rtgeomdl-*)
+          test "${#files[@]}" -eq 7
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/*
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

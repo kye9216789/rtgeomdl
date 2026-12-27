@@ -2,6 +2,8 @@
 
 Install with `pip install "rtgeomdl[jax]"` (CPU, `jax >= 0.4.38`), or `pip install "rtgeomdl[jax-cuda12]"` (`jax[cuda12] >= 0.4.38`) / `"rtgeomdl[jax-cuda13]"` (`jax[cuda13] >= 0.8.0`) for Linux NVIDIA GPUs. See [Differentiable NURBS](../differentiable.md) for `x32`/`x64` notes, break-even tables, and tutorials.
 
+All three JAX extras install SciPy on their supported platforms for JAX sparse BCOO operators.
+
 ---
 
 ## JAX Mode & Transform Semantics (`v0.5.0`)

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 try:
     import torch as _torch
-except ImportError as exc:
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
     raise ImportError(
         "PyTorch is required to use rtgeomdl.torch; install with `pip install rtgeomdl[torch]`"
     ) from exc

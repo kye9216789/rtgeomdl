@@ -1,4 +1,4 @@
-# rtgeomdl 0.5.0
+# rtgeomdl 0.5.1
 
 Use Python 3.12 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. Check the installed version before running the examples.
 

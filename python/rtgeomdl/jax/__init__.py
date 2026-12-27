@@ -2,14 +2,14 @@ from __future__ import annotations
 
 try:
     import jax as _jax
-    import jax.numpy as _jnp
-    from jax.experimental import sparse as _jsparse
-except ImportError as exc:
+except ModuleNotFoundError as exc:
+    if exc.name not in {"jax", "jaxlib"}:
+        raise
     raise ImportError(
         "JAX is required to use rtgeomdl.jax; install with `pip install rtgeomdl[jax]`"
     ) from exc
 
-del _jax, _jnp, _jsparse
+del _jax
 
 from rtgeomdl.jax._common import (
     basis_matrix_jax_bcoo,

@@ -5,11 +5,13 @@ import copy
 import math
 from pathlib import Path
 import pickle
+import runpy
 import subprocess
 import sys
 import threading
 
 import numpy as np
+import pytest
 
 import rtgeomdl as rg
 
@@ -52,8 +54,24 @@ def _make_rational_surface() -> rg.NurbsSurface:
     )
 
 
+@pytest.mark.parametrize("bridge", ["jax", "torch"])
+def test_bridge_preserves_transitive_import_error(bridge, monkeypatch):
+    original_import = __import__
+    missing = ModuleNotFoundError("No module named 'scipy'", name="scipy")
+
+    def import_bridge(name, *args, **kwargs):
+        if name == bridge:
+            raise missing
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", import_bridge)
+    with pytest.raises(ModuleNotFoundError) as error:
+        runpy.run_path(str(Path(rg.__file__).parent / bridge / "__init__.py"))
+    assert error.value is missing
+
+
 def test_version_and_repr():
-    assert rg.__version__ == "0.5.0"
+    assert rg.__version__ == "0.5.1"
 
     c_bs = _make_nonrational_curve()
     c_rat = _make_rational_curve()
@@ -177,5 +195,5 @@ def test_scope_and_citation_files_exist():
     assert "Oracle-First" in scope_text
 
     citation_text = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    for required_key in ("cff-version: 1.2.0", "title:", "version: \"0.5.0\"", "license: MIT", "repository-code:"):
+    for required_key in ("cff-version: 1.2.0", "title:", "version: \"0.5.1\"", "license: MIT", "repository-code:"):
         assert required_key in citation_text

@@ -1116,12 +1116,15 @@ docs = [
 ]
 jax = [
     { name = "jax" },
+    { name = "scipy" },
 ]
 jax-cuda12 = [
     { name = "jax", extra = ["cuda12"], marker = "sys_platform == 'linux'" },
+    { name = "scipy", marker = "sys_platform == 'linux'" },
 ]
 jax-cuda13 = [
     { name = "jax", extra = ["cuda13"], marker = "sys_platform == 'linux'" },
+    { name = "scipy", marker = "sys_platform == 'linux'" },
 ]
 mesh = [
     { name = "meshio" },
@@ -1147,7 +1150,10 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
+    { name = "scipy", marker = "sys_platform == 'linux' and extra == 'jax-cuda12'", specifier = ">=1.13" },
+    { name = "scipy", marker = "sys_platform == 'linux' and extra == 'jax-cuda13'", specifier = ">=1.13" },
     { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.13" },
+    { name = "scipy", marker = "extra == 'jax'", specifier = ">=1.13" },
     { name = "scipy", marker = "extra == 'scipy'", specifier = ">=1.13" },
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.4" },
     { name = "trimesh", marker = "extra == 'mesh'", specifier = ">=4.0" },
