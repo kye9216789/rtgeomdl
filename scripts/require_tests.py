@@ -59,6 +59,11 @@ SKIPPED = (
     [["setup", "passed"], ["call", "skipped"], ["teardown", "passed"]],
 )
 CAPABILITIES = {"cuda": "cuda_graph", "mps": "mps_parity", "cpu": "cpu"}
+SKIP_REASONS = {
+    "mps": ["MPS unavailable", "MPS not available", "Metal unavailable", "mps unavailable"],
+    "cuda": ["CUDA unavailable", "CUDA not available", "cuda unavailable", "CUDA with Triton unavailable"],
+    "local_checker": ["local design compliance checker not present"],
+}
 
 
 def training_nodes(device, nodes):
@@ -182,8 +187,8 @@ def verify_report(data, expected_sha, device, declared=None):
     if (data.get("revision") != expected_sha or data.get("target_device") != device
             or data.get("device") != device or device not in CAPABILITIES
             or not isinstance(unavailable, dict) or device in unavailable
-            or any(not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons)
-                   for reasons in unavailable.values())):
+            or any(key not in SKIP_REASONS or reasons != SKIP_REASONS[key]
+                   for key, reasons in unavailable.items())):
         raise ValueError("invalid revision, device or unavailable capabilities")
     nodes = verify_nodes(data, declared, unavailable)
     if (not exact_fields(data.get("tests"), nodes)
@@ -297,13 +302,11 @@ def run(device, data, *, require_training=True):
     record_extension(data)
     unavailable = {}
     if not torch.backends.mps.is_available():
-        unavailable["mps"] = ["MPS unavailable", "MPS not available", "Metal unavailable",
-                              "mps unavailable"]
+        unavailable["mps"] = SKIP_REASONS["mps"].copy()
     if not torch.cuda.is_available():
-        unavailable["cuda"] = ["CUDA unavailable", "CUDA not available", "cuda unavailable",
-                               "CUDA with Triton unavailable"]
+        unavailable["cuda"] = SKIP_REASONS["cuda"].copy()
     if not Path("scripts/check_design_compliance.py").exists():
-        unavailable["local_checker"] = ["local design compliance checker not present"]
+        unavailable["local_checker"] = SKIP_REASONS["local_checker"].copy()
     data["unavailable"] = unavailable
     if device in unavailable:
         raise RuntimeError(f"unsupported: {device} unavailable")

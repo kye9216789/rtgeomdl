@@ -9,7 +9,8 @@ import tempfile
 from unittest.mock import patch
 
 from require_tests import (
-    CUDA_TRAINING, TRAINING, check_report_path, node_counts, phase_counts, verify_report,
+    CUDA_TRAINING, SKIP_REASONS, TRAINING, check_report_path, node_counts, phase_counts,
+    training_nodes, verify_report,
 )
 from require_jax_cuda_tests import TARGET, verify_jax_cuda_report
 
@@ -161,7 +162,7 @@ def check_report(data):
     expect_rejection(verify_report, bad, *args)
     for setup in (True, False):
         sample = deepcopy(data)
-        sample["unavailable"] = {"mps": ["MPS unavailable"]}
+        sample["unavailable"] = {"mps": SKIP_REASONS["mps"].copy()}
         parity = sample["nodes"]["tests/test_control.py::test_parity[mps]"]
         parity.update(executed=not setup, skip="MPS unavailable")
         parity["phases"][int(not setup)][1] = "skipped"
@@ -171,6 +172,26 @@ def check_report(data):
         verify_report(sample, *args)
         parity["skip"] = "other"
         expect_rejection(verify_report, sample, *args)
+    self_authorized = deepcopy(data)
+    cpu = self_authorized["nodes"]["tests/test_control.py::test_cpu"]
+    cpu["phases"][1][1] = "skipped"
+    cpu["skip"] = "arbitrary"
+    self_authorized["unavailable"]["cpu"] = ["arbitrary"]
+    recount(self_authorized)
+    expect_rejection(verify_report, self_authorized, *args)
+
+    cuda_custom = deepcopy(data)
+    cuda_custom.update(device="cpu", target_device="cpu",
+                       required_nodes=training_nodes("cpu", cuda_custom["nodes"]))
+    cuda_custom["unavailable"]["cuda"] = SKIP_REASONS["cuda"].copy()
+    skipped = cuda_custom["nodes"][graph]
+    skipped["phases"][1][1] = "skipped"
+    skipped["skip"] = "CUDA unavailable"
+    recount(cuda_custom)
+    verify_report(cuda_custom, "abc", "cpu", declared)
+    skipped["skip"] = "arbitrary"
+    cuda_custom["unavailable"]["cuda"].append("arbitrary")
+    expect_rejection(verify_report, cuda_custom, "abc", "cpu", declared)
     print("report provenance, counts, coverage, inventory and skips")
 
 
@@ -223,7 +244,14 @@ device = Device()
 config = SimpleNamespace(jax_enable_x64=(os.environ["JAX_ENABLE_X64"] == "1") != (case == "precision"))
 def local_devices(backend=None):
     if backend == "cpu" and case == "unexpected": raise RuntimeError("unexpected device failure")
-    if backend == "cpu" and case == "absent": raise RuntimeError("Unknown backend cpu")
+    errors = {
+        "absent": "Unknown backend cpu",
+        "quoted": "Unknown backend 'cpu'",
+        "listed": "Unknown backend cpu. Available backends are [cuda]",
+        "resources": "CPU backend initialization failed: thread resources not available",
+        "wrong_backend": "Unknown backend gpu. Available backends are [cpu]",
+    }
+    if backend == "cpu" and case in errors: raise RuntimeError(errors[case])
     return [] if backend == "cpu" and case != "cpu" else [device]
 numpy = SimpleNamespace(asarray=float)
 def device_put(x, d): return x
@@ -277,7 +305,9 @@ def check_companion(scripts, root):
     for case, reason in (("skip", "unexpected skip"), ("xfail", "unexpected xfail"),
                          ("deselect", "deselected:"), ("hidden", "missing definition"),
                          ("cpu", "cpu_count"), ("precision", "expected CUDA-only"),
-                         ("unexpected", "unexpected device failure"), ("absent", ""), ("pass", "")):
+                         ("unexpected", "unexpected device failure"),
+                         ("resources", "thread resources not available"), ("wrong_backend", "Unknown backend gpu"),
+                         ("absent", ""), ("quoted", ""), ("listed", ""), ("pass", "")):
         directory = Path("target", case)
         result = subprocess.run(
             [sys.executable, str(scripts / "require_jax_cuda_tests.py"), "--report-dir", str(directory)],

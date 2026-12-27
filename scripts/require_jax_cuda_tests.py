@@ -4,6 +4,7 @@ from importlib import metadata
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -62,10 +63,13 @@ def probe(env, mode):
     try:
         env["cpu_count"] = len(jax.local_devices(backend="cpu"))
     except RuntimeError as exc:
-        message = str(exc).lower()
-        if "cpu" not in message or not any(reason in message for reason in (
-            "unknown backend", "no visible", "not in the list of known backends", "not available"
-        )):
+        cpu = "(?:cpu|'cpu'|\"cpu\")"
+        if not re.match(
+            rf"^(?:unknown backend:? {cpu}|no visible {cpu} (?:devices?|backend)|"
+            rf"(?:backend {cpu}|{cpu} backend) (?:is )?"
+            r"(?:not available|unavailable|not in the list of known backends))(?=[ .:]|$)",
+            str(exc), re.IGNORECASE,
+        ):
             raise
         env.update(cpu_count=0, cpu_backend_error=str(exc))
     check_environment(env, mode)
@@ -193,7 +197,7 @@ def run(report_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--collect", choices=MODES, help=argparse.SUPPRESS)
     parser.add_argument("--report-dir", type=Path, default=Path("target/required-archive"))
     parser.add_argument("--verify-report", type=Path)
