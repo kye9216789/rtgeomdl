@@ -2,6 +2,13 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.5.1] - 2026-12-27
+
+### Fixed
+
+- JAX extras now install SciPy for sparse BCOO operators. JAX and PyTorch imports preserve errors from missing transitive dependencies (RTGEOMDL-373).
+- GitHub Releases now include a verified `SHA256SUMS.txt` for the six wheels and source distribution. PyPI receives only distributions (RTGEOMDL-374).
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

@@ -51,7 +51,7 @@
 
 ## Installation
 
-To build **rtgeomdl 0.5.0** from source, use Python 3.12
+To build **rtgeomdl 0.5.1** from source, use Python 3.12
 and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.

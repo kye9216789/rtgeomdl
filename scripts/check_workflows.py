@@ -137,6 +137,27 @@ python scripts/check_release.py --dist dist --rebuilt rebuilt "${args[@]}"''')
     command(verify, '''python -m venv "$RUNNER_TEMP/sdist-smoke"
 "$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install rebuilt/*.whl
 "$RUNNER_TEMP/sdist-smoke/bin/python" -I scripts/smoke_release.py''')
+    github = jobs["github-release"]
+    pypi = jobs["publish-pypi"]
+    for job in (github, pypi):
+        require(action(job, "actions/download-artifact") == {
+            "pattern": "wheels-*", "merge-multiple": True, "path": "dist",
+        }, "publishers must download the verified distributions")
+    command(github, '''cd dist
+export LC_ALL=C
+files=(rtgeomdl-*)
+test "${#files[@]}" -eq 7
+sha256sum "${files[@]}" > SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt''')
+    assets = action(github, "softprops/action-gh-release")
+    require(assets.get("fail_on_unmatched_files") is True and
+            assets.get("files", "").splitlines() == [
+                "dist/*.whl", "dist/*.tar.gz", "dist/SHA256SUMS.txt",
+            ], "GitHub Release must include checksums")
+    command(pypi, '''mkdir packages
+cp dist/*.whl dist/*.tar.gz packages/''')
+    require(action(pypi, "pypa/gh-action-pypi-publish").get("packages-dir") == "packages",
+            "PyPI must publish only staged distributions")
     publishers = {name for name, job in jobs.items() if publishes(job)}
     require(set(PUBLISHERS) <= publishers, "missing publication step")
     for name in publishers:
@@ -243,6 +264,17 @@ class WorkflowTests(unittest.TestCase):
                         step["continue-on-error"] = True
                     with self.assertRaises(ValueError):
                         check(ci, release)
+
+    def test_release_assets(self):
+        for name, key, value in (
+            ("github-release", "files", "dist/*.whl\ndist/*.tar.gz"),
+            ("publish-pypi", "packages-dir", "dist"),
+        ):
+            with self.subTest(name=name):
+                release = deepcopy(self.release)
+                release["jobs"][name]["steps"][-1]["with"][key] = value
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
 
     def test_release_edges(self):
         for name in GATES:

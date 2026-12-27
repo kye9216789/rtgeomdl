@@ -2,7 +2,7 @@
 
 `rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
 
-This guide covers **rtgeomdl 0.5.0**. For fixed grids, Tier 1 supports
+This guide covers **rtgeomdl 0.5.1**. For fixed grids, Tier 1 supports
 higher-order differentiation. For variable sample locations, projection and
 linear least squares, Tier 2 provides first-order derivatives, with device-resident
 paths for eligible CUDA/MPS/JAX workloads and host fallback where available. Within

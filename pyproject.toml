@@ -44,12 +44,15 @@ torch = [
     "torch>=2.4",
 ]
 jax = [
+    "scipy>=1.13",
     "jax>=0.4.38",
 ]
 jax-cuda12 = [
+    "scipy>=1.13; sys_platform == 'linux'",
     "jax[cuda12]>=0.4.38; sys_platform == 'linux'",
 ]
 jax-cuda13 = [
+    "scipy>=1.13; sys_platform == 'linux'",
     "jax[cuda13]>=0.8.0; sys_platform == 'linux'",
 ]
 docs = [
