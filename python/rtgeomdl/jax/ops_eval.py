@@ -10,6 +10,7 @@ import numpy as np
 import numpy.typing as npt
 
 from rtgeomdl._core import (
+    DomainError,
     NurbsCurve,
     NurbsError,
     NurbsSurface,
@@ -30,10 +31,12 @@ from rtgeomdl._diff_common import (
     validate_empty_curve_batch as _validate_empty_curve_batch,
     validate_empty_surface_batch as _validate_empty_surface_batch,
 )
+from rtgeomdl.jax import _common
 from rtgeomdl.jax._common import (
     _as_f64_1d,
     _broadcast_np_batch,
     _cast_out,
+    _check_concrete_array_host,
     _check_empty_curve_jax,
     _check_empty_surface_jax,
     _ensure_float_array,
@@ -262,6 +265,29 @@ def _host_eval_surface_vjp(
     return vjp.grad_u, vjp.grad_v, _reduce_broadcast_grad(gp_full, p_shape), gw_out
 
 
+def _use_host_fallback(axes, ctrlpts, weights):
+    if _common._has_local_cpu():
+        return True
+
+    def on_host(x):
+        return isinstance(x, np.ndarray) or (
+            not isinstance(x, jax.core.Tracer)
+            and x.is_fully_addressable
+            and all(d.platform == "cpu" for d in x.devices())
+        )
+
+    for x, knots, degree in axes:
+        if on_host(x) and 0 <= degree < len(knots):
+            samples = _snap_params_to_domain(_host_f64(x), knots, degree, x.dtype)
+            lo, hi = knots[degree], knots[-degree - 1]
+            if not np.all((samples >= lo) & (samples <= hi)):
+                raise DomainError(f"DomainError: parameter outside the valid domain [{lo}, {hi}]")
+    for x, name in ((ctrlpts, "ctrlpts"), (weights, "weights")):
+        if x is not None and on_host(x):
+            _check_concrete_array_host(x, name)
+    return False
+
+
 def eval_curve(
     u: jax.Array,
     ctrlpts: jax.Array,
@@ -289,7 +315,8 @@ def eval_curve(
         _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg)
         return jnp.empty(out_shape, dtype=out_dtype)
 
-    return _run_curve(u, ctrlpts, weights, knots_np.tobytes(), deg, None)
+    has_cpu = _use_host_fallback(((u, knots_np, deg),), ctrlpts, weights)
+    return _run_curve(u, ctrlpts, weights, knots_np.tobytes(), deg, None, has_cpu)
 
 
 def eval_curve_ders(
@@ -323,19 +350,18 @@ def eval_curve_ders(
         _check_empty_curve_jax(u, ctrlpts, weights, w_shape, shared_w, knots_np, deg, k_order)
         return jnp.empty(out_shape, dtype=out_dtype)
 
-    return _run_curve(u, ctrlpts, weights, knots_np.tobytes(), deg, k_order)
+    has_cpu = _use_host_fallback(((u, knots_np, deg),), ctrlpts, weights)
+    return _run_curve(u, ctrlpts, weights, knots_np.tobytes(), deg, k_order, has_cpu)
 
 
-@partial(jax.jit, static_argnums=(3, 4, 5))
-def _run_curve(u, ctrlpts, weights, raw_knots, deg, order):
-    # Cache the conditional for repeated eager calls. The key snapshots
-    # static knot bytes, never device samples, controls or weights.
+@partial(jax.jit, static_argnums=(3, 4, 5, 6))
+def _run_curve(u, ctrlpts, weights, raw_knots, deg, order, has_cpu):
     knots = np.frombuffer(raw_knots, dtype=np.float64)
 
     def native(x, p, w):
         return _curve_callback(x, p, w, knots, deg, order)
 
-    return _dispatch(u, ctrlpts, weights, knots, deg, order, native)
+    return _dispatch(u, ctrlpts, weights, knots, deg, order, native, has_cpu)
 
 
 def _curve_callback(u, ctrlpts, weights, knots_np, deg, k_order):
@@ -488,7 +514,7 @@ def eval_surface(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
-    nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
+    dim = p_shape[-1]
     out_shape = (*batch, m, dim)
     if m == 0 or v.shape[0] == 0 or math.prod(batch) == 0:
         _check_empty_surface_jax(
@@ -496,18 +522,21 @@ def eval_surface(
         )
         return jnp.empty(out_shape, dtype=out_dtype)
 
-    return _run_paired(u, v, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv)
+    if u.shape != v.shape:
+        raise ValueError(f"expected len(u) == len(v), got {m} vs {v.shape[0]}")
+    has_cpu = _use_host_fallback(((u, ku_np, pu), (v, kv_np, pv)), ctrlpts, weights)
+    return _run_paired(u, v, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv, has_cpu)
 
 
-@partial(jax.jit, static_argnums=(4, 5, 6, 7))
-def _run_paired(u, v, ctrlpts, weights, raw_u, raw_v, pu, pv):
+@partial(jax.jit, static_argnums=(4, 5, 6, 7, 8))
+def _run_paired(u, v, ctrlpts, weights, raw_u, raw_v, pu, pv, has_cpu):
     ku_np = np.frombuffer(raw_u, dtype=np.float64)
     kv_np = np.frombuffer(raw_v, dtype=np.float64)
 
     def native(x, y, p, w):
         return _paired_callback(x, y, p, w, ku_np, kv_np, pu, pv)
 
-    return _paired(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv, native)
+    return _paired(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv, native, has_cpu)
 
 
 def _paired_callback(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv):
@@ -517,16 +546,9 @@ def _paired_callback(u, v, ctrlpts, weights, ku_np, kv_np, pu, pv):
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
     out_shape = (*batch, m, p_shape[-1])
     out_dtype = _promote_jax_dtype(u, v, ctrlpts, weights)
-    if m == v.shape[0]:
-        _check_empty_surface_jax(
-            u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
-        )
-    else:
-        # Keep the native nonempty mismatch error even for dead results.
-        def mismatch(x, y):
-            raise ValueError(f"expected len(u) == len(v), got {len(x)} vs {len(y)}")
-
-        jax.debug.callback(mismatch, jax.lax.stop_gradient(u), jax.lax.stop_gradient(v))
+    _check_empty_surface_jax(
+        u, v, ctrlpts, weights, w_shape, shared_w, ku_np, kv_np, pu, pv, False
+    )
 
     if weights is None:
 
@@ -711,7 +733,7 @@ def eval_surface_grid(
     p_shape = ctrlpts.shape
     w_shape = None if weights is None else weights.shape
     batch, shared_w = _broadcast_np_batch(p_shape, w_shape, 3)
-    nu, nv, dim = p_shape[-3], p_shape[-2], p_shape[-1]
+    dim = p_shape[-1]
     if dim == 0:
         raise NurbsError("spatial dimension must be at least 1, got 0")
     out_shape = (*batch, mu, mv, dim)
@@ -723,18 +745,19 @@ def eval_surface_grid(
         )
         return jnp.empty(out_shape, dtype=out_dtype)
 
-    return _run_grid(us, vs, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv)
+    has_cpu = _use_host_fallback(((us, ku_np, pu), (vs, kv_np, pv)), ctrlpts, weights)
+    return _run_grid(us, vs, ctrlpts, weights, ku_np.tobytes(), kv_np.tobytes(), pu, pv, has_cpu)
 
 
-@partial(jax.jit, static_argnums=(4, 5, 6, 7))
-def _run_grid(us, vs, ctrlpts, weights, raw_u, raw_v, pu, pv):
+@partial(jax.jit, static_argnums=(4, 5, 6, 7, 8))
+def _run_grid(us, vs, ctrlpts, weights, raw_u, raw_v, pu, pv, has_cpu):
     ku_np = np.frombuffer(raw_u, dtype=np.float64)
     kv_np = np.frombuffer(raw_v, dtype=np.float64)
 
     def native(x, y, p, w):
         return _grid_callback(x, y, p, w, ku_np, kv_np, pu, pv)
 
-    return _grid(us, vs, ctrlpts, weights, ku_np, kv_np, pu, pv, native)
+    return _grid(us, vs, ctrlpts, weights, ku_np, kv_np, pu, pv, native, has_cpu)
 
 
 def _grid_callback(us, vs, ctrlpts, weights, ku_np, kv_np, pu, pv):

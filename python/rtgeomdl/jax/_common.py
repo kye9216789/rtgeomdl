@@ -28,7 +28,23 @@ from rtgeomdl.interop import hodograph_matrix as _interop_hodograph_matrix
 _HAS_VMAP_METHOD = "vmap_method" in inspect.signature(jax.pure_callback).parameters
 
 
+def _has_local_cpu() -> bool:
+    try:
+        return bool(jax.local_devices(backend="cpu"))
+    except RuntimeError:
+        return False
+
+
+def _require_local_cpu() -> None:
+    if not _has_local_cpu():
+        raise RuntimeError(
+            "This host callback requires a local JAX CPU device. "
+            "Set JAX_PLATFORMS=cuda,cpu before importing JAX."
+        )
+
+
 def _pure_callback(callback: Callable[..., Any], result_shape_dtypes: Any, *args: Any) -> Any:
+    _require_local_cpu()
     if _HAS_VMAP_METHOD:
         return jax.pure_callback(callback, result_shape_dtypes, *args, vmap_method="sequential")
     return jax.pure_callback(callback, result_shape_dtypes, *args)
@@ -85,6 +101,7 @@ def _is_dynamic_tracer(val: Any) -> bool:
 
 
 def _emit_project_array_check(arr: jax.Array, kind: str) -> None:
+    _require_local_cpu()
     if kind == "weights":
         jax.debug.callback(lambda x: _validate_positive_weights_f64(_host_f64(x)), arr)
     else:
@@ -397,6 +414,7 @@ def _check_empty_curve_jax(
             u_s, n_ctrl, dim, w_np, shared_w, knots_np, deg, order, p_np
         )
 
+    _require_local_cpu()
     jax.debug.callback(_cb, *cb_args)
 
 
@@ -456,6 +474,7 @@ def _check_empty_surface_jax(
             u_s, v_s, nu, nv, dim, w_np, shared_w, ku_np, kv_np, pu, pv, is_grid, p_np
         )
 
+    _require_local_cpu()
     jax.debug.callback(_cb, *cb_args)
 
 

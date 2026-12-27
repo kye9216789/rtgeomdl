@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any
 
 import numpy as np
@@ -33,7 +34,7 @@ def _require_finite_real(value: float, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise TypeError(f"expected real number for `{name}`, got {type(value).__name__}")
     out = float(value)
-    if not math.isfinite(out):
+    if not -sys.float_info.max <= out <= sys.float_info.max:
         raise ValueError(f"`{name}` must be finite, got {out!r}")
     return out
 
@@ -263,6 +264,12 @@ class _SafePosDiv(torch.autograd.Function):
         return dn, dd
 
 
+def _safe_square(x: Tensor) -> tuple[Tensor, Tensor]:
+    ok = torch.isfinite(x * x)
+    safe = torch.where(ok, x, 0.0)
+    return safe * safe, ok
+
+
 def _safe_mul(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
     # Keep native composition for forward-mode AD and torch.func transforms.
     transformed = _is_functorch_tensor(a) or _is_functorch_tensor(b)
@@ -284,6 +291,14 @@ def _safe_pos_div(num: Tensor, denom: Tensor) -> tuple[Tensor, Tensor]:
     if transformed:
         return torch.where(ok, num, 0.0) / torch.where(ok, denom, 1.0), ok
     return torch.where(ok, ratio, 0.0), ok
+
+
+def _log_ratio(hi: Tensor, lo: Tensor) -> Tensor:
+    finite = torch.isfinite(hi / lo)
+    raw_diff = torch.log(hi) - torch.log(lo)
+    delta_ratio = torch.where(finite, hi - lo, 0.0) / torch.where(finite, lo, 1.0)
+    accurate = torch.where(finite, torch.log1p(delta_ratio), raw_diff)
+    return accurate.detach() + (raw_diff - raw_diff.detach())
 
 
 class ConvexHullBounds(nn.Module):
@@ -732,12 +747,10 @@ class ConvexHullBounds(nn.Module):
         inv_t3_f = inv_t2_f * inv_t_f
         max_dt = float(torch.finfo(work_dtype).max)
         if (
-            not math.isfinite(inv_dur_f)
-            or not math.isfinite(inv_t_f)
+            inv_dur_f > sys.float_info.max
             or abs(inv_t_f) > max_dt
-            or not math.isfinite(inv_t2_f)
             or abs(inv_t2_f) > max_dt
-            or (need_d3 and (not math.isfinite(inv_t3_f) or abs(inv_t3_f) > max_dt))
+            or (need_d3 and abs(inv_t3_f) > max_dt)
         ):
             raise ValueError(
                 f"(param_span/duration)^k overflows {work_dtype} for duration={t_val}"
@@ -965,21 +978,10 @@ class ConvexHullBounds(nn.Module):
                 )
 
                 w_pos = torch.where(w_pos_fin, w_c, 1.0)
-                w_max_raw = w_pos.amax(dim=-1, keepdim=True)
-                sub_scale = float(2**54) if calc_dtype == torch.float64 else float(2**24)
-                w_boost = torch.where(w_max_raw < 1.0, w_pos * sub_scale, w_pos)
-                w_min_d = w_boost.detach().amin(dim=-1, keepdim=True)
-                w_max_d = w_boost.detach().amax(dim=-1, keepdim=True)
-                w_geo = w_min_d.sqrt() * w_max_d.sqrt()
-                w_scale = torch.where(w_geo > 0.0, w_geo, torch.where(w_max_d > 0.0, w_max_d, 1.0))
-                w_scaled = w_boost / w_scale
-                w_scaled_fin = torch.isfinite(w_scaled).all(dim=-1, keepdim=True)
-                w_scaled_safe = torch.where(w_scaled_fin, w_scaled, 1.0)
-
-                log_w_raw = torch.log(torch.where(w_scaled_fin, w_scaled, w_boost))
-                dw_ok = (log_w_raw[..., 1:] - log_w_raw[..., :-1]).abs() - step_lim
-                span_ok = (
-                    log_w_raw.amax(dim=-1, keepdim=True) - log_w_raw.amin(dim=-1, keepdim=True)
+                left, right = w_pos[..., :-1], w_pos[..., 1:]
+                dw_ok = _log_ratio(torch.maximum(left, right), torch.minimum(left, right)) - step_lim
+                span_ok = _log_ratio(
+                    w_pos.amax(dim=-1, keepdim=True), w_pos.amin(dim=-1, keepdim=True)
                 ) - span_lim
                 w_step_bad = torch.where(
                     w_fin_row,
@@ -1007,6 +1009,17 @@ class ConvexHullBounds(nn.Module):
                 cp_lo = cp.amin(dim=-2, keepdim=True)
                 p_gmid = 0.5 * cp_hi + 0.5 * cp_lo
                 cp0 = cp - p_gmid
+                w_max_raw = w_pos.amax(dim=-1, keepdim=True)
+                sub_scale = float(2**54) if calc_dtype == torch.float64 else float(2**24)
+                w_boost = torch.where(w_max_raw < 1.0, w_pos * sub_scale, w_pos)
+                w_min_d = w_boost.detach().amin(dim=-1, keepdim=True)
+                w_max_d = w_boost.detach().amax(dim=-1, keepdim=True)
+                w_geo = w_min_d.sqrt() * w_max_d.sqrt()
+                w_scale = torch.where(w_geo > 0.0, w_geo, torch.where(w_max_d > 0.0, w_max_d, 1.0))
+                w_scaled = w_boost / w_scale
+                w_scaled_fin = torch.isfinite(w_scaled).all(dim=-1, keepdim=True)
+                w_scaled_safe = torch.where(w_scaled_fin, w_scaled, 1.0)
+
                 w_col = w_scaled_safe.unsqueeze(-1)
                 wp0_safe, ok_wp = _safe_mul(w_col, cp0)
                 w_full = w_col.expand(*out_batch, self.num_ctrlpts, 1)
@@ -1046,7 +1059,7 @@ class ConvexHullBounds(nn.Module):
                 b1_leib = b1_leib_j.amax(dim=-2, keepdim=True)
 
                 r_loc, ok_rloc = _safe_pos_div(w_max, w_min)
-                r_loc2, ok_rloc2 = _safe_mul(r_loc, r_loc)
+                r_loc2, ok_rloc2 = _safe_square(r_loc)
                 b1_fl_j, ok_b1f = _safe_mul(r_loc2, dq1.abs())
                 b1_fl = b1_fl_j.amax(dim=-2, keepdim=True)
 

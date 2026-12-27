@@ -2,34 +2,19 @@
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
-from ._dynamic_basis import _local_rows
-from ._dynamic_curve import _admit
-
-
-def _supported_axis(knots, degree, n, dtype):
-    """Limit unrolled work and retain exact static knot precision."""
-    if (
-        not 1 <= degree <= 5
-        or n <= degree
-        or len(knots) != n + degree + 1
-        or not np.isfinite(knots).all()
-        or np.any(knots[1:] < knots[:-1])
-        or np.any(knots[degree + 1 :] == knots[: -degree - 1])
-        or knots[degree] >= knots[n]
-        or np.max(np.abs(knots)) > 2.0**8
-        or dtype not in (jnp.float32, jnp.float64)
-    ):
-        return False
-    gaps = np.diff(knots)
-    return np.min(gaps[gaps > 0]) >= 2.0**-8 and np.array_equal(
-        knots.astype(dtype), knots
-    )
-
-
-def _in_domain(x, knots, degree):
-    return jnp.all((x >= knots[degree]) & (x <= knots[-degree - 1]))
+from ._dynamic_curve import (
+    _admit,
+    _channel_sum,
+    _local_rows,
+    _normalize,
+    _normalizing_shift,
+    _scaled_offsets,
+    _run_eval,
+    _shift_float,
+    _supported_axis,
+    _sum_with_subnormals,
+)
 
 
 def _mass_rate(weights, basis, derivative, axis):
@@ -40,77 +25,285 @@ def _mass_rate(weights, basis, derivative, axis):
     return (derivative * (relative - 1)).sum(axis) / (basis * relative).sum(axis)
 
 
-def _paired(u, v, p, w, ku, kv, pu, pv, fallback):
-    def evaluate(x, y, points, weights, *, slopes=False):
+def _proportional_lines(weights, reference):
+    def product(a, b):
+        x, sx = _normalize(a, 0)
+        y, sy = _normalize(b, 0)
+        unit = 1 << jnp.finfo(a.dtype).nmant
+        low = (x * unit).astype(sx.dtype) * (y * unit).astype(sy.dtype)
+        return x * y, low, sx + sy
+
+    left, left_low, ls = product(weights, reference[..., :1])
+    right, right_low, rs = product(reference, weights[..., :1])
+    lf = 1 + (ls < rs).astype(ls.dtype)
+    rf = 1 + (rs < ls).astype(rs.dtype)
+    equal = (jnp.abs(ls - rs) <= 1) & (left * lf == right * rf)
+    equal &= left_low * lf == right_low * rf
+    return jnp.all(equal & (weights > 0) & (reference > 0), -1)
+
+
+def _reference_derivative(weights, basis, derivative):
+    mass = basis * weights
+    d, shift = _normalize(mass.sum(-1, keepdims=True), 0)
+    mass = _shift_float(mass, shift)
+    change = _shift_float(derivative * weights, shift)
+    dominant = mass > 0.5 * d
+    rest = jnp.where(dominant, 0, mass).sum(-1, keepdims=True)
+    rest_change = jnp.where(dominant, 0, change).sum(-1, keepdims=True)
+    numerator = change * jnp.where(dominant, rest, d)
+    numerator -= mass * jnp.where(dominant, rest_change, change.sum(-1, keepdims=True))
+    return numerator / (d * d)
+
+
+def _compensated_sum(x, *residuals):
+    hi = x[..., 0]
+    lo = jnp.zeros_like(hi)
+    for terms in (x[..., 1:], *residuals):
+        for i in range(terms.shape[-1]):
+            term = terms[..., i]
+            total = hi + term
+            v = total - hi
+            lo += (hi - (total - v)) + (term - v)
+            hi = total
+    return hi, lo
+
+
+def _change_total(hi, lo):
+    total, error = _compensated_sum(hi, lo)
+    return (total + error)[..., None]
+
+
+def _line_motion(points, mass, change, rate, denom, weights, basis, derivative):
+    ds = _normalizing_shift(denom, 0) - 1
+    d = _shift_float(denom, ds)
+    mass = _shift_float(mass, ds[..., None])
+    change = _shift_float(change, ds[..., None])
+    line_mass = mass.sum(-1)
+    line_hi, line_lo = _compensated_sum(change)
+    line_change = line_hi + line_lo
+    total_change = _change_total(line_hi, line_lo)
+    column = jnp.argmax(line_mass, axis=-1)
+    reference = jnp.take_along_axis(rate, column[..., None], -1)
+    equal_rate = jnp.all((line_mass == 0) | (rate == reference), -1, keepdims=True)
+    dom_line = line_mass > 0.5 * d
+    rest_line = jnp.where(dom_line, 0, line_mass).sum(-1, keepdims=True)
+    rest_line_change = _change_total(
+        jnp.where(dom_line, 0, line_hi), jnp.where(dom_line, 0, line_lo)
+    )
+    line_num = line_change * jnp.where(dom_line, rest_line, d)
+    line_num -= line_mass * jnp.where(dom_line, rest_line_change, total_change)
+    ref = jnp.take_along_axis(weights, column[..., None, None], -2)
+    proportional = _proportional_lines(weights, ref)
+    prop_separable = jnp.all((line_mass == 0) | proportional, -1, keepdims=True)
+    moving = jnp.where(equal_rate | prop_separable, 0, line_num / (d * d))
+
+    dominant = mass.sum(-2, keepdims=True) > 0.5 * d[..., None]
+    rest = jnp.where(dominant, 0, mass).sum((-2, -1), keepdims=True)
+    rest_hi, rest_lo = _compensated_sum(jnp.where(dominant, 0, change))
+    rest_change = _change_total(rest_hi, rest_lo)[..., None]
+    numerator = change * jnp.where(dominant, rest, d[..., None])
+    numerator -= mass * jnp.where(dominant, rest_change, total_change[..., None])
+    coeff = numerator / (d * d)[..., None]
+    slope = _reference_derivative(ref, basis, derivative)
+    coeff = jnp.where(
+        prop_separable[..., None], slope * (line_mass / d)[..., None], coeff
+    )
+    active = coeff != 0
+    center = jnp.argmax(jnp.abs(coeff), axis=-1, keepdims=True)
+    scaled, scale = _scaled_offsets(points, active, 1)
+    origin = jnp.take_along_axis(scaled, center[..., None], -2)
+    within = (coeff[..., None] * (scaled - origin)).sum(-2)
+
+    anchors = jnp.take_along_axis(points, center[..., None], -2)[..., 0, :]
+    active = moving != 0
+    column = jnp.argmax(jnp.abs(moving), axis=-1, keepdims=True)
+    scaled, common_scale = _scaled_offsets(anchors, active, 1)
+    base = jnp.take_along_axis(scaled, column[..., None], -2)
+    correction = (moving[..., None] * (scaled - base)).sum(-2, keepdims=True)
+    result = jnp.concatenate((within, correction), axis=-2)
+    scale = jnp.concatenate((scale, common_scale[..., None, :]), axis=-2)
+    effective = scale + _normalizing_shift(result, 0)
+    target = effective.min(
+        -2, where=result != 0, initial=jnp.finfo(result.dtype).maxexp
+    )
+    aligned = _shift_float(result, target[..., None, :] - scale)
+    return aligned.sum(-2), target
+
+
+def _paired(u, v, p, w, ku, kv, pu, pv, fallback, has_cpu, *, grid=False):
+    def evaluate(
+        x, y, points, weights, *, slopes=False, weight_rows=False, adjoint=None
+    ):
         i, ar = _local_rows(x, ku, pu, int(slopes))
         j, br = _local_rows(y, kv, pv, int(slopes))
         a, b = ar[0], br[0]
         ix = i[:, :, None], j[:, None, :]
-        patch = points[..., ix[0], ix[1], :]
-        local = 1 if weights is None else weights[..., ix[0], ix[1]]
+        local_patch = not has_cpu and weights is not None
+        patch = points if local_patch else points[..., ix[0], ix[1], :]
+        local = 1 if weights is None else weights
+        if has_cpu and weights is not None:
+            local = weights[..., ix[0], ix[1]]
         row = a[:, :, None] * b[:, None, :] * local
         denom = 1 if weights is None else row.sum((-2, -1), keepdims=True)
-        # Center on an edge of the patch. A stationary interior control
-        # can be much larger than both controls contributing to the slope.
-        ai = jnp.where(a[:, 0] >= a[:, -1], i[:, 0], i[:, -1])
-        bj = jnp.where(b[:, 0] >= b[:, -1], j[:, 0], j[:, -1])
-        origin = jax.lax.stop_gradient(points[..., ai, bj, :])
-        offsets = patch - origin[..., None, None, :]
+        if local_patch:
+            index = jnp.argmax(row.reshape(*row.shape[:-2], -1), axis=-1)
+        else:
+            ai = jnp.where(a[:, 0] >= a[:, -1], 0, -1)
+            bj = jnp.where(b[:, 0] >= b[:, -1], 0, -1)
 
-        def contract(r):
-            return ((r / denom)[..., None] * offsets).sum((-3, -2))
+        def patch_origin(p):
+            if local_patch:
+                flat = p.reshape(*p.shape[:-3], -1, p.shape[-1])
+                return jnp.take_along_axis(flat, index[..., None, None], -2)[..., 0, :]
+            return p[..., jnp.arange(x.size), ai, bj, :]
 
-        delta = contract(row)
+        if local_patch and not slopes:
+            info = jnp.finfo(x.dtype)
+            lift = 0
+            for basis in (a, b):
+                smallest = jnp.where(basis != 0, jnp.abs(basis), 1).min(-1)
+                lift += _normalizing_shift(smallest, 0)
+            ds = _normalizing_shift(denom, 2)[..., 0, 0]
+            lift = jnp.clip(
+                2 * lift - ds + info.minexp,
+                0,
+                jnp.maximum(0, info.maxexp - info.nmant - ds),
+            )
+            active = (a[:, :, None] != 0) & (b[:, None, :] != 0)
+            patch, scale = _scaled_offsets(patch, active, 2, lift[..., None])
+            origin = patch_origin(patch)
+            offsets = patch - origin[..., None, None, :]
+            lines = ((a[..., None] * local / denom)[..., None] * offsets).sum(-3)
+            delta = (lines * b[..., None]).sum(-2)
+            if adjoint is not None:
+                g, ss, ws = adjoint
+                den = _shift_float(denom, ds[..., None, None])
+                au, su = _normalize(a, 0)
+                bv, sv = _normalize(b, 0)
+                dp = g[..., None, None, :] * au[:, :, None, None]
+                dp *= bv[:, None, :, None]
+                dp *= (local / den)[..., None]
+                dp = _shift_float(
+                    dp,
+                    (ds[..., None] - ss)[..., None, None, :]
+                    - su[:, :, None, None]
+                    - sv[:, None, :, None],
+                )
+                diff = offsets - delta[..., None, None, :]
+                dw = diff * g[..., None, None, :]
+                dw *= (a[..., None] / den)[..., None]
+                dw *= b[..., None, :, None]
+                shift = (ws + ds)[..., None] - ss - scale
+                return dp, _channel_sum(_shift_float(dw, shift[..., None, None, :]), 1)
+            return (
+                (delta, scale) if weight_rows else _shift_float(origin + delta, -scale)
+            )
+
+        def centered_mean(p):
+            origin = jax.lax.stop_gradient(patch_origin(p))
+            offsets = p - origin[..., None, None, :]
+            delta = ((row / denom)[..., None] * offsets).sum((-3, -2))
+            return origin, delta
+
+        if not local_patch:
+            origin, delta = centered_mean(patch)
         if not slopes:
             return origin + delta
 
-        def partial(r, axis, edge, basis, derivative):
+        def partial(r, axis, basis, derivative):
             # Split the quotient derivative into motion within each line
             # and the changing normalized mass of the lines. Subtract a
             # common log rate before multiplying by large line offsets:
             # for separable weights the normalized masses are stationary.
+            if weights is not None:
+                rate = _mass_rate(local, basis, derivative, axis)
+                if local_patch:
+                    return _line_motion(
+                        jnp.moveaxis(patch, axis - 1, -2),
+                        jnp.moveaxis(row, axis, -1),
+                        jnp.moveaxis(r * local, axis, -1),
+                        rate,
+                        denom[..., 0],
+                        jnp.moveaxis(local, axis, -1),
+                        jnp.moveaxis(basis, axis, -1),
+                        jnp.moveaxis(derivative, axis, -1),
+                    )
+            edge = select_edge(patch, axis)
             diff = patch - edge
             result = ((r * local / denom)[..., None] * diff).sum(axis - 1)
             if weights is not None:
-                rate = _mass_rate(local, basis, derivative, axis)
                 normalized = row / denom
                 within = (normalized[..., None] * diff).sum(axis - 1)
                 result -= within * rate[..., :1, None]
+                mass = normalized.sum(axis) * (rate - rate[..., :1])
                 shift = (edge.squeeze(axis - 1) - origin[..., None, :]) - delta[
                     ..., None, :
                 ]
-                mass = normalized.sum(axis) * (rate - rate[..., :1])
-                result += mass[..., None] * shift
+                correction = mass[..., None] * shift
+                result += correction
             return result.sum(-2)
 
-        edge_u = jnp.where(
-            (a[:, 0] >= a[:, -1])[:, None, None, None],
-            patch[..., :1, :, :],
-            patch[..., -1:, :, :],
-        )
-        edge_v = jnp.where(
-            (b[:, 0] >= b[:, -1])[:, None, None, None],
-            patch[..., :1, :],
-            patch[..., -1:, :],
-        )
+        def select_edge(p, axis):
+            if axis == -2:
+                return jnp.where(
+                    (a[:, 0] >= a[:, -1])[:, None, None, None],
+                    p[..., :1, :, :],
+                    p[..., -1:, :, :],
+                )
+            return jnp.where(
+                (b[:, 0] >= b[:, -1])[:, None, None, None],
+                p[..., :1, :],
+                p[..., -1:, :],
+            )
+
         return partial(
             ar[1][:, :, None] * b[:, None, :],
             -2,
-            edge_u,
             a[:, :, None],
             ar[1][:, :, None],
         ), partial(
             a[:, :, None] * br[1][:, None, :],
             -1,
-            edge_v,
             b[:, None, :],
             br[1][:, None, :],
         )
 
-    return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=False)
+    return _checked(u, v, p, w, ku, kv, pu, pv, fallback, has_cpu, evaluate, grid=grid)
 
 
-def _grid(u, v, p, w, ku, kv, pu, pv, fallback):
+def _grid_rules(value, push, pull):
+    def row(t, xs):
+        return (jnp.broadcast_to(t, xs[1].shape), *xs[1:])
+
+    def grid_value(*xs):
+        result = jax.lax.map(lambda t: value(*row(t, xs)), xs[0])
+        return jnp.moveaxis(result, 0, -3)
+
+    def grid_push(xs, ts):
+        def tangent(pair):
+            return push(row(pair[0], xs), row(pair[1], ts))
+
+        return jnp.moveaxis(jax.lax.map(tangent, (xs[0], ts[0])), 0, -3)
+
+    def grid_pull(xs, seed):
+        def accumulate(carry, pair):
+            dv, dp, dw = carry
+            du_i, dv_i, dp_i, dw_i = pull(row(pair[0], xs), pair[1])
+            return (dv + dv_i, dp + dp_i, _sum_with_subnormals(dw, dw_i)), du_i.sum()
+
+        initial = tuple(jnp.zeros_like(x) for x in xs[1:])
+        totals, du = jax.lax.scan(
+            accumulate, initial, (xs[0], jnp.moveaxis(seed, -3, 0))
+        )
+        return (du, *totals)
+
+    return grid_value, grid_push, grid_pull
+
+
+def _grid(u, v, p, w, ku, kv, pu, pv, fallback, has_cpu):
+    if not has_cpu and w is not None:
+        return _paired(u, v, p, w, ku, kv, pu, pv, fallback, has_cpu, grid=True)
+
     def evaluate(x, y, points, weights, *, slopes=False):
         i, ar = _local_rows(x, ku, pu, int(slopes))
         j, br = _local_rows(y, kv, pv, int(slopes))
@@ -171,10 +364,10 @@ def _grid(u, v, p, w, ku, kv, pu, pv, fallback):
             du += (mass[..., None] * (offset - value)).sum(-2)
         return du
 
-    return _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, grid=True)
+    return _checked(u, v, p, w, ku, kv, pu, pv, fallback, has_cpu, evaluate, grid=True)
 
 
-def _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, *, grid):
+def _checked(u, v, p, w, ku, kv, pu, pv, fallback, has_cpu, evaluate, *, grid):
     if (
         (not grid and u.shape != v.shape)
         or not p.shape[-1]
@@ -184,17 +377,16 @@ def _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, *, grid):
     ):
         return fallback(u, v, p, w)
 
-    ok = _in_domain(u, ku, pu) & _in_domain(v, kv, pv)
-    ok = ok & jnp.all(jnp.abs(p) <= 2.0**12)
-    if w is not None:
-        ok = ok & jnp.all((w >= 2.0**-4) & (w <= 2.0**4))
-
-    @jax.custom_vjp
-    def device(*inputs):
-        return evaluate(*inputs)
-
-    def forward(*args):
-        return evaluate(*args), args
+    def directional(args, tangents):
+        x, y, points, weights = args
+        tx, ty, tp, tw = tangents
+        dx, dy = evaluate(*args, slopes=True)
+        _, controls = jax.jvp(
+            lambda p, w: evaluate(x, y, p, w), (points, weights), (tp, tw)
+        )
+        if grid:
+            tx = tx[:, None]
+        return controls + dx * tx[..., None] + dy * ty[..., None]
 
     def backward(args, seed):
         x, y, points, weights = args
@@ -246,5 +438,14 @@ def _checked(u, v, p, w, ku, kv, pu, pv, fallback, evaluate, *, grid):
 
         return jax.lax.cond(_admit(jnp.all(~tiny)), lambda _: normal, combine_low, None)
 
-    device.defvjp(forward, backward)
-    return jax.lax.cond(_admit(jax.lax.stop_gradient(ok)), device, fallback, u, v, p, w)
+    return _run_eval(
+        evaluate,
+        backward,
+        ((u, ku, pu), (v, kv, pv)),
+        p,
+        w,
+        fallback,
+        has_cpu,
+        directional=directional,
+        grid=_grid_rules if grid else None,
+    )
