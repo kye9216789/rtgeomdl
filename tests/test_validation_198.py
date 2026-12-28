@@ -5,8 +5,6 @@ import pytest
 from scipy.interpolate import BSpline
 from scipy.optimize import least_squares
 
-from test_freeform_example import example
-
 
 def spline_chart(knots_u, knots_v, points, weights):
     """Evaluate through an independent tensor product of SciPy B-splines."""
@@ -40,7 +38,8 @@ def directed_errors(source, destination, uv):
     return errors
 
 
-def test_freeform_hole_inside_rim_outside_and_patch_boundary():
+def test_freeform_hole_inside_rim_outside_and_patch_boundary(load_example):
+    example = load_example("freeform_recovery.py")
     # A well-observed known-UV problem: the only missing data are in the
     # disk. Both full chart domains correspond to the same physical patch.
     x, y = example.footprint()
