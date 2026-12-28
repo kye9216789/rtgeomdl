@@ -267,6 +267,16 @@ fn rescaled_axis_is_collapsed(
 }
 
 fn validate_projection_options(opts: &SurfaceProjectionOptions) -> Result<(), NurbsError> {
+    validate_refinement_options(opts)?;
+    if opts.top_k == 0 {
+        return Err(NurbsError::InvalidRange {
+            reason: "top_k must be at least 1",
+        });
+    }
+    Ok(())
+}
+
+fn validate_refinement_options(opts: &SurfaceProjectionOptions) -> Result<(), NurbsError> {
     if let Some((u0, v0)) = opts.init_uv {
         for (index, value) in [(0, u0), (1, v0)] {
             if !value.is_finite() {
@@ -288,7 +298,6 @@ fn validate_projection_options(opts: &SurfaceProjectionOptions) -> Result<(), Nu
             "cosine_tol must be finite and non-negative",
         ),
         (opts.max_iter == 0, "max_iter must be at least 1"),
-        (opts.top_k == 0, "top_k must be at least 1"),
     ];
     for (bad, reason) in checks {
         if bad {
@@ -340,6 +349,21 @@ fn partition_c0_intervals(knots: &[f64], degree: usize, num_ctrlpts: usize) -> V
         intervals.push((cur_start, b));
     }
     intervals
+}
+
+fn seed_interval(
+    knots: &[f64],
+    degree: usize,
+    n: usize,
+    seed: f64,
+) -> Result<(f64, f64), NurbsError> {
+    let end = knots[n];
+    partition_c0_intervals(knots, degree, n)
+        .into_iter()
+        .find(|&(lo, hi)| lo <= seed && (seed < hi || (hi == end && seed == end)))
+        .ok_or(NurbsError::InvalidRange {
+            reason: "init_uv must lie in the surface domain",
+        })
 }
 
 fn build_interval_samples(
@@ -414,6 +438,11 @@ impl SurfaceCell {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static GRID_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct CellGrid {
     cell: SurfaceCell,
     sample_us: Vec<f64>,
@@ -437,12 +466,11 @@ struct SurfaceProjectionCache<'a> {
 }
 
 impl<'a> SurfaceProjectionCache<'a> {
-    fn new(
+    fn without_grid(
         surface: &'a NurbsSurface,
         options_opt: Option<SurfaceProjectionOptions>,
-    ) -> Result<Self, NurbsError> {
+    ) -> Self {
         let options = options_opt.unwrap_or_default();
-        validate_projection_options(&options)?;
         let (u_min, u_max) = surface.domain_u();
         let (v_min, v_max) = surface.domain_v();
         let du_dom = safe_span_width(u_min, u_max);
@@ -465,10 +493,43 @@ impl<'a> SurfaceProjectionCache<'a> {
             }
         };
 
-        let u_intervals =
-            partition_c0_intervals(surface.knots_u(), surface.degree_u(), surface.num_ctrlpts_u());
-        let v_intervals =
-            partition_c0_intervals(surface.knots_v(), surface.degree_v(), surface.num_ctrlpts_v());
+        Self {
+            surface,
+            options,
+            eff_point_tol,
+            geom_scale,
+            scale_u,
+            scale_v,
+            du_dom,
+            dv_dom,
+            cells: Vec::new(),
+            max_grid_len: 0,
+            total_grid_len: 0,
+        }
+    }
+
+    fn new(
+        surface: &'a NurbsSurface,
+        options_opt: Option<SurfaceProjectionOptions>,
+    ) -> Result<Self, NurbsError> {
+        let options = options_opt.unwrap_or_default();
+        validate_projection_options(&options)?;
+        let setup = Self::without_grid(surface, options_opt);
+        let geom_scale = setup.geom_scale;
+        let (_, u_max) = surface.domain_u();
+        let (_, v_max) = surface.domain_v();
+        #[cfg(test)]
+        GRID_BUILDS.with(|count| count.set(count.get() + 1));
+        let u_intervals = partition_c0_intervals(
+            surface.knots_u(),
+            surface.degree_u(),
+            surface.num_ctrlpts_u(),
+        );
+        let v_intervals = partition_c0_intervals(
+            surface.knots_v(),
+            surface.degree_v(),
+            surface.num_ctrlpts_v(),
+        );
         let dim = surface.dim();
         let mut cells = Vec::with_capacity(u_intervals.len() * v_intervals.len());
         let mut max_grid_len = 0usize;
@@ -582,17 +643,10 @@ impl<'a> SurfaceProjectionCache<'a> {
         }
 
         Ok(Self {
-            surface,
-            options,
-            eff_point_tol,
-            geom_scale,
-            scale_u,
-            scale_v,
-            du_dom,
-            dv_dom,
             cells,
             max_grid_len,
             total_grid_len,
+            ..setup
         })
     }
 }
@@ -631,7 +685,21 @@ enum BoundaryEdge {
     FixedV(f64),
 }
 
+struct LocalSearch {
+    remaining: usize,
+    best: Option<(f64, f64, f64)>,
+}
+
+impl LocalSearch {
+    fn consider(&mut self, u: f64, v: f64, distance: f64) {
+        if distance.is_finite() && self.best.is_none_or(|(_, _, best)| distance < best) {
+            self.best = Some((u, v, distance));
+        }
+    }
+}
+
 struct ProjectionScratch {
+    local: Option<LocalSearch>,
     ders_scratch: SurfaceDersScratch,
     point_buf: Vec<f64>,
     u_r: Vec<f64>,
@@ -643,10 +711,25 @@ struct ProjectionScratch {
 }
 
 impl ProjectionScratch {
+    fn begin_step(&mut self) -> bool {
+        if let Some(search) = &mut self.local {
+            if search.remaining == 0 {
+                return false;
+            }
+            search.remaining -= 1;
+        }
+        true
+    }
+
+    fn remaining(&self, limit: usize) -> usize {
+        self.local.as_ref().map_or(limit, |search| search.remaining)
+    }
+
     fn new(cache: &SurfaceProjectionCache<'_>) -> Result<Self, NurbsError> {
         let dim = cache.surface.dim();
         let ranked = cache.options.top_k.min(cache.max_grid_len);
         Ok(Self {
+            local: None,
             ders_scratch: cache.surface.new_ders_scratch(2)?,
             point_buf: vec![0.0_f64; dim],
             u_r: vec![0.0_f64; dim],
@@ -706,6 +789,9 @@ fn eval_surface_newton(
     );
 
     let dist_val = safe_unit_diff(s, target, &mut ws.u_r).unwrap_or_else(|| dist(s, target));
+    if let Some(search) = &mut ws.local {
+        search.consider(u, v, dist_val);
+    }
     let su_norm = safe_unit_vec_or_nonfinite(su, &mut ws.u_su);
     let sv_norm = safe_unit_vec_or_nonfinite(sv, &mut ws.u_sv);
     let su_ok = su_norm > 0.0 && su_norm.is_finite();
@@ -859,6 +945,9 @@ fn refine_boundary_1d(
         {
             return Ok((t, cur_dist, iter));
         }
+        if !ws.begin_step() {
+            return Ok((t, cur_dist, iter));
+        }
         let j_eq = 1.0 + k_tt;
         let step_tilde = if j_eq.is_finite() && j_eq > 1e-14 {
             -cos_t / j_eq
@@ -883,7 +972,8 @@ fn refine_boundary_1d(
             } else {
                 (t, cand, cos_t, c_cos)
             };
-            if hi > lo && f_lo < 0.0 && f_hi > 0.0 {
+            let root_limit = ws.remaining(cache.options.max_iter);
+            if hi > lo && f_lo < 0.0 && f_hi > 0.0 && root_limit > 0 {
                 let raw_bw = hi - lo;
                 let (half_mode, step_w) = if raw_bw.is_finite() {
                     (false, raw_bw)
@@ -967,8 +1057,11 @@ fn refine_boundary_1d(
                     t0,
                     tol_t,
                     cache.options.cosine_tol,
-                    cache.options.max_iter,
+                    root_limit,
                 )?;
+                if let Some(search) = &mut ws.local {
+                    search.remaining -= root.iterations;
+                }
                 let xr = map_x(root.x).clamp(t_min, t_max);
                 let (xr_dist, _, _, _, _, _) =
                     eval_boundary_1d(cache.surface, edge, xr, cell, target, ws)?;
@@ -1157,6 +1250,9 @@ fn refine_2d_newton(
             }
         }
 
+        if !ws.begin_step() {
+            return Ok(done(u, v, ev.dist, total_iters, false));
+        }
         let (mut du, mut dv) = compute_newton_direction(&ev);
         if !du.is_finite() || !dv.is_finite() {
             return Ok(done(u, v, ev.dist, total_iters, false));
@@ -1186,6 +1282,9 @@ fn refine_2d_newton(
             );
             eval_point_in_cell(cache.surface, cand_u, cand_v, cell, ws)?;
             let cand_dist = dist(&ws.point_buf, target);
+            if let Some(search) = &mut ws.local {
+                search.consider(cand_u, cand_v, cand_dist);
+            }
             let mut improved = cand_dist < ev.dist;
             if !improved && cand_dist <= ev.dist + flat_tol {
                 let c_ev = eval_surface_newton(cache.surface, cand_u, cand_v, cell, target, ws)?;
@@ -1229,7 +1328,10 @@ fn refine_2d_newton(
                 continue;
             }
             let converged = is_kkt_stationary(&ev, u, v, cell, cache)
-                || (ev.su_norm.is_finite() && ev.sv_norm.is_finite() && ev.dist <= machine_dist);
+                || (ws.local.is_none()
+                    && ev.su_norm.is_finite()
+                    && ev.sv_norm.is_finite()
+                    && ev.dist <= machine_dist);
             return Ok(done(u, v, ev.dist, total_iters + 1, converged));
         }
 
@@ -1247,8 +1349,10 @@ fn refine_2d_newton(
         let norm_param_step = (step_u / du_cell).hypot(step_v / dv_cell);
         let finite_tan = ev.su_norm.is_finite() && ev.sv_norm.is_finite();
         if is_kkt_stationary(&ev, u, v, cell, cache)
-            || (finite_tan && step_spatial <= cache.eff_point_tol && norm_param_step <= 1e-12)
-            || (finite_tan && norm_param_step <= 8.0 * f64::EPSILON && ev.dist <= machine_dist)
+            || (ws.local.is_none()
+                && finite_tan
+                && ((step_spatial <= cache.eff_point_tol && norm_param_step <= 1e-12)
+                    || (norm_param_step <= 8.0 * f64::EPSILON && ev.dist <= machine_dist)))
         {
             return Ok(done(u, v, ev.dist, total_iters + 1, true));
         }
@@ -1828,6 +1932,59 @@ impl NurbsSurface {
         let cache = SurfaceProjectionCache::new(self, options)?;
         let mut ws = ProjectionScratch::new(&cache)?;
         let res = project_single_with_cache(&cache, target, None, &mut ws)?;
+        self.projection_result(target, res)
+    }
+
+    pub fn project_point_local(
+        &self,
+        target: &[f64],
+        opts: SurfaceProjectionOptions,
+    ) -> Result<SurfaceProjectionResult, NurbsError> {
+        validate_target_point(target, self.dim)?;
+        validate_refinement_options(&opts)?;
+        let (u, v) = opts.init_uv.ok_or(NurbsError::InvalidRange {
+            reason: "local projection requires init_uv",
+        })?;
+        let (u_min, u_max) =
+            seed_interval(self.knots_u(), self.degree_u(), self.num_ctrlpts_u(), u)?;
+        let (v_min, v_max) =
+            seed_interval(self.knots_v(), self.degree_v(), self.num_ctrlpts_v(), v)?;
+        let cell = SurfaceCell {
+            u_min,
+            u_max,
+            v_min,
+            v_max,
+            right_break_u: u_max < self.domain_u().1,
+            right_break_v: v_max < self.domain_v().1,
+        };
+        let cache = SurfaceProjectionCache::without_grid(self, Some(opts));
+        let mut ws = ProjectionScratch::new(&cache)?;
+        ws.local = Some(LocalSearch {
+            remaining: opts.max_iter,
+            best: None,
+        });
+        let mut res = refine_2d_newton(&cache, cell, u, v, target, &mut ws)?;
+        let search = ws.local.take().unwrap();
+        res.iterations = opts.max_iter - search.remaining;
+        if !res.converged {
+            let (u, v, distance) = search.best.ok_or(NurbsError::ConvergenceFailure {
+                reason: "local projection found no finite distance",
+                iterations: res.iterations,
+            })?;
+            res.u = u;
+            res.v = v;
+            res.dist = distance;
+            res.side_u = cell.side_u(u);
+            res.side_v = cell.side_v(v);
+        }
+        self.projection_result(target, res)
+    }
+
+    fn projection_result(
+        &self,
+        target: &[f64],
+        res: LocalSurfaceResult,
+    ) -> Result<SurfaceProjectionResult, NurbsError> {
         let point = if matches!(res.side_u, Side::Right) && matches!(res.side_v, Side::Right) {
             self.eval(res.u, res.v)?
         } else {
