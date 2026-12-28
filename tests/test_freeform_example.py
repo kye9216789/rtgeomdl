@@ -4,11 +4,13 @@ import inspect
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from scipy.interpolate import BSpline
 
-from test_showcases import _load_example
 
-example = _load_example("freeform_recovery.py")
+@pytest.fixture(scope="module")
+def example(load_example):
+    return load_example("freeform_recovery.py")
 
 
 def evaluate(surface, u, v):
@@ -89,7 +91,7 @@ def checked_assess(monkeypatch, assess, surface, targets, tol):
     return distances, flags, residuals
 
 
-def test_missing_disk_recovery():
+def test_missing_disk_recovery(example):
     knots = example.KU.copy(), example.KV.copy()
     uv, clean, noisy, held, targets = example.sample_patch()
     assert clean.shape == noisy.shape == (len(uv[0]), 3)
@@ -111,7 +113,7 @@ def test_missing_disk_recovery():
     assert errors.max() < 1e-9  # millimetres, clean known-UV fixture only
 
 
-def test_noisy_fit_keeps_all_local_candidates(monkeypatch):
+def test_noisy_fit_keeps_all_local_candidates(example, monkeypatch):
     knots = example.KU.copy(), example.KV.copy()
     uv, _, noisy, _, targets = example.sample_patch()
     expected = noisy.copy(), uv[0].copy(), uv[1].copy()
@@ -161,7 +163,7 @@ def test_noisy_fit_keeps_all_local_candidates(monkeypatch):
     np.testing.assert_allclose(distances, np.sqrt(u**2 + v**2 + 1), atol=1e-12, rtol=0)
 
 
-def test_example_reports_both_initializations_and_tolerances(capsys, monkeypatch):
+def test_example_reports_both_initializations_and_tolerances(example, capsys, monkeypatch):
     knots = example.KU.copy(), example.KV.copy()
     sample = example.sample_patch()
     uv, clean, noisy, held, targets = sample
@@ -294,7 +296,7 @@ def test_example_reports_both_initializations_and_tolerances(capsys, monkeypatch
     assert rows == expected_rows
 
 
-def test_example_warns_when_known_uv_is_closer(capsys, monkeypatch):
+def test_example_warns_when_known_uv_is_closer(example, capsys, monkeypatch):
     sample = example.sample_patch()
     targets = sample[-1]
     surface = SimpleNamespace(eval_batch=lambda u, v: targets.copy())

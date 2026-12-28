@@ -7,6 +7,19 @@ on:
   workflow_call:
 
 jobs:
+  msrv:
+    name: Rust MSRV (1.86.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@1.86.0
+      - run: cargo +1.86.0 check -p rtgeomdl-core
+      - run: cargo +1.86.0 check -p rtgeomdl-core --no-default-features
+      - run: cargo +1.86.0 check -p rtgeomdl-py --features pyo3/extension-module
+
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

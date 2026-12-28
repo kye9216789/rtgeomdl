@@ -63,7 +63,7 @@ def check(ci, release):
     require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
     jobs = ci["jobs"]
     require(not any(publishes(job) for job in jobs.values()), "CI cannot publish")
-    for name in ("rust", "audit", "python", "python-ml"):
+    for name in ("msrv", "rust", "audit", "python", "python-ml"):
         blocking(jobs[name], name)
         require("needs" not in jobs[name], f"unexpected prerequisite for {name}")
     for name in ("rust", "python"):
@@ -72,6 +72,15 @@ def check(ci, release):
         require({"ubuntu-latest", "macos-latest"} <= set(matrix["os"]) and "exclude" not in matrix,
                 f"incomplete {name} matrix")
     require("3.12" in jobs["python"]["strategy"]["matrix"]["python-version"], "missing CPython")
+    msrv = jobs["msrv"]
+    require(msrv["runs-on"] == "ubuntu-latest", "unexpected MSRV runner")
+    action(msrv, "actions/checkout")
+    action(msrv, "dtolnay/rust-toolchain")
+    require(any(step.get("uses") == "dtolnay/rust-toolchain@1.86.0" for step in msrv["steps"]),
+            "missing Rust 1.86.0")
+    command(msrv, "cargo +1.86.0 check -p rtgeomdl-core")
+    command(msrv, "cargo +1.86.0 check -p rtgeomdl-core --no-default-features")
+    command(msrv, "cargo +1.86.0 check -p rtgeomdl-py --features pyo3/extension-module")
     rust = jobs["rust"]
     for flags in ("", " --no-default-features", " --no-default-features --features diff",
                   " --no-default-features --features parallel"):
@@ -237,7 +246,7 @@ class WorkflowTests(unittest.TestCase):
                     check(ci, self.release)
 
     def test_jobs_cannot_skip_or_swallow_failures(self):
-        for original, names in ((self.ci, ("rust", "audit", "python", "python-ml")),
+        for original, names in ((self.ci, ("msrv", "rust", "audit", "python", "python-ml")),
                                 (self.release, (*GATES, "verify", *PUBLISHERS))):
             for name in names:
                 for changes in ({"if": "always()"}, {"continue-on-error": True}):
@@ -252,7 +261,8 @@ class WorkflowTests(unittest.TestCase):
         for name, text in (("docs", "mkdocs"), ("verify", "check_release.py"),
                            ("verify", "smoke_release.py"), ("linux", "docker run"),
                            ("macos", "smoke_release.py"), ("rust", "--features parallel"),
-                           ("audit", "cargo package"), ("python-ml", ML)):
+                           ("msrv", "check -p rtgeomdl-core"), ("msrv", "--no-default-features"),
+                           ("msrv", "extension-module"), ("audit", "cargo package"), ("python-ml", ML)):
             for remove in (True, False):
                 with self.subTest(name=name, text=text, remove=remove):
                     ci, release = deepcopy((self.ci, self.release))

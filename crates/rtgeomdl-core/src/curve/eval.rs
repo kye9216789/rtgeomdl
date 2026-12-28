@@ -44,6 +44,50 @@ fn scale_w(w: f64, scale: f64, inv_scale: f64, use_mul: bool) -> f64 {
     }
 }
 
+pub struct EvalWorkspace<'a> {
+    curve: &'a NurbsCurve,
+    basis: Vec<f64>,
+    left: Vec<f64>,
+    right: Vec<f64>,
+    recip: Vec<f64>,
+    cached_span: usize,
+    hint: usize,
+}
+
+impl<'a> EvalWorkspace<'a> {
+    pub fn new(curve: &'a NurbsCurve) -> Result<Self, NurbsError> {
+        let len = curve.degree + 1;
+        Ok(Self {
+            curve,
+            basis: vec![0.0; len],
+            left: vec![0.0; len],
+            right: vec![0.0; len],
+            recip: vec![0.0; span_recip_len(curve.degree)],
+            cached_span: usize::MAX,
+            hint: curve.degree,
+        })
+    }
+
+    pub fn eval_into(&mut self, u: f64, out: &mut [f64]) -> Result<(), NurbsError> {
+        if out.len() != self.curve.dim {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected: self.curve.dim,
+                actual: out.len(),
+            });
+        }
+        self.curve.eval_with_cached_recip(
+            u,
+            out,
+            &mut self.basis,
+            &mut self.left,
+            &mut self.right,
+            &mut self.recip,
+            &mut self.cached_span,
+            &mut self.hint,
+        )
+    }
+}
+
 impl NurbsCurve {
     pub fn eval(&self, u: f64) -> Result<Vec<f64>, NurbsError> {
         let mut out = vec![0.0; self.dim];

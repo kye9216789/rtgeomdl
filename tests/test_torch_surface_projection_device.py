@@ -1103,3 +1103,102 @@ def test_mps_backtracking_matches_sequential_halving(waviness, monkeypatch):
     finally:
         torch.set_deterministic_debug_mode(mode)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _rt230_projection_inputs():
+    rng = torch.Generator().manual_seed(290)
+    axis = torch.linspace(-1, 1, 8, dtype=F64)
+    u, v = torch.meshgrid(axis, axis, indexing="ij")
+    ctrl = torch.stack((u, v, 0.2 * torch.sin(1.8 * u) * torch.cos(1.4 * v)), -1)
+    ctrl += 0.02 * torch.randn(ctrl.shape, generator=rng, dtype=F64)
+    xy = -0.8 + 1.6 * torch.rand((4096, 2), generator=rng, dtype=F64)
+    z = 0.2 * torch.sin(1.8 * xy[:, 0]) * torch.cos(1.4 * xy[:, 1])
+    z += 0.15 * torch.randn(4096, generator=rng, dtype=F64)
+    return torch.cat((xy, z[:, None]), 1).float(), ctrl.float()
+
+
+def _projection_vjp(inputs, degree, distance_only, device, *, host_fallback=False, rows=()):
+    knots = _clamped_uniform_knots(inputs[1].shape[0], degree)
+    args = tuple(t.to(device=device, dtype=F64 if device == "cpu" else F32).requires_grad_()
+                 for t in inputs)
+    x, p, *weights = args
+    if distance_only:
+        outputs = (ops.project_surface_distance(x, p, knots, knots, degree, degree, *weights, max_iter=32),)
+    else:
+        outputs = ops.project_surface(x, p, knots, knots, degree, degree, *weights, max_iter=32)
+    assert hasattr(outputs[-1].grad_fn, "surface_project_state") == (device == "mps" and not host_fallback)
+    loss = sum(t.sum() for t in outputs)
+    if weights:
+        loss = loss + outputs[-1][0]
+    grads = torch.autograd.grad(loss, args, retain_graph=bool(rows))
+    if rows:
+        near_loss = sum(t[i].sum() for t in outputs for i in rows)
+        grads += torch.autograd.grad(near_loss, p)
+    return tuple(g.cpu().double() for g in grads)
+
+
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
+@pytest.mark.parametrize("distance_only", [False, True])
+def test_mps_near_contact_cubic_reprojection(distance_only):
+    inputs = _rt230_projection_inputs()
+    rows = (3742, 839, 3715)
+    expected = _projection_vjp(inputs, 3, distance_only, "cpu", rows=rows)
+    mode = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(True)
+        with patch.object(ops, "_host_project_surface_backward", side_effect=AssertionError):
+            actual = _projection_vjp(inputs, 3, distance_only, "mps", rows=rows)
+    finally:
+        torch.set_deterministic_debug_mode(mode)
+    torch.testing.assert_close(actual[0], expected[0], atol=5e-4, rtol=0)
+    assert (actual[1] - expected[1]).abs().max() <= 1e-4 * expected[1].abs().max()
+    torch.testing.assert_close(actual[2], expected[2], atol=1e-4, rtol=0)
+
+
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
+@pytest.mark.parametrize("distance_only", [False, True])
+@pytest.mark.parametrize("offset", [0.99e-6, 3e-6, 1.01e-5])
+def test_mps_signed_rational_projection_guards(distance_only, offset):
+    ctrl = torch.tensor([[[-1, -1, .125], [-1, 1, -.0625]],
+                         [[1, -1, -.0625], [1, 1, .125]]], dtype=F32)
+    weights = torch.tensor([[1, 2], [2, 1]], dtype=F32)
+    scale = torch.linalg.vector_norm(ctrl.amax((0, 1)) - ctrl.amin((0, 1)))
+    targets = torch.zeros((2, 3), dtype=F32)
+    targets[:, 2] = torch.tensor([1, -1]) * offset * scale
+    inputs = targets, ctrl, weights
+    expected = _projection_vjp(inputs, 1, distance_only, "cpu")
+    actual = _projection_vjp(inputs, 1, distance_only, "mps", host_fallback=offset < 1e-6)
+    for got, want, tol in zip(actual, expected, (5e-4, 1e-4, 1e-4), strict=True):
+        torch.testing.assert_close(got, want, atol=tol, rtol=0)
+
+
+@pytest.mark.requires_capability("mps")
+@pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS unavailable")
+def test_mps_normal_mask_preserves_nonregular_rows_without_scalar_reads():
+    from rtgeomdl.torch import _surface_project as sp
+
+    axis = SimpleNamespace(u_min=0., u_max=1., dom_width=1.)
+    u = torch.tensor([.5, .5, 0., 1., .5, .5, .5, .5, .5, .5, .5], device="mps", dtype=F32)
+    v = torch.full_like(u, .5)
+    v[3] = 0.
+    scale = torch.ones_like(u)
+    d = u.new_tensor([3e-6, 1e-5, 3e-6, 3e-6, 1e-6, 1.01e-5, 3e-6, 3e-6, 3e-6, 3e-6, 0.])
+    su = u.new_tensor([[1., 0., 0.]]).repeat(len(u), 1)
+    sv = u.new_tensor([[0., 1., 0.]]).repeat(len(u), 1)
+    sv[6] = 0.
+    sv[7] = u.new_tensor([1., 1e-5, 0.])
+    r = torch.stack((1e-7 * scale, torch.zeros_like(u), d), -1)
+    r[1, 2] *= -1
+    r[8, 0] = 1e-6
+    targets = torch.zeros_like(r)
+    targets[9, 2] = 100.
+    raw = r / d.clamp_min(1e-30)[:, None]
+    raw[-1] = 0.
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        result = sp._near_contact_direction(raw, targets, r, d, scale, u, v, axis, axis, su, sv)
+    assert not {"aten::_local_scalar_dense", "aten::item"}.intersection(e.key for e in prof.key_averages())
+    expected = raw.cpu()
+    expected[:2, 0] = 0.
+    torch.testing.assert_close(result.cpu(), expected, atol=0., rtol=0.)

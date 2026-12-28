@@ -2,7 +2,7 @@
 
 `rtgeomdl` provides a pure-Rust analytic differentiation engine (`rtgeomdl_core::diff`, `#![forbid(unsafe_code)]`) and optional autograd bridges for PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`).
 
-This guide covers **rtgeomdl 0.5.1**. For fixed grids, Tier 1 supports
+This guide covers **rtgeomdl 0.5.2**. For fixed grids, Tier 1 supports
 higher-order differentiation. For variable sample locations, projection and
 linear least squares, Tier 2 provides first-order derivatives, with device-resident
 paths for eligible CUDA/MPS/JAX workloads and host fallback where available. Within
@@ -196,14 +196,13 @@ Measured on **macOS arm64 M1 Pro** (`Python 3.12.9`, `PyTorch 2.16.0`, `JAX 0.12
 #### Known Precision & Overhead Trade-Offs
 
 - **FP32 rational centering overhead (`F3`).** Non-rational layers bypass rational weight centering. Compared with `v0.4.1`, CPU overhead was `+30.8%` to `+109.0%` for ordinary and tiny rational layers and `+30.5%` for the `16×256` surface. MPS results varied by shape (`curve_ord +36.4%`, `surf_tiny +45.8%`, `surf_rect_16x256 +37.9%`, `surf_384_uniform -36.8%`).
-- **FP32 surface projection sensitivity on MPS (`F4`, `RTGEOMDL-364`):** `project_surface_poly_N4096` on Apple MPS FP32 shows `err_gt=4.06e-2` (`rel=1.51e-2`) and `err_gp=1.26e-2` (`rel=1.05e-4`) in both default and deterministic modes, while CPU FP32 achieves `rel_err_gp=5.01e-8` and RTX 4090 CUDA achieves `err_gp=4.81e-8`. Tracked for post-release refinement in `RTGEOMDL-364`.
+- **Near-contact distance gradients on MPS (RTGEOMDL-364).** In 0.5.2, the FP32 backward pass for unsquared distance uses a signed unit normal at regular interior points on 3D surfaces when the projection residual is nearly normal and its sign is reliable. This limits the effect of tangential roundoff near contact. Boundary points and ill-conditioned patches retain the residual-based rule. The correction does not define a unique distance gradient at exact contact.
 
 #### Explicitly Deferred from `v0.5.0` (P2 / Post-Release)
 
 - **`RTGEOMDL-226`** (GPU rational surface batch fitting — nonlinear LM damping/retry not covered by fixed linear plans).
 - **`RTGEOMDL-228`** (GPU uniform tessellation — one-sided seam/break topology and readback costs require a consumer workload).
 - **`RTGEOMDL-142`** (post-release planning target for `cp310-abi3` / multi-Python wheels — `cp312` retained for `v0.5.0`).
-- **`RTGEOMDL-364`** (FP32 near-contact surface projection unit-normal refinement on MPS).
 - **Metal kernel fusion for eager MPS projection** and **`optim` ALM/L-BFGS kernel-launch reduction** are post-release planning targets.
 
 #### Reproducible Device Gate Commands

@@ -1,6 +1,6 @@
 # PyTorch Bridge (`rtgeomdl.torch`)
 
-For these `v0.5.1` APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.4`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams, break-even tables, and end-to-end training guides.
+For these `v0.5.2` APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.4`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams, break-even tables, and end-to-end training guides.
 
 ---
 
@@ -250,6 +250,11 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 
 - `NotImplementedError` — On Apple MPS (`device="mps"` or active MPS default device).
 - `RuntimeError` — During `torch.cuda.graph` stream capture.
+
+### Derivative control matrices
+
+::: rtgeomdl.torch.hodograph_matrix
+::: rtgeomdl.torch.hodograph_matrix_torch_csr
 
 ---
 

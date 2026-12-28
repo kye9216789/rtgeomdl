@@ -848,3 +848,156 @@ fn surface_axis_errors() {
         }
     }
 }
+
+fn projection_strip(profile: &[(f64, f64)], knots: Vec<f64>) -> NurbsSurface {
+    let points = profile
+        .iter()
+        .flat_map(|&(x, z)| [x, 0.0, z, x, 1.0, z])
+        .collect();
+    NurbsSurface::new(
+        1,
+        1,
+        profile.len(),
+        2,
+        3,
+        points,
+        knots,
+        vec![0.0, 0.0, 1.0, 1.0],
+        None,
+    )
+    .unwrap()
+}
+
+fn seeded(u: f64, v: f64) -> SurfaceProjectionOptions {
+    SurfaceProjectionOptions {
+        init_uv: Some((u, v)),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn local_projection_plane_without_grid() {
+    let plane = projection_strip(&[(0., 0.), (1., 0.)], vec![0., 0., 1., 1.]);
+    let opts = SurfaceProjectionOptions {
+        samples_per_span_u: usize::MAX,
+        samples_per_span_v: usize::MAX,
+        top_k: 0,
+        ..seeded(0.46, 0.52)
+    };
+    let builds = geometry::GRID_BUILDS.get();
+    for x in [-0.7_f64, 0.23, 1.6] {
+        for y in [-0.2_f64, 0.88, 1.4] {
+            let target = [x, y, 0.3];
+            let res = plane.project_point_local(&target, opts).unwrap();
+            let (u, v) = (x.clamp(0., 1.), y.clamp(0., 1.));
+            assert!(res.converged && res.iterations <= 64, "{res:?}");
+            assert!((res.u - u).abs() < 1e-11 && (res.v - v).abs() < 1e-11);
+            assert!((res.distance - (x - u).hypot(y - v).hypot(0.3)).abs() < 1e-11);
+            assert_eq!(res, plane.project_point_local(&target, opts).unwrap());
+        }
+    }
+    assert_eq!(geometry::GRID_BUILDS.get(), builds);
+    plane.project_point(&[0.3, 0.6, 0.1], None).unwrap();
+    assert_eq!(geometry::GRID_BUILDS.get(), builds + 1);
+}
+
+#[test]
+fn local_projection_validates_seed_target_and_limits() {
+    let s = projection_strip(&[(0., 0.), (1., 0.)], vec![2., 2., 5., 5.]);
+    let target = [0.5, 0.5, 0.];
+    let valid = seeded(3., 0.5);
+    for opts in [
+        SurfaceProjectionOptions::default(),
+        seeded(f64::NAN, 0.5),
+        seeded(3., f64::INFINITY),
+        seeded(1.99, 0.),
+        seeded(5.01, 0.),
+        seeded(3., -0.1),
+        seeded(3., 1.01),
+        SurfaceProjectionOptions {
+            max_iter: 0,
+            ..valid
+        },
+        SurfaceProjectionOptions {
+            point_tol: -1.,
+            ..valid
+        },
+        SurfaceProjectionOptions {
+            cosine_tol: f64::NAN,
+            ..valid
+        },
+    ] {
+        assert!(s.project_point_local(&target, opts).is_err(), "{opts:?}");
+    }
+    assert!(s.project_point_local(&target[..2], valid).is_err());
+    assert!(s
+        .project_point_local(&[0., f64::NEG_INFINITY, 0.], valid)
+        .is_err());
+    let res = s.project_point_local(&target, valid).unwrap();
+    assert!(res.converged && (res.u - 3.5).abs() < 1e-11);
+}
+
+#[test]
+fn local_projection_break_limits() {
+    let s = projection_strip(
+        &[(0., 0.), (1., 0.), (4., 0.), (5., 0.)],
+        vec![0., 0., 0.5, 0.5, 1., 1.],
+    );
+    for (seed, x, u, expected) in [(0.25, 4., 0.5, 1.), (0.5, 1., 0.5, 4.), (1., 6., 1., 5.)] {
+        let res = s
+            .project_point_local(&[x, 0.7, 0.], seeded(seed, 0.4))
+            .unwrap();
+        assert!(res.converged && res.u == u, "{res:?}");
+        assert!((res.point[0] - expected).abs() < 1e-11);
+        assert!((res.distance - (x - expected).abs()).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn local_projection_c0_fold_stays_in_seeded_basin() {
+    let s = projection_strip(&[(1., 0.), (0., 0.), (1., 0.5)], vec![0., 0., 0.5, 1., 1.]);
+    let target = [0.75, 0.4, 0.];
+    let opts = seeded(0.84, 0.5);
+    let local = s.project_point_local(&target, opts).unwrap();
+    let global = s.project_point(&target, Some(opts)).unwrap();
+    assert!(local.converged && (local.u - 0.8).abs() < 1e-11 && local.distance > 0.3);
+    assert!(global.converged && (global.u - 0.125).abs() < 1e-11 && global.distance < 1e-11);
+    let across = s
+        .project_point_local(&[0.5, 0.4, 0.25], seeded(0.5, 0.4))
+        .unwrap();
+    assert!(across.converged && (across.u - 0.75).abs() < 1e-11);
+}
+
+#[test]
+fn local_projection_shares_newton_edge_and_root_budget() {
+    let s = make_rational_cylinder(1., 1.);
+    let builds = geometry::GRID_BUILDS.get();
+    let mut target = s.eval(0.19, 1.).unwrap();
+    target[2] = 2.;
+    for v in [0.8, 1.] {
+        let mut previous = f64::INFINITY;
+        for max_iter in [1, 2, 3, 4, 64] {
+            let opts = SurfaceProjectionOptions {
+                max_iter,
+                ..seeded(0.12, v)
+            };
+            let res = s.project_point_local(&target, opts).unwrap();
+            assert!(
+                res.iterations <= max_iter && res.distance <= previous + 1e-14,
+                "{res:?}"
+            );
+            previous = res.distance;
+            if max_iter == 1 {
+                assert_eq!(res.iterations, 1);
+                assert!(!res.converged);
+            }
+            if max_iter == 64 {
+                assert!(
+                    res.converged && (res.u - 0.19).abs() < 1e-11 && res.v == 1.,
+                    "{res:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(geometry::GRID_BUILDS.get(), builds);
+}

@@ -2,6 +2,25 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.5.2] - 2026-12-28
+
+### Added
+
+- `rtgeomdl-core` exposes borrowed CSR storage through `CsrMatrix::as_csr_slices` and writes CSC into caller-owned buffers with `write_csc_into` without new dependencies (RTGEOMDL-375).
+- `NurbsSurface::project_point_local` refines a caller-supplied parameter seed without a grid search. The result is local and may depend on the seed (RTGEOMDL-376).
+- Public `BasisWorkspace`, `EvalWorkspace` and `DerivWorkspace` support checked, allocation-free evaluation with reusable storage. Tests count allocations with `#[global_allocator]` (RTGEOMDL-378).
+
+### Fixed
+
+- PyTorch MPS uses a signed unit normal for near-contact FP32 surface distance gradients when the projection is regular, interior and reliably aligned (RTGEOMDL-364).
+- README links use absolute URLs for PyPI and crates.io (RTGEOMDL-365). The layer contracts now distinguish conditional device dispatch (RTGEOMDL-366).
+
+### Verification
+
+- Regression tests cover singularities, parameter domains, positive weights and paths that must avoid host synchronization (RTGEOMDL-377).
+- Docs CI checks rendered API coverage and internal links, runs API doctests and uses Ruff for signature formatting (RTGEOMDL-367). Example fixtures work in isolation with `--import-mode=importlib` (RTGEOMDL-370).
+- The Rust API snapshot excludes `#[doc(hidden)]` re-exports (RTGEOMDL-369). Release checks compare `CITATION.cff`, `CHANGELOG.md` and `docs/llms.txt` with Cargo (RTGEOMDL-371). CI checks the minimum Rust version, 1.86.0 (RTGEOMDL-372).
+
 ## [0.5.1] - 2026-12-27
 
 ### Fixed

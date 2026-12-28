@@ -101,6 +101,19 @@ def test_bridge_mislabeled_as_framework(source_copy):
     assert result.returncode and "requires Host bridge" in result.stderr
 
 
+@pytest.mark.parametrize("framework", ["torch", "jax"])
+@pytest.mark.parametrize(
+    "expected,wrong",
+    [("Conditional dispatch", "Host bridge"), ("Host bridge", "Conditional dispatch")],
+)
+def test_dispatch_contract(source_copy, framework, expected, wrong):
+    index = source_copy / "docs/api/index.md"
+    prefix = f"| `rtgeomdl.{framework}` | "
+    index.write_text(index.read_text().replace(prefix + expected, prefix + wrong))
+    result = run_checker(source_copy)
+    assert result.returncode and f"requires {expected}" in result.stderr
+
+
 def test_internal_move_and_non_dependencies(source_copy):
     # A planner can move inside the adapter. Comments and strings are not imports.
     helper = source_copy / "python/rtgeomdl/torch/_alternate_plan.py"
@@ -215,9 +228,10 @@ def test_reexport_destination(source_copy, source, valid):
     [
         ("", "Host bridge", False),
         ("other = eval_curve", "Framework", False),
-        ("other = eval_curve", "Host bridge", True),
+        ("other = eval_curve", "Host bridge", False),
+        ("other = eval_curve", "Conditional dispatch", True),
         ("from .ops_eval import eval_curve as other", "Conditional", False),
-        ("from .ops_eval import eval_curve as other", "Host bridge", True),
+        ("from .ops_eval import eval_curve as other", "Conditional dispatch", True),
     ],
 )
 def test_alias_contract(source_copy, definition, location, valid):

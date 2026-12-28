@@ -6,6 +6,7 @@ mod prepared;
 mod tests;
 
 pub use ders::{eval_ders_curves_batch, eval_ders_curves_batch_into, eval_ders_curves_batch_side};
+pub use eval::EvalWorkspace;
 pub use prepared::PreparedCurve;
 
 use crate::basis::DersBasisScratch;
@@ -55,6 +56,38 @@ pub struct NurbsCurve {
     knots: Vec<f64>,
     weights: Option<Vec<f64>>,
     fingerprint: u64,
+}
+
+pub struct DerivWorkspace<'a> {
+    curve: &'a NurbsCurve,
+    max_order: usize,
+    scratch: CurveDersScratch,
+}
+
+impl<'a> DerivWorkspace<'a> {
+    pub fn new(curve: &'a NurbsCurve, max_order: usize) -> Result<Self, NurbsError> {
+        Ok(Self {
+            curve,
+            max_order,
+            scratch: curve.new_ders_scratch(max_order)?,
+        })
+    }
+
+    pub fn eval_ders_into(
+        &mut self,
+        u: f64,
+        order: usize,
+        side: crate::basis::Side,
+        out: &mut [f64],
+    ) -> Result<(), NurbsError> {
+        if order > self.max_order {
+            return Err(NurbsError::InvalidRange {
+                reason: "derivative order exceeds workspace maximum",
+            });
+        }
+        self.curve
+            .eval_ders_side_with_scratch(u, order, side, out, &mut self.scratch)
+    }
 }
 
 pub(crate) struct CurveDersScratch {

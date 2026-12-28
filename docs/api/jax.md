@@ -124,6 +124,11 @@ Build a pure-JAX surface evaluation function `eval_fn(ctrlpts, weights=None)` fo
 
 Return a sparse `jax.experimental.sparse.BCOO` B-spline basis matrix of shape `(len(params), M)`.
 
+### Derivative control matrices
+
+::: rtgeomdl.jax.hodograph_matrix
+::: rtgeomdl.jax.hodograph_matrix_jax_bcoo
+
 ---
 
 ## Tier 2: Dynamic Operators (Device-Resident Paths + Host Fallbacks)

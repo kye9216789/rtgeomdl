@@ -18,6 +18,21 @@ def release_version(packages, tag):
     return version
 
 
+def check_release_documents(root, version):
+    patterns = {
+        "CITATION.cff": r"""^version:[ \t]*["']?([^"'\s]+)["']?[ \t]*$""",
+        "CHANGELOG.md": r"^## \[([0-9][^\]\n]*)\]",
+        "docs/llms.txt": r"\A# rtgeomdl (\S+)[ \t]*$",
+    }
+    for filename, pattern in patterns.items():
+        path = root / filename
+        if not path.is_file():
+            raise ValueError(f"Missing release document: {filename}")
+        match = re.search(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
+        if not match or match[1] != version:
+            raise ValueError(f"{filename}: expected release version {version}")
+
+
 # Match the six native targets built by release.yml. Deployment versions vary on macOS.
 TARGETS = {
     "manylinux_2_28_x86_64", "manylinux_2_28_aarch64",
@@ -111,5 +126,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     metadata = subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
     version = release_version(json.loads(metadata)["packages"], args.tag)
+    check_release_documents(Path(__file__).resolve().parents[1], version)
     check_distributions(args.dist, version)
     check_distributions(args.rebuilt, version, rebuilt=True)

@@ -58,6 +58,7 @@ jax-cuda13 = [
 docs = [
     "mkdocs-material>=9.5",
     "mkdocstrings[python]>=0.26",
+    "ruff>=0.9",
 ]
 dev = [
     "pyyaml>=6",

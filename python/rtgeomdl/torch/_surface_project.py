@@ -27,6 +27,8 @@ _SOLVE_CHUNK_LANES = 65_536
 _MAX_TRIAL_PATCH_ELEMENTS = 36 * 1024**2 // 4
 _TOP_K = 4
 _MAX_LINE_SEARCH = 16
+_F32_CONTACT = 1e-6
+_F32_POINT_TOL = 1e-5
 
 
 @dataclass(frozen=True)
@@ -457,6 +459,11 @@ def _select_candidates(
     return u_init, v_init
 
 
+def _order_zero_point(bu: Tensor, bv: Tensor, field: Tensor) -> Tensor:
+    along_v = torch.matmul(bv[:, None, None, :], field).squeeze(2)
+    return torch.matmul(bu[:, None, :], along_v).squeeze(1)
+
+
 def _eval_patch_ders(
     u: Tensor,
     v: Tensor,
@@ -511,7 +518,7 @@ def _eval_patch_ders(
     if w_flat is None:
         tv = torch.matmul(b_v.unsqueeze(1), delta).view(n_samples, pu1, n_ord * dim)
         tu = torch.matmul(b_u, tv).view(n_samples, n_ord, n_ord, dim)
-        s0 = tu[:, 0, 0]
+        s0 = _order_zero_point(bu[0], bv[0], delta) if max_order == 1 else tu[:, 0, 0]
         s_pt = s0 + origin.squeeze(1).squeeze(1)
         su = tu[:, 1, 0] if max_order >= 1 else s0.new_zeros((n_samples, dim))
         sv = tu[:, 0, 1] if max_order >= 1 else s0.new_zeros((n_samples, dim))
@@ -544,8 +551,9 @@ def _eval_patch_ders(
     c_dim = dim + 1
     tv = torch.matmul(b_v.unsqueeze(1), homog).view(n_samples, pu1, n_ord * c_dim)
     tu = torch.matmul(b_u, tv).view(n_samples, n_ord, n_ord, c_dim)
-    w0 = tu[:, 0, 0, dim:]
-    s0 = tu[:, 0, 0, :dim] / w0
+    value = _order_zero_point(bu[0], bv[0], homog) if max_order == 1 else tu[:, 0, 0]
+    w0 = value[:, dim:]
+    s0 = value[:, :dim] / w0
     s_pt = s0 + origin.squeeze(1).squeeze(1)
     if max_order >= 1:
         wu = tu[:, 1, 0, dim:]
@@ -1147,8 +1155,8 @@ def try_project_surface(
         reg_tol = 1e-6
         flat_mul = 64.0 * float(np.finfo(np.float32).eps)
         eff_cos_tol = max(float(cosine_tol), 1e-5)
-        default_pt_mul = 1e-5
-        contact_mul = 1e-6
+        default_pt_mul = _F32_POINT_TOL
+        contact_mul = _F32_CONTACT
         periodic_tol = 1e-6
 
     fused = _fused.supported(device, degree_u, degree_v, dim)
@@ -1314,6 +1322,7 @@ def try_project_surface(
         best_v.clone(),
         best_d.clone(),
         best_batch_ids,
+        geom_scale if work_dtype == torch.float32 and dim == 3 and not squared else None,
     )
     ctx.set_materialize_grads(False)
     if capture:
@@ -1447,6 +1456,50 @@ def _accumulate_patch_grad(
     return acc
 
 
+def _interior_parameter(x: Tensor, axis: _AxisBasis) -> Tensor:
+    margin = 16 * torch.finfo(x.dtype).eps * max(
+        1.0, abs(axis.u_min), abs(axis.u_max), axis.dom_width
+    )
+    return (x > axis.u_min + margin) & (x < axis.u_max - margin)
+
+
+def _near_contact_direction(
+    direction: Tensor,
+    targets: Tensor,
+    r: Tensor,
+    dist: Tensor,
+    scale: Tensor,
+    u: Tensor,
+    v: Tensor,
+    u_axis: _AxisBasis,
+    v_axis: _AxisBasis,
+    su: Tensor,
+    sv: Tensor,
+) -> Tensor:
+    interior = _interior_parameter(u, u_axis) & _interior_parameter(v, v_axis)
+    near = (dist > _F32_CONTACT * scale) & (dist <= _F32_POINT_TOL * scale)
+    tu = su * u_axis.dom_width
+    tv = sv * v_axis.dom_width
+    tangent_size = _dot(tu, tu) + _dot(tv, tv)
+    cross = torch.linalg.cross(tu, tv)
+    area = torch.linalg.vector_norm(cross, dim=-1)
+    min_area_ratio = 1e-3
+    regular = (
+        torch.isfinite(area)
+        & (area > min_area_ratio * tangent_size)
+        & (area > (min_area_ratio * scale).square())
+    )
+    normal = torch.where(regular[:, None], cross, 0.0) / torch.where(regular, area, 1.0)[:, None]
+    signed = _dot(r, normal)
+    roundoff = 2 * torch.finfo(r.dtype).eps * scale
+    tangent = r - signed[:, None] * normal
+    coordinate_error = 2 * torch.finfo(r.dtype).eps * targets.abs().amax(dim=-1)
+    reliable = (signed.abs() > coordinate_error) & ((signed.abs() - dist).abs() <= roundoff)
+    aligned = torch.linalg.vector_norm(tangent, dim=-1) <= roundoff
+    use_normal = near & interior & regular & reliable & aligned
+    return torch.where(use_normal[:, None], signed.sign()[:, None] * normal, direction)
+
+
 def surface_project_pull(
     ctx: Any,
     grad_u: Tensor | None,
@@ -1456,7 +1509,7 @@ def surface_project_pull(
     *,
     distance_only: bool = False,
 ) -> tuple[Tensor | None, ...] | None:
-    x_snap, p_snap, w_snap, u, v, dist, batch_ids = ctx.saved_tensors
+    x_snap, p_snap, w_snap, u, v, dist, batch_ids, geom_scale = ctx.saved_tensors
     u_axis: _AxisBasis = ctx.u_axis
     v_axis: _AxisBasis = ctx.v_axis
     work_dtype: torch.dtype = ctx.work_dtype
@@ -1505,7 +1558,8 @@ def surface_project_pull(
     else:
         if batch_ids is None:
             batch_ids = _projection_batch_ids(b_size, m, shared_geom, x_snap.device)
-        max_order = 2 if need_ift else 0
+        correct_normal = geom_scale is not None and grad_dist is not None
+        max_order = 2 if need_ift else int(correct_normal)
         (
             s_pt,
             s0,
@@ -1542,6 +1596,11 @@ def surface_project_pull(
                     r / dist.clamp_min(eps).unsqueeze(-1),
                     torch.zeros_like(r),
                 )
+                if correct_normal:
+                    scale = geom_scale.expand(total) if shared_geom else geom_scale.repeat_interleave(m)
+                    direction = _near_contact_direction(
+                        direction, x_flat, r, dist, scale, u, v, u_axis, v_axis, su, sv
+                    )
             env = gd.unsqueeze(-1) * direction
             gs = gs + env
             gx = gx - env
