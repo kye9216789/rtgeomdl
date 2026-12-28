@@ -863,6 +863,83 @@ pub fn all_basis_funs(
     Ok(out)
 }
 
+pub struct BasisWorkspace<'a> {
+    knots: &'a [f64],
+    degree: usize,
+    max_order: usize,
+    scratch: DersBasisScratch,
+}
+
+impl<'a> BasisWorkspace<'a> {
+    pub fn new(knots: &'a [f64], degree: usize) -> Result<Self, NurbsError> {
+        Self::with_max_order(knots, degree, degree.min(MAX_DERIV_ORDER))
+    }
+
+    pub fn with_max_order(
+        knots: &'a [f64],
+        degree: usize,
+        max_order: usize,
+    ) -> Result<Self, NurbsError> {
+        if max_order > MAX_DERIV_ORDER {
+            return Err(NurbsError::InvalidRange {
+                reason: "derivative order exceeds maximum supported order (1024)",
+            });
+        }
+        validate_basis_knots(knots, degree)?;
+        for run in knots.chunk_by(|a, b| a == b) {
+            if run.len() > degree + 1 {
+                return Err(NurbsError::KnotMultiplicityTooHigh {
+                    knot: run[0],
+                    multiplicity: run.len(),
+                    max_allowed: degree + 1,
+                });
+            }
+        }
+        Ok(Self {
+            knots,
+            degree,
+            max_order,
+            scratch: DersBasisScratch::new(degree),
+        })
+    }
+
+    pub fn basis_funs_into(&mut self, u: f64, out: &mut [f64]) -> Result<usize, NurbsError> {
+        self.ders_basis_funs_into(u, 0, out)
+    }
+
+    pub fn ders_basis_funs_into(
+        &mut self,
+        u: f64,
+        order: usize,
+        out: &mut [f64],
+    ) -> Result<usize, NurbsError> {
+        if order > self.max_order {
+            return Err(NurbsError::InvalidRange {
+                reason: "derivative order exceeds workspace maximum",
+            });
+        }
+        let expected = (order + 1) * (self.degree + 1);
+        if out.len() != expected {
+            return Err(NurbsError::OutputBufferMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        let n = self.knots.len() - self.degree - 2;
+        let span = find_span(n, self.degree, u, self.knots)?;
+        ders_basis_funs_with_scratch(
+            span,
+            u,
+            self.degree,
+            order,
+            self.knots,
+            out,
+            &mut self.scratch,
+        );
+        Ok(span)
+    }
+}
+
 pub(crate) struct DersBasisScratch {
     ndu: Vec<f64>,
     a: Vec<f64>,
@@ -1886,13 +1963,8 @@ impl CsrMatrix {
     }
 }
 
-pub fn basis_matrix_csr(
-    knots: &[f64],
-    degree: usize,
-    params: &[f64],
-    deriv_order: usize,
-) -> Result<CsrMatrix, NurbsError> {
-    let min_knots = 2 * (degree + 1);
+fn validate_basis_knots(knots: &[f64], degree: usize) -> Result<usize, NurbsError> {
+    let min_knots = degree.saturating_add(1).saturating_mul(2);
     if knots.len() < min_knots {
         return Err(NurbsError::InvalidKnotVectorLength {
             expected: min_knots,
@@ -1917,7 +1989,6 @@ pub fn basis_matrix_csr(
     }
 
     let ncols = knots.len() - degree - 1;
-    let n = ncols - 1;
     let u_min = knots[degree];
     let u_max = knots[ncols];
     if u_min >= u_max {
@@ -1927,6 +1998,19 @@ pub fn basis_matrix_csr(
         });
     }
 
+    Ok(ncols)
+}
+
+pub fn basis_matrix_csr(
+    knots: &[f64],
+    degree: usize,
+    params: &[f64],
+    deriv_order: usize,
+) -> Result<CsrMatrix, NurbsError> {
+    let ncols = validate_basis_knots(knots, degree)?;
+    let n = ncols - 1;
+    let u_min = knots[degree];
+    let u_max = knots[ncols];
     let nrows = params.len();
     if nrows == 0 {
         return Ok(CsrMatrix {

@@ -26,7 +26,8 @@ pub(crate) mod surface_ops;
 
 pub use basis::{
     all_basis_funs, basis_funs, basis_matrix_csr, ders_basis_funs, ders_one_basis_fun, find_span,
-    find_span_mult, find_span_side, hodograph_matrix_csr, one_basis_fun, CsrMatrix, Side,
+    find_span_mult, find_span_side, hodograph_matrix_csr, one_basis_fun, BasisWorkspace, CsrMatrix,
+    Side,
 };
 pub use bezier::{
     all_bernstein, bernstein, bezier_to_power_matrix, binomial, de_casteljau1, de_casteljau2,
@@ -38,8 +39,8 @@ pub use conics::{
     make_open_conic, rational_conic_to_implicit, ConicBezierArc, ConicType,
 };
 pub use curve::{
-    eval_ders_curves_batch, eval_ders_curves_batch_into, eval_ders_curves_batch_side, NurbsCurve,
-    PreparedCurve,
+    eval_ders_curves_batch, eval_ders_curves_batch_into, eval_ders_curves_batch_side,
+    DerivWorkspace, EvalWorkspace, NurbsCurve, PreparedCurve,
 };
 pub use curve_ops::make_compatible;
 #[cfg(feature = "diff")]
