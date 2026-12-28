@@ -36,14 +36,16 @@ The table covers package exports, including constructors and configuration
 types. A tensor on an accelerator alone does not establish device residency.
 
 - **Host** covers Rust CPU kernels, NumPy objects, Python configuration and adapters.
-- **Host bridge** runs fallback dynamic evaluation, projection and fitting on the CPU
-  in float64, including their first-order pullbacks. Torch converts tensors
-  to NumPy and returns results on the input device. JAX uses host callbacks
-  even under JIT when a call falls back. Empty batches can take validation-only
+- **Host bridge** runs automatic curve and surface LSQ fits on the CPU
+  in float64, including their first-order pullbacks.
+- **Conditional dispatch** selects a device implementation or a CPU fallback
+  according to the operation, backend and inputs. On fallback, Torch converts
+  tensors to NumPy and returns results on the input device. JAX uses host
+  callbacks even under JIT. Empty batches can take validation-only
   paths. Within the `64 MiB` per-axis operator cache, `fit_curve_lsq_with_plan`
   and `fit_surface_lsq_with_plan` run device-resident on CPU/MPS/CUDA (PyTorch,
   supporting `create_graph=True`) and CPU/GPU (JAX, zero callbacks); oversized
-  fallback (`> 64 MiB`) and auto-parameterized `fit_*_lsq` remain host-bridged.
+  plans (`> 64 MiB`) fall back to the CPU.
   Eligible [dynamic JAX curves and surfaces](jax.md#dynamic-evaluation) use JAX
   operations and a conditional validation branch, and eligible JAX curve and
   surface projections run pure-JAX device-resident with custom IFT/envelope VJPs
@@ -73,11 +75,11 @@ types. A tensor on an accelerator alone does not establish device residency.
 | --- | --- | --- |
 | `rtgeomdl.torch` | Conditional | `NurbsCurveLayer`, `NurbsSurfaceLayer` |
 | `rtgeomdl.torch` | Host setup | `basis_matrix_torch_csr`, `hodograph_matrix`, `hodograph_matrix_torch_csr` |
-| `rtgeomdl.torch` | Host bridge | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq`, `fit_curve_lsq_with_plan`, `fit_surface_lsq`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance` |
-| `rtgeomdl.torch` | Host bridge | `project_surface`, `project_surface_distance` |
+| `rtgeomdl.torch` | Conditional dispatch | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance`, `project_surface`, `project_surface_distance` |
+| `rtgeomdl.torch` | Host bridge | `fit_curve_lsq`, `fit_surface_lsq` |
 | `rtgeomdl.jax` | Host setup | `basis_matrix_jax_bcoo`, `hodograph_matrix`, `hodograph_matrix_jax_bcoo` |
-| `rtgeomdl.jax` | Host bridge | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq`, `fit_curve_lsq_with_plan`, `fit_surface_lsq`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance` |
-| `rtgeomdl.jax` | Host bridge | `project_surface`, `project_surface_distance` |
+| `rtgeomdl.jax` | Conditional dispatch | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance`, `project_surface`, `project_surface_distance` |
+| `rtgeomdl.jax` | Host bridge | `fit_curve_lsq`, `fit_surface_lsq` |
 | `rtgeomdl.jax` | Framework | `make_curve_eval_fn`, `make_surface_eval_fn` |
 | `rtgeomdl.optim` | Host | `ALMConfig`, `LBFGSConfig` |
 | `rtgeomdl.optim` | Conditional | `AugmentedLagrangianState`, `BatchedALMSession`, `BatchedLBFGS`, `ConvexHullBounds`, `solve_batched_alm` |

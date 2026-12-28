@@ -28,12 +28,12 @@
 
 <p>
   <a href="https://kye9216789.github.io/rtgeomdl/">Docs</a> ·
-  <a href="#installation">Installation</a> ·
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#feature-comparison">Comparison</a> ·
-  <a href="#differentiable-and-robotics-benchmarks">Benchmarks</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#development-and-verification">Development</a> ·
+  <a href="https://github.com/kye9216789/rtgeomdl#installation">Installation</a> ·
+  <a href="https://github.com/kye9216789/rtgeomdl#quickstart">Quickstart</a> ·
+  <a href="https://github.com/kye9216789/rtgeomdl#feature-comparison">Comparison</a> ·
+  <a href="https://github.com/kye9216789/rtgeomdl#differentiable-and-robotics-benchmarks">Benchmarks</a> ·
+  <a href="https://github.com/kye9216789/rtgeomdl#architecture">Architecture</a> ·
+  <a href="https://github.com/kye9216789/rtgeomdl#development-and-verification">Development</a> ·
   <a href="https://kye9216789.github.io/rtgeomdl/llms.txt">llms.txt</a> ·
   <a href="https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md">Changelog</a>
 </p>
@@ -56,13 +56,13 @@ and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
 
-The [0.5.0 changes](CHANGELOG.md) include PyTorch dynamic curve and surface
+The [0.5.0 changes](https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md) include PyTorch dynamic curve and surface
 evaluation and curve projection on CUDA. Eligible surface projection and
 cached batched fixed-plan least-squares fitting run on CUDA and Apple MPS.
 Other additions include reusable
 `BatchedALMSession` with CUDA Graph replay, `torch.compile(fullgraph=True)`
 support across fixed layers, fixed-plan LSQ, and bounds, and stabilized FP32
-rational weight VJPs. See [Differentiable NURBS](docs/differentiable.md) for
+rational weight VJPs. See [Differentiable NURBS](https://github.com/kye9216789/rtgeomdl/blob/main/docs/differentiable.md) for
 device eligibility, break-even tables, and residency guarantees.
 The unpinned registry commands below select the latest compatible release.
 
@@ -271,7 +271,7 @@ fn main() -> Result<(), rtgeomdl_core::NurbsError> {
 
 ## Differentiable and Robotics Benchmarks
 
-For the current source, see [development measurements and limitations](docs/benchmarks.md). The following historical results cover earlier releases.
+For the current source, see [development measurements and limitations](https://github.com/kye9216789/rtgeomdl/blob/main/docs/benchmarks.md). The following historical results cover earlier releases.
 
 Cross-platform measurements on **WSL2 + NVIDIA RTX 4090 (CUDA 13.2, Ryzen 7 7800X3D, PyTorch `2.16.0+cu132`, JAX `0.12.1`)** and **macOS 27.3 Apple M1 Pro (10c, 16 GB, PyTorch `2.16.0` Accelerate/MPS, JAX `0.12.1` CPU)** comparing `rtgeomdl v0.3.3`–`v0.3.5` against upstream recursive Cox-de Boor (`mpd-splines`) and Fair SciPy Dense (`scipy.interpolate.BSpline.design_matrix` + packed 2D `torch.mm`). See [Benchmarks](https://kye9216789.github.io/rtgeomdl/benchmarks/) for complete tables and domain guidance.
 

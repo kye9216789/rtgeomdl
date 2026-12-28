@@ -337,6 +337,22 @@ def check_python(root):
     return exports
 
 
+FRAMEWORK_DISPATCH = {
+    "eval_curve": "Conditional dispatch",
+    "eval_curve_ders": "Conditional dispatch",
+    "eval_surface": "Conditional dispatch",
+    "eval_surface_grid": "Conditional dispatch",
+    "fit_curve_lsq_with_plan": "Conditional dispatch",
+    "fit_surface_lsq_with_plan": "Conditional dispatch",
+    "project_curve": "Conditional dispatch",
+    "project_curve_distance": "Conditional dispatch",
+    "project_surface": "Conditional dispatch",
+    "project_surface_distance": "Conditional dispatch",
+    "fit_curve_lsq": "Host bridge",
+    "fit_surface_lsq": "Host bridge",
+}
+
+
 def execution_locations(root: Path):
     exports = check_python(root)
     index = (root / "docs/api/index.md").read_text()
@@ -354,7 +370,9 @@ def execution_locations(root: Path):
             continue
         package, location, symbols = (s.strip() for s in line.strip("|").split("|"))
         package = package.strip("`")
-        if location not in {"Host", "Host bridge", "Host setup", "Conditional", "Framework"}:
+        if location not in {
+            "Host", "Host bridge", "Host setup", "Conditional", "Conditional dispatch", "Framework"
+        }:
             raise ValueError(f"unknown execution location: {line}")
         for name in re.findall(r"`(\w+)`", symbols):
             source = exports.get(package, {}).get(name, name)
@@ -368,8 +386,12 @@ def execution_locations(root: Path):
                 if location != expected:
                     raise ValueError(f"{package}.{name} requires {expected}")
             if package in {"rtgeomdl.torch", "rtgeomdl.jax"}:
-                if source.startswith(("eval_", "project_", "fit_")) and location != "Host bridge":
-                    raise ValueError(f"{package}.{name} requires Host bridge")
+                if source.startswith(("eval_", "project_", "fit_")):
+                    if source not in FRAMEWORK_DISPATCH:
+                        raise ValueError(f"{package}.{name} has no dispatch classification")
+                    expected = FRAMEWORK_DISPATCH[source]
+                    if location != expected:
+                        raise ValueError(f"{package}.{name} requires {expected}")
                 if source.startswith("make_") and location != "Framework":
                     raise ValueError(f"{package}.{name} requires Framework")
                 if source.endswith("Layer") and location != "Conditional":
@@ -392,3 +414,10 @@ def execution_locations(root: Path):
 def check_layers(root: Path, rust_tokens):
     check_rust(root, rust_tokens)
     execution_locations(root)
+
+
+if __name__ == "__main__":
+    from check_source import ROOT, rust_tokens
+
+    check_layers(ROOT, rust_tokens)
+    print("Public layer checks passed.")

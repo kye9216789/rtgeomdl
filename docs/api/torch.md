@@ -251,6 +251,11 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 - `NotImplementedError` — On Apple MPS (`device="mps"` or active MPS default device).
 - `RuntimeError` — During `torch.cuda.graph` stream capture.
 
+### Derivative control matrices
+
+::: rtgeomdl.torch.hodograph_matrix
+::: rtgeomdl.torch.hodograph_matrix_torch_csr
+
 ---
 
 ## Tier 2: Dynamic Evaluation, Projection & Linear LSQ

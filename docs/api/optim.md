@@ -42,7 +42,18 @@ one update. Reset state before reusing it for an unrelated problem.
 
 ## API reference
 
+### Solver and trajectory signatures
+
+::: rtgeomdl.optim.hodograph_matrix
+::: rtgeomdl.optim.ConvexHullBounds
+::: rtgeomdl.optim.AugmentedLagrangianState
+::: rtgeomdl.optim.BatchedLBFGS
+::: rtgeomdl.optim.solve_batched_alm
+::: rtgeomdl.optim.BatchedALMSession
+
 ### `ALMConfig`
+
+::: rtgeomdl.optim.ALMConfig
 
 Frozen dataclass controlling the outer augmented Lagrangian schedule:
 
@@ -59,6 +70,8 @@ Frozen dataclass controlling the outer augmented Lagrangian schedule:
 | `normalize_residuals` | `bool` | `False` | — |
 
 ### `LBFGSConfig`
+
+::: rtgeomdl.optim.LBFGSConfig
 
 Frozen dataclass controlling the inner batched L-BFGS solver:
 

@@ -6,6 +6,8 @@ All core classes, fitting/construction/modification functions, basis/knot primit
 
 ## Summary
 
+::: rtgeomdl._core.__version__
+
 ### Geometry & Result Types
 
 | Symbol | Description |
@@ -120,6 +122,10 @@ exceptions. There is no implicit broadcasting of upstream gradients.
 
 ### Curve derivatives and reverse mode
 
+::: rtgeomdl._core.eval_ders_curves_batch
+::: rtgeomdl._core.curve_eval_vjp_batch
+::: rtgeomdl._core.curve_eval_ders_vjp_batch
+
 `eval_ders_curves_batch` takes controls (B,N,D), parameters (M,) and
 optional weights (N,) or (B,N). The result (B,M,k+1,D) stores position
 at derivative index 0 and the r-th derivative with respect to the original
@@ -161,6 +167,11 @@ np.testing.assert_allclose(full.grad_u, pos.grad_u)  # constant first derivative
 
 ### Surface pairs and grids
 
+::: rtgeomdl._core.eval_surfaces_batch
+::: rtgeomdl._core.eval_surfaces_grid_batch
+::: rtgeomdl._core.surface_eval_vjp_batch
+::: rtgeomdl._core.surface_eval_grid_vjp_batch
+
 Pass controls (B,Nu,Nv,D) with v varying fastest among control indices.
 Weights have shape (Nu,Nv) or (B,Nu,Nv).
 
@@ -192,6 +203,8 @@ np.testing.assert_allclose(b.grad_u, [3., 3.])
 ```
 
 ### Derivative control points
+
+::: rtgeomdl._core.hodograph_matrix_csr
 
 `hodograph_matrix_csr` returns fresh CSR buffers
 `(data, indices, indptr, shape)` with dtypes `float64`, `int64`, `int64`
@@ -647,6 +660,7 @@ A converged local solve does not guarantee a global minimum.
 ::: rtgeomdl._core.ConicBezierArc
 ::: rtgeomdl._core.FitResult
 ::: rtgeomdl._core.SurfaceFitResult
+::: rtgeomdl._core.ScatteredSurfaceFitResult
 ::: rtgeomdl._core.ConicFitResult
 ::: rtgeomdl._core.CoonsSurfaceResult
 ::: rtgeomdl._core.ProjectionResult
@@ -691,6 +705,8 @@ A converged local solve does not guarantee a global minimum.
 ::: rtgeomdl._core.interpolate_surface
 ::: rtgeomdl._core.approximate_surface
 ::: rtgeomdl._core.local_interpolate_surface
+::: rtgeomdl._core.fit_rational_surface
+::: rtgeomdl._core.fit_scattered_surface
 
 ---
 
@@ -754,6 +770,7 @@ A converged local solve does not guarantee a global minimum.
 ::: rtgeomdl._core.find_span_mult
 ::: rtgeomdl._core.knot_multiplicity
 ::: rtgeomdl._core.basis_funs
+::: rtgeomdl._core.basis_matrix_csr
 ::: rtgeomdl._core.all_basis_funs
 ::: rtgeomdl._core.ders_basis_funs
 ::: rtgeomdl._core.one_basis_fun
@@ -913,6 +930,8 @@ During plan construction the reduced banded QR checks the diagonal ratio and est
 
 ::: rtgeomdl._core.CurveEvalVjp
 ::: rtgeomdl._core.SurfaceEvalVjp
+::: rtgeomdl._core.CurveEvalBatchVjp
+::: rtgeomdl._core.SurfaceEvalBatchVjp
 ::: rtgeomdl._core.CurveProjectDistanceVjp
 ::: rtgeomdl._core.SurfaceProjectDistanceVjp
 ::: rtgeomdl._core.CurveProjectVjp

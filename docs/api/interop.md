@@ -23,6 +23,7 @@ All functions below are re-exported at the top level of `rtgeomdl`.
     options:
       members:
         - basis_matrix
+        - hodograph_matrix
         - knot_basis_matrix
         - surface_basis_matrices
         - surface_basis_matrix
