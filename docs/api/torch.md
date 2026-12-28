@@ -1,6 +1,6 @@
 # PyTorch Bridge (`rtgeomdl.torch`)
 
-For these `v0.5.1` APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.4`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams, break-even tables, and end-to-end training guides.
+For these `v0.5.2` APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.4`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams, break-even tables, and end-to-end training guides.
 
 ---
 
