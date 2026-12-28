@@ -1819,6 +1819,73 @@ pub struct CsrMatrix {
     pub ncols: usize,
 }
 
+impl CsrMatrix {
+    pub fn as_csr_slices(&self) -> (&[f64], &[usize], &[usize]) {
+        (&self.data, &self.indices, &self.indptr)
+    }
+
+    pub fn write_csc_into(
+        &self,
+        values: &mut [f64],
+        rows: &mut [usize],
+        colptr: &mut [usize],
+        cursor: &mut [usize],
+    ) -> Result<(), NurbsError> {
+        let nnz = self.data.len();
+        if self.nrows.checked_add(1) != Some(self.indptr.len())
+            || self.indptr[0] != 0
+            || self.indptr[self.nrows] != nnz
+            || self.indptr.windows(2).any(|pair| pair[0] > pair[1])
+        {
+            return Err(NurbsError::InvalidRange {
+                reason: "invalid CSR row pointers",
+            });
+        }
+        if self.indices.len() != nnz {
+            return Err(NurbsError::InvalidRange {
+                reason: "CSR column index count must match data length",
+            });
+        }
+        let colptr_len = self.ncols.checked_add(1).ok_or(NurbsError::InvalidRange {
+            reason: "column count overflows CSC pointer length",
+        })?;
+        for (expected, actual) in [
+            (nnz, values.len()),
+            (nnz, rows.len()),
+            (colptr_len, colptr.len()),
+            (self.ncols, cursor.len()),
+        ] {
+            if actual != expected {
+                return Err(NurbsError::OutputBufferMismatch { expected, actual });
+            }
+        }
+        if self.indices.iter().any(|&col| col >= self.ncols) {
+            return Err(NurbsError::InvalidRange {
+                reason: "CSR column index out of bounds",
+            });
+        }
+
+        colptr.fill(0);
+        for &col in &self.indices {
+            colptr[col + 1] += 1;
+        }
+        for col in 0..self.ncols {
+            colptr[col + 1] += colptr[col];
+        }
+        cursor.copy_from_slice(&colptr[..self.ncols]);
+        for (row, bounds) in self.indptr.windows(2).enumerate() {
+            for k in bounds[0]..bounds[1] {
+                let col = self.indices[k];
+                let pos = cursor[col];
+                values[pos] = self.data[k];
+                rows[pos] = row;
+                cursor[col] += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn basis_matrix_csr(
     knots: &[f64],
     degree: usize,
