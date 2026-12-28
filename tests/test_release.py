@@ -11,6 +11,31 @@ import pytest
 checks = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/check_release.py"))
 release_version = checks["release_version"]
 check_distributions = checks["check_distributions"]
+check_release_documents = checks["check_release_documents"]
+
+
+@pytest.mark.parametrize("filename", ["CITATION.cff", "CHANGELOG.md", "docs/llms.txt"])
+@pytest.mark.parametrize("failure", ["stale", "missing_version", "missing_file"])
+def test_release_documents_require_current_version(tmp_path, filename, failure):
+    documents = {
+        "CITATION.cff": 'cff-version: 1.2.0\nversion: "1.2.3"\n',
+        "CHANGELOG.md": "## [Unreleased]\n## [1.2.3] - 2026-01-01\n## [1.2.2]\n",
+        "docs/llms.txt": "# rtgeomdl 1.2.3\n",
+    }
+    (tmp_path / "docs").mkdir()
+    for name, content in documents.items():
+        (tmp_path / name).write_text(content)
+    check_release_documents(tmp_path, "1.2.3")
+
+    path = tmp_path / filename
+    if failure == "missing_file":
+        path.unlink()
+    elif failure == "missing_version":
+        path.write_text("See 1.2.3 elsewhere.")
+    else:
+        path.write_text(documents[filename].replace("1.2.3", "1.2.30") + documents[filename])
+    with pytest.raises(ValueError, match=filename):
+        check_release_documents(tmp_path, "1.2.3")
 
 
 @pytest.mark.parametrize("tag", [None, "v1.2.3"])

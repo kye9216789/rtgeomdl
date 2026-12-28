@@ -138,6 +138,19 @@ fn parse_curated_exports(lib_rs: &str) -> (Vec<String>, BTreeSet<String>) {
         let Some(semi_rel) = cleaned[start..].find(';') else {
             break;
         };
+        let mut prefix = cleaned[idx..match_pos].trim_end();
+        idx = start + semi_rel + 1;
+        let mut hidden = false;
+        while let Some(attribute) = prefix.strip_suffix(']') {
+            let Some((before, body)) = attribute.rsplit_once("#[") else {
+                break;
+            };
+            hidden |= body.trim() == "doc(hidden)";
+            prefix = before.trim_end();
+        }
+        if hidden {
+            continue;
+        }
         let stmt = cleaned[start..start + semi_rel].trim();
         if let Some(open) = stmt.find('{') {
             if let Some(close) = stmt.rfind('}') {
@@ -155,13 +168,32 @@ fn parse_curated_exports(lib_rs: &str) -> (Vec<String>, BTreeSet<String>) {
                 exports.insert(name.to_string());
             }
         }
-        idx = start + semi_rel + 1;
-        if idx >= bytes.len() {
-            break;
-        }
     }
 
     (pub_mods, exports)
+}
+
+#[test]
+fn test_hidden_attributes_apply_only_to_their_reexport() {
+    let sample = r#"
+#[doc(hidden)]
+#[cfg(feature = "diff")]
+pub use diff::{Hidden, AlsoHidden};
+#[cfg(feature = "diff")]
+pub use diff::{Visible, Other as Alias};
+#[doc(hidden)]
+mod private;
+pub use private::Public;
+#[cfg(
+    feature = "diff"
+)]
+#[doc(hidden)] pub use diff::InlineHidden;
+"#;
+    let (_, exports) = parse_curated_exports(sample);
+    assert_eq!(
+        exports,
+        BTreeSet::from(["Alias", "Public", "Visible"].map(String::from))
+    );
 }
 
 #[test]
@@ -232,6 +264,24 @@ fn test_curated_facade_external_consumer_smoke() {
         .expect("project_point");
     assert!(proj.distance < 0.1);
 
+    #[cfg(feature = "diff")]
+    {
+        let target = &[0.5, 0.5];
+        rtgeomdl_core::project_curve_distance_vjp_saved(&curve, target, &[0.5], &[1.0], true, None)
+            .expect("saved distance VJP");
+        rtgeomdl_core::project_curve_vjp_saved(
+            &curve,
+            target,
+            &[0.5],
+            Some(&[1.0]),
+            None,
+            None,
+            true,
+            None,
+        )
+        .expect("saved projection VJP");
+    }
+
     let circle = make_nurbs_circle(
         &[0.0, 0.0, 0.0],
         &[1.0, 0.0, 0.0],
@@ -252,9 +302,7 @@ fn test_curated_facade_external_consumer_smoke() {
         2,
         2,
         3,
-        vec![
-            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0,
-        ],
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
         vec![0.0, 0.0, 1.0, 1.0],
         vec![0.0, 0.0, 1.0, 1.0],
         None,
