@@ -14,6 +14,7 @@ import torch
 from torch import Tensor
 
 from rtgeomdl._core import basis_matrix_csr
+from rtgeomdl._curve_math import local_rows, prefix_indices
 from rtgeomdl.torch._common import _as_f64_1d, _snap_params_to_domain, _to_f64_numpy
 
 
@@ -399,3 +400,35 @@ class _LocalBasis:
             # if its constant value overflowed during materialization.
             return x.expand_as(values) * 0. if outer is not None else values + x * 0.
         return jet if differentiate else values
+
+
+def _support_indices(prefix, rank, device):
+    return prefix_indices(prefix, rank, lambda n: torch.arange(n, device=device))
+
+
+def _query_window(x, knots, last, degree):
+    rank = x.ndim - 1
+    indices = _support_indices(knots.shape[:-1], rank, x.device)
+    query = x.detach()
+    if knots.ndim == 1:
+        span = torch.searchsorted(knots.contiguous(), query.contiguous(), right=True) - 1
+    else:
+        n = knots.shape[-1] - degree - 1
+        span = torch.full_like(x, degree, dtype=torch.long)
+        upper = torch.full_like(span, n)
+        for _ in range((n - degree - 1).bit_length()):
+            mid = (span + upper) // 2
+            right = knots[indices + (mid[..., None],)].squeeze(-1) <= query
+            span = torch.where(right, mid, span)
+            upper = torch.where(right, upper, mid)
+    span = torch.minimum(span.clamp_min(degree), last[..., None])
+    columns = span[..., None] - degree + torch.arange(degree + 1, device=x.device)
+    offsets = span[..., None] + torch.arange(1 - degree, degree + 1, device=x.device)
+    return columns, knots[indices + (offsets,)]
+
+
+def _query_basis(x, window, degree, order, valid):
+    dummy = (torch.arange(2 * degree, device=x.device) >= degree).to(x.dtype)
+    window = torch.where(valid[..., None], window, dummy)
+    x = x[..., None]
+    return local_rows(x, window, degree, order, zero=0 * x.tanh(), cat=torch.cat, stack=torch.stack)

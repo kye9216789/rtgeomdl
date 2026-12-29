@@ -28,7 +28,7 @@ from rtgeomdl._diff_common import (
     validate_empty_curve_batch as _validate_empty_curve_batch,
     validate_empty_surface_batch as _validate_empty_surface_batch,
 )
-from rtgeomdl.torch._dynamic_curve import _try_curve
+from rtgeomdl.torch._dynamic_curve import PreparedCurveKnots, _resident_curve, _try_curve
 from rtgeomdl.torch._dynamic_surface import _try_surface
 from rtgeomdl.torch._common import (
     _as_f64_1d,
@@ -668,13 +668,21 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
         return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
 
+def _resident_queries(u, knots):
+    if u.ndim >= 2 or isinstance(knots, PreparedCurveKnots):
+        return True
+    return (knots.ndim if isinstance(knots, Tensor) else np.ndim(knots)) >= 2
+
+
 def eval_curve(
     u: Tensor,
     ctrlpts: Tensor,
-    knots: npt.ArrayLike,
+    knots: npt.ArrayLike | Tensor | PreparedCurveKnots,
     degree: int,
     weights: Tensor | None = None,
 ) -> Tensor:
+    if _resident_queries(u, knots):
+        return _resident_curve(u, ctrlpts, knots, degree, 0, weights).squeeze(-2)
     k, p = _as_f64_1d(knots), int(degree)
     if ctrlpts.is_cuda:
         result = _try_curve(u, ctrlpts, weights, k, p, None)
@@ -686,11 +694,13 @@ def eval_curve(
 def eval_curve_ders(
     u: Tensor,
     ctrlpts: Tensor,
-    knots: npt.ArrayLike,
+    knots: npt.ArrayLike | Tensor | PreparedCurveKnots,
     degree: int,
     order: int = 1,
     weights: Tensor | None = None,
 ) -> Tensor:
+    if _resident_queries(u, knots):
+        return _resident_curve(u, ctrlpts, knots, degree, order, weights)
     k, p, d = _as_f64_1d(knots), int(degree), int(order)
     if ctrlpts.is_cuda:
         result = _try_curve(u, ctrlpts, weights, k, p, d)

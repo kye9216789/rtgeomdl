@@ -1,5 +1,6 @@
 """Local curve contractions for changing samples. No sample or control cache."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from math import comb
 
@@ -7,8 +8,11 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from rtgeomdl._curve_math import curve_orders, curve_prefix, rational_rows
+
+from ._kernels import _leibniz_derivs_torch
 from ._common import _promote_dtypes, _reject_higher_order_autograd
-from ._dynamic_basis import _LocalBasis
+from ._dynamic_basis import _LocalBasis, _query_basis, _query_window, _support_indices
 
 
 def _centered_row(coeff, points, k, den, values, residual):
@@ -223,3 +227,128 @@ def _try_curve(
     if not mode:
         return None
     return _curve_trusted(plan, u, ctrlpts, weights, order, scale_weights=mode == 2)
+
+
+@dataclass(frozen=True, eq=False)
+class PreparedCurveKnots:
+    K: Tensor
+    last: Tensor
+    degree: int
+
+
+def _check_tensor(t, device):
+    if t.device != device or t.layout != torch.strided:
+        raise ValueError("expected strided tensors on the same device")
+    if t.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise TypeError("expected real floating tensors")
+
+
+def _knot_data(knots, degree, dtype):
+    if knots.requires_grad:
+        raise ValueError("knots must be constant")
+    if not knots.ndim or knots.shape[-1] < 2 * degree + 2:
+        raise ValueError("expected at least 2 * degree + 2 knots")
+    k = knots.to(dtype)
+    valid = torch.isfinite(k).all(-1)
+    valid = valid & (k[..., 1:] >= k[..., :-1]).all(-1)
+    valid = valid & (k[..., degree + 1:] > k[..., :-degree - 1]).all(-1)
+    valid = valid & (k[..., degree] < k[..., -degree - 1])
+    valid = valid & torch.isfinite(k[..., degree:] - k[..., :-degree]).all(-1)
+    if knots.dtype != dtype:
+        valid = valid & ((knots[..., 1:] == knots[..., :-1]) == (k[..., 1:] == k[..., :-1])).all(-1)
+    dummy = torch.arange(k.shape[-1], dtype=dtype, device=k.device)
+    k = torch.where(valid[..., None], k, dummy)
+    last = (k < k[..., -degree - 1, None]).sum(-1) - 1
+    return k, last, valid
+
+
+def prepare_curve_knots(knots, degree, *, dtype, device=None):
+    curve_orders(degree)
+    if dtype not in (torch.float32, torch.float64):
+        raise TypeError("plan dtype must be float32 or float64")
+    if isinstance(knots, Tensor):
+        _check_tensor(knots, knots.device)
+    else:
+        knots = torch.from_numpy(np.array(knots, dtype=np.float64))
+    k, last, valid = _knot_data(knots, degree, dtype)
+    if not valid.all():
+        raise ValueError("invalid knots or unrepresentable knot spans")
+    return PreparedCurveKnots(k.to(device=device), last.to(device=device), degree)
+
+
+def _normalized_support(w, valid):
+    w = torch.where(valid[..., None], w, 1.)
+    fixed = w.detach()
+    scale = fixed.amin(-1).sqrt() * fixed.amax(-1).sqrt()
+    valid = valid & torch.isfinite(scale) & (scale > 0)
+    scale = torch.where(valid, scale, 1.)
+    ratios = fixed / scale[..., None]
+    valid = valid & (torch.isfinite(ratios) & (ratios > 0)).all(-1)
+    return torch.where(valid[..., None], w, 1.) / torch.where(valid, scale, 1.)[..., None], valid
+
+
+def _contract_rows(rows, points):
+    anchor = rows[..., 0, 0, :].argmax(-1, keepdim=True)
+    origin = points.detach().gather(-2, anchor[..., None].expand(*anchor.shape, points.shape[-1]))
+    offsets = points - origin
+    virtual = points.detach() - offsets.detach()
+    residual = (points.detach() - (offsets.detach() + virtual)) + (virtual - origin)
+    high = (rows[..., 0, :, :, None] * offsets.unsqueeze(-3)).sum(-2)
+    low = (rows[..., -1, :, :, None] * residual.unsqueeze(-3)).sum(-2)
+    values = high + low
+    return torch.cat((values[..., :1, :] + origin, values[..., 1:, :]), -2)
+
+
+def _resident_curve(u, ctrlpts, knots, degree, order, weights):
+    curve_orders(degree, order)
+    inputs = (u, ctrlpts) if weights is None else (u, ctrlpts, weights)
+    for tensor in inputs:
+        _check_tensor(tensor, u.device)
+    if isinstance(knots, Tensor):
+        _check_tensor(knots, u.device)
+        inputs = (*inputs, knots)
+    dtype = torch.promote_types(torch.float32, _promote_dtypes(*inputs))
+    if not isinstance(knots, (Tensor, PreparedCurveKnots)):
+        knots = prepare_curve_knots(knots, degree, dtype=dtype, device=u.device)
+    if isinstance(knots, PreparedCurveKnots):
+        k = knots.K
+        if knots.degree != degree or k.device != u.device or k.dtype != dtype:
+            raise ValueError("knot plan degree, dtype and device must match the evaluation")
+    else:
+        k = knots
+        if k.requires_grad:
+            raise ValueError("knots must be constant")
+    prefix = curve_prefix(u.shape, ctrlpts.shape, k.shape,
+                          None if weights is None else weights.shape, degree)
+    if 0 in prefix or not u.shape[-1]:
+        empty = torch.cat([t[..., :0].reshape(-1).to(dtype) for t in inputs])
+        return empty.reshape(*prefix, u.shape[-1], order + 1, ctrlpts.shape[-1])
+    with torch.autocast(device_type=u.device.type, enabled=False):
+        x = u.to(dtype)
+        valid = torch.isfinite(ctrlpts).all((-1, -2))
+        if weights is not None:
+            valid = valid & (torch.isfinite(weights) & (weights > 0)).all(-1)
+        if isinstance(knots, PreparedCurveKnots):
+            last = knots.last
+        else:
+            k, last, knot_valid = _knot_data(k, degree, dtype)
+            valid = valid & knot_valid
+        valid = valid[..., None] & torch.isfinite(x)
+        valid = valid & (x >= k[..., degree, None]) & (x <= k[..., -degree - 1, None])
+        x = torch.where(valid, x, 0.)
+        columns, window = _query_window(x, k, last, degree)
+        parts = 2 if x.requires_grad or (weights is not None and weights.requires_grad) else 1
+        if weights is not None:
+            wi = _support_indices(weights.shape[:-1], len(prefix), u.device)
+            local, valid = _normalized_support(weights.to(dtype)[wi + (columns,)], valid)
+            x = torch.where(valid, x, 0.)
+        x = x[..., None].expand(*x.shape, parts)
+        rows = _query_basis(x, window.unsqueeze(-2), degree, order, valid[..., None])
+        if weights is not None:
+            local = local.unsqueeze(-2)
+            rows = rational_rows(rows, local, reduce_sum=torch.sum, leibniz=_leibniz_derivs_torch)
+        pi = _support_indices(ctrlpts.shape[:-2], len(prefix), u.device)
+        points = ctrlpts.to(dtype)[pi + (columns,)]
+        mask = valid[..., None, None]
+        result = _contract_rows(rows, torch.where(mask, points, 0.))
+        return torch.where(mask, result, float("nan"))

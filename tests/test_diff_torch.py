@@ -1888,8 +1888,11 @@ def test_torch_tier2_batch_weight_shape_empty_and_order_validation():
         rtt.eval_curve(u, p, knots, deg, weights=torch.ones((2, 1), dtype=torch.float64))
     with pytest.raises(rt.NurbsError):
         rtt.eval_curve_ders(u, p, knots, deg, 1, weights=torch.ones((2, 1), dtype=torch.float64))
+    torch.testing.assert_close(rtt.eval_curve(u[None], p, knots, deg), p[:, :5])
+    with pytest.raises(ValueError, match="broadcast"):
+        rtt.eval_curve(u.expand(3, -1), p, knots, deg)
     with pytest.raises(ValueError, match="expected 1D u"):
-        rtt.eval_curve(torch.tensor([[0.5]], dtype=torch.float64), p, knots, deg)
+        rtt.eval_curve(u[0], p, knots, deg)
 
     pu, pv, nu, nv = 2, 2, 4, 5
     ku = rt.generate_uniform_knots(pu, nu)
