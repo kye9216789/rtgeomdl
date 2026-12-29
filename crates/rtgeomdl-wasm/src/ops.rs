@@ -383,3 +383,130 @@ mod tests {
         assert!(surface_grid(&plane(), &[0.], &[f64::NAN]).is_err());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn native_reference_fixture() -> Result<(), NurbsError> {
+    use rtgeomdl_core as core;
+    let k = core::generate_uniform(2, 3)?;
+    let c = NurbsCurve::new(
+        2,
+        3,
+        vec![0., 0., 0., 1., 2., 1., 2., 0., 1.],
+        k.clone(),
+        Some(vec![1., 0.75, 1.]),
+    )?;
+    let planar = NurbsCurve::new(2, 2, vec![0., 0., 1., 2., 2., 0.], k.clone(), None)?;
+    let circle = core::make_nurbs_circle(
+        &[0.; 3],
+        &[1., 0., 0.],
+        &[0., 1., 0.],
+        2.,
+        0.,
+        std::f64::consts::FRAC_PI_2,
+    )?;
+    let linear = core::generate_uniform(1, 2)?;
+    let s = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        3,
+        vec![0., 0., 0., 0., 1., 0., 1., 0., 0., 1., 1., 1.],
+        linear.clone(),
+        linear,
+        Some(vec![1., 1., 1., 1.25]),
+    )?;
+    let (u, v) = (0.375, 0.625);
+    let us = [0., u, 1.];
+    let vs = [1., v, 0.];
+    let target = [0.4, 0.6, 0.3];
+    let span = core::find_span(2, 2, u, &k)?;
+    let mut fields = Vec::new();
+    macro_rules! record {
+        ($name:expr, $value:expr) => {
+            fields.push(format!("  {:?}: {:?}", $name, $value))
+        };
+    }
+    record!("span", span);
+    record!("basis", core::basis_funs(span, u, 2, &k)?);
+    record!("ders", core::ders_basis_funs(span, u, 2, 2, &k)?);
+    let knots = core::generate_uniform(2, 5)?;
+    record!("knots", knots);
+    record!("greville", core::greville_abscissae(2, &knots)?);
+    record!("pairs", knot_pairs(&knots)?);
+    record!("circle", circle.eval(u)?);
+    record!("signed", planar.signed_curvature_2d(u)?);
+    record!("curve", c.eval(u)?);
+    record!("curveBatch", curve_batch(&c, &us)?);
+    record!("curveDers", c.eval_ders(u, 2)?);
+    record!("tangent", c.tangent(u)?);
+    record!("curvature", c.curvature(u)?);
+    record!("arc", c.arc_length(u, v, 1e-9)?);
+    record!("total", c.total_arc_length(1e-9)?);
+    record!("resample", resample(&c, 4, 1e-9)?);
+    record!("bounds", bounds(c.hull_aabb()));
+    let p = c.project_point(&target, None, None)?;
+    record!("projection", [p.u, p.distance]);
+    record!("point", p.point);
+    record!("iterations", p.iterations);
+    record!("converged", p.converged);
+    let batch = c.project_points_batch(&[0.4, 0.6, 0.3, 2., 0., 1.], None, None)?;
+    record!("params", batch.params);
+    record!("points", batch.points);
+    record!("distances", batch.distances);
+    record!("batchIterations", batch.iterations);
+    record!("batchConverged", batch.converged);
+    record!("surface", s.eval(u, v)?);
+    record!("surfaceBatch", s.eval_batch(&us, &vs)?);
+    record!("grid", s.eval_grid(&us, &vs)?);
+    record!("surfaceDers", s.eval_ders(u, v, 2)?);
+    record!("normal", s.normal(u, v)?);
+    record!("normalBatch", s.normal_batch(&us, &vs)?);
+    let curv = s.curvature(u, v)?;
+    record!(
+        "surfaceCurvature",
+        [
+            curv.gaussian,
+            curv.mean,
+            curv.principal_min,
+            curv.principal_max
+        ]
+    );
+    record!("degenerate", curv.degenerate);
+    record!("curvatureNormal", curv.normal);
+    for (name, m) in [
+        ("uniform", s.tessellate_uniform(3, 3)?),
+        ("adaptive", s.tessellate_adaptive(0.01, 2)?),
+    ] {
+        record!(format!("{name}Vertices"), m.vertices);
+        record!(format!("{name}Normals"), m.normals);
+        record!(format!("{name}Uvs"), m.uvs);
+        record!(format!("{name}Faces"), m.faces);
+    }
+    let options = surface_options(Some(u), Some(v), None, None, None)?;
+    for (name, p) in [
+        ("global", s.project_point(&target, None)?),
+        ("local", s.project_point_local(&target, options)?),
+    ] {
+        record!(name, [p.u, p.v, p.distance]);
+        record!(format!("{name}Point"), p.point);
+        record!(format!("{name}Iterations"), p.iterations);
+        record!(format!("{name}Converged"), p.converged);
+    }
+    let actual = format!("{{\n{}\n}}\n", fields.join(",\n"));
+    let expected = include_str!("../tests/reference_fixture.json");
+    let tokens = |text: &'static str| text.split([' ', ',', '[', ']', '\n']);
+    let mut reference = tokens(expected);
+    for value in actual.split([' ', ',', '[', ']', '\n']) {
+        let saved = reference.next().unwrap();
+        if value != saved {
+            assert!(
+                (value.parse::<f64>().unwrap() - saved.parse::<f64>().unwrap()).abs() <= 1e-15,
+                "{value} != {saved}"
+            );
+        }
+    }
+    assert_eq!(reference.next(), None);
+    Ok(())
+}
