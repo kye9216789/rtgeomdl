@@ -16,6 +16,8 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@1.86.0
+      - run: cargo +1.86.0 check -p rtgeomdl-basis --no-default-features
+      - run: cargo +1.86.0 check -p rtgeomdl-basis --features exact-recovery
       - run: cargo +1.86.0 check -p rtgeomdl-core
       - run: cargo +1.86.0 check -p rtgeomdl-core --no-default-features
       - run: cargo +1.86.0 check -p rtgeomdl-py --features pyo3/extension-module
@@ -40,6 +42,22 @@ jobs:
         run: python3 scripts/check_source.py
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p rtgeomdl-basis --no-default-features --all-targets -- -D warnings
+      - run: cargo clippy -p rtgeomdl-basis --features exact-recovery --all-targets -- -D warnings
+      - run: cargo clippy -p rtgeomdl-basis --all-features --all-targets -- -D warnings
+      - name: Document scalar basis
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps -p rtgeomdl-basis --all-features
+      - run: cargo test -p rtgeomdl-basis --no-default-features
+      - run: cargo test -p rtgeomdl-basis --features exact-recovery
+      - run: cargo test -p rtgeomdl-basis --all-features
+      - run: cargo test -p rtgeomdl-basis --no-default-features --test alloc_count -- --test-threads=1
+      - run: cargo test -p rtgeomdl-basis --features exact-recovery --test alloc_count -- --test-threads=1
+      - if: runner.os == 'Linux'
+        run: rustup target add wasm32-unknown-unknown
+      - if: runner.os == 'Linux'
+        run: cargo check -p rtgeomdl-basis --no-default-features --target wasm32-unknown-unknown
       - name: Cargo check extension-module
         run: cargo check -p rtgeomdl-py --features pyo3/extension-module
       - name: Cargo doc
@@ -73,8 +91,8 @@ jobs:
         with:
           arguments: --all-features
       - uses: dtolnay/rust-toolchain@1.90.0
-      - name: Verify crates.io package
-        run: cargo package -p rtgeomdl-core
+      - name: Verify crates.io packages
+        run: cargo package -p rtgeomdl-basis -p rtgeomdl-core
 
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})

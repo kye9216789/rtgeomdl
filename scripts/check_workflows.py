@@ -82,6 +82,19 @@ def check(ci, release):
     command(msrv, "cargo +1.86.0 check -p rtgeomdl-core --no-default-features")
     command(msrv, "cargo +1.86.0 check -p rtgeomdl-py --features pyo3/extension-module")
     rust = jobs["rust"]
+    basis_modes = ("--no-default-features", "--features exact-recovery")
+    for flags in basis_modes:
+        command(msrv, f"cargo +1.86.0 check -p rtgeomdl-basis {flags}")
+        command(rust, f"cargo test -p rtgeomdl-basis {flags} --test alloc_count -- --test-threads=1")
+    for flags in (*basis_modes, "--all-features"):
+        command(rust, f"cargo test -p rtgeomdl-basis {flags}")
+        command(rust, f"cargo clippy -p rtgeomdl-basis {flags} --all-targets -- -D warnings")
+    basis_doc = command(rust, "cargo doc --no-deps -p rtgeomdl-basis --all-features")
+    require(basis_doc.get("env", {}).get("RUSTDOCFLAGS") == "-D warnings", "basis rustdoc warnings")
+    install = command(rust, "rustup target add wasm32-unknown-unknown", "runner.os == 'Linux'")
+    wasm = command(rust, "cargo check -p rtgeomdl-basis --no-default-features --target wasm32-unknown-unknown",
+                   "runner.os == 'Linux'")
+    require(rust["steps"].index(install) < rust["steps"].index(wasm), "install wasm before check")
     for flags in ("", " --no-default-features", " --no-default-features --features diff",
                   " --no-default-features --features parallel"):
         command(rust, "cargo test -p rtgeomdl-core" + flags)
@@ -95,7 +108,11 @@ def check(ci, release):
     require(action(jobs["audit"], "EmbarkStudios/cargo-deny-action").get("arguments") == "--all-features",
             "cargo deny features")
     command(rust, "cargo test --manifest-path fuzz/Cargo.toml --lib", "runner.os == 'Linux'")
-    command(jobs["audit"], "cargo package -p rtgeomdl-core")
+    audit = jobs["audit"]
+    action(audit, "dtolnay/rust-toolchain")
+    package = command(audit, "cargo package -p rtgeomdl-basis -p rtgeomdl-core")
+    require(any(step.get("uses") == "dtolnay/rust-toolchain@1.90.0"
+                for step in audit["steps"][:audit["steps"].index(package)]), "package with Rust 1.90.0")
     command(jobs["python"], BUILD)
     command(jobs["python"], "uv run --no-sync pytest -v")
     command(jobs["python"], "uv run --no-sync python scripts/check_workflows.py")
@@ -262,7 +279,10 @@ class WorkflowTests(unittest.TestCase):
                            ("verify", "smoke_release.py"), ("linux", "docker run"),
                            ("macos", "smoke_release.py"), ("rust", "--features parallel"),
                            ("msrv", "check -p rtgeomdl-core"), ("msrv", "--no-default-features"),
-                           ("msrv", "extension-module"), ("audit", "cargo package"), ("python-ml", ML)):
+                           ("msrv", "extension-module"), ("msrv", "rtgeomdl-basis --features exact-recovery"),
+                           ("rust", "cargo test -p rtgeomdl-basis --all-features"),
+                           ("rust", "--test alloc_count"), ("rust", "rustup target add"),
+                           ("rust", "--target wasm32"), ("audit", "cargo package"), ("python-ml", ML)):
             for remove in (True, False):
                 with self.subTest(name=name, text=text, remove=remove):
                     ci, release = deepcopy((self.ci, self.release))

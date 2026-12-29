@@ -38,16 +38,22 @@ RANKS = {
 }
 
 
-def cargo_dependencies(root, package):
+def cargo_dependency_specs(root, package):
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["dependencies"]
     manifest = root / "crates" / package / "Cargo.toml"
     data = tomllib.loads(manifest.read_text())
     for section in (data, *data.get("target", {}).values()):
         for kind in ("dependencies", "build-dependencies"):
             for alias, spec in section.get(kind, {}).items():
+                optional = isinstance(spec, dict) and spec.get("optional") is True
                 if isinstance(spec, dict) and spec.get("workspace"):
                     spec = workspace[alias]
-                yield spec.get("package", alias) if isinstance(spec, dict) else alias
+                name = spec.get("package", alias) if isinstance(spec, dict) else alias
+                yield name, optional
+
+
+def cargo_dependencies(root, package):
+    return (name for name, _ in cargo_dependency_specs(root, package))
 
 
 def use_paths(tokens, prefix=()):
@@ -134,7 +140,29 @@ def check_external_paths(file, tokens, forbidden):
             raise ValueError(f"{file}: forbidden dependency {token}")
 
 
+def check_basis(root, rust_tokens):
+    crate = root / "crates/rtgeomdl-basis"
+    manifest = tomllib.loads((crate / "Cargo.toml").read_text())
+    if manifest.get("features", {}).get("default", []):
+        raise ValueError("rtgeomdl-basis must have no default features")
+    for name, optional in cargo_dependency_specs(root, "rtgeomdl-basis"):
+        if not optional or name not in {"num-bigint", "num-integer"}:
+            raise ValueError(f"rtgeomdl-basis permits only optional recovery dependencies: {name}")
+
+    src = crate / "src"
+    lib = [t for t, _ in rust_tokens((src / "lib.rs").read_text())]
+    if lib[:8] != ["#", "!", "[", "forbid", "(", "unsafe_code", ")", "]"]:
+        raise ValueError("rtgeomdl-basis must forbid unsafe code")
+    error = " ".join(t for t, _ in rust_tokens((src / "error.rs").read_text()))
+    if "# [ non_exhaustive ] pub enum BasisError {" not in error:
+        raise ValueError("BasisError must remain non-exhaustive")
+    for file in src.rglob("*.rs"):
+        tokens = [t for t, _ in rust_tokens(file.read_text())]
+        check_external_paths(file, tokens, {"faer", "pulp", "rayon", "pyo3"})
+
+
 def check_rust(root, rust_tokens):
+    check_basis(root, rust_tokens)
     forbidden = {"pyo3", "numpy", "rtgeomdl-py", "tch", "torch-sys"}
     for dep in cargo_dependencies(root, "rtgeomdl-core"):
         if dep in forbidden or dep.startswith("pyo3-"):

@@ -13,9 +13,10 @@ readme = "../../README.md"
 [features]
 default = ["parallel", "diff"]
 parallel = ["dep:rayon", "faer/rayon"]
-diff = []
+diff = ["rtgeomdl-basis/diff"]
 
 [dependencies]
+rtgeomdl-basis = { path = "../rtgeomdl-basis", version = "=0.5.4", features = ["exact-recovery"] }
 num-bigint = "0.4"
 num-integer = "0.1"
 faer.workspace = true

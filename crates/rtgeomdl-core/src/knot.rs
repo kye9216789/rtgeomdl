@@ -1,30 +1,5 @@
 use crate::error::NurbsError;
-
-pub(crate) fn validate_non_decreasing(knots: &[f64]) -> Result<(), NurbsError> {
-    if knots.is_empty() {
-        return Err(NurbsError::InvalidKnotVectorLength {
-            expected: 1,
-            actual: 0,
-        });
-    }
-    for (idx, &v) in knots.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(NurbsError::NonFiniteValue {
-                context: "knots",
-                index: idx,
-                value: v,
-            });
-        }
-        if idx > 0 && knots[idx - 1] > v {
-            return Err(NurbsError::NonMonotonicKnotVector {
-                index: idx - 1,
-                prev: knots[idx - 1],
-                next: v,
-            });
-        }
-    }
-    Ok(())
-}
+pub use rtgeomdl_basis::{is_clamped, is_periodic_knots, multiplicity};
 
 pub(crate) fn validate_knot_vector(
     knots: &[f64],
@@ -33,274 +8,34 @@ pub(crate) fn validate_knot_vector(
     allow_degree_zero: bool,
     check_multiplicity: bool,
 ) -> Result<(f64, f64), NurbsError> {
-    if (!allow_degree_zero && degree == 0) || degree >= num_ctrlpts {
-        return Err(NurbsError::InvalidDegree {
-            degree,
-            num_ctrlpts,
-        });
-    }
-    let expected = num_ctrlpts + degree + 1;
-    if knots.len() != expected {
-        return Err(NurbsError::InvalidKnotVectorLength {
-            expected,
-            actual: knots.len(),
-        });
-    }
-    validate_non_decreasing(knots)?;
-    let u_min = knots[degree];
-    let u_max = knots[num_ctrlpts];
-    if u_min >= u_max {
-        return Err(NurbsError::DegenerateDomain {
-            start: u_min,
-            end: u_max,
-        });
-    }
-    if check_multiplicity {
-        let mut run_len = 1usize;
-        for idx in 1..knots.len() {
-            if knots[idx] == knots[idx - 1] {
-                run_len += 1;
-                if run_len > degree + 1 {
-                    return Err(NurbsError::KnotMultiplicityTooHigh {
-                        knot: knots[idx],
-                        multiplicity: run_len,
-                        max_allowed: degree + 1,
-                    });
-                }
-            } else {
-                run_len = 1;
-            }
-        }
-    }
-    Ok((u_min, u_max))
+    rtgeomdl_basis::validate_knot_vector(
+        knots,
+        degree,
+        num_ctrlpts,
+        allow_degree_zero,
+        check_multiplicity,
+    )
+    .map_err(Into::into)
 }
-
-fn validate_params(params: &[f64]) -> Result<(), NurbsError> {
-    if params.len() < 2 {
-        return Err(NurbsError::InvalidParameters {
-            reason: "at least 2 parameter values are required",
-        });
-    }
-    for (idx, &u) in params.iter().enumerate() {
-        if !u.is_finite() {
-            return Err(NurbsError::NonFiniteValue {
-                context: "params",
-                index: idx,
-                value: u,
-            });
-        }
-        if idx > 0 && params[idx - 1] >= u {
-            return Err(NurbsError::InvalidParameters {
-                reason: "parameters must be strictly increasing",
-            });
-        }
-    }
-    Ok(())
-}
-
-const MAX_KNOT_LEN: usize = 64_000_000;
 
 pub fn generate_uniform(degree: usize, num_ctrlpts: usize) -> Result<Vec<f64>, NurbsError> {
-    if degree == 0 || degree >= num_ctrlpts {
-        return Err(NurbsError::InvalidDegree {
-            degree,
-            num_ctrlpts,
-        });
-    }
-    let m = num_ctrlpts
-        .checked_add(degree)
-        .and_then(|s| s.checked_add(1))
-        .ok_or(NurbsError::InvalidRange {
-            reason: "knot vector length overflows usize",
-        })?;
-    if m > MAX_KNOT_LEN {
-        return Err(NurbsError::InvalidRange {
-            reason: "knot vector size exceeds available memory",
-        });
-    }
-    let num_spans = num_ctrlpts - degree;
-    let mut knots = Vec::new();
-    knots
-        .try_reserve_exact(m)
-        .map_err(|_| NurbsError::InvalidRange {
-            reason: "knot vector size exceeds available memory",
-        })?;
-
-    knots.extend(std::iter::repeat_n(0.0, degree + 1));
-    for j in 1..num_spans {
-        knots.push(j as f64 / num_spans as f64);
-    }
-    knots.extend(std::iter::repeat_n(1.0, degree + 1));
-    Ok(knots)
+    rtgeomdl_basis::generate_uniform(degree, num_ctrlpts).map_err(Into::into)
 }
 
 pub fn generate_periodic(degree: usize, num_ctrlpts: usize) -> Result<Vec<f64>, NurbsError> {
-    if degree == 0 || degree >= num_ctrlpts {
-        return Err(NurbsError::InvalidDegree {
-            degree,
-            num_ctrlpts,
-        });
-    }
-    let m = num_ctrlpts
-        .checked_add(degree)
-        .and_then(|s| s.checked_add(1))
-        .ok_or(NurbsError::InvalidRange {
-            reason: "knot vector length overflows usize",
-        })?;
-    if m > MAX_KNOT_LEN {
-        return Err(NurbsError::InvalidRange {
-            reason: "knot vector size exceeds available memory",
-        });
-    }
-    let num_spans = (num_ctrlpts - degree) as f64;
-    let mut knots = Vec::new();
-    knots
-        .try_reserve_exact(m)
-        .map_err(|_| NurbsError::InvalidRange {
-            reason: "knot vector size exceeds available memory",
-        })?;
-    for k in 0..m {
-        knots.push((k as isize - degree as isize) as f64 / num_spans);
-    }
-    Ok(knots)
-}
-
-pub fn is_clamped(knots: &[f64], degree: usize) -> bool {
-    if knots.len() < 2 * (degree + 1) {
-        return false;
-    }
-    let u0 = knots[0];
-    let um = knots[knots.len() - 1];
-    knots[..=degree].iter().all(|&u| u == u0)
-        && knots[knots.len() - degree - 1..].iter().all(|&u| u == um)
-}
-
-pub fn is_periodic_knots(knots: &[f64], degree: usize, tol: f64) -> bool {
-    if degree == 0 || !tol.is_finite() || tol < 0.0 || knots.len() < 2 * (degree + 1) {
-        return false;
-    }
-    if validate_non_decreasing(knots).is_err() {
-        return false;
-    }
-    let m = knots.len() - 1;
-    let n = m - degree - 1;
-    if knots[degree] >= knots[n + 1] {
-        return false;
-    }
-    for j in 0..degree {
-        let left_outer = knots[degree - j] - knots[degree - j - 1];
-        let right_inner = knots[n + 1 - j] - knots[n - j];
-        if left_outer <= 0.0 || (left_outer - right_inner).abs() > tol {
-            return false;
-        }
-        let right_outer = knots[n + 2 + j] - knots[n + 1 + j];
-        let left_inner = knots[degree + 1 + j] - knots[degree + j];
-        if right_outer <= 0.0 || (right_outer - left_inner).abs() > tol {
-            return false;
-        }
-    }
-    true
+    rtgeomdl_basis::generate_periodic(degree, num_ctrlpts).map_err(Into::into)
 }
 
 pub fn normalize(knots: &mut [f64]) -> Result<(), NurbsError> {
-    validate_non_decreasing(knots)?;
-    let start = knots[0];
-    let end = knots[knots.len() - 1];
-    if start >= end {
-        return Err(NurbsError::DegenerateDomain { start, end });
-    }
-    let span = end - start;
-    if span.is_finite() {
-        for k in knots.iter_mut() {
-            *k = ((*k - start) / span).clamp(0.0, 1.0);
-        }
-    } else {
-        let half_start = 0.5 * start;
-        let half_span = 0.5 * end - half_start;
-        for k in knots.iter_mut() {
-            *k = ((0.5 * *k - half_start) / half_span).clamp(0.0, 1.0);
-        }
-    }
-
-    knots[0] = 0.0;
-    knots[knots.len() - 1] = 1.0;
-    Ok(())
-}
-
-#[inline]
-fn safe_mean(slice: &[f64]) -> f64 {
-    let base = slice[0];
-    let mut diff_sum = 0.0_f64;
-    let mut overflow = false;
-    for &v in &slice[1..] {
-        let d = v - base;
-        if !d.is_finite() {
-            overflow = true;
-            break;
-        }
-        diff_sum += d;
-        if !diff_sum.is_finite() {
-            overflow = true;
-            break;
-        }
-    }
-    if !overflow {
-        base + diff_sum / slice.len() as f64
-    } else {
-        let inv_n = 1.0 / slice.len() as f64;
-        slice.iter().map(|&v| v * inv_n).sum()
-    }
+    rtgeomdl_basis::normalize(knots).map_err(Into::into)
 }
 
 pub fn average_knots(degree: usize, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
-    validate_params(params)?;
-    let num_ctrlpts = params.len();
-    if degree == 0 || degree >= num_ctrlpts {
-        return Err(NurbsError::InvalidDegree {
-            degree,
-            num_ctrlpts,
-        });
-    }
-    let n = num_ctrlpts - 1;
-    let u_start = params[0];
-    let u_end = params[n];
-
-    let mut knots = Vec::with_capacity(num_ctrlpts + degree + 1);
-    knots.extend(std::iter::repeat_n(u_start, degree + 1));
-
-    for j in 1..=(n - degree) {
-        knots.push(safe_mean(&params[j..(j + degree)]));
-    }
-
-    knots.extend(std::iter::repeat_n(u_end, degree + 1));
-    Ok(knots)
+    rtgeomdl_basis::average_knots(degree, params).map_err(Into::into)
 }
 
 pub fn average_knots_with_end_ders(degree: usize, params: &[f64]) -> Result<Vec<f64>, NurbsError> {
-    validate_params(params)?;
-    let n_pts = params.len();
-    let num_ctrlpts = n_pts + 2;
-    if degree < 2 || degree >= num_ctrlpts {
-        return Err(NurbsError::InvalidDegree {
-            degree,
-            num_ctrlpts,
-        });
-    }
-    let n = n_pts - 1;
-    let u_start = params[0];
-    let u_end = params[n];
-
-    let mut knots = Vec::with_capacity(num_ctrlpts + degree + 1);
-    knots.extend(std::iter::repeat_n(u_start, degree + 1));
-
-    let num_interior = num_ctrlpts - degree - 1;
-    for j in 1..=num_interior {
-        let start = j - 1;
-        knots.push(safe_mean(&params[start..(start + degree)]));
-    }
-
-    knots.extend(std::iter::repeat_n(u_end, degree + 1));
-    Ok(knots)
+    rtgeomdl_basis::average_knots_with_end_ders(degree, params).map_err(Into::into)
 }
 
 pub fn approx_knots(
@@ -308,102 +43,19 @@ pub fn approx_knots(
     num_ctrlpts: usize,
     params: &[f64],
 ) -> Result<Vec<f64>, NurbsError> {
-    validate_params(params)?;
-    if degree == 0 || degree >= num_ctrlpts {
-        return Err(NurbsError::InvalidDegree {
-            degree,
-            num_ctrlpts,
-        });
-    }
-    if params.len() < num_ctrlpts {
-        return Err(NurbsError::InvalidParameters {
-            reason: "number of data parameters must be >= num_ctrlpts",
-        });
-    }
-    if params.len() == num_ctrlpts {
-        return average_knots(degree, params);
-    }
-
-    let m = params.len() - 1;
-    let n = num_ctrlpts - 1;
-    let u_start = params[0];
-    let u_end = params[m];
-
-    let mut knots = Vec::with_capacity(num_ctrlpts + degree + 1);
-    knots.extend(std::iter::repeat_n(u_start, degree + 1));
-
-    let num_spans = n - degree + 1;
-    let d = (m + 1) as f64 / num_spans as f64;
-    for j in 1..=(n - degree) {
-        let jd = (j as f64) * d;
-        let i = jd.floor() as usize;
-        let alpha = jd - i as f64;
-        knots.push((1.0 - alpha) * params[i - 1] + alpha * params[i]);
-    }
-
-    knots.extend(std::iter::repeat_n(u_end, degree + 1));
-    Ok(knots)
+    rtgeomdl_basis::approx_knots(degree, num_ctrlpts, params).map_err(Into::into)
 }
 
 pub fn greville_abscissae(degree: usize, knots: &[f64]) -> Result<Vec<f64>, NurbsError> {
-    validate_non_decreasing(knots)?;
-    if degree == 0 || knots.len() <= degree + 1 {
-        return Err(NurbsError::InvalidKnotVectorLength {
-            expected: degree + 2,
-            actual: knots.len(),
-        });
-    }
-    let num_ctrlpts = knots.len() - degree - 1;
-    let mut abscissae = Vec::with_capacity(num_ctrlpts);
-    for i in 0..num_ctrlpts {
-        abscissae.push(safe_mean(&knots[(i + 1)..=(i + degree)]));
-    }
-    Ok(abscissae)
-}
-
-pub fn multiplicity(knots: &[f64], u: f64) -> usize {
-    knots.iter().filter(|&&k| k == u).count()
+    rtgeomdl_basis::greville_abscissae(degree, knots).map_err(Into::into)
 }
 
 pub fn unique_knots_and_mults(knots: &[f64]) -> Result<Vec<(f64, usize)>, NurbsError> {
-    validate_non_decreasing(knots)?;
-    let mut result: Vec<(f64, usize)> = Vec::new();
-    for &k in knots {
-        if let Some(last) = result.last_mut() {
-            if last.0 == k {
-                last.1 += 1;
-                continue;
-            }
-        }
-        result.push((k, 1));
-    }
-    Ok(result)
+    rtgeomdl_basis::unique_knots_and_mults(knots).map_err(Into::into)
 }
 
 pub fn merge_close_knots(knots: &mut [f64], tol: f64) -> Result<(), NurbsError> {
-    validate_non_decreasing(knots)?;
-    if !tol.is_finite() || tol < 0.0 {
-        return Err(NurbsError::InvalidParameters {
-            reason: "tolerance must be finite and non-negative",
-        });
-    }
-    if knots.len() <= 1 || tol == 0.0 {
-        return Ok(());
-    }
-
-    let last_val = knots[knots.len() - 1];
-    let mut anchor = knots[0];
-    for k in knots.iter_mut().skip(1) {
-        if (*k - anchor).abs() <= tol {
-            *k = anchor;
-        } else if (last_val - *k).abs() <= tol {
-            *k = last_val;
-            anchor = last_val;
-        } else {
-            anchor = *k;
-        }
-    }
-    Ok(())
+    rtgeomdl_basis::merge_close_knots(knots, tol).map_err(Into::into)
 }
 
 #[cfg(test)]
