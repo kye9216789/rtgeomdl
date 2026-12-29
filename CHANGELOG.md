@@ -8,6 +8,9 @@ All notable changes to `rtgeomdl` are documented in this file.
 - The CPU-only `rtgeomdl-wasm` bundle exposes curve and surface evaluation, tessellation, projection and basis functions through flat `Float64Array` and `Uint32Array` buffers. GitHub Releases include `web/` and `node/` wrappers with TypeScript declarations in `rtgeomdl-wasm-v0.5.5.tar.gz`.
 - A blocking `wasm` CI job builds and tests the extracted archive. The isolated crate adds no WASM dependencies or payload to default Rust builds or Python packages.
 
+### Fixed
+- In `rtgeomdl-basis` and `rtgeomdl-core`, `one_basis_fun` and `ders_one_basis_fun` use the left limit at the right endpoint. Checked basis APIs reject overflowing `usize` dimensions. Regression tests verify that `write_csc_into` validates CSR structure and buffer sizes before writing.
+
 ## [0.5.4] - 2026-12-29
 
 ### Added
