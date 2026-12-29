@@ -122,15 +122,13 @@ impl CsrMatrix {
     }
 }
 
-impl From<rtgeomdl_basis::CsrMatrix> for CsrMatrix {
-    fn from(matrix: rtgeomdl_basis::CsrMatrix) -> Self {
-        Self {
-            data: matrix.data,
-            indices: matrix.indices,
-            indptr: matrix.indptr,
-            nrows: matrix.nrows,
-            ncols: matrix.ncols,
-        }
+fn csr_from_basis(m: rtgeomdl_basis::CsrMatrix) -> CsrMatrix {
+    CsrMatrix {
+        data: m.data,
+        indices: m.indices,
+        indptr: m.indptr,
+        nrows: m.nrows,
+        ncols: m.ncols,
     }
 }
 
@@ -242,7 +240,7 @@ pub fn basis_matrix_csr(
     deriv_order: usize,
 ) -> Result<CsrMatrix, NurbsError> {
     rtgeomdl_basis::basis_matrix_csr(knots, degree, params, deriv_order)
-        .map(CsrMatrix::from)
+        .map(csr_from_basis)
         .map_err(Into::into)
 }
 
@@ -252,7 +250,7 @@ pub fn hodograph_matrix_csr(
     order: usize,
 ) -> Result<CsrMatrix, NurbsError> {
     rtgeomdl_basis::hodograph_matrix_csr(knots, degree, order)
-        .map(CsrMatrix::from)
+        .map(csr_from_basis)
         .map_err(Into::into)
 }
 

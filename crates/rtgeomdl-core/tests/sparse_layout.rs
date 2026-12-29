@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use rtgeomdl_core::{basis_matrix_csr, hodograph_matrix_csr, CsrMatrix, NurbsCurve, NurbsSurface};
+use rtgeomdl_core::{
+    basis_funs, basis_matrix_csr, find_span, generate_uniform, hodograph_matrix_csr, CsrMatrix,
+    NurbsCurve, NurbsError, NurbsSurface,
+};
 
 fn check_layout(matrix: &CsrMatrix) {
     let (data, indices, indptr) = matrix.as_csr_slices();
@@ -199,4 +202,27 @@ fn short_and_oversized_buffers_preserve_all_outputs() {
             check_untouched(&matrix, lengths);
         }
     }
+}
+
+#[test]
+#[allow(clippy::needless_question_mark)]
+fn infer_collected_error() -> Result<(), NurbsError> {
+    let k = generate_uniform(2, 4)?;
+    let v = [0.2, 0.7]
+        .into_iter()
+        .map(|u| {
+            let i = find_span(3, 2, u, &k)?;
+            Ok(basis_funs(i, u, 2, &k)?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(v.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::useless_conversion)]
+fn infer_csr_identity_conversion() -> Result<(), NurbsError> {
+    let m = basis_matrix_csr(&[0., 0., 1., 1.], 1, &[0.5], 0)?;
+    let _ = CsrMatrix::from(m.into());
+    Ok(())
 }

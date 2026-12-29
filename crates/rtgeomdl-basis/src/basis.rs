@@ -5,11 +5,11 @@ type RecoveryError = core::convert::Infallible;
 #[cfg(not(feature = "exact-recovery"))]
 type RecoveryError = BasisError;
 
-#[cfg(feature = "exact-recovery")]
-impl From<core::convert::Infallible> for BasisError {
-    fn from(error: core::convert::Infallible) -> Self {
-        match error {}
-    }
+fn recovery_error(error: RecoveryError) -> BasisError {
+    #[cfg(feature = "exact-recovery")]
+    match error {}
+    #[cfg(not(feature = "exact-recovery"))]
+    error
 }
 
 #[cfg(not(feature = "exact-recovery"))]
@@ -970,7 +970,8 @@ impl<'a> BasisWorkspace<'a> {
             self.knots,
             out,
             &mut self.scratch,
-        )?;
+        )
+        .map_err(recovery_error)?;
         Ok(span)
     }
 }
@@ -1292,7 +1293,8 @@ pub fn ders_basis_funs_into(
             &mut a[..2 * stride],
             &mut left[..stride],
             &mut right[..stride],
-        )?;
+        )
+        .map_err(recovery_error)?;
     } else if degree <= 7 {
         let mut ndu = [0.0; 64];
         let mut a = [0.0; 16];
@@ -1312,7 +1314,8 @@ pub fn ders_basis_funs_into(
             &mut a[..2 * stride],
             &mut left[..stride],
             &mut right[..stride],
-        )?;
+        )
+        .map_err(recovery_error)?;
     } else if degree <= STACK_DEGREE_LIMIT {
         let mut ndu = [0.0; (STACK_DEGREE_LIMIT + 1) * (STACK_DEGREE_LIMIT + 1)];
         let mut a = [0.0; 2 * (STACK_DEGREE_LIMIT + 1)];
@@ -1332,7 +1335,8 @@ pub fn ders_basis_funs_into(
             &mut a[..2 * stride],
             &mut left[..stride],
             &mut right[..stride],
-        )?;
+        )
+        .map_err(recovery_error)?;
     } else {
         let mut ndu = vec![0.0; stride * stride];
         let mut a = vec![0.0; 2 * stride];
@@ -1352,7 +1356,8 @@ pub fn ders_basis_funs_into(
             &mut a,
             &mut left,
             &mut right,
-        )?;
+        )
+        .map_err(recovery_error)?;
     }
 
     Ok(())
@@ -2170,7 +2175,8 @@ pub fn basis_matrix_csr(
                 knots,
                 &mut ders,
                 &mut scratch,
-            )?;
+            )
+            .map_err(recovery_error)?;
             let first = span - degree;
             data.extend_from_slice(&ders[row_off..row_off + p1]);
             for j in 0..p1 {
