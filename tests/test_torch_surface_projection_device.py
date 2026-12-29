@@ -662,7 +662,7 @@ def test_triton_surface_dispatch_boundary(monkeypatch: pytest.MonkeyPatch) -> No
 @pytest.mark.requires_capability("cuda")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("pu,pv,dtype,rational,distance_only", [
-    (1, 1, F32, False, True), (2, 3, F64, True, False), (3, 3, F32, True, True),
+    (1, 1, F32, False, True), (2, 3, F64, True, False), (3, 3, F32, True, True), (3, 2, F64, False, False),
 ])
 def test_cuda_fused_surface_projection(pu, pv, dtype, rational, distance_only):
     from rtgeomdl.torch import _surface_project as sp
@@ -1202,3 +1202,14 @@ def test_mps_normal_mask_preserves_nonregular_rows_without_scalar_reads():
     expected = raw.cpu()
     expected[:2, 0] = 0.
     torch.testing.assert_close(result.cpu(), expected, atol=0., rtol=0.)
+
+
+def test_projection_static_span_metadata():
+    from rtgeomdl.torch import _triton_surface_project as fused
+
+    u = SimpleNamespace(n_ctrl=7, degree=3, f64_plan=SimpleNamespace(_stop=6))
+    v = SimpleNamespace(n_ctrl=3, degree=2, f64_plan=SimpleNamespace(_stop=3))
+    meta = fused._metadata(u, v, 3, True, False)
+    assert meta["EU"] == (5, 2)
+    assert meta["EV"] == (2, 0)
+    assert fused.search_depth(4099, 2) == 13

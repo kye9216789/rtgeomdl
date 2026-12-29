@@ -10,9 +10,10 @@ from torch import Tensor
 
 from rtgeomdl._curve_math import curve_orders, curve_prefix, rational_rows
 
-from ._kernels import _leibniz_derivs_torch
+from . import _triton_dynamic_curve as fused
 from ._common import _promote_dtypes, _reject_higher_order_autograd
 from ._dynamic_basis import _LocalBasis, _query_basis, _query_window, _support_indices
+from ._kernels import _leibniz_derivs_torch
 
 
 def _centered_row(coeff, points, k, den, values, residual):
@@ -335,20 +336,31 @@ def _resident_curve(u, ctrlpts, knots, degree, order, weights):
             valid = valid & knot_valid
         valid = valid[..., None] & torch.isfinite(x)
         valid = valid & (x >= k[..., degree, None]) & (x <= k[..., -degree - 1, None])
+        points = ctrlpts.to(dtype)
+        w = weights.to(dtype) if weights is not None else None
+        if fused.supported(x, points, w, k, valid, degree, order):
+            return fused.dynamic_curve_fwd(
+                x, points, w if w is not None else x.new_empty(0),
+                k, last, valid, degree, order, w is not None,
+            )
+        return _tensor_curve(x, points, w, k, last, valid, degree, order)
+
+
+def _tensor_curve(x, ctrlpts, weights, k, last, valid, degree, order):
+    x = torch.where(valid, x, 0.)
+    columns, window = _query_window(x, k, last, degree)
+    parts = 2 if x.requires_grad or (weights is not None and weights.requires_grad) else 1
+    if weights is not None:
+        wi = _support_indices(weights.shape[:-1], valid.ndim - 1, x.device)
+        local, valid = _normalized_support(weights[wi + (columns,)], valid)
         x = torch.where(valid, x, 0.)
-        columns, window = _query_window(x, k, last, degree)
-        parts = 2 if x.requires_grad or (weights is not None and weights.requires_grad) else 1
-        if weights is not None:
-            wi = _support_indices(weights.shape[:-1], len(prefix), u.device)
-            local, valid = _normalized_support(weights.to(dtype)[wi + (columns,)], valid)
-            x = torch.where(valid, x, 0.)
-        x = x[..., None].expand(*x.shape, parts)
-        rows = _query_basis(x, window.unsqueeze(-2), degree, order, valid[..., None])
-        if weights is not None:
-            local = local.unsqueeze(-2)
-            rows = rational_rows(rows, local, reduce_sum=torch.sum, leibniz=_leibniz_derivs_torch)
-        pi = _support_indices(ctrlpts.shape[:-2], len(prefix), u.device)
-        points = ctrlpts.to(dtype)[pi + (columns,)]
-        mask = valid[..., None, None]
-        result = _contract_rows(rows, torch.where(mask, points, 0.))
-        return torch.where(mask, result, float("nan"))
+    x = x[..., None].expand(*x.shape, parts)
+    rows = _query_basis(x, window.unsqueeze(-2), degree, order, valid[..., None])
+    if weights is not None:
+        local = local.unsqueeze(-2)
+        rows = rational_rows(rows, local, reduce_sum=torch.sum, leibniz=_leibniz_derivs_torch)
+    pi = _support_indices(ctrlpts.shape[:-2], valid.ndim - 1, x.device)
+    points = ctrlpts[pi + (columns,)]
+    mask = valid[..., None, None]
+    result = _contract_rows(rows, torch.where(mask, points, 0.))
+    return torch.where(mask, result, float("nan"))
