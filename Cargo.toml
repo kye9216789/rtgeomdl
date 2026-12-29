@@ -4,7 +4,7 @@ members = [
     "crates/rtgeomdl-core",
     "crates/rtgeomdl-py",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/rtgeomdl-wasm"]
 resolver = "2"
 
 [workspace.package]
