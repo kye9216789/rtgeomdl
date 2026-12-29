@@ -69,6 +69,7 @@ dev = [
 ]
 
 [tool.maturin]
+exclude = ["crates/rtgeomdl-wasm/**"]
 bindings = "pyo3"
 manifest-path = "crates/rtgeomdl-py/Cargo.toml"
 python-source = "python"

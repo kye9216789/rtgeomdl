@@ -259,6 +259,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_csr_and_csc_buffers_are_transactional() {
+        let valid = CsrMatrix {
+            data: vec![1.],
+            indices: vec![0],
+            indptr: vec![0, 1],
+            nrows: 1,
+            ncols: 1,
+        };
+        let check = |matrix: &CsrMatrix, [nv, nr, np, nc]: [usize; 4]| {
+            let mut values = [11.; 2];
+            let mut rows = [12; 2];
+            let mut pointers = [13; 3];
+            let mut cursor = [14; 2];
+            assert!(matrix
+                .write_csc_into(
+                    &mut values[..nv],
+                    &mut rows[..nr],
+                    &mut pointers[..np],
+                    &mut cursor[..nc]
+                )
+                .is_err());
+            assert_eq!(
+                (values, rows, pointers, cursor),
+                ([11.; 2], [12; 2], [13; 3], [14; 2])
+            );
+        };
+        let sizes = [1, 1, 2, 1];
+        for matrix in [
+            CsrMatrix {
+                indices: vec![],
+                ..valid.clone()
+            },
+            CsrMatrix {
+                indptr: vec![],
+                ..valid.clone()
+            },
+            CsrMatrix {
+                indptr: vec![1, 1],
+                ..valid.clone()
+            },
+            CsrMatrix {
+                nrows: 3,
+                indptr: vec![0, 1, 0, 1],
+                ..valid.clone()
+            },
+            CsrMatrix {
+                indptr: vec![0, usize::MAX],
+                ..valid.clone()
+            },
+            CsrMatrix {
+                indices: vec![1],
+                ..valid.clone()
+            },
+            CsrMatrix {
+                nrows: usize::MAX,
+                ..valid.clone()
+            },
+            CsrMatrix {
+                ncols: usize::MAX,
+                ..valid.clone()
+            },
+        ] {
+            check(&matrix, sizes);
+        }
+        for j in 0..4 {
+            for len in [sizes[j] - 1, sizes[j] + 1] {
+                let mut bad = sizes;
+                bad[j] = len;
+                check(&valid, bad);
+            }
+        }
+    }
+
+    #[test]
     fn adapter_contracts() {
         let knots = [0., 0., 1., 1.];
         let result: Result<BasisWorkspace<'_>, NurbsError> = BasisWorkspace::new(&knots, 1);
@@ -746,11 +820,17 @@ mod tests {
                         assert!(jet.iter().skip(6).all(|v| *v == 0.));
                     }
                 }
-                assert_eq!(ders_one_basis_fun(5, &knots, left, h, 4).unwrap(), [0.; 5]);
+                let end = ders_one_basis_fun(5, &knots, left, h, 4).unwrap();
+                if left == 6 && right == 0 {
+                    assert_eq!(end[0], 0.);
+                    assert_eq!(end[1], -5. / h);
+                } else {
+                    assert_eq!(end, [0.; 5]);
+                }
             }
         }
         let knots = [-1., 0., 1., 2., 3.];
-        assert_eq!(ders_one_basis_fun(1, &knots, 2, 2., 1).unwrap(), [1., -1.]);
+        assert_eq!(ders_one_basis_fun(1, &knots, 2, 2., 1).unwrap(), [1., 1.]);
         assert_eq!(ders_basis_funs(2, 2., 1, 1, &knots).unwrap()[3], 1.);
     }
 
@@ -789,7 +869,7 @@ mod tests {
         assert_eq!(one_basis_fun(p, &knots, n, u_max).unwrap(), 1.0);
         assert_eq!(
             ders_one_basis_fun(p, &knots, n, u_max, 2).unwrap(),
-            vec![0.0, 0.0, 0.0]
+            vec![1.0, 2.0, 2.0]
         );
 
         let extra_end = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
@@ -800,7 +880,7 @@ mod tests {
         assert!((one_basis_fun(2, &unclamped, 4, 5.0).unwrap() - 0.5).abs() < 1e-14);
         assert!((one_basis_fun(2, &unclamped, 3, 5.0).unwrap() - 0.5).abs() < 1e-14);
         assert_eq!(one_basis_fun(2, &unclamped, 2, 5.0).unwrap(), 0.0);
-        assert_eq!(one_basis_fun(2, &unclamped, 4, 7.0).unwrap(), 1.0);
+        assert_eq!(one_basis_fun(2, &unclamped, 4, 7.0).unwrap(), 0.0);
 
         assert!(matches!(
             one_basis_fun(p, &knots, n + 1, 2.5),

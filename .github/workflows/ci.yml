@@ -82,6 +82,41 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --manifest-path fuzz/Cargo.toml --lib
 
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install matching wasm-bindgen CLI
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: |
+          metadata=$(cargo metadata --manifest-path crates/rtgeomdl-wasm/Cargo.toml --format-version 1)
+          WB_VER=$(jq -er '.packages[] | select(.name == "wasm-bindgen") | .version' <<< "$metadata")
+          cargo install --locked wasm-bindgen-cli --version "$WB_VER"
+      - name: Check and test WASM
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: |
+          cargo check --manifest-path crates/rtgeomdl-wasm/Cargo.toml --target wasm32-unknown-unknown
+          cargo clippy --manifest-path crates/rtgeomdl-wasm/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/rtgeomdl-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo test --manifest-path crates/rtgeomdl-wasm/Cargo.toml --lib
+      - name: Build and exercise extracted WASM bundle
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: |
+          python3 scripts/build_wasm.py --stage-dir /tmp/rtgeomdl-wasm-stage --out-dir /tmp/rtgeomdl-wasm-dist
+          mkdir /tmp/rtgeomdl-wasm-extract
+          tar -xzf /tmp/rtgeomdl-wasm-dist/rtgeomdl-wasm-v*.tar.gz -C /tmp/rtgeomdl-wasm-extract
+          node crates/rtgeomdl-wasm/tests/node_parity.mjs --pkg-dir /tmp/rtgeomdl-wasm-extract
+
   audit:
     name: Cargo Deny & Package Audit
     runs-on: ubuntu-latest
@@ -91,6 +126,10 @@ jobs:
         with:
           arguments: --all-features
       - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
       - name: Verify crates.io packages
         run: cargo package -p rtgeomdl-basis -p rtgeomdl-core
 

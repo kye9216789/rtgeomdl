@@ -1,0 +1,811 @@
+#![forbid(unsafe_code)]
+
+use rtgeomdl_core::{
+    unique_knots_and_mults, Aabb, DerivWorkspace, EvalWorkspace, NurbsCurve, NurbsError,
+    NurbsSurface, ProjectionOptions, Side, SurfaceProjectionOptions,
+};
+
+pub fn bounds(mut aabb: Aabb) -> Vec<f64> {
+    aabb.min.extend(aabb.max);
+    aabb.min
+}
+
+const CAPACITY_ERROR: NurbsError = NurbsError::InvalidRange {
+    reason: "buffer exceeds wasm32 addressable memory",
+};
+
+pub fn parse_usize_arg(value: f64) -> Result<usize, NurbsError> {
+    if !value.is_finite()
+        || value < 0.
+        || value.fract() != 0.
+        || value > u32::MAX as f64
+        || value > usize::MAX as f64
+    {
+        return Err(NurbsError::InvalidParameters {
+            reason: "expected an unsigned 32-bit integer",
+        });
+    }
+    Ok(value as usize)
+}
+
+fn buffer_len<T>(count: usize, stride: usize) -> Result<usize, NurbsError> {
+    count
+        .checked_mul(stride)
+        .filter(|&len| len <= i32::MAX as usize / size_of::<T>())
+        .ok_or(CAPACITY_ERROR)
+}
+
+pub fn output_len(count: usize, stride: usize) -> Result<usize, NurbsError> {
+    buffer_len::<f64>(count, stride)
+}
+
+pub fn width(value: usize) -> Result<usize, NurbsError> {
+    value.checked_add(1).ok_or(CAPACITY_ERROR)
+}
+
+pub fn basis_scratch(degree: usize, order: usize) -> Result<(), NurbsError> {
+    if order > 1024 {
+        return Err(NurbsError::InvalidRange {
+            reason: "basis derivative order must be <= 1024",
+        });
+    }
+    let stride = width(degree)?;
+    output_len(stride, stride)?;
+    output_len(width(order)?, stride)?;
+    Ok(())
+}
+
+pub fn curve_stride(curve: &NurbsCurve, order: usize) -> Result<usize, NurbsError> {
+    basis_scratch(curve.degree(), order)?;
+    output_len(width(order)?, curve.dim())
+}
+
+pub fn surface_stride(surface: &NurbsSurface, order: usize) -> Result<usize, NurbsError> {
+    basis_scratch(surface.degree_u(), order)?;
+    basis_scratch(surface.degree_v(), order)?;
+    let rows = width(order)?;
+    output_len(output_len(rows, rows)?, surface.dim())
+}
+
+fn validate_knots(knots: &[f64]) -> Result<(), NurbsError> {
+    if knots.len() < 2
+        || !knots.iter().all(|k| k.is_finite())
+        || !knots.is_sorted()
+        || knots[0] == knots[knots.len() - 1]
+    {
+        return Err(NurbsError::InvalidParameters {
+            reason: "expected finite nondecreasing knots with a nonempty domain",
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_knot_vector(knots: &[f64], degree: usize) -> Result<usize, NurbsError> {
+    validate_knots(knots)?;
+    if degree >= knots.len() / 2
+        || knots[degree] >= knots[knots.len() - 1 - degree]
+        || knots
+            .chunk_by(|a, b| a == b)
+            .any(|run| run.len() > degree + 1)
+    {
+        return Err(NurbsError::InvalidParameters {
+            reason: "invalid knot length, domain or multiplicity for degree",
+        });
+    }
+    Ok(knots.len() - degree - 2)
+}
+
+pub fn validate_basis(knots: &[f64], degree: usize, span: usize, u: f64) -> Result<(), NurbsError> {
+    let n = validate_knot_vector(knots, degree)?;
+    if !u.is_finite()
+        || span < degree
+        || span > n
+        || knots[span] == knots[span + 1]
+        || !(knots[span]..=knots[span + 1]).contains(&u)
+    {
+        return Err(NurbsError::InvalidParameters {
+            reason: "expected a finite parameter in a nonempty domain span",
+        });
+    }
+    let stride = width(degree)?;
+    output_len(1, stride)?;
+    let reciprocals = degree.checked_mul(stride).ok_or(CAPACITY_ERROR)? / 2;
+    output_len(1, reciprocals)?;
+    Ok(())
+}
+
+pub fn basis_values(
+    span: usize,
+    u: f64,
+    degree: usize,
+    order: Option<usize>,
+    knots: &[f64],
+) -> Result<Vec<f64>, NurbsError> {
+    validate_basis(knots, degree, span, u)?;
+    if let Some(order) = order {
+        basis_scratch(degree, order)?;
+        rtgeomdl_core::ders_basis_funs(span, u, degree, order, knots)
+    } else {
+        rtgeomdl_core::basis_funs(span, u, degree, knots)
+    }
+}
+
+pub fn knot_pairs(knots: &[f64]) -> Result<Vec<f64>, NurbsError> {
+    validate_knots(knots)?;
+    let runs = knots.chunk_by(|a, b| a == b).count();
+    buffer_len::<(f64, usize)>(runs.next_power_of_two(), 1)?;
+    output_len(runs, 2)?;
+    Ok(unique_knots_and_mults(knots)?
+        .into_iter()
+        .flat_map(|(k, m)| [k, m as f64])
+        .collect())
+}
+
+pub fn grid_size(surface: &NurbsSurface, nu: usize, nv: usize) -> Result<(), NurbsError> {
+    if nu == 0 || nv == 0 {
+        return Ok(());
+    }
+    output_len(output_len(nu, nv)?, surface.dim())?;
+    grid_scratch(surface, nu, nv)
+}
+
+fn grid_scratch(surface: &NurbsSurface, nu: usize, nv: usize) -> Result<(), NurbsError> {
+    let rows = output_len(nu, surface.degree_u() + 1)?.min(surface.num_ctrlpts_u());
+    output_len(nv, surface.degree_v() + 1)?;
+    let components = surface.dim() + usize::from(surface.is_rational());
+    const GRID_V_TILE: usize = 64;
+    output_len(output_len(rows, components)?, nv.min(GRID_V_TILE))?;
+    Ok(())
+}
+
+fn domain_spans(knots: &[f64], degree: usize) -> usize {
+    knots[degree..knots.len() - degree]
+        .windows(2)
+        .filter(|w| w[0] < w[1])
+        .count()
+}
+
+pub fn curve_geometry(
+    curve: &NurbsCurve,
+    order: usize,
+    projection: bool,
+) -> Result<(), NurbsError> {
+    curve_stride(curve, order)?;
+    let degree = curve.degree();
+    let spans = domain_spans(curve.knots(), degree);
+    const PREPARED_MAX_DEGREE: usize = 32;
+    let components = curve.dim() + usize::from(curve.is_rational());
+    output_len(curve.num_ctrlpts(), components)?;
+    if curve.is_clamped() && (degree <= PREPARED_MAX_DEGREE || projection) {
+        output_len(
+            output_len(spans.next_power_of_two(), degree + 1)?,
+            components,
+        )?;
+    }
+    if degree <= PREPARED_MAX_DEGREE && curve.is_clamped() {
+        let coefficients = (0..=order.min(degree)).map(|k| degree + 1 - k).sum();
+        output_len(output_len(spans, coefficients)?, components)?;
+    }
+    if projection {
+        const MAX_SAMPLES_PER_SPAN: usize = 64;
+        output_len(output_len(spans, MAX_SAMPLES_PER_SPAN)?, curve.dim())?;
+    }
+    Ok(())
+}
+
+pub fn projection_grid(surface: &NurbsSurface) -> Result<(), NurbsError> {
+    let samples = |knots: &[f64], degree: usize| {
+        width(output_len(
+            domain_spans(knots, degree),
+            (degree + 2).max(4),
+        )?)
+    };
+    grid_size(
+        surface,
+        samples(surface.knots_u(), surface.degree_u())?,
+        samples(surface.knots_v(), surface.degree_v())?,
+    )
+}
+
+pub fn mesh_size(
+    surface: &NurbsSurface,
+    uniform: Option<(usize, usize)>,
+    depth: usize,
+) -> Result<(), NurbsError> {
+    const MAX_VERTICES: usize = 16_777_216;
+    let axis = |knots: &[f64], degree: usize, count: Option<usize>| {
+        output_len(knots.len().next_power_of_two(), 2)?;
+        let breaks = knots
+            .chunk_by(|a, b| a == b)
+            .filter(|run| {
+                run.len() > degree
+                    && run[0] > knots[degree]
+                    && run[0] < knots[knots.len() - 1 - degree]
+            })
+            .count();
+        let base = count.unwrap_or_else(|| 2 * domain_spans(knots, degree) + 1);
+        let initial = base.saturating_add(2 * breaks);
+        let refined = initial
+            .saturating_sub(1)
+            .saturating_mul(1 << depth.min(12))
+            .saturating_add(1);
+        Ok::<_, NurbsError>((initial, refined.min(MAX_VERTICES / 2)))
+    };
+    let (u, um) = axis(surface.knots_u(), surface.degree_u(), uniform.map(|x| x.0))?;
+    let (v, vm) = axis(surface.knots_v(), surface.degree_v(), uniform.map(|x| x.1))?;
+    grid_size(surface, u, v)?;
+    let max_vertices = um.saturating_mul(vm).min(MAX_VERTICES);
+    output_len(max_vertices, 3)?;
+    buffer_len::<u32>(max_vertices, 6)?;
+    grid_scratch(surface, um, vm)
+}
+
+fn check_output(count: usize, dim: usize, out: &[f64]) -> Result<(), NurbsError> {
+    let expected = output_len(count, dim)?;
+    if out.len() != expected {
+        return Err(NurbsError::OutputBufferMismatch {
+            expected,
+            actual: out.len(),
+        });
+    }
+    Ok(())
+}
+
+pub fn curve_batch_into(curve: &NurbsCurve, us: &[f64], out: &mut [f64]) -> Result<(), NurbsError> {
+    check_output(us.len(), curve.dim(), out)?;
+    let mut workspace = EvalWorkspace::new(curve)?;
+    for (&u, point) in us.iter().zip(out.chunks_exact_mut(curve.dim())) {
+        workspace.eval_into(u, point)?;
+    }
+    Ok(())
+}
+
+pub fn curve_batch(curve: &NurbsCurve, us: &[f64]) -> Result<Vec<f64>, NurbsError> {
+    let mut out = vec![0.; output_len(us.len(), curve.dim())?];
+    curve_batch_into(curve, us, &mut out)?;
+    Ok(out)
+}
+
+pub fn curve_ders_batch(
+    curve: &NurbsCurve,
+    us: &[f64],
+    order: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let stride = curve_stride(curve, order)?;
+    let len = output_len(us.len(), stride)?;
+    let mut workspace = DerivWorkspace::new(curve, order)?;
+    let mut out = vec![0.; len];
+    for (&u, block) in us.iter().zip(out.chunks_exact_mut(stride)) {
+        workspace.eval_ders_into(u, order, Side::Right, block)?;
+    }
+    Ok(out)
+}
+
+pub fn surface_batch(
+    surface: &NurbsSurface,
+    us: &[f64],
+    vs: &[f64],
+) -> Result<Vec<f64>, NurbsError> {
+    output_len(us.len(), surface.dim())?;
+    surface.eval_batch(us, vs)
+}
+
+pub fn surface_batch_into(
+    surface: &NurbsSurface,
+    us: &[f64],
+    vs: &[f64],
+    out: &mut [f64],
+) -> Result<(), NurbsError> {
+    check_output(us.len(), surface.dim(), out)?;
+    surface.eval_batch_into(us, vs, out)
+}
+
+pub fn surface_grid(
+    surface: &NurbsSurface,
+    us: &[f64],
+    vs: &[f64],
+) -> Result<Vec<f64>, NurbsError> {
+    grid_size(surface, us.len(), vs.len())?;
+    surface.eval_grid(us, vs)
+}
+
+pub fn resample(curve: &NurbsCurve, count: usize, tol: f64) -> Result<Vec<f64>, NurbsError> {
+    output_len(count, curve.dim() + 1)?;
+    curve_geometry(curve, 1, false)?;
+    let (mut params, points) = curve.resample_arc_length(count, tol)?;
+    params.extend(points);
+    Ok(params)
+}
+
+pub fn curve_options(
+    max_iter: Option<usize>,
+    point_tol: Option<f64>,
+    cosine_tol: Option<f64>,
+) -> ProjectionOptions {
+    let defaults = ProjectionOptions::default();
+    ProjectionOptions {
+        max_iter: max_iter.unwrap_or(defaults.max_iter),
+        point_tol: point_tol.unwrap_or(defaults.point_tol),
+        cosine_tol: cosine_tol.unwrap_or(defaults.cosine_tol),
+        ..defaults
+    }
+}
+
+pub fn surface_options(
+    init_u: Option<f64>,
+    init_v: Option<f64>,
+    max_iter: Option<usize>,
+    point_tol: Option<f64>,
+    cosine_tol: Option<f64>,
+) -> Result<SurfaceProjectionOptions, NurbsError> {
+    let init_uv = match (init_u, init_v) {
+        (None, None) => None,
+        (Some(u), Some(v)) => Some((u, v)),
+        _ => {
+            return Err(NurbsError::InvalidParameters {
+                reason: "supply both initU and initV or neither",
+            })
+        }
+    };
+    let defaults = SurfaceProjectionOptions::default();
+    Ok(SurfaceProjectionOptions {
+        init_uv,
+        max_iter: max_iter.unwrap_or(defaults.max_iter),
+        point_tol: point_tol.unwrap_or(defaults.point_tol),
+        cosine_tol: cosine_tol.unwrap_or(defaults.cosine_tol),
+        ..defaults
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtgeomdl_core::{generate_uniform, make_nurbs_circle};
+    use std::f64::consts::FRAC_PI_2;
+
+    fn line() -> NurbsCurve {
+        NurbsCurve::new(1, 2, vec![0., 0., 2., 0.], vec![0., 0., 1., 1.], None).unwrap()
+    }
+
+    fn plane() -> NurbsSurface {
+        let knots = vec![0., 0., 1., 1.];
+        NurbsSurface::new(
+            1,
+            1,
+            2,
+            2,
+            3,
+            vec![0., 0., 0., 0., 1., 0., 1., 0., 0., 1., 1., 0.],
+            knots.clone(),
+            knots,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn close(actual: &[f64], expected: &[f64], tol: f64) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert!(
+                (a - b).abs() <= tol,
+                "{a} differs from {b} by more than {tol}"
+            );
+        }
+    }
+
+    #[test]
+    fn curve_batch_preserves_order_endpoints_and_empty_input() {
+        let c = line();
+        let us = [1., 0.25, 0., 0.25];
+        let expected = [2., 0., 0.5, 0., 0., 0., 0.5, 0.];
+        let mut out = [f64::NAN; 8];
+        curve_batch_into(&c, &us, &mut out).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(curve_batch(&c, &us).unwrap(), expected);
+        assert!(curve_batch(&c, &[]).unwrap().is_empty());
+        assert_eq!(bounds(c.hull_aabb()), [0., 0., 2., 0.]);
+    }
+
+    #[test]
+    fn curve_derivatives_are_sample_then_order_then_coordinate() {
+        let c = line();
+        assert_eq!(
+            curve_ders_batch(&c, &[0.25, 1.], 2).unwrap(),
+            [0.5, 0., 2., 0., 0., 0., 2., 0., 2., 0., 0., 0.]
+        );
+        assert!(curve_ders_batch(&c, &[0.], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn rational_arc_geometry_and_workspace_match_analytic_circle() {
+        let c = make_nurbs_circle(&[0., 0.], &[1., 0.], &[0., 1.], 2., 0., FRAC_PI_2).unwrap();
+        let us = [0., 0.5, 1.];
+        let d = 2_f64.sqrt();
+        close(
+            &curve_batch(&c, &us).unwrap(),
+            &[2., 0., d, d, 0., 2.],
+            1e-14,
+        );
+        close(&c.tangent(0.).unwrap(), &[0., 1.], 1e-14);
+        close(&c.curvature_batch(&us).unwrap(), &[0.5; 3], 1e-14);
+        close(&[c.signed_curvature_2d(0.5).unwrap()], &[0.5], 1e-14);
+        close(
+            &[c.total_arc_length(1e-10).unwrap()],
+            &[std::f64::consts::PI],
+            1e-9,
+        );
+        let ders = curve_ders_batch(&c, &us, 2).unwrap();
+        for (&u, block) in us.iter().zip(ders.chunks_exact(6)) {
+            close(block, &c.eval_ders(u, 2).unwrap(), 1e-13);
+        }
+    }
+
+    #[test]
+    fn resampling_packs_parameters_before_points() {
+        close(
+            &resample(&line(), 3, 1e-10).unwrap(),
+            &[0., 0.5, 1., 0., 0., 1., 0., 2., 0.],
+            1e-10,
+        );
+        assert!(resample(&line(), 1, 1e-10).is_err());
+        assert!(resample(&line(), usize::MAX, 1e-10).is_err());
+    }
+
+    #[test]
+    fn curve_projection_preserves_batch_diagnostics() {
+        let c = crate::WasmNurbsCurve(line());
+        let p =
+            c.0.project_point(
+                &[0.5, 1.],
+                Some(0.1),
+                Some(curve_options(Some(20), None, None)),
+            )
+            .unwrap();
+        assert!(p.converged);
+        close(&[p.u, p.distance], &[0.25, 1.], 1e-12);
+        let batch = c
+            .project_points_batch(&[0.5, 1., 1.5, -2.], Some(vec![0.1, 0.9]))
+            .unwrap();
+        close(&batch.0.params, &[0.25, 0.75], 1e-12);
+        close(&batch.0.points, &[0.5, 0., 1.5, 0.], 1e-12);
+        close(&batch.0.distances, &[1., 2.], 1e-12);
+        assert_eq!(batch.converged(), [1, 1]);
+        assert_eq!(batch.iterations().len(), 2);
+        assert!(c
+            .0
+            .project_points_batch(&[0., 0.], Some(&[]), None)
+            .is_err());
+    }
+
+    #[test]
+    fn paired_surface_samples_and_cartesian_grid_have_distinct_layouts() {
+        let s = plane();
+        let us = [0.25, 1.];
+        let vs = [0., 0.5];
+        let mut out = [f64::NAN; 6];
+        surface_batch_into(&s, &us, &vs, &mut out).unwrap();
+        assert_eq!(out, [0.25, 0., 0., 1., 0.5, 0.]);
+        assert_eq!(s.eval_batch(&us, &vs).unwrap(), out);
+        assert_eq!(
+            surface_grid(&s, &us, &vs).unwrap(),
+            [0.25, 0., 0., 0.25, 0.5, 0., 1., 0., 0., 1., 0.5, 0.]
+        );
+        assert_eq!(bounds(s.hull_aabb().unwrap()), [0., 0., 0., 1., 1., 0.]);
+    }
+
+    #[test]
+    fn surface_derivatives_normals_and_curvature_on_plane() {
+        let s = plane();
+        assert_eq!(s.eval(0.5, 0.25).unwrap(), [0.5, 0.25, 0.]);
+        assert_eq!(
+            s.eval_ders(0.5, 0.25, 1).unwrap(),
+            [0.5, 0.25, 0., 0., 1., 0., 1., 0., 0., 0., 0., 0.]
+        );
+        assert_eq!(
+            s.normal_batch(&[0., 1.], &[1., 0.]).unwrap(),
+            [0., 0., 1., 0., 0., 1.]
+        );
+        let k = s.curvature(0.5, 0.25).unwrap();
+        assert!(!k.degenerate);
+        assert_eq!(k.normal, [0., 0., 1.]);
+        assert_eq!(
+            [k.gaussian, k.mean, k.principal_min, k.principal_max],
+            [0.; 4]
+        );
+    }
+
+    #[test]
+    fn both_meshes_have_aligned_attributes_and_triangle_indices() {
+        let s = plane();
+        for mesh in [
+            s.tessellate_uniform(3, 4).unwrap(),
+            s.tessellate_adaptive(1e-3, 4).unwrap(),
+        ] {
+            assert_eq!(mesh.dim, 3);
+            let n = mesh.vertices.len() / mesh.dim;
+            assert_eq!(mesh.vertices.len(), 3 * n);
+            assert_eq!(mesh.normals.len(), 3 * n);
+            assert_eq!(mesh.uvs.len(), 2 * n);
+            assert!(!mesh.faces.is_empty());
+            assert_eq!(mesh.faces.len() % 3, 0);
+            assert!(mesh.faces.iter().all(|&i| (i as usize) < n));
+            for (uv, p) in mesh.uvs.chunks_exact(2).zip(mesh.vertices.chunks_exact(3)) {
+                close(p, &[uv[0], uv[1], 0.], 1e-14);
+            }
+        }
+        assert!(s.tessellate_uniform(1, 3).is_err());
+        assert!(s.tessellate_adaptive(f64::NAN, 3).is_err());
+    }
+
+    #[test]
+    fn seeded_local_projection_preserves_options_and_clamps_to_boundary() {
+        let s = plane();
+        let opts =
+            surface_options(Some(0.6), Some(0.2), Some(30), Some(1e-10), Some(1e-11)).unwrap();
+        assert_eq!(opts.init_uv, Some((0.6, 0.2)));
+        assert_eq!(
+            (opts.max_iter, opts.point_tol, opts.cosine_tol),
+            (30, 1e-10, 1e-11)
+        );
+        let p = s.project_point_local(&[1.3, 0.75, 0.4], opts).unwrap();
+        assert!(p.converged);
+        close(&[p.u, p.v, p.distance], &[1., 0.75, 0.5], 1e-10);
+        close(&p.point, &[1., 0.75, 0.], 1e-10);
+        assert!(surface_options(None, Some(0.), None, None, None).is_err());
+        assert!(s.project_point_local(&[0.; 3], Default::default()).is_err());
+    }
+
+    #[test]
+    fn basis_partition_derivatives_and_knot_pairs() {
+        let k = generate_uniform(2, 3).unwrap();
+        assert_eq!(validate_knot_vector(&k, 2).unwrap(), 2);
+        let span = rtgeomdl_core::find_span(2, 2, 0.5, &k).unwrap();
+        assert_eq!(span, 2);
+        assert_eq!(
+            basis_values(span, 0.5, 2, None, &k).unwrap(),
+            [0.25, 0.5, 0.25]
+        );
+        assert_eq!(
+            basis_values(span, 0.5, 2, Some(2), &k).unwrap(),
+            [0.25, 0.5, 0.25, -1., 0., 1., 2., -4., 2.]
+        );
+        assert_eq!(
+            rtgeomdl_core::greville_abscissae(2, &k).unwrap(),
+            [0., 0.5, 1.]
+        );
+        assert_eq!(knot_pairs(&k).unwrap(), [0., 3., 1., 3.]);
+        assert!(generate_uniform(3, 3).is_err());
+        assert!(knot_pairs(&[1., 0.]).is_err());
+    }
+
+    #[test]
+    fn wasm32_capacity_checks_precede_output_and_scratch_allocations() {
+        let n = 16384;
+        let samples = vec![0.; n];
+        let k = vec![0., 0., 1., 1.];
+        let s = NurbsSurface::new(1, 1, 2, 2, n, vec![0.; 4 * n], k.clone(), k, None).unwrap();
+        assert!(surface_batch(&s, &samples, &samples).is_err());
+        assert_eq!(s.eval(0.5, 0.5).unwrap(), samples);
+        assert!(surface_stride(&s, 127).is_err());
+        assert!(grid_size(&s, n, 1).is_err());
+        assert!(mesh_size(&plane(), Some((n, n)), 0).is_err());
+        let mut knots = vec![0.; 2 * n + 2];
+        knots[n + 1..].fill(1.);
+        assert!(basis_values(n, 0.5, n, Some(1), &knots).is_err());
+        assert!(basis_scratch(n - 1, 0).is_err());
+        assert!(basis_scratch(n - 2, 1).is_ok());
+        assert!(basis_scratch(1, usize::MAX).is_err());
+        assert!(curve_ders_batch(&line(), &vec![0.; 8 * n], 1023).is_err());
+        assert!(output_len(n * n - 1, 1).is_ok());
+        assert!(output_len(n * n, 1).is_err());
+    }
+
+    #[test]
+    fn numeric_arguments_are_exact_unsigned_wasm32_integers() {
+        for invalid in [
+            1.8,
+            2.9,
+            -1.,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            4294967298.,
+        ] {
+            assert!(parse_usize_arg(invalid).is_err());
+        }
+        assert_eq!(parse_usize_arg(0.).unwrap(), 0);
+        assert_eq!(parse_usize_arg(u32::MAX as f64).unwrap(), u32::MAX as usize);
+        assert_eq!(curve_ders_batch(&line(), &[0.], 0).unwrap(), [0., 0.]);
+        assert!(plane().tessellate_adaptive(0.01, 0).is_ok());
+        let opts = surface_options(Some(0.), Some(0.), None, None, None).unwrap();
+        assert_eq!(opts.init_uv, Some((0., 0.)));
+    }
+
+    #[test]
+    fn basis_requires_a_finite_parameter_in_a_nonempty_span() {
+        let k = [0., 0., 1., 1.];
+        for u in [f64::NAN, f64::INFINITY, 2., -f64::EPSILON] {
+            for order in [None, Some(1)] {
+                assert!(basis_values(1, u, 1, order, &k).is_err());
+            }
+        }
+        for bad in [[0., 0., f64::NAN, 1.], [0., 0., 1., 0.], [0.; 4]] {
+            assert!(basis_values(1, 0.25, 1, None, &bad).is_err());
+            assert!(knot_pairs(&bad).is_err());
+        }
+        assert!(validate_knot_vector(&k, usize::MAX).is_err());
+        assert!(validate_basis(&k, 1, usize::MAX, 0.).is_err());
+        let repeated = [0., 0., 0.5, 0.5, 1., 1.];
+        assert!(validate_basis(&repeated, 1, 2, 0.5).is_err());
+        for (span, u) in [(1, 0.), (1, 0.5), (3, 0.5), (3, 1.)] {
+            let d = basis_values(span, u, 1, Some(1), &repeated).unwrap();
+            assert_eq!(d[0] + d[1], 1.);
+            assert_eq!(d[2] + d[3], 0.);
+        }
+    }
+
+    #[test]
+    fn wrong_output_lengths_leave_buffers_untouched() {
+        for len in [1, 3] {
+            let mut out = vec![42.; len];
+            assert!(curve_batch_into(&line(), &[0.], &mut out).is_err());
+            assert_eq!(out, vec![42.; len]);
+        }
+        for len in [2, 4] {
+            let mut out = vec![42.; len];
+            assert!(surface_batch_into(&plane(), &[0.], &[0.], &mut out).is_err());
+            assert_eq!(out, vec![42.; len]);
+        }
+        assert!(surface_batch_into(&plane(), &[0.], &[], &mut [0.; 3]).is_err());
+        assert!(output_len(usize::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn invalid_geometry_and_nonfinite_parameters_are_rejected() {
+        assert!(
+            NurbsCurve::new(1, 2, vec![0.; 4], vec![0., 0., 1., 1.], Some(vec![1., 0.])).is_err()
+        );
+        assert!(NurbsSurface::new(
+            1,
+            1,
+            2,
+            2,
+            3,
+            vec![0.; 11],
+            vec![0., 0., 1., 1.],
+            vec![0., 0., 1., 1.],
+            None
+        )
+        .is_err());
+        assert!(curve_batch(&line(), &[f64::NAN]).is_err());
+        assert!(curve_ders_batch(&line(), &[f64::INFINITY], 1).is_err());
+        assert!(surface_grid(&plane(), &[0.], &[f64::NAN]).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_reference_fixture() -> Result<(), NurbsError> {
+    use rtgeomdl_core as core;
+    let k = core::generate_uniform(2, 3)?;
+    let c = NurbsCurve::new(
+        2,
+        3,
+        vec![0., 0., 0., 1., 2., 1., 2., 0., 1.],
+        k.clone(),
+        Some(vec![1., 0.75, 1.]),
+    )?;
+    let planar = NurbsCurve::new(2, 2, vec![0., 0., 1., 2., 2., 0.], k.clone(), None)?;
+    let circle = core::make_nurbs_circle(
+        &[0.; 3],
+        &[1., 0., 0.],
+        &[0., 1., 0.],
+        2.,
+        0.,
+        std::f64::consts::FRAC_PI_2,
+    )?;
+    let linear = core::generate_uniform(1, 2)?;
+    let s = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        3,
+        vec![0., 0., 0., 0., 1., 0., 1., 0., 0., 1., 1., 1.],
+        linear.clone(),
+        linear,
+        Some(vec![1., 1., 1., 1.25]),
+    )?;
+    let (u, v) = (0.375, 0.625);
+    let us = [0., u, 1.];
+    let vs = [1., v, 0.];
+    let target = [0.4, 0.6, 0.3];
+    let span = core::find_span(2, 2, u, &k)?;
+    let mut fields = Vec::new();
+    macro_rules! record {
+        ($name:expr, $value:expr) => {
+            fields.push(format!("  {:?}: {:?}", $name, $value))
+        };
+    }
+    record!("span", span);
+    record!("basis", core::basis_funs(span, u, 2, &k)?);
+    record!("ders", core::ders_basis_funs(span, u, 2, 2, &k)?);
+    let knots = core::generate_uniform(2, 5)?;
+    record!("knots", knots);
+    record!("greville", core::greville_abscissae(2, &knots)?);
+    record!("pairs", knot_pairs(&knots)?);
+    record!("circle", circle.eval(u)?);
+    record!("signed", planar.signed_curvature_2d(u)?);
+    record!("curve", c.eval(u)?);
+    record!("curveBatch", curve_batch(&c, &us)?);
+    record!("curveDers", c.eval_ders(u, 2)?);
+    record!("tangent", c.tangent(u)?);
+    record!("curvature", c.curvature(u)?);
+    record!("arc", c.arc_length(u, v, 1e-9)?);
+    record!("total", c.total_arc_length(1e-9)?);
+    record!("resample", resample(&c, 4, 1e-9)?);
+    record!("bounds", bounds(c.hull_aabb()));
+    let p = c.project_point(&target, None, None)?;
+    record!("projection", [p.u, p.distance]);
+    record!("point", p.point);
+    record!("iterations", p.iterations);
+    record!("converged", p.converged);
+    let batch = c.project_points_batch(&[0.4, 0.6, 0.3, 2., 0., 1.], None, None)?;
+    record!("params", batch.params);
+    record!("points", batch.points);
+    record!("distances", batch.distances);
+    record!("batchIterations", batch.iterations);
+    record!("batchConverged", batch.converged);
+    record!("surface", s.eval(u, v)?);
+    record!("surfaceBatch", s.eval_batch(&us, &vs)?);
+    record!("grid", s.eval_grid(&us, &vs)?);
+    record!("surfaceDers", s.eval_ders(u, v, 2)?);
+    record!("normal", s.normal(u, v)?);
+    record!("normalBatch", s.normal_batch(&us, &vs)?);
+    let curv = s.curvature(u, v)?;
+    record!(
+        "surfaceCurvature",
+        [
+            curv.gaussian,
+            curv.mean,
+            curv.principal_min,
+            curv.principal_max
+        ]
+    );
+    record!("degenerate", curv.degenerate);
+    record!("curvatureNormal", curv.normal);
+    for (name, m) in [
+        ("uniform", s.tessellate_uniform(3, 3)?),
+        ("adaptive", s.tessellate_adaptive(0.01, 2)?),
+    ] {
+        record!(format!("{name}Vertices"), m.vertices);
+        record!(format!("{name}Normals"), m.normals);
+        record!(format!("{name}Uvs"), m.uvs);
+        record!(format!("{name}Faces"), m.faces);
+    }
+    let options = surface_options(Some(u), Some(v), None, None, None)?;
+    for (name, p) in [
+        ("global", s.project_point(&target, None)?),
+        ("local", s.project_point_local(&target, options)?),
+    ] {
+        record!(name, [p.u, p.v, p.distance]);
+        record!(format!("{name}Point"), p.point);
+        record!(format!("{name}Iterations"), p.iterations);
+        record!(format!("{name}Converged"), p.converged);
+    }
+    let actual = format!("{{\n{}\n}}\n", fields.join(",\n"));
+    let expected = include_str!("../tests/reference_fixture.json");
+    let tokens = |text: &'static str| text.split([' ', ',', '[', ']', '\n']);
+    let mut reference = tokens(expected);
+    for value in actual.split([' ', ',', '[', ']', '\n']) {
+        let saved = reference.next().unwrap();
+        if value != saved {
+            assert!(
+                (value.parse::<f64>().unwrap() - saved.parse::<f64>().unwrap()).abs() <= 1e-15,
+                "{value} != {saved}"
+            );
+        }
+    }
+    assert_eq!(reference.next(), None);
+    Ok(())
+}

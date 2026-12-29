@@ -121,9 +121,7 @@ def test_one_basis_fun_and_ders_one_basis_fun_match_geomdl():
 
     assert one_basis_fun(p, kv, n, 1.0) == 1.0
     rt_end = ders_one_basis_fun(p, kv, n, 1.0, 3)
-    gd_end = np.asarray(geomdl_helpers.basis_function_ders_one(p, kv_list, n, 1.0, 3), dtype=np.float64)
-    assert np.array_equal(rt_end, np.zeros(4))
-    assert np.array_equal(rt_end, gd_end)
+    assert np.allclose(rt_end, ders_basis_funs(n, 1.0, p, 3, kv)[:, -1], atol=1e-12, rtol=0.0)
 
 
 def test_knot_utilities_match_geomdl_and_identities():

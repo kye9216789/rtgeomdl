@@ -11,7 +11,6 @@ import re
 import tomllib
 
 
-# A rank belongs to a responsibility, including files split below its module.
 RANKS = {
     name: rank
     for rank, group in enumerate(
@@ -38,12 +37,15 @@ RANKS = {
 }
 
 
-def cargo_dependency_specs(root, package):
+def cargo_dependency_specs(root, package, *, include_dev=False):
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["dependencies"]
     manifest = root / "crates" / package / "Cargo.toml"
     data = tomllib.loads(manifest.read_text())
+    kinds = ["dependencies", "build-dependencies", "build_dependencies"]
+    if include_dev:
+        kinds.extend(["dev-dependencies", "dev_dependencies"])
     for section in (data, *data.get("target", {}).values()):
-        for kind in ("dependencies", "build-dependencies"):
+        for kind in kinds:
             for alias, spec in section.get(kind, {}).items():
                 optional = isinstance(spec, dict) and spec.get("optional") is True
                 if isinstance(spec, dict) and spec.get("workspace"):
@@ -161,7 +163,24 @@ def check_basis(root, rust_tokens):
         check_external_paths(file, tokens, {"faer", "pulp", "rayon", "pyo3"})
 
 
+def check_wasm(root, rust_tokens):
+    package = "rtgeomdl-wasm"
+    relative = Path("crates") / package
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    if relative.as_posix() not in workspace.get("exclude", []) or any(
+        relative.match(pattern) for pattern in workspace.get("members", [])
+    ):
+        raise ValueError(f"{package} must remain excluded from the workspace")
+    for name, _ in cargo_dependency_specs(root, package, include_dev=True):
+        if name not in {"rtgeomdl-core", "wasm-bindgen", "js-sys"}:
+            raise ValueError(f"{package}: forbidden dependency {name}")
+    for file in (root / relative / "src").rglob("*.rs"):
+        if any(token == "unsafe" for token, _ in rust_tokens(file.read_text())):
+            raise ValueError(f"{file}: unsafe code is forbidden")
+
+
 def check_rust(root, rust_tokens):
+    check_wasm(root, rust_tokens)
     check_basis(root, rust_tokens)
     forbidden = {"pyo3", "numpy", "rtgeomdl-py", "tch", "torch-sys"}
     for dep in cargo_dependencies(root, "rtgeomdl-core"):
@@ -201,7 +220,6 @@ def check_rust(root, rust_tokens):
                 continue
             if i and tokens[i - 1] == "::":
                 continue
-            # Imports may nest braces, while expression paths stop at punctuation.
             if i and tokens[i - 1] == "use":
                 paths = (path for path, _ in use_paths(iter(tokens[i : tokens.index(";", i) + 1])))
             else:
@@ -334,7 +352,6 @@ def public_exports(tree, file):
     undefined = set(names) - bindings.keys()
     if undefined:
         raise ValueError(f"{file}: undefined exports {sorted(undefined)}")
-    # Follow simple assignment chains, including private intermediate imports.
     for name in names:
         seen = set()
         source = name
@@ -384,7 +401,6 @@ FRAMEWORK_DISPATCH = {
 def execution_locations(root: Path):
     exports = check_python(root)
     index = (root / "docs/api/index.md").read_text()
-    # Keep the bridge description explicit about the processor doing the solve.
     bridge = re.search(r"^- \*\*Host bridge\*\*([^.]*)", index, re.M)
     if not bridge or not re.search(r"\bCPU\b", bridge[1]):
         raise ValueError("Host bridge description must identify CPU execution")

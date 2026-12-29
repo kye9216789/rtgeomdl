@@ -18,6 +18,7 @@ check_release_documents = checks["check_release_documents"]
 @pytest.mark.parametrize("failure", ["stale", "missing_version", "missing_file"])
 def test_release_documents_require_current_version(tmp_path, filename, failure):
     documents = {
+        "README.md": "[docs](https://example.org)",
         "CITATION.cff": 'cff-version: 1.2.0\nversion: "1.2.3"\n',
         "CHANGELOG.md": "## [Unreleased]\n## [1.2.3] - 2026-01-01\n## [1.2.2]\n",
         "docs/llms.txt": "# rtgeomdl 1.2.3\n",
@@ -165,3 +166,80 @@ def test_expanded_linux_headers_and_newer_mac_deployment(tmp_path):
     next(tmp_path.glob("*.tar.gz")).unlink()
     with pytest.raises(ValueError, match="one sdist"):
         check_distributions(tmp_path, "1.2.3")
+
+
+@pytest.mark.parametrize("version,publish", [
+    ("1.2.4", "publish = false"), ("1.2.3", "publish = true"), ("1.2.3", ""),
+])
+def test_private_wasm_version(tmp_path, version, publish):
+    manifest = tmp_path / "Cargo.toml"
+    package = '[package]\nname = "rtgeomdl-wasm"\n'
+    manifest.write_text(package + 'version = "1.2.3"\npublish = false')
+    checks["check_wasm_manifest"](manifest, "1.2.3")
+    manifest.write_text(package + f'version = "{version}"\n{publish}')
+    with pytest.raises(ValueError, match="publish = false"):
+        checks["check_wasm_manifest"](manifest, "1.2.3")
+
+
+@pytest.mark.parametrize("leak", ["crates/rtgeomdl-wasm/src/lib.rs", "rtgeomdl_wasm.js", "other.wasm"])
+@pytest.mark.parametrize("wheel", [True, False])
+def test_python_artifacts_reject_wasm(tmp_path, leak, wheel):
+    make_matrix(tmp_path, ["cp312-cp312-macosx_14_0_arm64"])
+    check_distributions(tmp_path, "1.2.3", local_target="macosx_arm64")
+    if wheel:
+        with zipfile.ZipFile(next(tmp_path.glob("*.whl")), "a") as archive:
+            archive.writestr(leak, b"x")
+    else:
+        path = next(tmp_path.glob("*.tar.gz"))
+        with tarfile.open(path) as source, tarfile.open(tmp_path / "bad.tar.gz", "w:gz") as archive:
+            for member in source:
+                archive.addfile(member, source.extractfile(member))
+            archive.addfile(tarfile.TarInfo(f"rtgeomdl-1.2.3/{leak}"))
+        (tmp_path / "bad.tar.gz").replace(path)
+    with pytest.raises(ValueError, match="WASM file"):
+        check_distributions(tmp_path, "1.2.3", local_target="macosx_arm64")
+
+
+@pytest.mark.parametrize("defect", [
+    None, "version", "extra", "duplicate", "symlink", "LICENSE", "README.md", "package.json",
+    "node/package.json", "web/rtgeomdl_wasm.js", "node/rtgeomdl_wasm.d.ts", "web/rtgeomdl_wasm_bg.wasm",
+])
+def test_wasm_bundle(tmp_path, defect):
+    names = ["package.json", "node/package.json", "LICENSE", "README.md"]
+    for folder in ("web", "node"):
+        names.extend(f"{folder}/rtgeomdl_wasm{ext}" for ext in (".js", ".d.ts", "_bg.wasm", "_bg.wasm.d.ts"))
+    if defect == "duplicate":
+        names.append("LICENSE")
+    if defect == "extra":
+        (tmp_path / "extra").touch()
+    with tarfile.open(tmp_path / "rtgeomdl-wasm-v1.2.3.tar.gz", "w:gz") as archive:
+        for name in names:
+            if name == defect:
+                continue
+            data = b'{"name":"rtgeomdl-wasm","version":"1.2.3"}'
+            if defect == "version":
+                data = data.replace(b"1.2.3", b"1.2.4")
+            member = tarfile.TarInfo(name)
+            if defect == "symlink" and name == "LICENSE":
+                member.type = tarfile.SYMTYPE
+                archive.addfile(member)
+            else:
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+    if defect is None:
+        checks["check_wasm_bundle"](tmp_path, "1.2.3")
+    else:
+        with pytest.raises(ValueError, match="WASM|Expected only"):
+            checks["check_wasm_bundle"](tmp_path, "1.2.3")
+
+
+@pytest.mark.parametrize("link", [
+    "[examples](crates/rtgeomdl-wasm/README.md)",
+    "![image](../image.png)",
+    "[docs](http://example.org)",
+    "[docs]: <docs/index.md>",
+])
+def test_readme_requires_https(tmp_path, link):
+    (tmp_path / "README.md").write_text(link)
+    with pytest.raises(ValueError, match="README.md.*HTTPS"):
+        check_release_documents(tmp_path, "1.2.3")
