@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 from email.parser import BytesHeaderParser
 from pathlib import Path
@@ -17,6 +18,38 @@ def release_version(packages, tag):
             or versions.get("rtgeomdl-py") != version or (tag is not None and tag != f"v{version}")):
         raise ValueError(f"Inconsistent release versions: {tag=}, {versions=}")
     return version
+
+
+def check_wasm_manifest(manifest, version):
+    package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+    if (package.get("name") != "rtgeomdl-wasm" or package.get("version") != version
+            or package.get("publish") is not False):
+        raise ValueError(f"Expected private rtgeomdl-wasm {version} with publish = false")
+
+
+def check_wasm_bundle(directory, version):
+    path = directory / f"rtgeomdl-wasm-v{version}.tar.gz"
+    if list(directory.iterdir()) != [path]:
+        raise ValueError(f"Expected only {path}")
+    expected = {"package.json", "node/package.json", "LICENSE", "README.md"}
+    expected.update(f"{target}/rtgeomdl_wasm{suffix}" for target in ("node", "web")
+                    for suffix in (".js", ".d.ts", "_bg.wasm", "_bg.wasm.d.ts"))
+    with tarfile.open(path, "r:gz") as archive:
+        members = archive.getmembers()
+        if (len(members) != len(expected) or set(archive.getnames()) != expected
+                or any(not m.isfile() or not m.size for m in members)):
+            raise ValueError(f"Invalid WASM bundle contents in {path}")
+        package = json.load(archive.extractfile("package.json"))
+        if package.get("name") != "rtgeomdl-wasm" or package.get("version") != version:
+            raise ValueError(f"Invalid WASM package.json in {path}")
+    print(f"Verified {path}")
+
+
+def reject_wasm(names):
+    for name in names:
+        normalized = name.lower().replace("_", "-")
+        if "rtgeomdl-wasm" in normalized or normalized.endswith(".wasm"):
+            raise ValueError(f"WASM file in Python distribution: {name}")
 
 
 def check_release_documents(root, version):
@@ -78,6 +111,7 @@ def check_artifact(path, version):
     stem = f"rtgeomdl-{version}"
     if path.name.startswith(f"{stem}-") and path.suffix == ".whl":
         with zipfile.ZipFile(path) as wheel:
+            reject_wasm(wheel.namelist())
             [member] = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
             if member != f"{stem}.dist-info/METADATA":
                 raise ValueError(f"Unexpected metadata path in {path}: {member}")
@@ -91,6 +125,7 @@ def check_artifact(path, version):
                 raise ValueError(f"Wheel tags disagree with filename: {path}")
     elif path.name == f"{stem}.tar.gz":
         with tarfile.open(path, "r:gz") as archive:
+            reject_wasm(archive.getnames())
             [member] = [m for m in archive if m.name == f"{stem}/PKG-INFO" and m.isfile()]
             data = archive.extractfile(member).read()
             for filename in ("Cargo.toml", "src/lib.rs", "src/error.rs", "src/knot.rs", "src/basis.rs"):
@@ -107,7 +142,7 @@ def check_artifact(path, version):
     return platforms
 
 
-def check_distributions(directory, version, *, rebuilt=False):
+def check_distributions(directory, version, *, rebuilt=False, local_target=None):
     files = list(directory.iterdir())
     wheels = []
     for path in files:
@@ -120,8 +155,9 @@ def check_distributions(directory, version, *, rebuilt=False):
             raise ValueError("Expected one rebuilt wheel")
         return
     targets = {release_target(platforms) for platforms in wheels}
-    if len(files) != len(wheels) + 1 or len(wheels) != len(TARGETS) or targets != TARGETS:
-        raise ValueError(f"Expected one sdist and one wheel per target, missing {TARGETS - targets}")
+    required = {local_target} if local_target else TARGETS
+    if len(files) != len(wheels) + 1 or len(wheels) != len(required) or targets != required:
+        raise ValueError(f"Expected one sdist and one wheel per target, missing {required - targets}")
 
 
 if __name__ == "__main__":
@@ -129,9 +165,15 @@ if __name__ == "__main__":
     parser.add_argument("--tag")
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--rebuilt", type=Path, required=True)
+    parser.add_argument("--wasm-dist", type=Path, required=True)
+    parser.add_argument("--local-target", choices=sorted(TARGETS),
+                        help="Check a single native build locally. Publication requires all six targets.")
     args = parser.parse_args()
     metadata = subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
     version = release_version(json.loads(metadata)["packages"], args.tag)
-    check_release_documents(Path(__file__).resolve().parents[1], version)
-    check_distributions(args.dist, version)
+    root = Path(__file__).resolve().parents[1]
+    check_release_documents(root, version)
+    check_wasm_manifest(root / "crates/rtgeomdl-wasm/Cargo.toml", version)
+    check_wasm_bundle(args.wasm_dist, version)
+    check_distributions(args.dist, version, local_target=args.local_target)
     check_distributions(args.rebuilt, version, rebuilt=True)

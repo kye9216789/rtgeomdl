@@ -2,6 +2,12 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.5.5] - 2026-12-29
+
+### Added
+- The CPU-only `rtgeomdl-wasm` bundle exposes curve and surface evaluation, tessellation, projection and basis functions through flat `Float64Array` and `Uint32Array` buffers. GitHub Releases include `web/` and `node/` wrappers with TypeScript declarations in `rtgeomdl-wasm-v0.5.5.tar.gz`.
+- A blocking `wasm` CI job builds and tests the extracted archive. The isolated crate adds no WASM dependencies or payload to default Rust builds or Python packages.
+
 ## [0.5.4] - 2026-12-29
 
 ### Added

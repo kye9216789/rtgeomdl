@@ -51,10 +51,12 @@
 
 ## Installation
 
-To build **rtgeomdl 0.5.4** from source, use Python 3.12
+To build **rtgeomdl 0.5.5** from source, use Python 3.12
 and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
+
+**New in 0.5.5.** The CPU-only `rtgeomdl-wasm` bundle exposes curve and surface evaluation, tessellation, projection and basis functions through flat `Float64Array` and `Uint32Array` buffers. Download `rtgeomdl-wasm-v0.5.5.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.5.5). See the [browser and Node.js examples](crates/rtgeomdl-wasm/README.md). The bundle ships separately from PyPI and crates.io.
 
 **New in 0.5.4.** The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search, basis functions, derivatives and sparse matrices. It has zero external dependencies by default (`default = []`), forbids unsafe code (`#![forbid(unsafe_code)]`) and supports CPU execution on `wasm32-unknown-unknown`. Enable `exact-recovery` for exact arithmetic when derivative overflow is uncertain. `rtgeomdl-core` enables this feature and preserves all 175 public API entries.
 

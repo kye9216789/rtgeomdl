@@ -1,5 +1,6 @@
 # Rust
 /target/
+/crates/rtgeomdl-wasm/target/
 **/*.rs.bk
 Cargo.lock
 

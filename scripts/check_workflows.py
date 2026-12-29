@@ -9,7 +9,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1] / ".github/workflows"
 PUBLISHERS = ("publish-pypi", "publish-crates", "github-release")
-GATES = ("ci", "docs", "linux", "macos", "sdist")
+GATES = ("ci", "docs", "linux", "macos", "sdist", "wasm")
 ML = "uv run --no-sync python scripts/require_tests.py cpu"
 BUILD = "uv run --no-sync maturin develop --release"
 
@@ -101,6 +101,48 @@ fi'''
     require(wait in core, "missing bounded API and sparse index propagation gate")
 
 
+def check_wasm(job, *, release):
+    require(job["runs-on"] == "ubuntu-latest", "wrong WASM runner")
+    action(job, "actions/checkout")
+    rust = action(job, "dtolnay/rust-toolchain")
+    require(rust.get("targets") == "wasm32-unknown-unknown"
+            and any(s.get("uses") == "dtolnay/rust-toolchain@1.90.0" for s in job["steps"]),
+            "missing WASM toolchain")
+    require(action(job, "actions/setup-node").get("node-version") in ("22", "24"), "wrong Node version")
+    install = command(job, '''metadata=$(cargo metadata --manifest-path crates/rtgeomdl-wasm/Cargo.toml --format-version 1)
+WB_VER=$(jq -er '.packages[] | select(.name == "wasm-bindgen") | .version' <<< "$metadata")
+cargo install --locked wasm-bindgen-cli --version "$WB_VER"''')
+    dist = "dist" if release else "/tmp/rtgeomdl-wasm-dist"
+    build = command(job, f'''python3 scripts/build_wasm.py --stage-dir /tmp/rtgeomdl-wasm-stage --out-dir {dist}
+mkdir /tmp/rtgeomdl-wasm-extract
+tar -xzf {dist}/rtgeomdl-wasm-v*.tar.gz -C /tmp/rtgeomdl-wasm-extract
+node crates/rtgeomdl-wasm/tests/node_parity.mjs --pkg-dir /tmp/rtgeomdl-wasm-extract''')
+    require(job["steps"].index(install) < job["steps"].index(build), "install CLI before building")
+    if release:
+        require(action(job, "actions/upload-artifact") == {
+            "name": "wasm-bundle", "path": "dist/rtgeomdl-wasm-v*.tar.gz", "if-no-files-found": "error",
+        }, "upload only the WASM bundle")
+    else:
+        require(rust.get("components") == "clippy", "missing WASM clippy")
+        command(job, '''cargo check --manifest-path crates/rtgeomdl-wasm/Cargo.toml --target wasm32-unknown-unknown
+cargo clippy --manifest-path crates/rtgeomdl-wasm/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path crates/rtgeomdl-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo test --manifest-path crates/rtgeomdl-wasm/Cargo.toml --lib''')
+    for step in job["steps"]:
+        if "run" in step:
+            require(step.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0", "wrong WASM toolchain")
+
+
+def check_downloads(job, wasm_path=None):
+    expected = [{"pattern": "wheels-*", "merge-multiple": True, "path": "dist"}]
+    if wasm_path:
+        expected.append({"name": "wasm-bundle", "path": wasm_path})
+    downloads = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+    for step in downloads:
+        blocking(step, "download")
+    require([s.get("with") for s in downloads] == expected, "unexpected release downloads")
+
+
 def check(ci, release):
     # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
     events = ci.get("on", ci.get(True, {}))
@@ -110,7 +152,7 @@ def check(ci, release):
     require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
     jobs = ci["jobs"]
     require(not any(publishes(job) for job in jobs.values()), "CI cannot publish")
-    for name in ("msrv", "rust", "audit", "python", "python-ml"):
+    for name in ("msrv", "rust", "audit", "python", "python-ml", "wasm"):
         blocking(jobs[name], name)
         require("needs" not in jobs[name], f"unexpected prerequisite for {name}")
     for name in ("rust", "python"):
@@ -155,7 +197,10 @@ def check(ci, release):
     require(action(jobs["audit"], "EmbarkStudios/cargo-deny-action").get("arguments") == "--all-features",
             "cargo deny features")
     command(rust, "cargo test --manifest-path fuzz/Cargo.toml --lib", "runner.os == 'Linux'")
+    check_wasm(jobs["wasm"], release=False)
     audit = jobs["audit"]
+    action(audit, "taiki-e/install-action")
+    command(audit, "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check")
     action(audit, "dtolnay/rust-toolchain")
     package = command(audit, "cargo package -p rtgeomdl-basis -p rtgeomdl-core")
     require(any(step.get("uses") == "dtolnay/rust-toolchain@1.90.0"
@@ -199,14 +244,16 @@ uv pip install "jax[cpu]>=0.4.38"''')
               + "\n  sh -ec 'python -m pip install --only-binary=:all: dist/*.whl; "
               "python -I scripts/smoke_release.py'")
     command(jobs["linux"], alpine, "matrix.manylinux == 'musllinux_1_2'")
+    check_wasm(jobs["wasm"], release=True)
     verify = jobs["verify"]
+    check_downloads(verify, "wasm-dist")
     require(set(GATES) <= set(verify.get("needs", [])), "missing verification dependency")
     command(verify, "python -m pip wheel --no-deps --no-cache-dir --wheel-dir rebuilt dist/*.tar.gz")
     command(verify, '''args=()
 if [[ "$GITHUB_REF_TYPE" == tag ]]; then
   args+=(--tag "$GITHUB_REF_NAME")
 fi
-python scripts/check_release.py --dist dist --rebuilt rebuilt "${args[@]}"''')
+python scripts/check_release.py --dist dist --rebuilt rebuilt --wasm-dist wasm-dist "${args[@]}"''')
     command(verify, '''python -m venv "$RUNNER_TEMP/sdist-smoke"
 "$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install rebuilt/*.whl
 "$RUNNER_TEMP/sdist-smoke/bin/python" -I scripts/smoke_release.py''')
@@ -221,14 +268,14 @@ python scripts/check_release.py --dist dist --rebuilt rebuilt "${args[@]}"''')
         step, = [s for s in job["steps"] if s.get("name") == name]
         require(step.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0", f"wrong toolchain for {name}")
     pypi = jobs["publish-pypi"]
-    for job in (github, pypi):
-        require(action(job, "actions/download-artifact") == {
-            "pattern": "wheels-*", "merge-multiple": True, "path": "dist",
-        }, "publishers must download the verified distributions")
+    check_downloads(github, "dist")
+    check_downloads(pypi)
     command(github, '''cd dist
 export LC_ALL=C
-files=(rtgeomdl-*)
-test "${#files[@]}" -eq 7
+files=(*)
+test -f "rtgeomdl-${GITHUB_REF_NAME#v}.tar.gz"
+test -f "rtgeomdl-wasm-${GITHUB_REF_NAME}.tar.gz"
+test "${#files[@]}" -eq 8
 sha256sum "${files[@]}" > SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt''')
     assets = action(github, "softprops/action-gh-release")
@@ -237,7 +284,9 @@ sha256sum -c SHA256SUMS.txt''')
                 "dist/*.whl", "dist/*.tar.gz", "dist/SHA256SUMS.txt",
             ], "GitHub Release must include checksums")
     command(pypi, '''mkdir packages
-cp dist/*.whl dist/*.tar.gz packages/''')
+files=(dist/*.whl "dist/rtgeomdl-${GITHUB_REF_NAME#v}.tar.gz")
+test "${#files[@]}" -eq 7
+cp "${files[@]}" packages/''')
     require(action(pypi, "pypa/gh-action-pypi-publish").get("packages-dir") == "packages",
             "PyPI must publish only staged distributions")
     publishers = {name for name, job in jobs.items() if publishes(job)}
@@ -319,7 +368,7 @@ class WorkflowTests(unittest.TestCase):
                     check(ci, self.release)
 
     def test_jobs_cannot_skip_or_swallow_failures(self):
-        for original, names in ((self.ci, ("msrv", "rust", "audit", "python", "python-ml")),
+        for original, names in ((self.ci, ("msrv", "rust", "audit", "python", "python-ml", "wasm")),
                                 (self.release, (*GATES, "verify", *PUBLISHERS))):
             for name in names:
                 for changes in ({"if": "always()"}, {"continue-on-error": True}):

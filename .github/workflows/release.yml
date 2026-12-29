@@ -119,8 +119,40 @@ jobs:
           name: wheels-sdist
           path: dist
 
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install matching wasm-bindgen CLI
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: |
+          metadata=$(cargo metadata --manifest-path crates/rtgeomdl-wasm/Cargo.toml --format-version 1)
+          WB_VER=$(jq -er '.packages[] | select(.name == "wasm-bindgen") | .version' <<< "$metadata")
+          cargo install --locked wasm-bindgen-cli --version "$WB_VER"
+      - name: Build and exercise extracted WASM bundle
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: |
+          python3 scripts/build_wasm.py --stage-dir /tmp/rtgeomdl-wasm-stage --out-dir dist
+          mkdir /tmp/rtgeomdl-wasm-extract
+          tar -xzf dist/rtgeomdl-wasm-v*.tar.gz -C /tmp/rtgeomdl-wasm-extract
+          node crates/rtgeomdl-wasm/tests/node_parity.mjs --pkg-dir /tmp/rtgeomdl-wasm-extract
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-bundle
+          path: dist/rtgeomdl-wasm-v*.tar.gz
+          if-no-files-found: error
+
   verify:
-    needs: [ci, docs, linux, macos, sdist]
+    needs: [ci, docs, linux, macos, sdist, wasm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -133,6 +165,10 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm-bundle
+          path: wasm-dist
       - name: Rebuild the sdist on Linux
         env:
           RUSTUP_TOOLCHAIN: "1.90.0"
@@ -145,7 +181,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             args+=(--tag "$GITHUB_REF_NAME")
           fi
-          python scripts/check_release.py --dist dist --rebuilt rebuilt "${args[@]}"
+          python scripts/check_release.py --dist dist --rebuilt rebuilt --wasm-dist wasm-dist "${args[@]}"
       - name: Exercise the wheel rebuilt from sdist in a clean environment
         run: |
           python -m venv "$RUNNER_TEMP/sdist-smoke"
@@ -169,7 +205,9 @@ jobs:
       - name: Stage only Python distributions
         run: |
           mkdir packages
-          cp dist/*.whl dist/*.tar.gz packages/
+          files=(dist/*.whl "dist/rtgeomdl-${GITHUB_REF_NAME#v}.tar.gz")
+          test "${#files[@]}" -eq 7
+          cp "${files[@]}" packages/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: packages
@@ -254,12 +292,18 @@ jobs:
           pattern: wheels-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm-bundle
+          path: dist
       - name: Generate and verify distribution checksums
         run: |
           cd dist
           export LC_ALL=C
-          files=(rtgeomdl-*)
-          test "${#files[@]}" -eq 7
+          files=(*)
+          test -f "rtgeomdl-${GITHUB_REF_NAME#v}.tar.gz"
+          test -f "rtgeomdl-wasm-${GITHUB_REF_NAME}.tar.gz"
+          test "${#files[@]}" -eq 8
           sha256sum "${files[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
