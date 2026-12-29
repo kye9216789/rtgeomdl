@@ -141,3 +141,25 @@ def test_combined_trial_decisions(device, batch, m, k, value):
     assert torch.equal(accepted, torch.full_like(accepted, value == 0.0))
     if value != 0.0:
         assert torch.equal(state[0], x)
+
+
+def test_cupti_dual_annotations_use_cpu_windows():
+    from pathlib import Path
+    from runpy import run_path
+
+    script = Path(__file__).resolve().parents[1] / "benchmarks/optim_cupti.py"
+    analyze = run_path(str(script))["analyze"]
+    events = [
+        {"name": name, "cat": cat, "ph": "X", "ts": start + offset, "dur": 5}
+        for name, start in (("CALIB_SPAN", 0), ("SOLVE_SPAN", 10))
+        for cat, offset in (("gpu_user_annotation", 4), ("user_annotation", 0))
+    ]
+    events += [
+        {"name": "POST_WAIT", "cat": "user_annotation", "ph": "X", "ts": 20, "dur": 5},
+        {"name": "cudaDeviceSynchronize", "cat": "cuda_runtime", "ts": 1},
+        {"name": "cudaGraphLaunch", "cat": "cuda_runtime", "ts": 11},
+    ]
+
+    stats = analyze(events)
+    assert stats["CALIB_SPAN"]["sync"] == 1
+    assert stats["SOLVE_SPAN"]["graph_launches"] == 1

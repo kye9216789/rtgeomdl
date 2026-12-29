@@ -10,7 +10,11 @@ from pathlib import Path
 
 def analyze(events):
     def span(name):
-        (marker,) = [e for e in events if e.get("name") == name and e.get("ph") == "X"]
+        (marker,) = [
+            e
+            for e in events
+            if e.get("name") == name and e.get("ph") == "X" and e.get("cat") == "user_annotation"
+        ]
         return marker["ts"], marker["ts"] + marker["dur"]
 
     windows = {key: span(key) for key in ("CALIB_SPAN", "SOLVE_SPAN", "POST_WAIT")}
