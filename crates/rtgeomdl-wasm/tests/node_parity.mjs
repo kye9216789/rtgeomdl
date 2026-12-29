@@ -100,6 +100,54 @@ near("surface", s.eval(u,v));
 near("surfaceBatch", s.evalBatch(us,vs));
 near("grid", s.evalGrid(us,vs));
 near("surfaceDers", s.evalDers(u,v,2));
+near("surfaceDersBatch", s.evalDersBatch(us,vs,2));
+near("surfaceDersGrid", s.evalDersGrid(us,vs.subarray(0,2),2));
+const collapsed = new Surface(1,1,2,2,3,new Float64Array(12),linear,linear);
+for (const [name, result] of [
+  ["curvatureBatch", s.curvatureBatch(us,vs)],
+  ["curvatureGrid", s.curvatureGrid(us,vs.subarray(0,2))],
+  ["collapsed", collapsed.curvatureBatch(f(u),f(v))],
+  ["collapsed", collapsed.curvatureGrid(f(u),f(v))],
+]) {
+  assert.ok(result instanceof api.WasmSurfaceCurvatureBatch);
+  exact(name+"Count", result.count);
+  for (const key of ["gaussian","mean","principalMin","principalMax","normals"]) {
+    const values = result[key]();
+    assert.ok(values instanceof Float64Array);
+    assert.equal(values.length, result.count * (key === "normals" ? 3 : 1));
+    near(name+key[0].toUpperCase()+key.slice(1), values);
+  }
+  const flags = result.degenerate();
+  assert.ok(flags instanceof Uint32Array);
+  result.free();
+  exact(name+"Degenerate", [...flags]);
+  assert.ok(flags.every(x => x === Number(name === "collapsed")));
+}
+collapsed.free();
+const wave = new Float64Array(11*9*3);
+for (let i=0; i<11; i++) {
+  for (let j=0; j<9; j++) {
+    const x = i/10, y = j/8;
+    const z = Math.sin(6*x)*Math.cos(5*y) + 0.005*((17*i+13*j)%11-5);
+    wave.set([x,y,Math.round(z*1e6)/1e6], 3*(i*9+j));
+  }
+}
+near("wave", wave);
+const fitArgs = [wave,11,9,3,3,3,6,5];
+for (const [name, ...options] of [
+  ["defaultFit"], ["defaultFit","CHORD_LENGTH",true,0], ["defaultFit","chordlength"],
+  ["waveFit","uniform",false,0.000018],
+]) {
+  const fit = api.approximateSurface(...fitArgs,...options);
+  assert.ok(fit instanceof Surface);
+  assert.deepEqual([fit.numCtrlptsU,fit.numCtrlptsV,fit.dim,fit.isRational], [6,5,3,false]);
+  near(name+"Ctrlpts", fit.ctrlpts());
+  near(name+"KnotsU", fit.knotsU());
+  near(name+"KnotsV", fit.knotsV());
+  near(name+"Grid", fit.evalGrid(us,vs));
+  fit.free();
+}
+api.approximateSurface(...fitArgs,"Centripetal").free();
 near("normal", s.normal(u,v));
 near("normalBatch", s.normalBatch(us,vs));
 const curv = s.curvature(u,v);
@@ -160,6 +208,44 @@ rejects(() => s.projectPointLocal(target,u));
 const n = 16384;
 const large = new Float64Array(n);
 const wide = new Surface(1,1,2,2,n,new Float64Array(4*n),linear,linear);
+rejects(() => s.evalDersBatch(large,large,127));
+rejects(() => s.evalDersGrid(large,large,0));
+rejects(() => s.evalDersGrid(large,large.subarray(0,n/4),1));
+rejects(() => s.curvatureGrid(large,large));
+rejects(() => s.curvatureGrid(large,large.subarray(0,n/2)));
+rejects(() => s.curvatureGrid(large,large.subarray(0,5000)));
+rejects(() => api.approximateSurface(f(),n,n,3,3,3,6,5));
+rejects(() => api.approximateSurface(new Float64Array(n*2*3),n,2,3,1,1,n,2,"uniform"));
+rejects(() => api.approximateSurface(new Float64Array(10000*2*3),10000,2,3,3,1,10000,2,"uniform",false,1e6));
+for (const options of [
+  [null], [false], [{}], ["invalid"], ["chord",null], ["chord",1], ["chord","false"],
+  [undefined,undefined,null], [undefined,true,-1], [undefined,false,NaN], [undefined,true,"0"],
+]) rejects(() => api.approximateSurface(...fitArgs,...options));
+for (const index of [1,4]) {
+  rejects(() => api.approximateSurface(...fitArgs.with(index,fitArgs[index]+0.5)));
+}
+for (const method of ["evalDersBatch","evalDersGrid"]) {
+  for (const order of [0.5,null,"1",NaN,257]) rejects(() => s[method](us,vs,order));
+  assert.deepEqual(s[method](f(),f(),1), f());
+}
+for (const method of ["curvatureBatch","curvatureGrid"]) {
+  rejects(() => wide[method](f(),f()));
+  const empty = s[method](f(),f());
+  assert.equal(empty.count,0);
+  assert.deepEqual(empty.normals(),f());
+  empty.free();
+}
+rejects(() => s.evalDersBatch(us,f(0),1));
+rejects(() => s.curvatureBatch(us,f(0)));
+for (const x of [NaN,Infinity,-0.1,1.1]) {
+  for (const [a,b] of [[f(x),f()],[f(),f(x)]]) {
+    rejects(() => s.evalDersGrid(a,b,1));
+    rejects(() => s.curvatureGrid(a,b));
+  }
+}
+const refit = api.approximateSurface(...fitArgs,"uniform",false,0.000018);
+near("waveFitGrid", refit.evalGrid(us,vs));
+refit.free();
 rejects(() => wide.evalBatch(large,large));
 rejects(() => wide.evalBatchInto(large,large,f()));
 rejects(() => wide.evalGrid(large,f(0)));
@@ -226,4 +312,6 @@ for (const [x,i,expected] of [[0,1,f(1,0)],[0.5,3,f(1,0)],[1,3,f(0,1)]]) {
   assert.deepEqual(api.dersBasisFuns(i,x,1,1,repeated),f(...expected,-2,2));
 }
 assert.deepEqual(checked, new Set(Object.keys(ref)));
+s.free();
+c.free();
 console.log(checked.size, "fixture fields passed,", errors, "error cases passed, max absolute diff", maxDiff);

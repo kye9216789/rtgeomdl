@@ -1,4 +1,7 @@
-use crate::{ops, WasmSurfaceCurvature, WasmSurfaceProjectionResult, WasmTriangleMesh};
+use crate::{
+    ops, WasmSurfaceCurvature, WasmSurfaceCurvatureBatch, WasmSurfaceProjectionResult,
+    WasmTriangleMesh,
+};
 use js_sys::Float64Array;
 use rtgeomdl_core::NurbsSurface;
 use wasm_bindgen::prelude::*;
@@ -146,6 +149,28 @@ impl WasmNurbsSurface {
         Ok(self.0.eval_ders(u, v, order)?)
     }
 
+    #[wasm_bindgen(js_name = evalDersBatch)]
+    pub fn eval_ders_batch(
+        &self,
+        us: &[f64],
+        vs: &[f64],
+        #[wasm_bindgen(unchecked_param_type = "number")] order: JsValue,
+    ) -> Result<Float64Array, JsError> {
+        let values = ops::surface_ders_batch(&self.0, us, vs, crate::integer(order, "order")?)?;
+        Ok(Float64Array::from(values.as_slice()))
+    }
+
+    #[wasm_bindgen(js_name = evalDersGrid)]
+    pub fn eval_ders_grid(
+        &self,
+        us: &[f64],
+        vs: &[f64],
+        #[wasm_bindgen(unchecked_param_type = "number")] order: JsValue,
+    ) -> Result<Float64Array, JsError> {
+        let values = ops::surface_ders_grid(&self.0, us, vs, crate::integer(order, "order")?)?;
+        Ok(Float64Array::from(values.as_slice()))
+    }
+
     pub fn normal(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] u: JsValue,
@@ -170,6 +195,28 @@ impl WasmNurbsSurface {
         let u = crate::number(u, "u")?;
         let v = crate::number(v, "v")?;
         Ok(WasmSurfaceCurvature(self.0.curvature(u, v)?))
+    }
+
+    #[wasm_bindgen(js_name = curvatureBatch)]
+    pub fn curvature_batch(
+        &self,
+        us: &[f64],
+        vs: &[f64],
+    ) -> Result<WasmSurfaceCurvatureBatch, JsError> {
+        Ok(WasmSurfaceCurvatureBatch(ops::surface_curvature_batch(
+            &self.0, us, vs,
+        )?))
+    }
+
+    #[wasm_bindgen(js_name = curvatureGrid)]
+    pub fn curvature_grid(
+        &self,
+        us: &[f64],
+        vs: &[f64],
+    ) -> Result<WasmSurfaceCurvatureBatch, JsError> {
+        Ok(WasmSurfaceCurvatureBatch(ops::surface_curvature_grid(
+            &self.0, us, vs,
+        )?))
     }
 
     #[wasm_bindgen(js_name = tessellateUniform)]
@@ -243,4 +290,40 @@ impl WasmNurbsSurface {
             self.0.project_point_local(target, options)?,
         ))
     }
+}
+
+#[wasm_bindgen(js_name = approximateSurface)]
+#[allow(clippy::too_many_arguments)]
+pub fn approximate_surface(
+    points: &[f64],
+    #[wasm_bindgen(unchecked_param_type = "number")] nu_pts: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] nv_pts: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] dim: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] degree_u: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] degree_v: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] num_ctrlpts_u: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] num_ctrlpts_v: JsValue,
+    #[wasm_bindgen(unchecked_optional_param_type = "string")] method: JsValue,
+    #[wasm_bindgen(unchecked_optional_param_type = "boolean")] pin_endpoints: JsValue,
+    #[wasm_bindgen(unchecked_optional_param_type = "number")] smoothing_lambda: JsValue,
+) -> Result<WasmNurbsSurface, JsError> {
+    Ok(WasmNurbsSurface(ops::approximate_surface_op(
+        points,
+        [
+            crate::integer(nu_pts, "nuPts")?,
+            crate::integer(nv_pts, "nvPts")?,
+        ],
+        crate::integer(dim, "dim")?,
+        [
+            crate::integer(degree_u, "degreeU")?,
+            crate::integer(degree_v, "degreeV")?,
+        ],
+        [
+            crate::integer(num_ctrlpts_u, "numCtrlptsU")?,
+            crate::integer(num_ctrlpts_v, "numCtrlptsV")?,
+        ],
+        crate::optional_string(method, "method")?.as_deref(),
+        crate::optional_bool(pin_endpoints, "pinEndpoints")?,
+        crate::optional_number(smoothing_lambda, "smoothingLambda")?,
+    )?))
 }

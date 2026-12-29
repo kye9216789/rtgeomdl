@@ -55,3 +55,43 @@ If `evalBatchInto` throws, discard its output buffer because it may contain part
 domain `[knots[degree], knots[knots.length - 1 - degree]]`. Supply a finite,
 nondecreasing knot vector with a nonempty domain. The supplied span must have
 positive width and contain the parameter, including either endpoint.
+
+## Approximate a sampled surface
+
+Import `approximateSurface` alongside `WasmNurbsSurface`. It returns a polynomial
+`WasmNurbsSurface`. Supply a flat `Float64Array` of shape `[nuPts, nvPts, dim]`,
+with coordinates contiguous and v varying fastest. On each axis the degree must
+be positive and smaller than the control count, which cannot exceed the sample count.
+
+```js
+const fit = approximateSurface(points, 11, 9, 3, 3, 3, 6, 5, "uniform", false, 0.000018);
+const samples = fit.evalGrid(us, vs);
+fit.free();
+```
+
+The arguments after `points` are `nuPts, nvPts, dim, degreeU, degreeV,
+numCtrlptsU, numCtrlptsV, method?, pinEndpoints?, smoothingLambda?`.
+Omit optional arguments or use `undefined` to select defaults. Explicit `null`
+and values of the wrong type throw an error.
+
+- `method` defaults to `"chord"`. It also accepts `"chord_length"`, `"chordlength"`,
+  `"uniform"` and `"centripetal"`. Matching ignores ASCII case.
+- `pinEndpoints` defaults to `true` and pins the endpoints of each axis fit.
+- `smoothingLambda` is a finite nonnegative number. The default `0` disables smoothing.
+
+## Surface derivatives and curvature
+
+Batch calls pair equal-length parameter arrays. Grid calls use every combination
+in sample order `iu * vs.length + iv`. Both axes must contain finite parameters
+in their respective closed domains, even if the other axis is empty.
+
+- `evalDersBatch(us, vs, order)` and `evalDersGrid(us, vs, order)` return a flat
+  `Float64Array` with one `evalDers` block per sample. Each block has shape
+  `[order + 1, order + 1, dim]`, indexed by u derivative, v derivative and
+  coordinate. Entries with total derivative order above `order` are zero.
+- `curvatureBatch(us, vs)` and `curvatureGrid(us, vs)` require 3D surfaces.
+  The returned `WasmSurfaceCurvatureBatch` has a `count` getter and methods
+  `gaussian()`, `mean()`, `principalMin()` and `principalMax()` returning one
+  `Float64Array` value per sample. `normals()` returns flat xyz triples.
+  Check `degenerate()` for a `Uint32Array` flag per sample (1 for degenerate,
+  0 otherwise). Call `.free()` on each batch when done. The arrays are copies.

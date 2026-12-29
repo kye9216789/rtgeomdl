@@ -188,3 +188,60 @@ fn optional_integer(value: JsValue, name: &str) -> Result<Option<usize>, JsError
         .then(|| integer(value, name))
         .transpose()
 }
+
+fn optional_string(value: JsValue, name: &str) -> Result<Option<String>, JsError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    value
+        .as_string()
+        .map(Some)
+        .ok_or_else(|| JsError::new(&format!("{name} must be a string")))
+}
+
+fn optional_bool(value: JsValue, name: &str) -> Result<Option<bool>, JsError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| JsError::new(&format!("{name} must be a boolean")))
+}
+
+#[wasm_bindgen]
+pub struct WasmSurfaceCurvatureBatch(ops::SurfaceCurvatureBatch);
+
+#[wasm_bindgen]
+impl WasmSurfaceCurvatureBatch {
+    #[wasm_bindgen(getter)]
+    pub fn count(&self) -> usize {
+        self.0.gaussian.len()
+    }
+
+    pub fn gaussian(&self) -> Float64Array {
+        Float64Array::from(self.0.gaussian.as_slice())
+    }
+
+    pub fn mean(&self) -> Float64Array {
+        Float64Array::from(self.0.mean.as_slice())
+    }
+
+    #[wasm_bindgen(js_name = principalMin)]
+    pub fn principal_min(&self) -> Float64Array {
+        Float64Array::from(self.0.principal_min.as_slice())
+    }
+
+    #[wasm_bindgen(js_name = principalMax)]
+    pub fn principal_max(&self) -> Float64Array {
+        Float64Array::from(self.0.principal_max.as_slice())
+    }
+
+    pub fn normals(&self) -> Float64Array {
+        Float64Array::from(self.0.normals.as_slice())
+    }
+
+    pub fn degenerate(&self) -> Uint32Array {
+        Uint32Array::from(self.0.degenerate.as_slice())
+    }
+}
