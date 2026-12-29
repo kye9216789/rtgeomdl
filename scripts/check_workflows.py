@@ -54,6 +54,53 @@ def publishes(job):
     return False
 
 
+def check_crates(job):
+    steps = [s for s in job["steps"] if publishes({"steps": [s]})]
+    names = ["Publish rtgeomdl-basis", "Publish rtgeomdl-core"]
+    require([s.get("name") for s in steps] == names, "publish basis before core")
+    for step, crate in zip(steps, ("rtgeomdl-basis", "rtgeomdl-core")):
+        blocking(step, crate)
+        require(step.get("env", {}).get("CARGO_REGISTRY_TOKEN") == "${{ secrets.CARGO_REGISTRY_TOKEN }}",
+                "missing registry token binding")
+        script = step["run"]
+        require(script.startswith('''if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+  echo "CARGO_REGISTRY_TOKEN not configured; skipping crates.io publish."
+  exit 0
+fi
+'''), "missing explicit token skip")
+        version = "${BASIS_VERSION}" if crate == "rtgeomdl-basis" else "${CORE_VERSION}"
+        request = ('curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w "%{http_code}" '
+                   f'-H "User-Agent: rtgeomdl-release-workflow" "https://crates.io/api/v1/crates/{crate}/{version}"')
+        publish = f'''STATUS=$({request})
+if [ "$STATUS" = "200" ]; then
+  echo "{crate} {version} is already published; skipping."
+elif [ "$STATUS" = "404" ]; then
+  cargo publish -p {crate}
+else
+  echo "Unexpected crates.io HTTP status ${{STATUS}} for {crate}."
+  exit 1
+fi'''
+        require(script.rstrip().endswith(publish) and script.count("cargo publish") == 1,
+                f"invalid publication policy for {crate}")
+    basis, core = (s["run"] for s in steps)
+    require('cargo metadata --no-deps --format-version 1' in basis
+            and 'if [ "$BASIS_VERSION" != "$CORE_VERSION" ]; then' in basis,
+            "missing crate version comparison")
+    wait = r'''if ! timeout 180s bash -eo pipefail <<'WAIT'
+until [ "$(curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w "%{http_code}" -H "User-Agent: rtgeomdl-release-workflow" "https://crates.io/api/v1/crates/rtgeomdl-basis/${BASIS_VERSION}")" = "200" ] &&
+  curl -fsS --connect-timeout 10 --max-time 30 -H "User-Agent: rtgeomdl-release-workflow" "https://index.crates.io/rt/ge/rtgeomdl-basis" |
+  grep -F "\"vers\":\"${BASIS_VERSION}\"" >/dev/null
+do
+  sleep 5
+done
+WAIT
+then
+  echo "Timed out or failed waiting for rtgeomdl-basis ${BASIS_VERSION} on crates.io and its sparse index."
+  exit 1
+fi'''
+    require(wait in core, "missing bounded API and sparse index propagation gate")
+
+
 def check(ci, release):
     # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
     events = ci.get("on", ci.get(True, {}))
@@ -164,6 +211,15 @@ python scripts/check_release.py --dist dist --rebuilt rebuilt "${args[@]}"''')
 "$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install rebuilt/*.whl
 "$RUNNER_TEMP/sdist-smoke/bin/python" -I scripts/smoke_release.py''')
     github = jobs["github-release"]
+    check_crates(jobs["publish-crates"])
+    for job, name in (
+        (verify, "Rebuild the sdist on Linux"),
+        (verify, "Verify Cargo, tag and distribution versions"),
+        (jobs["publish-crates"], "Publish rtgeomdl-basis"),
+        (jobs["publish-crates"], "Publish rtgeomdl-core"),
+    ):
+        step, = [s for s in job["steps"] if s.get("name") == name]
+        require(step.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0", f"wrong toolchain for {name}")
     pypi = jobs["publish-pypi"]
     for job in (github, pypi):
         require(action(job, "actions/download-artifact") == {
@@ -295,16 +351,40 @@ class WorkflowTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         check(ci, release)
 
+    def test_crate_publication(self):
+        for index, fragment in (
+            (0, "cargo metadata"), (0, '!= "$CORE_VERSION"'), (1, "timeout 180s"),
+            (1, "sleep 5"), (1, "index.crates.io/rt/ge/rtgeomdl-basis"), (1, "grep -F"),
+            (1, ' = "200" ] &&'), (1, "--max-time 30"), (1, "exit 1"),
+            (0, ' = "200"'), (1, ' = "200"'), (0, ' = "404"'), (1, ' = "404"'),
+            (0, "exit 0"), (1, "exit 0"),
+        ):
+            with self.subTest(index=index, fragment=fragment):
+                release = deepcopy(self.release)
+                step = release["jobs"]["publish-crates"]["steps"][-2 + index]
+                step["run"] = step["run"].replace(fragment, "removed")
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
+        release = deepcopy(self.release)
+        steps = release["jobs"]["publish-crates"]["steps"]
+        steps[-2:] = reversed(steps[-2:])
+        with self.assertRaises(ValueError):
+            check(self.ci, release)
+
     def test_release_rustup_toolchain(self):
         for job, name in (
             ("verify", "Rebuild the sdist on Linux"),
             ("verify", "Verify Cargo, tag and distribution versions"),
+            ("publish-crates", "Publish rtgeomdl-basis"),
             ("publish-crates", "Publish rtgeomdl-core"),
         ):
             with self.subTest(job=job, step=name):
-                steps = self.release["jobs"][job]["steps"]
+                release = deepcopy(self.release)
+                steps = release["jobs"][job]["steps"]
                 step, = [s for s in steps if s.get("name") == name]
-                self.assertEqual(step.get("env", {}).get("RUSTUP_TOOLCHAIN"), "1.90.0")
+                step["env"]["RUSTUP_TOOLCHAIN"] = "stable"
+                with self.assertRaises(ValueError):
+                    check(self.ci, release)
 
     def test_release_assets(self):
         for name, key, value in (

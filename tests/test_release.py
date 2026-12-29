@@ -39,15 +39,20 @@ def test_release_documents_require_current_version(tmp_path, filename, failure):
 
 
 @pytest.mark.parametrize("tag", [None, "v1.2.3"])
-def test_cargo_packages_must_agree_even_on_manual_builds(tag):
+@pytest.mark.parametrize("index", range(3))
+def test_cargo_packages_must_agree_even_on_manual_builds(tag, index):
     packages = [
+        {"name": "rtgeomdl-basis", "version": "1.2.3"},
         {"name": "rtgeomdl-core", "version": "1.2.3"},
         {"name": "rtgeomdl-py", "version": "1.2.3"},
     ]
     assert release_version(packages, tag) == "1.2.3"
     with pytest.raises(ValueError, match="Inconsistent"):
         release_version(packages, "v1.2.4")
-    packages[1]["version"] = "1.2.4"
+    packages[index]["version"] = "1.2.4"
+    with pytest.raises(ValueError, match="Inconsistent"):
+        release_version(packages, tag)
+    packages.pop(index)
     with pytest.raises(ValueError, match="Inconsistent"):
         release_version(packages, tag)
 
@@ -62,12 +67,31 @@ PLATFORMS = [
 ]
 
 
-def make_matrix(directory, tags, wheel_version="1.2.3", source_version="1.2.3", *, expand=False):
+BASIS_FILES = ("Cargo.toml", "src/lib.rs", "src/error.rs", "src/knot.rs", "src/basis.rs")
+
+
+@pytest.mark.parametrize("filename", BASIS_FILES)
+@pytest.mark.parametrize("kind", [None, tarfile.SYMTYPE])
+def test_sdist_requires_regular_basis_files(tmp_path, filename, kind):
+    make_matrix(tmp_path, [], invalid=filename, kind=kind)
+    with pytest.raises(ValueError, match=f"crates/rtgeomdl-basis/{filename}"):
+        checks["check_artifact"](tmp_path / "rtgeomdl-1.2.3.tar.gz", "1.2.3")
+
+
+def make_matrix(directory, tags, wheel_version="1.2.3", source_version="1.2.3", *,
+                expand=False, invalid=None, kind=None):
     with tarfile.open(directory / "rtgeomdl-1.2.3.tar.gz", "w:gz") as archive:
         data = f"Name: rtgeomdl\nVersion: {source_version}\n".encode()
         member = tarfile.TarInfo("rtgeomdl-1.2.3/PKG-INFO")
         member.size = len(data)
         archive.addfile(member, io.BytesIO(data))
+        for filename in BASIS_FILES:
+            member = tarfile.TarInfo(f"rtgeomdl-1.2.3/crates/rtgeomdl-basis/{filename}")
+            if filename == invalid:
+                if kind is None:
+                    continue
+                member.type = kind
+            archive.addfile(member)
     for tag in tags:
         with zipfile.ZipFile(directory / f"rtgeomdl-1.2.3-{tag}.whl", "w") as wheel:
             wheel.writestr("rtgeomdl-1.2.3.dist-info/METADATA", f"Name: rtgeomdl\nVersion: {wheel_version}\n")

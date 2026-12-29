@@ -2,6 +2,11 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.5.4] - 2026-12-29
+
+### Added
+- The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search, basis functions, derivatives and sparse matrices. It has zero external dependencies by default (`default = []`), forbids unsafe code (`#![forbid(unsafe_code)]`) and supports CPU execution on `wasm32-unknown-unknown`. Enable `exact-recovery` for exact arithmetic when derivative overflow is uncertain. `rtgeomdl-core` enables this feature and preserves all 175 public API entries.
+
 ## [0.5.3] - 2026-12-29
 
 ### Added
