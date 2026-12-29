@@ -67,3 +67,12 @@ def test_verify_requires_full_wheel_matrix(workflows):
     verify["run"] = verify["run"].rstrip() + " --local-target macosx_arm64"
     with pytest.raises(ValueError):
         check(**workflows)
+
+
+@pytest.mark.parametrize("toolchain", [None, "stable"])
+def test_wasm_audit_toolchain(workflows, toolchain):
+    steps = workflows["ci"]["jobs"]["audit"]["steps"]
+    step = next(s for s in steps if "cargo deny" in s.get("run", ""))
+    step["env"] = {} if toolchain is None else {"RUSTUP_TOOLCHAIN": toolchain}
+    with pytest.raises(ValueError, match="WASM audit toolchain"):
+        check(**workflows)

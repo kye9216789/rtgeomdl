@@ -126,7 +126,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

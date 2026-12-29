@@ -200,7 +200,8 @@ def check(ci, release):
     check_wasm(jobs["wasm"], release=False)
     audit = jobs["audit"]
     action(audit, "taiki-e/install-action")
-    command(audit, "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check")
+    deny = command(audit, "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check")
+    require(deny.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0", "wrong WASM audit toolchain")
     action(audit, "dtolnay/rust-toolchain")
     package = command(audit, "cargo package -p rtgeomdl-basis -p rtgeomdl-core")
     require(any(step.get("uses") == "dtolnay/rust-toolchain@1.90.0"

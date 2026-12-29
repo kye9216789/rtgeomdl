@@ -45,3 +45,13 @@ curve.free();
 Local projection requires both seeds and can converge to a local minimum.
 For global projection, pass both seeds or omit both. Check convergence before
 using a result. Invalid inputs throw JavaScript errors.
+
+Pass finite JavaScript numbers for scalar arguments and unsigned 32-bit integers
+for counts, indices, degrees and orders. Omit optional numeric arguments or pass
+`undefined`. An explicit `null` is invalid for these arguments.
+If `evalBatchInto` throws, discard its output buffer because it may contain partial results.
+
+`findSpan`, `basisFuns` and `dersBasisFuns` require a finite parameter in the closed
+domain `[knots[degree], knots[knots.length - 1 - degree]]`. Supply a finite,
+nondecreasing knot vector with a nonempty domain. The supplied span must have
+positive width and contain the parameter, including either endpoint.

@@ -11,16 +11,24 @@ impl WasmNurbsSurface {
     #[wasm_bindgen(constructor)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        degree_u: usize,
-        degree_v: usize,
-        num_ctrlpts_u: usize,
-        num_ctrlpts_v: usize,
-        dim: usize,
+        #[wasm_bindgen(unchecked_param_type = "number")] degree_u: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] degree_v: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] num_ctrlpts_u: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] num_ctrlpts_v: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] dim: JsValue,
         ctrlpts: Vec<f64>,
         knots_u: Vec<f64>,
         knots_v: Vec<f64>,
         weights: Option<Vec<f64>>,
     ) -> Result<Self, JsError> {
+        let degree_u = crate::integer(degree_u, "degree_u")?;
+        let degree_v = crate::integer(degree_v, "degree_v")?;
+        let num_ctrlpts_u = crate::integer(num_ctrlpts_u, "num_ctrlpts_u")?;
+        let num_ctrlpts_v = crate::integer(num_ctrlpts_v, "num_ctrlpts_v")?;
+        let dim = crate::integer(dim, "dim")?;
+        ops::basis_scratch(degree_u, 0)?;
+        ops::basis_scratch(degree_v, 0)?;
+        ops::output_len(ops::output_len(num_ctrlpts_u, num_ctrlpts_v)?, dim)?;
         Ok(Self(NurbsSurface::new(
             degree_u,
             degree_v,
@@ -99,13 +107,19 @@ impl WasmNurbsSurface {
         Ok(ops::bounds(self.0.hull_aabb()?))
     }
 
-    pub fn eval(&self, u: f64, v: f64) -> Result<Vec<f64>, JsError> {
+    pub fn eval(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] u: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] v: JsValue,
+    ) -> Result<Vec<f64>, JsError> {
+        let u = crate::number(u, "u")?;
+        let v = crate::number(v, "v")?;
         Ok(self.0.eval(u, v)?)
     }
 
     #[wasm_bindgen(js_name = evalBatch)]
     pub fn eval_batch(&self, us: &[f64], vs: &[f64]) -> Result<Vec<f64>, JsError> {
-        Ok(self.0.eval_batch(us, vs)?)
+        Ok(ops::surface_batch(&self.0, us, vs)?)
     }
 
     #[wasm_bindgen(js_name = evalBatchInto)]
@@ -119,34 +133,66 @@ impl WasmNurbsSurface {
     }
 
     #[wasm_bindgen(js_name = evalDers)]
-    pub fn eval_ders(&self, u: f64, v: f64, order: usize) -> Result<Vec<f64>, JsError> {
+    pub fn eval_ders(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] u: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] v: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] order: JsValue,
+    ) -> Result<Vec<f64>, JsError> {
+        let u = crate::number(u, "u")?;
+        let v = crate::number(v, "v")?;
+        let order = crate::integer(order, "order")?;
+        ops::surface_stride(&self.0, order)?;
         Ok(self.0.eval_ders(u, v, order)?)
     }
 
-    pub fn normal(&self, u: f64, v: f64) -> Result<Vec<f64>, JsError> {
+    pub fn normal(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] u: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] v: JsValue,
+    ) -> Result<Vec<f64>, JsError> {
+        let u = crate::number(u, "u")?;
+        let v = crate::number(v, "v")?;
         Ok(self.0.normal(u, v)?.to_vec())
     }
 
     #[wasm_bindgen(js_name = normalBatch)]
     pub fn normal_batch(&self, us: &[f64], vs: &[f64]) -> Result<Vec<f64>, JsError> {
+        ops::output_len(us.len(), 3)?;
         Ok(self.0.normal_batch(us, vs)?)
     }
 
-    pub fn curvature(&self, u: f64, v: f64) -> Result<WasmSurfaceCurvature, JsError> {
+    pub fn curvature(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] u: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] v: JsValue,
+    ) -> Result<WasmSurfaceCurvature, JsError> {
+        let u = crate::number(u, "u")?;
+        let v = crate::number(v, "v")?;
         Ok(WasmSurfaceCurvature(self.0.curvature(u, v)?))
     }
 
     #[wasm_bindgen(js_name = tessellateUniform)]
-    pub fn tessellate_uniform(&self, nu: usize, nv: usize) -> Result<WasmTriangleMesh, JsError> {
+    pub fn tessellate_uniform(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] nu: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] nv: JsValue,
+    ) -> Result<WasmTriangleMesh, JsError> {
+        let nu = crate::integer(nu, "nu")?;
+        let nv = crate::integer(nv, "nv")?;
+        ops::mesh_size(&self.0, Some((nu, nv)), 0)?;
         Ok(WasmTriangleMesh(self.0.tessellate_uniform(nu, nv)?))
     }
 
     #[wasm_bindgen(js_name = tessellateAdaptive)]
     pub fn tessellate_adaptive(
         &self,
-        chord_tol: f64,
-        max_depth: usize,
+        #[wasm_bindgen(unchecked_param_type = "number")] chord_tol: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_depth: JsValue,
     ) -> Result<WasmTriangleMesh, JsError> {
+        let chord_tol = crate::number(chord_tol, "chord_tol")?;
+        let max_depth = crate::integer(max_depth, "max_depth")?;
+        ops::mesh_size(&self.0, None, max_depth)?;
         Ok(WasmTriangleMesh(
             self.0.tessellate_adaptive(chord_tol, max_depth)?,
         ))
@@ -156,12 +202,19 @@ impl WasmNurbsSurface {
     pub fn project_point(
         &self,
         target: &[f64],
-        init_u: Option<f64>,
-        init_v: Option<f64>,
-        max_iter: Option<usize>,
-        point_tol: Option<f64>,
-        cosine_tol: Option<f64>,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] init_u: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] init_v: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] max_iter: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] point_tol: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] cosine_tol: JsValue,
     ) -> Result<WasmSurfaceProjectionResult, JsError> {
+        let init_u = crate::optional_number(init_u, "init_u")?;
+        let init_v = crate::optional_number(init_v, "init_v")?;
+        let max_iter = crate::optional_integer(max_iter, "max_iter")?;
+        let point_tol = crate::optional_number(point_tol, "point_tol")?;
+        let cosine_tol = crate::optional_number(cosine_tol, "cosine_tol")?;
+        ops::surface_stride(&self.0, 2)?;
+        ops::projection_grid(&self.0)?;
         let options = ops::surface_options(init_u, init_v, max_iter, point_tol, cosine_tol)?;
         Ok(WasmSurfaceProjectionResult(
             self.0.project_point(target, Some(options))?,
@@ -172,12 +225,18 @@ impl WasmNurbsSurface {
     pub fn project_point_local(
         &self,
         target: &[f64],
-        init_u: f64,
-        init_v: f64,
-        max_iter: Option<usize>,
-        point_tol: Option<f64>,
-        cosine_tol: Option<f64>,
+        #[wasm_bindgen(unchecked_param_type = "number")] init_u: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] init_v: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] max_iter: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] point_tol: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "number")] cosine_tol: JsValue,
     ) -> Result<WasmSurfaceProjectionResult, JsError> {
+        let init_u = crate::number(init_u, "init_u")?;
+        let init_v = crate::number(init_v, "init_v")?;
+        let max_iter = crate::optional_integer(max_iter, "max_iter")?;
+        let point_tol = crate::optional_number(point_tol, "point_tol")?;
+        let cosine_tol = crate::optional_number(cosine_tol, "cosine_tol")?;
+        ops::surface_stride(&self.0, 2)?;
         let options =
             ops::surface_options(Some(init_u), Some(init_v), max_iter, point_tol, cosine_tol)?;
         Ok(WasmSurfaceProjectionResult(

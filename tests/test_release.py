@@ -18,6 +18,7 @@ check_release_documents = checks["check_release_documents"]
 @pytest.mark.parametrize("failure", ["stale", "missing_version", "missing_file"])
 def test_release_documents_require_current_version(tmp_path, filename, failure):
     documents = {
+        "README.md": "[docs](https://example.org)",
         "CITATION.cff": 'cff-version: 1.2.0\nversion: "1.2.3"\n',
         "CHANGELOG.md": "## [Unreleased]\n## [1.2.3] - 2026-01-01\n## [1.2.2]\n",
         "docs/llms.txt": "# rtgeomdl 1.2.3\n",
@@ -230,3 +231,15 @@ def test_wasm_bundle(tmp_path, defect):
     else:
         with pytest.raises(ValueError, match="WASM|Expected only"):
             checks["check_wasm_bundle"](tmp_path, "1.2.3")
+
+
+@pytest.mark.parametrize("link", [
+    "[examples](crates/rtgeomdl-wasm/README.md)",
+    "![image](../image.png)",
+    "[docs](http://example.org)",
+    "[docs]: <docs/index.md>",
+])
+def test_readme_requires_https(tmp_path, link):
+    (tmp_path / "README.md").write_text(link)
+    with pytest.raises(ValueError, match="README.md.*HTTPS"):
+        check_release_documents(tmp_path, "1.2.3")

@@ -165,3 +165,26 @@ impl WasmTriangleMesh {
         Uint32Array::from(self.0.faces.as_slice())
     }
 }
+
+fn number(value: JsValue, name: &str) -> Result<f64, JsError> {
+    value
+        .as_f64()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| JsError::new(&format!("{name} must be a finite number")))
+}
+
+fn integer(value: JsValue, name: &str) -> Result<usize, JsError> {
+    Ok(ops::parse_usize_arg(number(value, name)?)?)
+}
+
+fn optional_number(value: JsValue, name: &str) -> Result<Option<f64>, JsError> {
+    (!value.is_undefined())
+        .then(|| number(value, name))
+        .transpose()
+}
+
+fn optional_integer(value: JsValue, name: &str) -> Result<Option<usize>, JsError> {
+    (!value.is_undefined())
+        .then(|| integer(value, name))
+        .transpose()
+}

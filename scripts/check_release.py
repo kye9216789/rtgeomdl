@@ -53,6 +53,14 @@ def reject_wasm(names):
 
 
 def check_release_documents(root, version):
+    readme = root / "README.md"
+    if not readme.is_file():
+        raise ValueError("Missing release document: README.md")
+    links = r"(?:\]\(|^\s*\[[^\]\n]+\]:)\s*<?([^\s)>]*)"
+    for url in re.findall(links, readme.read_text(encoding="utf-8"), re.MULTILINE):
+        if not url.startswith("https://"):
+            raise ValueError(f"README.md links must use HTTPS: {url!r}")
+
     patterns = {
         "CITATION.cff": r"""^version:[ \t]*["']?([^"'\s]+)["']?[ \t]*$""",
         "CHANGELOG.md": r"^## \[([0-9][^\]\n]*)\]",
