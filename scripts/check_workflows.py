@@ -275,6 +275,17 @@ class WorkflowTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         check(ci, release)
 
+    def test_release_rustup_toolchain(self):
+        for job, name in (
+            ("verify", "Rebuild the sdist on Linux"),
+            ("verify", "Verify Cargo, tag and distribution versions"),
+            ("publish-crates", "Publish rtgeomdl-core"),
+        ):
+            with self.subTest(job=job, step=name):
+                steps = self.release["jobs"][job]["steps"]
+                step, = [s for s in steps if s.get("name") == name]
+                self.assertEqual(step.get("env", {}).get("RUSTUP_TOOLCHAIN"), "1.90.0")
+
     def test_release_assets(self):
         for name, key, value in (
             ("github-release", "files", "dist/*.whl\ndist/*.tar.gz"),
