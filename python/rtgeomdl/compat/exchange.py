@@ -10,6 +10,8 @@ import numpy as np
 import rtgeomdl
 from rtgeomdl.compat import BSpline, NURBS
 
+__all__ = ["export_json", "import_json"]
+
 
 def _serialize_curve(obj: Any) -> dict[str, Any]:
     if isinstance(obj, rtgeomdl.NurbsCurve):

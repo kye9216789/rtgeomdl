@@ -1,6 +1,6 @@
 # PyTorch Bridge (`rtgeomdl.torch`)
 
-For these `v0.5.3` APIs, install from the source checkout with `pip install ".[torch]"` (`torch >= 2.4`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams, break-even tables, and end-to-end training guides.
+Install from the source checkout with `pip install ".[torch]"` (`torch >= 2.4`). See [Differentiable NURBS](../differentiable.md) for architecture diagrams, break-even tables, and end-to-end training guides.
 
 ---
 
@@ -19,7 +19,7 @@ For these `v0.5.3` APIs, install from the source checkout with `pip install ".[t
 
 | Symbol | Description |
 | :--- | :--- |
-| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
+| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. Checked calls support first-order AD. Resident calls also support higher orders. |
 | `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (CUDA fused Triton kernels for eligible paired `eval_surface`; 1st-order AD). |
 | `project_curve_distance`, `project_surface_distance` | Envelope-theorem distances with broadcast target and geometry batches (device-resident CUDA/MPS surface projection; 1st-order AD). |
 | `project_curve`, `project_surface` | 4-state KKT-IFT foot-point projection returning `(params, points, distances)` or `(params_u, params_v, points, distances)` (device-resident CUDA/MPS surface projection; 1st-order AD). |
@@ -260,11 +260,21 @@ Build a sparse CSR B-spline basis tensor of shape `(len(params), M)`.
 
 ## Tier 2: Dynamic Evaluation, Projection & Linear LSQ
 
-Tier 2 PyTorch functions use device-resident CUDA/MPS paths where eligible and otherwise bridge to Rust `float64` VJP kernels. Cached fixed-plan LSQ (`<= 64 MiB` per axis) supports `create_graph=True`. This includes `fit_curve_lsq` with explicit `params` and `knots` and `fit_surface_lsq` with both on each axis. PyTorch raises `NotImplementedError` for higher-order derivatives through `eval_*`, `project_*` and host LSQ paths (inferred parameters or knots, or oversized plans).
+See the [CPU, PyTorch and JAX comparison](index.md#migrating-curve-code-between-cpu-pytorch-and-jax)
+and [PyTorch fit example](index.md#pytorch-fit-and-evaluation). Unpack the
+control tensor and two NumPy arrays, then prepare the knots on the evaluation
+device. Use `NurbsCurveLayer` for fixed queries, `eval_curve` with 2D `u` for
+per-curve grids, or `NurbsCurveBank` for one changing query per curve.
+
+Passing a knot plan, rank-two or higher knots, or rank-two or higher queries
+selects resident curve evaluation with `create_graph=True` support. Banks
+and basis functions also support higher-order AD. Checked operations use
+device paths where eligible and otherwise bridge to Rust float64 VJP kernels.
+Cached fixed-plan LSQ (`<= 64 MiB` per axis) supports `create_graph=True`. This includes `fit_curve_lsq` with explicit `params` and `knots` and `fit_surface_lsq` with both on each axis. PyTorch raises `NotImplementedError` for higher-order derivatives through checked curve evaluation, surface evaluation, `project_*` and host LSQ paths (inferred parameters or knots, or oversized plans).
 
 ### Forward values used by backward
 
-Tier 2 pullbacks use the values from the forward call. This includes parameters
+Checked evaluation, projection and host LSQ pullbacks use the values from the forward call. This includes parameters
 that do not require gradients themselves, batched geometry and knots, projection
 targets and automatic fit data. A later in-place write through a tensor, a view
 or its NumPy backing array cannot change these saved numerical values. The
@@ -287,7 +297,7 @@ graph and Tier 1 layers may still observe such writes.
 
 Evaluate curves or surfaces with differentiable evaluation parameters `(u, v)`, control points, and optional weights.
 
-On CUDA, eligible floating-point curves use local FP64 basis rows for each
+For 1D queries with raw 1D knots, eligible CUDA curves use local FP64 basis rows for each
 new parameter vector and accumulate gradients in FP64 before the leaf cast.
 The checked call reads one device predicate synchronously. Use host knots
 to avoid copying a CUDA knot tensor to the host on every call. The cache
@@ -349,14 +359,15 @@ backward falls back to deterministic chunked/index-add reductions.
 
 **Parameters & Returns**
 
-- `u, v : Tensor, shape (N,)` (`eval_curve`, `eval_curve_ders`, `eval_surface`) or `us : Tensor, shape (Nu,)`, `vs : Tensor, shape (Nv,)` (`eval_surface_grid`) — Evaluation parameters (differentiable).
+- Curves take differentiable `u` of shape `(*batch, Q)`. The leading axes broadcast with the geometry batch. Checked curves use a shared `(Q,)` vector.
+- Surfaces take paired `u, v` of shape `(N,)` or grid axes `us` and `vs` of shapes `(Nu,)` and `(Nv,)`. Both axes are differentiable.
 - `ctrlpts : Tensor, shape (*batch, M, D)` or `(*batch, Nu, Nv, D)` — Supports arbitrary leading batch dims, including empty batches `B=0`.
 - `weights : Tensor, optional` — Shape `(*batch, M)` for curves or `(*batch, Nu, Nv)` for surfaces. Leading dimensions broadcast with those of `ctrlpts`. Shared, singleton and distinct per-item weights are supported.
 - **Returns:** `Tensor` with the broadcast batch dimensions. The VJP reduces each gradient to its original input shape.
 
 **Raises**
 
-- `NotImplementedError` — When backward runs with `create_graph=True`.
+- `NotImplementedError` — When backward runs with `create_graph=True` on checked curves or surfaces.
 
 ### Projection Distance & Full KKT-IFT Projection
 

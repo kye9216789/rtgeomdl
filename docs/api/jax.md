@@ -143,6 +143,13 @@ Return a sparse `jax.experimental.sparse.BCOO` B-spline basis matrix of shape `(
 
 ### Resident curves and banks
 
+See the [CPU, PyTorch and JAX comparison](index.md#migrating-curve-code-between-cpu-pytorch-and-jax)
+and [JAX fit example](index.md#jax-fit-and-evaluation). Unpack the three JAX
+arrays and prepare the returned knots before tracing. Use `make_curve_eval_fn`
+for fixed queries, `eval_curve` with 2D `u` for per-curve grids, or
+`make_curve_bank_fn` for one changing query per curve. The bank callable
+keeps controls and optional rational weights as inputs.
+
 `eval_curve` and `eval_curve_ders` use pure JAX when the query or knot
 array has rank two or higher, or when you pass a prepared plan. This also
 works with a local CPU backend. For a one-dimensional query and shared raw
