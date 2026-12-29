@@ -111,6 +111,7 @@ solve_batched_alm(
     constraints_fn: Callable[[Tensor], Tensor] | None = None,
     *,
     project_fn: Callable[[Tensor], Tensor] | None = None,
+    trial_eval_fn: Callable[[Tensor], tuple[Tensor, Tensor]] | None = None,
     lbfgs_cfg: LBFGSConfig | None = None,
     alm_cfg: ALMConfig | None = None,
     use_cuda_graph: bool = False,
@@ -130,6 +131,7 @@ BatchedALMSession(
     constraints_fn: Callable[[Tensor], Tensor] | None = None,
     *,
     project_fn: Callable[[Tensor], Tensor] | None = None,
+    trial_eval_fn: Callable[[Tensor], tuple[Tensor, Tensor]] | None = None,
     lbfgs_cfg: LBFGSConfig | None = None,
     alm_cfg: ALMConfig | None = None,
     use_cuda_graph: bool = False,
@@ -146,6 +148,50 @@ On RTX 4090 CUDA (`RTGEOMDL-230`), `BatchedALMSession(use_cuda_graph=True)` deli
 - `capture() -> None` — Calls `warmup()` if needed and captures reusable inner and outer `torch.cuda.CUDAGraph` instances.
 - `replay(x_init, *, compute_diagnostics=False, timing_events=None) -> tuple[Tensor, dict[str, Any]]` — Copies `x_init` into internal `x_buf`, resets state, executes the schedule (optionally recording caller-owned CUDA timing events around the iterations only), and returns a cloned solution and optional `{"diagnostics": ...}`.
 - `diagnostics() -> dict[str, Tensor]` — Evaluates final per-row diagnostics on the last solved `x_buf` before modifying callback inputs.
+
+## Share line-search work
+
+In 0.5.3, both `solve_batched_alm` and `BatchedALMSession` accept the optional
+keyword `trial_eval_fn` when `constraints_fn` is supplied. The default
+(`None`) keeps the separate calls. The solver calls `trial_eval_fn(x)` only
+for no-grad line-search candidates, even with a single alpha. Setup,
+gradient evaluation, multiplier updates and final diagnostics continue to
+use the original callbacks. Empty batches skip all callbacks.
+
+The input contains the candidates **after** any projection, with shape
+`(N, D)` where `N = B * K`. Return a tuple of two real floating-point tensors
+`(objective, raw_constraints)` of shapes `(N,)` and `(N, C)` on the input
+device and in the input dtype. The solver applies normalization and the
+augmented Lagrangian penalty. Keep rows in batch order with the K alphas
+of each row contiguous in configured order. Preserve residual column order.
+
+The caller must ensure deterministic agreement with both separate callbacks,
+including rounding under mixed precision and behavior on invalid inputs,
+NaNs and infinities. If the separate outputs use a different dtype from
+the candidates, keep the separate path. The solver checks metadata only.
+Keep the callback graph-safe with fixed shapes and control flow, no host
+synchronization and no Python branching on tensor values.
+
+For polynomial controls flattened into `x_init`, the following shares the
+derivative products of a `ConvexHullBounds` instance named `bounds` without
+changing the backward pass. Here `bounds` has no jerk limit.
+
+```python
+def residuals(v):
+    return torch.cat((v["pos"], v["vel"], v["acc"]), dim=-1)
+
+def objective(x):
+    return bounds.smoothness_energy(x.reshape(-1, n_ctrl, dof), duration)[1]
+
+def constraints(x):
+    return residuals(bounds.violations(x.reshape(-1, n_ctrl, dof), duration))
+
+def trial(x):
+    v, (_, acc) = bounds.violations_and_energy(x.reshape(-1, n_ctrl, dof), duration)
+    return acc, residuals(v)
+
+session = BatchedALMSession(x_init, objective, constraints, trial_eval_fn=trial)
+```
 
 ## Check the returned rows
 

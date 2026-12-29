@@ -307,6 +307,8 @@ class BatchedALMSession:
     and replay(x_init). CUDA graphs are opt-in. Keep captured tensors alive
     and update problem data in place on the binding stream before replay.
     Callback control flow, shapes, dtypes and addresses must remain fixed.
+    With constraints, trial_eval_fn may return (objective, raw constraints)
+    together for no-grad line-search candidates only.
     Diagnostics default to zero tolerance. Do not mutate solver storage.
     """
 
@@ -317,6 +319,7 @@ class BatchedALMSession:
         constraints_fn: Callable[[Tensor], Tensor] | None = None,
         *,
         project_fn: Callable[[Tensor], Tensor] | None = None,
+        trial_eval_fn: Callable[[Tensor], tuple[Tensor, Tensor]] | None = None,
         lbfgs_cfg: LBFGSConfig | None = None,
         alm_cfg: ALMConfig | None = None,
         use_cuda_graph: bool = False,
@@ -336,6 +339,11 @@ class BatchedALMSession:
             raise TypeError(
                 f"expected callable or None for `constraints_fn`, got {type(constraints_fn).__name__}"
             )
+        if trial_eval_fn is not None:
+            if constraints_fn is None:
+                raise ValueError("`trial_eval_fn` requires `constraints_fn`")
+            if not callable(trial_eval_fn):
+                raise TypeError(f"expected callable for `trial_eval_fn`, got {type(trial_eval_fn).__name__}")
         if project_fn is not None and not callable(project_fn):
             raise TypeError(f"expected callable or None for `project_fn`, got {type(project_fn).__name__}")
         _require_real_float_tensor(x_init, "x_init")
@@ -366,6 +374,7 @@ class BatchedALMSession:
         self.x_buf = x_init.detach().clone()
         self._objective = objective_fn
         self._constraints = constraints_fn
+        self._trial_eval = trial_eval_fn
         self._project = project_fn
         self._tol = feasibility_tol if feasibility_tol is not None else 0.0
         self._warmup_iters = n_warmup
@@ -437,6 +446,25 @@ class BatchedALMSession:
             self.alm.reset_()
 
     def _loss(self, x: Tensor) -> Tensor:
+        if self._trial_eval is not None and not torch.is_grad_enabled():
+            assert self.alm is not None
+            result = self._trial_eval(x)
+            if not isinstance(result, tuple) or len(result) != 2:
+                raise TypeError("expected trial_eval_fn to return a tuple (objective, raw_constraints)")
+            f, raw_g = result
+            n = x.shape[0]
+            for name, value, shape in (
+                ("objective", f, (n,)),
+                ("raw_constraints", raw_g, (n, self.alm.C)),
+            ):
+                _require_real_float_tensor(value, f"trial_eval_fn {name}")
+                if value.shape != shape or value.device != x.device or value.dtype != x.dtype:
+                    raise ValueError(
+                        f"expected trial_eval_fn {name} of shape {shape} on {x.device} "
+                        f"with dtype {x.dtype}, got {tuple(value.shape)} on {value.device} "
+                        f"with dtype {value.dtype}"
+                    )
+            return f + self.alm.penalty(raw_g)
         loss = self._objective(x)
         if self.alm is not None and self._constraints is not None:
             loss = loss + self.alm.penalty(self._constraints(x))
@@ -556,6 +584,7 @@ def solve_batched_alm(
     constraints_fn: Callable[[Tensor], Tensor] | None = None,
     *,
     project_fn: Callable[[Tensor], Tensor] | None = None,
+    trial_eval_fn: Callable[[Tensor], tuple[Tensor, Tensor]] | None = None,
     lbfgs_cfg: LBFGSConfig | None = None,
     alm_cfg: ALMConfig | None = None,
     use_cuda_graph: bool = False,
@@ -564,10 +593,13 @@ def solve_batched_alm(
 ) -> tuple[Tensor, dict[str, Any]]:
     """Run a fixed iteration budget. Set feasibility_tol to include final per-row
     diagnostics in info["diagnostics"] for raw constraints g(x) <= 0.
+    Supply trial_eval_fn to share objective and raw constraint evaluation
+    for no-grad line-search candidates only.
     Feasibility does not imply convergence. See docs/api/optim.md.
     """
     session = BatchedALMSession(
         x_init, objective_fn, constraints_fn, project_fn=project_fn,
+        trial_eval_fn=trial_eval_fn,
         lbfgs_cfg=lbfgs_cfg, alm_cfg=alm_cfg, use_cuda_graph=use_cuda_graph,
         warmup_iters=warmup_iters, feasibility_tol=feasibility_tol,
     )

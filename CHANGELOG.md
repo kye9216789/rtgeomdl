@@ -2,6 +2,15 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.5.3] - 2026-12-29
+
+### Added
+- Constrained batched ALM solves accept an optional `trial_eval_fn` to share objective and constraint work on no-grad line-search candidates. Gradient evaluation and the default split callbacks are unchanged (RTGEOMDL-381).
+- `benchmarks/bench_optim.py` compares paired replay times and solver states. `benchmarks/optim_cupti.py` audits CUDA transfers, synchronization and kernel activity with a calibration step (RTGEOMDL-383).
+
+### Changed
+- `BatchedLBFGS` simplifies finite-value and acceptance predicates to reduce tensor operations and kernel launches. Tests cover `torch.compile(fullgraph=True)` on the isolated direction, history and selection steps. The solver loop remains eager or uses the existing opt-in CUDA Graph path (RTGEOMDL-382, RTGEOMDL-383).
+
 ## [0.5.2] - 2026-12-28
 
 ### Added
