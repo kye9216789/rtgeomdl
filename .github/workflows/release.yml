@@ -134,8 +134,12 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Rebuild the sdist on Linux
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
         run: python -m pip wheel --no-deps --no-cache-dir --wheel-dir rebuilt dist/*.tar.gz
       - name: Verify Cargo, tag and distribution versions
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
         run: |
           args=()
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -181,6 +185,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.90.0
       - name: Publish rtgeomdl-core
         env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
