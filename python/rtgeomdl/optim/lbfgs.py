@@ -178,10 +178,9 @@ class BatchedLBFGS:
             r = torch.addcmul(r, s_i, (alpha - beta).unsqueeze(-1))
 
         d = -r
-        finite_d = torch.isfinite(d).all(dim=-1)
         dg = (d * g_safe).sum(dim=-1)
-        bad = (~finite_d) | (~torch.isfinite(dg)) | (dg >= 0.0)
-        d = torch.where(bad.unsqueeze(-1), -g_safe, d)
+        descent = (dg > -math.inf) & (dg < 0.0)
+        d = torch.where(descent.unsqueeze(-1), d, -g_safe)
 
         if math.isfinite(self.cfg.max_step_inf):
             d_absmax = d.abs().amax(dim=-1, keepdim=True)
@@ -202,18 +201,10 @@ class BatchedLBFGS:
         yy_ok = yy > self.cfg.yy_eps
         sy_safe = torch.where(sy_ok, sy, self._ones_b)
         rho_cand = torch.reciprocal(sy_safe)
-        ok = (
-            self.has_prev
-            & state_fin
-            & torch.isfinite(sy)
-            & torch.isfinite(yy)
-            & torch.isfinite(rho_cand)
-            & sy_ok
-            & yy_ok
-        )
+        ok = self.has_prev & sy_ok & yy_ok & (sy < math.inf) & (yy < math.inf) & (rho_cand < math.inf)
         ratio = sy / torch.where(yy_ok, yy, self._ones_b)
         gamma = torch.where(
-            torch.isfinite(ratio), ratio.clamp(self.cfg.gamma_min, self.cfg.gamma_max), self._ones_b
+            ratio < math.inf, ratio.clamp(self.cfg.gamma_min, self.cfg.gamma_max), self._ones_b
         )
         torch.where(ok, gamma, self._gamma, out=self._gamma)
         # Never shift overlapping slices in place. Invalid rows keep every slot.
@@ -232,6 +223,44 @@ class BatchedLBFGS:
         torch.where(state_fin_2, x, self.x_prev, out=self.x_prev)
         torch.where(state_fin_2, g, self.g_prev, out=self.g_prev)
         self.has_prev.copy_(state_fin)
+
+    def _select_step(
+        self, f0_det: Tensor, f_cand_flat: Tensor, cand_fin: Tensor, dg: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        f_dtype = torch.promote_types(
+            torch.promote_types(self.dtype, f0_det.dtype),
+            f_cand_flat.dtype,
+        )
+        f0_w = f0_det if f0_det.dtype == f_dtype else f0_det.to(dtype=f_dtype)
+        f_cand = (
+            f_cand_flat if f_cand_flat.dtype == f_dtype else f_cand_flat.to(dtype=f_dtype)
+        ).reshape(self.B, self.K)
+
+        if f_dtype == self.dtype:
+            alphas_f = self._alphas_1k
+            dg_f = dg
+            inf_val = self._inf_bk
+        else:
+            alphas_f = self._alphas_1k.to(dtype=f_dtype)
+            dg_f = dg.to(dtype=f_dtype)
+            inf_val = torch.full_like(f_cand, float("inf"))
+
+        f0_fin = f0_w.abs() < math.inf
+        finite_c = (f_cand.abs() < math.inf) & cand_fin
+        thresh = f0_w.unsqueeze(1) + self.cfg.c1_armijo * alphas_f * dg_f.unsqueeze(1)
+        armijo = finite_c & f0_fin.unsqueeze(1) & (f_cand <= thresh)
+
+        f_armijo = torch.where(armijo, f_cand, inf_val)
+        _, best_armijo_idx = f_armijo.min(dim=1)
+        any_armijo = armijo.any(dim=1)
+
+        f_finite = torch.where(finite_c, f_cand, inf_val)
+        best_fin_val, best_fin_idx = f_finite.min(dim=1)
+        better_fin = best_fin_val < torch.where(f0_fin, f0_w, inf_val[:, 0])
+
+        chosen_idx = torch.where(any_armijo, best_armijo_idx, best_fin_idx)
+        accept = any_armijo | better_fin
+        return chosen_idx, accept, f0_w, f_cand
 
     def step_(
         self,
@@ -289,8 +318,8 @@ class BatchedLBFGS:
             f0_det = f0.detach()
 
             with torch.no_grad():
-                x_fin = torch.isfinite(x_det).all(dim=-1)
-                g_fin = torch.isfinite(g_det).all(dim=-1)
+                x_fin = (x_det.abs() < math.inf).all(dim=-1)
+                g_fin = (g_det.abs() < math.inf).all(dim=-1)
                 self._update_history_(x_det, g_det, x_fin & g_fin)
                 g_safe = torch.where(g_fin.unsqueeze(-1), g_det, self._zeros_bd)
                 d, dg = self._compute_direction(g_safe)
@@ -312,7 +341,7 @@ class BatchedLBFGS:
 
                 # A callback may overwrite its argument. Only projected
                 # candidates need their coordinates after evaluating the loss.
-                cand_fin = torch.isfinite(cand_x).all(dim=-1)
+                cand_fin = (cand_x.abs() < math.inf).all(dim=-1)
                 flat = cand_x.reshape(self.B * self.K, self.D)
                 f_cand_flat = loss_fn(flat.clone() if project_fn is not None else flat)
                 if (
@@ -330,40 +359,9 @@ class BatchedLBFGS:
                 ):
                     raise TypeError(f"expected floating-point loss Tensor, got {f_cand_flat.dtype}")
 
-                f_dtype = torch.promote_types(
-                    torch.promote_types(self.dtype, f0_det.dtype),
-                    f_cand_flat.dtype,
+                chosen_idx, accept, f0_w, f_cand = self._select_step(
+                    f0_det, f_cand_flat, cand_fin, dg
                 )
-                f0_w = f0_det if f0_det.dtype == f_dtype else f0_det.to(dtype=f_dtype)
-                f_cand = (
-                    f_cand_flat if f_cand_flat.dtype == f_dtype else f_cand_flat.to(dtype=f_dtype)
-                ).reshape(self.B, self.K)
-
-                if f_dtype == self.dtype:
-                    alphas_f = self._alphas_1k
-                    dg_f = dg
-                    inf_val = self._inf_bk
-                else:
-                    alphas_f = self._alphas_1k.to(dtype=f_dtype)
-                    dg_f = dg.to(dtype=f_dtype)
-                    inf_val = torch.full_like(f_cand, float("inf"))
-
-                f0_fin = torch.isfinite(f0_w)
-                finite_c = torch.isfinite(f_cand) & cand_fin
-                thresh = f0_w.unsqueeze(1) + self.cfg.c1_armijo * alphas_f * dg_f.unsqueeze(1)
-                armijo = finite_c & f0_fin.unsqueeze(1) & (f_cand <= thresh)
-
-                f_armijo = torch.where(armijo, f_cand, inf_val)
-                _, best_armijo_idx = f_armijo.min(dim=1)
-                any_armijo = armijo.any(dim=1)
-
-                f_finite = torch.where(finite_c, f_cand, inf_val)
-                best_fin_val, best_fin_idx = f_finite.min(dim=1)
-                better_fin = finite_c.any(dim=1) & ((~f0_fin) | (best_fin_val < f0_w))
-
-                chosen_idx = torch.where(any_armijo, best_armijo_idx, best_fin_idx)
-                accept = any_armijo | better_fin
-
                 if project_fn is not None:
                     gather_idx = chosen_idx.view(self.B, 1, 1).expand(self.B, 1, self.D)
                     x_cand_best = cand_x.gather(1, gather_idx).squeeze(1)
