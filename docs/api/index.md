@@ -78,10 +78,10 @@ types. A tensor on an accelerator alone does not establish device residency.
 | `rtgeomdl.torch` | Host setup | `prepare_curve_knots`, `basis_matrix_torch_csr`, `hodograph_matrix`, `hodograph_matrix_torch_csr` |
 | `rtgeomdl.torch` | Conditional dispatch | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance`, `project_surface`, `project_surface_distance` |
 | `rtgeomdl.torch` | Host bridge | `fit_curve_lsq`, `fit_surface_lsq` |
-| `rtgeomdl.jax` | Host setup | `basis_matrix_jax_bcoo`, `hodograph_matrix`, `hodograph_matrix_jax_bcoo` |
+| `rtgeomdl.jax` | Host setup | `basis_matrix_jax_bcoo`, `hodograph_matrix`, `hodograph_matrix_jax_bcoo`, `prepare_curve_knots` |
 | `rtgeomdl.jax` | Conditional dispatch | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance`, `project_surface`, `project_surface_distance` |
 | `rtgeomdl.jax` | Host bridge | `fit_curve_lsq`, `fit_surface_lsq` |
-| `rtgeomdl.jax` | Framework | `make_curve_eval_fn`, `make_surface_eval_fn` |
+| `rtgeomdl.jax` | Framework | `bounded_control_points`, `bspline_basis`, `convex_control_points`, `eval_curve_bank`, `input_map`, `make_curve_bank_fn`, `make_curve_eval_fn`, `make_surface_eval_fn`, `monotone_control_points` |
 | `rtgeomdl.optim` | Host | `ALMConfig`, `LBFGSConfig` |
 | `rtgeomdl.optim` | Conditional | `AugmentedLagrangianState`, `BatchedALMSession`, `BatchedLBFGS`, `ConvexHullBounds`, `solve_batched_alm` |
 | `rtgeomdl.optim` | Host setup | `hodograph_matrix` |

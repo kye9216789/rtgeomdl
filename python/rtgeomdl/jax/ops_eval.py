@@ -47,6 +47,7 @@ from rtgeomdl.jax._common import (
     _require_ndim,
     _snap_params_to_domain,
 )
+from rtgeomdl.jax._dynamic_basis import PreparedCurveKnots, _resident_curve
 from rtgeomdl.jax._dynamic_curve import _dispatch
 from rtgeomdl.jax._dynamic_surface import _grid, _paired
 
@@ -288,6 +289,10 @@ def _use_host_fallback(axes, ctrlpts, weights):
     return False
 
 
+def _resident_inputs(u, knots):
+    return u.ndim >= 2 or isinstance(knots, PreparedCurveKnots) or np.ndim(knots) >= 2
+
+
 def eval_curve(
     u: jax.Array,
     ctrlpts: jax.Array,
@@ -295,6 +300,8 @@ def eval_curve(
     degree: int,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    if _resident_inputs(u, knots):
+        return _resident_curve(u, ctrlpts, knots, degree, None, weights)
     _require_ndim(u, 1, "u")
     _require_min_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
@@ -327,6 +334,10 @@ def eval_curve_ders(
     order: int = 1,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    if _resident_inputs(u, knots):
+        if order is None:
+            raise ValueError("order must be a nonnegative integer")
+        return _resident_curve(u, ctrlpts, knots, degree, order, weights)
     _require_ndim(u, 1, "u")
     _require_min_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
