@@ -494,3 +494,79 @@ Fit control points to data points with exact analytic backpropagation through th
 
 - Within the `64 MiB` per-axis operator cache, `fit_curve_lsq_with_plan` and `fit_surface_lsq_with_plan` execute **device-resident** on CPU, Apple MPS, and CUDA with exact higher-order autograd (`create_graph=True`) and arbitrary leading batch dimensions (including `B=0`). Oversized plans (`> 64 MiB` per axis) fall back to the host Rust bridge and raise `NotImplementedError` on `create_graph=True`.
 - `fit_curve_lsq` with `params` and `knots` and `fit_surface_lsq` with `params_u`, `params_v`, `knots_u` and `knots_v` delegate to the corresponding `*_with_plan` solver. If any are omitted, the host bridge propagates first-order implicit gradients through auto-parameterization and generated knots. This path rejects `create_graph=True`.
+
+## Dynamic curve banks and basis functions
+
+```python
+import torch
+import rtgeomdl.torch as rt
+
+bank = rt.NurbsCurveBank(3, 2, 5, 1, rational=True, learnable_weights=True,
+                        parameterization=rt.MonotoneControlPoints())
+u = torch.rand(3, 3, requires_grad=True)
+jets = bank(u, order=2)
+assert jets.shape == (3, 3, 3, 1)
+jets[..., 0, :].sum().backward()
+basis = rt.BSplineBasis(bank.knots, 2, layout="bank")
+assert basis(u, format="dense").shape == (3, 3, 5)
+```
+
+::: rtgeomdl.torch.prepare_curve_knots
+::: rtgeomdl.torch.eval_curve_bank
+::: rtgeomdl.torch.NurbsCurveBank
+
+Prepare constant knots once outside compilation. The plan works in the knots
+slot of either curve evaluator and the basis function. Use the promoted work
+dtype (at least float32, float64 for double inputs) and the input device.
+Host sequences trigger setup. Same-device floating knot tensors are validated
+on device. Invalid rows yield NaNs with zero pullback.
+
+For controls `[..., M, N, D]`, pass queries `[..., M]` or `[..., 1]`, knots
+`[L]` or `[M, L]` with `L = N + degree + 1`, and optional positive weights
+`[N]` or `[..., 1 or M, N]`. Leading dimensions broadcast. Each curve gets
+one query. Results have shape `[..., M, D]` or `[..., M, order + 1, D]`
+for any explicit order including zero. Interior ties select the right span
+and the upper endpoint selects the final nonempty left span.
+
+The module defaults to open uniform knots on [0, 1] and owns raw `ctrlpts`
+initialized uniformly within ±1/√N. Use `init="zeros"` or an in-place
+initializer for other distributions. With `learnable_ctrlpts=False`, supply
+raw controls on every call. `to_ctrlpts(ctrlpts=None)` applies the configured
+parameterization once. Rational banks accept positive weights (default ones)
+unless `learnable_weights=True` gives the module its own `weight_logits`
+transformed by softplus plus machine epsilon. Knots are persistent buffers.
+When converting an MPS bank to CPU double precision, move it first with
+`bank.cpu().to(dtype=torch.float64)` to keep double operations off MPS.
+
+::: rtgeomdl.torch.bspline_basis
+::: rtgeomdl.torch.BSplineBasis
+
+Degree zero is supported. The default queries layout treats the last input
+axis as a shared sample axis. Bank layout pairs queries and curves as above.
+Local output is `(span, B)` with columns `span-degree` through `span`.
+Dense output scatters these into N columns. Explicit orders insert a derivative
+axis before the columns. The module accepts `basis(u, order=None, format="local")`.
+
+::: rtgeomdl.torch.input_map
+
+`none` passes through. `clamp` has slope one at equality and zero outside.
+`sigmoid`, `tanh`, `atan` (alias `real.arctan`), `real.rational` and
+`nonneg.rational` map into a finite interval of representable positive width.
+Negative inputs to the last mode yield NaN. A traceable callable must return
+normalized values in [0, 1] with the input shape. Derivative rows use the
+mapped parameter. Autograd includes the map's chain rule.
+
+::: rtgeomdl.torch.MonotoneControlPoints
+::: rtgeomdl.torch.BoundedControlPoints
+::: rtgeomdl.torch.ConvexControlPoints
+
+Each module transforms raw controls along N independently per coordinate
+and works with `torch.nn.utils.parametrize`. Monotone controls accumulate
+signed softplus steps plus a nonnegative minimum magnitude. Bounded controls
+interpolate finite ordered scalar bounds with a sigmoid. Positive weights
+preserve monotonicity and the convex hull. Convex controls integrate ordered
+hodograph controls using the actual knot widths. They require matching
+polynomial knots, degree at least two and interior multiplicity at most
+degree minus one. Convexity holds in the spline parameter and can change
+under nonlinear input maps. Floating-point rounding can flatten small steps
+or perturb bounds and divided differences, especially near narrow spans.

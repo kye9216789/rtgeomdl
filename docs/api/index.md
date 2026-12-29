@@ -60,8 +60,8 @@ types. A tensor on an accelerator alone does not establish device residency.
   and MPS (`float32`).
 - **Host setup** builds an operator on the CPU before constructing framework
   tensors. Subsequent multiplies follow framework device and sparse support.
-- **Framework** describes the callable returned after JAX host basis setup.
-  Its contractions use JAX primitives and captured constants.
+- **Framework** covers resident PyTorch and JAX math after setup, including the callables returned by JAX basis setup.
+  Prepare knot plans before compilation to avoid host validation in the forward pass.
 - **Conditional** covers Torch tensor computation with host planning or
   control. Fixed layers prepare basis values on the CPU. Buffer moves can
   rebuild plans, weight validation can synchronize and chunked paths
@@ -74,7 +74,8 @@ types. A tensor on an accelerator alone does not establish device residency.
 | Namespace | Execution | Exports |
 | --- | --- | --- |
 | `rtgeomdl.torch` | Conditional | `NurbsCurveLayer`, `NurbsSurfaceLayer` |
-| `rtgeomdl.torch` | Host setup | `basis_matrix_torch_csr`, `hodograph_matrix`, `hodograph_matrix_torch_csr` |
+| `rtgeomdl.torch` | Framework | `BSplineBasis`, `BoundedControlPoints`, `ConvexControlPoints`, `MonotoneControlPoints`, `NurbsCurveBank`, `bspline_basis`, `eval_curve_bank`, `input_map` |
+| `rtgeomdl.torch` | Host setup | `prepare_curve_knots`, `basis_matrix_torch_csr`, `hodograph_matrix`, `hodograph_matrix_torch_csr` |
 | `rtgeomdl.torch` | Conditional dispatch | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance`, `project_surface`, `project_surface_distance` |
 | `rtgeomdl.torch` | Host bridge | `fit_curve_lsq`, `fit_surface_lsq` |
 | `rtgeomdl.jax` | Host setup | `basis_matrix_jax_bcoo`, `hodograph_matrix`, `hodograph_matrix_jax_bcoo` |

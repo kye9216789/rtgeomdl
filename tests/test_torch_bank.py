@@ -1,0 +1,440 @@
+import io
+import itertools
+import math
+
+import numpy as np
+import pytest
+from scipy.interpolate import BSpline
+
+torch = pytest.importorskip("torch")
+api = pytest.importorskip("rtgeomdl.torch")
+
+K = [0.0, 0.0, 0.0, 0.13, 0.6, 1.0, 1.0, 1.0]
+F64 = torch.float64
+
+
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_fullgraph(owned, device):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    torch.manual_seed(400)
+    dtype = F64 if device == "cpu" else torch.float32
+    bank = api.NurbsCurveBank(
+        2,
+        2,
+        5,
+        2,
+        rational=True,
+        learnable_ctrlpts=owned,
+        learnable_weights=True,
+        input_map="atan",
+        dtype=dtype,
+        device=device,
+    )
+    convex = api.ConvexControlPoints(torch.tensor(K, dtype=dtype, device=device), 2)
+    bounded = api.BoundedControlPoints(-2, 3)
+    monotone = api.MonotoneControlPoints()
+    basis = api.BSplineBasis(K, 2, dtype=dtype, device=device, layout="bank")
+    u = torch.tensor(
+        [[0.32, 0.23], [0.45, 0.8]], dtype=dtype, device=device, requires_grad=True
+    )
+    theta = (
+        torch.linspace(-1, 1, 20, dtype=dtype, device=device)
+        .reshape(2, 5, 2)
+        .requires_grad_()
+    )
+
+    def compute(x, raw):
+        mapped = api.input_map(x, 0.0, 1.0, "real.rational")
+        y = bank(x, None if owned else raw, order=1)
+        b = basis(mapped, format="dense", order=1)
+        z = api.eval_curve_bank(mapped, convex(raw), basis.knots, 2)
+        return (
+            y.square().sum() + b.square().sum() + z.sum() + bounded(monotone(raw)).sum()
+        )
+
+    args = (u, theta, *bank.parameters())
+    expected = compute(u, theta)
+    grads = torch.autograd.grad(expected, args)
+    compiled = torch.compile(compute, fullgraph=True, backend="aot_eager")
+    actual = compiled(u, theta)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, args), grads)
+
+
+@pytest.mark.parametrize("order", [None, 0, 1, 2])
+@pytest.mark.parametrize("rational", [False, True])
+@pytest.mark.parametrize(
+    "batched,per_curve,single",
+    [(False, False, False), (True, True, False), (False, True, True)],
+)
+def test_bank_against_scipy(order, rational, batched, per_curve, single):
+    u = torch.tensor([[0.22, 0.31], [0.81, 0.55]], dtype=F64)
+    p = torch.arange(40, dtype=F64).reshape(2, 2, 5, 2).sin()
+    k = torch.tensor([K, [0.0, 0.0, 0.0, 0.24, 0.49, 1.0, 1.0, 1.0]], dtype=F64)
+    w = torch.linspace(0.6, 1.5, 10, dtype=F64).reshape(2, 5) if rational else None
+    if single:
+        u = u[:, :1]
+    if not batched:
+        p = p[0]
+    if not per_curve:
+        k = k[0]
+    actual = api.eval_curve_bank(u, p, k, 2, w, order=order)
+    target = np.empty((2, 2, (order or 0) + 1, 2))
+    for b, m in np.ndindex(2, 2):
+        points = (p[b, m] if batched else p[m]).numpy()
+        weights = np.ones(5) if w is None else w[m].numpy()
+        spline = BSpline(
+            (k[m] if per_curve else k).numpy(),
+            np.column_stack((points * weights[:, None], weights)),
+            2,
+        )
+        x = float(u[b, 0 if single else m])
+        h = [spline(x, nu=j) for j in range(3)]
+        for j in range((order or 0) + 1):
+            correction = sum(
+                math.comb(j, i) * h[i][-1] * target[b, m, j - i]
+                for i in range(1, j + 1)
+            )
+            target[b, m, j] = (h[j][:-1] - correction) / h[0][-1]
+    expected = target[:, :, 0] if order is None else target
+    np.testing.assert_allclose(actual.numpy(), expected, rtol=2e-13, atol=2e-13)
+
+
+@pytest.mark.parametrize("order", [0, 1, 2])
+@pytest.mark.parametrize("rational", [False, True])
+def test_bank_higher_ad(order, rational):
+    plan = api.prepare_curve_knots(K, 2, dtype=F64)
+    u = torch.tensor([[0.23, 0.72]], dtype=F64, requires_grad=True)
+    p = torch.linspace(-0.4, 0.6, 10, dtype=F64).reshape(2, 5, 1).sin().requires_grad_()
+    w = torch.linspace(0.9, 1.2, 5, dtype=F64, requires_grad=True)
+    args = (u, p, w) if rational else (u, p)
+
+    def f(x, points, weights=None):
+        return api.eval_curve_bank(x, points, plan, 2, weights, order=order)
+
+    first = torch.autograd.grad(f(*args).square().sum(), args, create_graph=True)
+    assert all(
+        t.isfinite().all()
+        for t in torch.autograd.grad(sum(t.sum() for t in first), args)
+    )
+    assert torch.autograd.gradcheck(f, args)
+    assert torch.autograd.gradgradcheck(f, args)
+
+
+@pytest.mark.parametrize("degree", range(6))
+@pytest.mark.parametrize("order", [None, 0, 1, 2])
+@pytest.mark.parametrize("layout", ["queries", "bank"])
+def test_basis(degree, order, layout):
+    k = torch.tensor(
+        [[0.0] * (degree + 1) + [mid] + [1.0] * (degree + 1) for mid in (0.2, 0.7)],
+        dtype=F64,
+    )
+    u = torch.tensor([[0.0, 0.7], [0.2, 1.0]], dtype=F64, requires_grad=True)
+    module = api.BSplineBasis(k, degree, layout=layout)
+    span, local = module(u, order=order)
+    dense = api.bspline_basis(u, k, degree, layout=layout, format="dense", order=order)
+    assert span.shape == u.shape
+    columns = span[..., None] - degree + torch.arange(degree + 1)
+    if order is not None:
+        columns = columns.unsqueeze(-2).expand_as(local)
+    assert torch.equal(dense, torch.zeros_like(dense).scatter(-1, columns, local))
+    rows = dense.unsqueeze(-2) if order is None else dense
+    sums = rows.sum(-1)
+    expected = torch.zeros_like(sums)
+    expected[..., 0] = 1
+    torch.testing.assert_close(sums, expected, rtol=0, atol=2e-13)
+    for i, j in np.ndindex(2, 2):
+        spline = BSpline(
+            k[j if layout == "bank" else i].numpy(), np.eye(degree + 2), degree
+        )
+        for d in range((order or 0) + 1):
+            ref = spline(u[i, j].item(), nu=d) if d <= degree else np.zeros(degree + 2)
+            np.testing.assert_allclose(
+                rows[i, j, d].detach().numpy(), ref, atol=2e-13, rtol=2e-13
+            )
+    assert torch.autograd.grad(dense.sum(), u)[0].isfinite().all()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "none",
+        "clamp",
+        "sigmoid",
+        "tanh",
+        "atan",
+        "real.arctan",
+        "real.rational",
+        "nonneg.rational",
+        torch.sigmoid,
+    ],
+)
+def test_maps(mode):
+    x = torch.tensor(
+        [-math.inf, -1e6, -1.0, 0.0, 1.0, 1e6, math.inf, math.nan],
+        dtype=F64,
+        requires_grad=True,
+    )
+    result = api.input_map(x, -1.0, 1.0, mode)
+    grad = torch.autograd.grad(result.sum(), x)[0]
+    assert result[-1].isnan()
+    if mode == "none":
+        assert torch.equal(result[:-1], x[:-1])
+        assert (grad == 1).all()
+    else:
+        start = 3 if mode == "nonneg.rational" else 0
+        assert result[:start].isnan().all()
+        assert result[start] == -1 and result[-2] == 1
+        assert result[start:-1].isfinite().all() and (grad[start:-1] >= 0).all()
+        assert grad[0] == grad[-2] == 0
+        if mode == "clamp":
+            assert grad[:-1].tolist() == [0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+        elif mode == "nonneg.rational":
+            assert grad[3] == 2 and grad[4] == 0.5
+        elif mode in ("atan", "real.arctan"):
+            assert result[4] == 0.5
+            assert grad[5].item() == pytest.approx(
+                2 / math.pi / (1 + 1e12), rel=1e-12, abs=0
+            )
+        elif mode == "real.rational":
+            assert grad[5].item() == pytest.approx((1 + 1e12) ** -1.5, rel=1e-12, abs=0)
+    points = (
+        [0.2, 1.0, 2.0] if mode == "nonneg.rational" else [-1.1, -0.8, 0.0, 0.9, 1.2]
+    )
+    z = torch.tensor(points, dtype=F64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda a: api.input_map(a, -1.0, 1.0, mode), (z,))
+
+
+@pytest.mark.parametrize(
+    "mode", ["atan", "real.rational", "nonneg.rational", "sigmoid", "tanh"]
+)
+def test_extreme_maps(mode):
+    limit = torch.finfo(F64).max
+    x = torch.tensor([-limit, limit, math.nan], dtype=F64, requires_grad=True)
+    y = api.input_map(x, 1.0, 3.0, mode)
+    assert y[1] == 3
+    assert y[0].isnan() if mode == "nonneg.rational" else y[0] == 1
+    assert torch.equal(torch.autograd.grad(y.sum(), x)[0], torch.zeros_like(x))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_structural_constraints(reverse):
+    raw = torch.linspace(-2, 2, 30, dtype=F64).reshape(3, 5, 2).requires_grad_()
+    k = torch.tensor(K, dtype=F64)
+    sign = -1 if reverse else 1
+    monotone = api.MonotoneControlPoints(decreasing=reverse, min_step=0.2)
+    bounded = api.BoundedControlPoints(-0.5, 0.4)
+    convex = api.ConvexControlPoints(k, 2, concave=reverse)
+    assert (monotone(raw).diff(dim=-2) * sign >= 0.2).all()
+    assert ((bounded(raw) >= -0.5) & (bounded(raw) <= 0.4)).all()
+    p = convex(raw)
+    widths = k[3:-1] - k[1:-3]
+    velocities = 2 * p.diff(dim=-2) / widths[:, None]
+    torch.testing.assert_close(velocities[:, 0], raw[:, 1])
+    torch.testing.assert_close(
+        sign * velocities.diff(dim=-2),
+        torch.logaddexp(raw[:, 2:], torch.zeros_like(raw[:, 2:])),
+    )
+    x = torch.linspace(0.001, 0.999, 101, dtype=F64)[:, None]
+    bank = api.NurbsCurveBank(
+        3, 2, 5, 2, knots=k, parameterization=convex, learnable_ctrlpts=False
+    )
+    assert (sign * bank(x, raw, order=2)[..., 2, :] >= 0).all()
+    weights = torch.linspace(0.3, 2.0, 5, dtype=F64)
+    slopes = api.eval_curve_bank(x, monotone(raw), k, 2, weights, order=1)[..., 1, :]
+    assert (sign * slopes >= 0).all()
+    for transform in (monotone, bounded, convex):
+        layer = torch.nn.Module()
+        layer.register_parameter("points", torch.nn.Parameter(raw.detach().clone()))
+        torch.nn.utils.parametrize.register_parametrization(layer, "points", transform)
+        torch.testing.assert_close(layer.points, transform(raw))
+        assert torch.autograd.gradcheck(transform, (raw,), fast_mode=True)
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+@pytest.mark.parametrize("owned", [False, True])
+def test_training_and_move(owned, device):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    torch.manual_seed(400)
+    bank = api.NurbsCurveBank(
+        2,
+        2,
+        5,
+        1,
+        knots=K,
+        learnable_ctrlpts=owned,
+        rational=True,
+        learnable_weights=True,
+        input_map="sigmoid",
+    )
+    basis = api.BSplineBasis(K, 2, layout="bank")
+    bank.to(device)
+    basis.to(device)
+    assert bank.knots.device.type == device
+    x = torch.linspace(-1, 1, 12, device=device).reshape(6, 2).requires_grad_()
+    external = (
+        None if owned else torch.zeros(6, 2, 5, 1, device=device, requires_grad=True)
+    )
+    params = list(bank.parameters()) + ([] if owned else [external])
+    optimizer = torch.optim.SGD(params, lr=0.2)
+    losses = []
+    for _ in range(6):
+        optimizer.zero_grad()
+        loss = (bank(x, external) - 1).square().mean()
+        loss.backward()
+        assert all(t.grad.isfinite().all() for t in [x, *params])
+        optimizer.step()
+        losses.append(loss.item())
+    assert all(a > b for a, b in itertools.pairwise(losses))
+    y = bank(x, external, order=2)
+    b = basis(x.sigmoid(), order=2, format="dense")
+    bank.cpu().to(dtype=F64)
+    basis.cpu().to(dtype=F64)
+    raw = None if owned else external.cpu().double()
+    torch.testing.assert_close(
+        y.cpu().double(), bank(x.cpu().double(), raw, order=2), rtol=3e-5, atol=1e-5
+    )
+    torch.testing.assert_close(
+        b.cpu().double(),
+        basis(x.cpu().double().sigmoid(), order=2, format="dense"),
+        rtol=3e-5,
+        atol=1e-5,
+    )
+
+
+def test_state_and_initializers():
+    torch.manual_seed(400)
+    first = api.NurbsCurveBank(2, 2, 5, 1)
+    torch.manual_seed(400)
+    second = api.NurbsCurveBank(2, 2, 5, 1)
+    assert torch.equal(first.ctrlpts, second.ctrlpts)
+    assert first.ctrlpts.abs().max() <= 1 / math.sqrt(5)
+    k = [0.0, 0.0, 0.0, 0.4, 0.8, 0.8, 1.0, 1.0]
+    bank = api.NurbsCurveBank(
+        2,
+        2,
+        5,
+        1,
+        knots=k,
+        init=lambda t: t.fill_(2.0),
+        rational=True,
+        learnable_weights=True,
+    )
+    assert (bank.ctrlpts == 2).all()
+    torch.testing.assert_close(
+        torch.nn.functional.softplus(bank.weight_logits)
+        + torch.finfo(torch.float32).eps,
+        torch.ones_like(bank.weight_logits),
+    )
+    saved = io.BytesIO()
+    torch.save(bank.state_dict(), saved)
+    saved.seek(0)
+    restored = api.NurbsCurveBank(
+        2, 2, 5, 1, init="zeros", rational=True, learnable_weights=True
+    )
+    assert (restored.ctrlpts == 0).all()
+    restored.load_state_dict(torch.load(saved, weights_only=True))
+    assert restored._last == 3
+    u = torch.tensor([0.8, 0.31])
+    torch.testing.assert_close(restored(u), bank(u))
+    with pytest.raises(ValueError):
+        restored.load_state_dict({**bank.state_dict(), "knots": torch.zeros(8)})
+    tiny = torch.tensor([0.0, 0.0, 0.5, 0.5 + 1e-10, 1.0, 1.0], dtype=F64)
+    with pytest.raises(ValueError):
+        api.BSplineBasis(tiny, 1).float()
+    with pytest.raises(ValueError):
+        api.BSplineBasis([0.0, 0.0, 0.5, 0.6, 1.0, 1.0], 1).load_state_dict(
+            {"knots": tiny}
+        )
+
+
+def test_invalid_inputs():
+    x = torch.tensor([0.3, 0.6])
+    p = torch.zeros(2, 5, 1)
+    w = torch.ones(5)
+    for bad in (
+        lambda: api.NurbsCurveBank(2, 2, 5, 1, learnable_weights=True),
+        lambda: api.NurbsCurveBank(2, 2, 5, 1)(x, weights=w),
+        lambda: api.NurbsCurveBank(2, 2, 5, 1, rational=True, learnable_weights=True)(
+            x, weights=w
+        ),
+        lambda: api.NurbsCurveBank(2, 2, 5, 1)(x, p),
+        lambda: api.NurbsCurveBank(2, 2, 5, 1, learnable_ctrlpts=False)(x),
+        lambda: api.NurbsCurveBank(
+            2, 2, 5, 1, parameterization=api.ConvexControlPoints(K, 2)
+        ),
+        lambda: api.NurbsCurveBank(
+            2,
+            2,
+            5,
+            1,
+            knots=K,
+            rational=True,
+            parameterization=api.ConvexControlPoints(K, 2),
+        ),
+        lambda: api.ConvexControlPoints([0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], 2),
+        lambda: api.ConvexControlPoints(K, 1),
+        lambda: api.MonotoneControlPoints(min_step=-1),
+        lambda: api.BoundedControlPoints(0, math.inf),
+        lambda: api.eval_curve_bank(x, p[0], K, 2),
+        lambda: api.eval_curve_bank(x[:1], p[:1], K, 2, w.expand(2, 5)),
+        lambda: api.eval_curve_bank(x, p, K, 2, order=-1),
+        lambda: api.bspline_basis(x, K, False),
+        lambda: api.bspline_basis(x, K, 2, layout="auto"),
+        lambda: api.bspline_basis(x, K, 2, order=1.5),
+        lambda: api.input_map(x, 0.0, 1.0, "unknown"),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+
+
+def test_empty_and_invalid_rows():
+    p = torch.ones(2, 5, 1, requires_grad=True)
+    x = torch.empty(0, 1, requires_grad=True)
+    y = api.eval_curve_bank(x, p, K, 2, order=0)
+    assert y.shape == (0, 2, 1, 1)
+    assert api.bspline_basis(x, K, 2, layout="bank", format="dense").shape == (0, 1, 5)
+    assert not torch.autograd.grad(y.sum(), p)[0].any()
+    x = torch.tensor([-0.2, 0.6], requires_grad=True)
+    y = api.eval_curve_bank(x, p, K, 2, input_map="nonneg.rational")
+    assert y[0].isnan() and y[1].isfinite()
+    dx, dp = torch.autograd.grad(y.sum(), (x, p))
+    assert dx[0] == 0 and not dp[0].any()
+    b = api.bspline_basis(x, K, 2, format="dense")
+    assert b[0].isnan().all() and b[1].isfinite().all()
+
+
+def test_distinct_domains_and_map_chain_rule():
+    k = torch.tensor([[0.0, 0.0, 2.0, 2.0], [3.0, 3.0, 4.0, 4.0]], dtype=F64)
+    controls = torch.tensor([[[0.0], [2.0]], [[3.0], [4.0]]], dtype=F64)
+    x = torch.zeros(3, 1, dtype=F64, requires_grad=True)
+    y = api.eval_curve_bank(x, controls, k, 1, order=1, input_map="sigmoid")
+    torch.testing.assert_close(y[..., 0, 0], x.new_tensor([[1.0, 3.5]]).expand(3, 2))
+    torch.testing.assert_close(y[..., 1, 0], torch.ones_like(y[..., 1, 0]))
+    torch.testing.assert_close(
+        torch.autograd.grad(y[..., 0, 0].sum(), x)[0], torch.full_like(x, 0.75)
+    )
+    b = api.bspline_basis(x, k, 1, layout="bank", format="dense", input_map="sigmoid")
+    torch.testing.assert_close(b, x.new_full((3, 2, 2), 0.5))
+    invalid = k.clone()
+    invalid[1, 0] = math.nan
+    z = api.eval_curve_bank(x, controls, invalid, 1, input_map="atan")
+    assert z[:, 1].isnan().all() and z[:, 0].isfinite().all()
+    torch.testing.assert_close(
+        torch.autograd.grad(z.sum(), x)[0], torch.full_like(x, 2 / math.pi)
+    )
+
+
+def test_convex_checkpoint_requires_identical_knots():
+    bank = api.NurbsCurveBank(
+        1, 2, 5, 1, knots=K, parameterization=api.ConvexControlPoints(K, 2)
+    )
+    state = bank.state_dict()
+    state["parameterization.knots"] = torch.tensor(
+        [0.0, 0.0, 0.0, 0.1, 0.5, 1.0, 1.0, 1.0]
+    )
+    with pytest.raises(ValueError, match="matching knots"):
+        bank.load_state_dict(state)
