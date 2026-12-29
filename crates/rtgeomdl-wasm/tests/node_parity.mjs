@@ -217,6 +217,19 @@ rejects(() => s.curvatureGrid(large,large.subarray(0,5000)));
 rejects(() => api.approximateSurface(f(),n,n,3,3,3,6,5));
 rejects(() => api.approximateSurface(new Float64Array(n*2*3),n,2,3,1,1,n,2,"uniform"));
 rejects(() => api.approximateSurface(new Float64Array(10000*2*3),10000,2,3,3,1,10000,2,"uniform",false,1e6));
+const fitPoints = Float64Array.from({length: 9300*6}, (_,i) => i);
+rejects(() => api.approximateSurface(fitPoints,9300,2,3,3,1,9300,2,"uniform",false,1e6));
+const axis = large.subarray(0,8460);
+rejects(() => s.curvatureGrid(axis,axis));
+const paired = s.curvatureBatch(large,large);
+assert.equal(paired.count,n);
+paired.free();
+const rational = new Surface(1,1,2,2,4095,new Float64Array(4*4095),linear,linear,f(1,1,1,2));
+for (const method of ["evalDersBatch","evalDersGrid"]) {
+  rejects(() => rational[method](f(.5),f(.5),255));
+  assert.deepEqual(rational.eval(.5,.5), new Float64Array(4095));
+}
+rational.free();
 for (const options of [
   [null], [false], [{}], ["invalid"], ["chord",null], ["chord",1], ["chord","false"],
   [undefined,undefined,null], [undefined,true,-1], [undefined,false,NaN], [undefined,true,"0"],

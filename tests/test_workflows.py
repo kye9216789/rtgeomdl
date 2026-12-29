@@ -76,6 +76,15 @@ def test_wasm_toolchain(workflows, workflow):
         check(**workflows)
 
 
+@pytest.mark.parametrize("job", ["linux", "macos", "sdist"])
+def test_release_maturin_toolchain(workflows, job):
+    steps = workflows["release"]["jobs"][job]["steps"]
+    step = next(s for s in steps if s.get("uses", "").startswith("PyO3/maturin-action@"))
+    del step["with"]["rust-toolchain"]
+    with pytest.raises(ValueError, match="Maturin toolchain"):
+        check(**workflows)
+
+
 def test_verify_requires_full_wheel_matrix(workflows):
     steps = workflows["release"]["jobs"]["verify"]["steps"]
     verify = next(s for s in steps if "check_release.py" in s.get("run", ""))

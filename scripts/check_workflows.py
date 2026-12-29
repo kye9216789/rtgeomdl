@@ -258,6 +258,7 @@ uv pip install "jax[cpu]>=0.4.38"''')
     command(jobs["docs"], "uv run --no-sync mkdocs build --strict")
     for name in ("linux", "macos", "sdist"):
         settings = action(jobs[name], "PyO3/maturin-action")
+        require(settings.get("rust-toolchain") == "1.90.0", f"wrong Maturin toolchain for {name}")
         require(settings.get("command", "build") == ("sdist" if name == "sdist" else "build"),
                 f"wrong build mode for {name}")
         action(jobs[name], "actions/upload-artifact")
