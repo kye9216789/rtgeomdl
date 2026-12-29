@@ -9,7 +9,7 @@ import tempfile
 from unittest.mock import patch
 
 from require_tests import (
-    CUDA_TRAINING, SKIP_REASONS, TRAINING, check_report_path, node_counts, phase_counts,
+    CUDA_TRAINING, SKIP_REASONS, TRAINING, check_report_path, inventory, node_counts, phase_counts,
     training_nodes, verify_report,
 )
 from require_jax_cuda_tests import TARGET, verify_jax_cuda_report
@@ -357,8 +357,57 @@ def check_companion(scripts, root):
     expect_rejection(verify_jax_cuda_report, data, sha)
 
 
+def check_frameworks(scripts):
+    full = inventory()
+    torch = inventory(framework="torch")
+    jax = inventory(framework="jax")
+    for total, left, right in zip(full, torch, jax):
+        if left & right or left | right != total:
+            raise RuntimeError("CPU partitions must cover the recursive inventory exactly once")
+    if TRAINING not in torch[1] or "tests/test_diff_jax.py" not in jax[0]:
+        raise RuntimeError("misassigned bridge tests")
+    cmd = [sys.executable, str(scripts / "require_tests.py")]
+    for device, framework in (("cuda", "torch"), ("mps", "jax"), ("cpu", "other")):
+        result = subprocess.run([*cmd, device, "--framework", framework], capture_output=True)
+        if result.returncode != 2:
+            raise RuntimeError("accepted invalid framework")
+    with tempfile.TemporaryDirectory() as root, chdir(root):
+        Path("tests/nested").mkdir(parents=True)
+        Path(".gitignore").write_text("target/\n__pycache__/\n")
+        module, name = TRAINING.split("::")
+        Path(module).write_text(
+            "import pytest\n@pytest.mark.parametrize('device', ['cpu'])\n"
+            f"def {name}(device): pass"
+        )
+        path = Path("tests/nested/jax_test.py")
+        path.write_text("import pytest\n@pytest.mark.parametrize('i', [1,2])\ndef test_mixed(i): pass")
+        init_fixture()
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        nodes = {}
+        for framework in ("all", "torch", "jax"):
+            label = "cpu" if framework == "all" else f"cpu-{framework}"
+            subprocess.run([*cmd, "cpu", "--framework", framework], check=True, stdout=subprocess.DEVNULL)
+            data = json.loads(Path(f"target/required-{label}.json").read_text())
+            verify_report(data, sha, "cpu", inventory(framework=framework)[1], framework=framework)
+            if framework != "all":
+                expect_rejection(verify_report, data, sha, "cpu")
+            nodes[framework] = set(data["nodes"])
+        if (nodes["torch"] & nodes["jax"] or nodes["torch"] | nodes["jax"] != nodes["all"]
+                or len(nodes["jax"]) != 2 or nodes["torch"] != {f"{TRAINING}[cpu]"}):
+            raise RuntimeError("lost or repeated parameter IDs")
+        for framework, target in (("jax", path), ("torch", Path(module))):
+            target.write_text("def test_hidden(): pass\ntest_hidden.__test__ = False")
+            result = subprocess.run([*cmd, "cpu", "--framework", framework], capture_output=True)
+            if result.returncode != 1 or b"missing definition" not in result.stdout:
+                raise RuntimeError("accepted hidden definition")
+        path.unlink()
+        expect_rejection(lambda: inventory(framework="jax"))
+    print("CPU framework partition, parameters, reports and invalid selections")
+
+
 def main():
     scripts = Path(__file__).resolve().parent
+    check_frameworks(scripts)
     check_definitions(scripts)
     check_training(scripts)
     check_training_cli(scripts)

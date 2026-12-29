@@ -238,6 +238,9 @@ def test_wasm_bundle(tmp_path, defect):
     "![image](../image.png)",
     "[docs](http://example.org)",
     "[docs]: <docs/index.md>",
+    '<a href="#docs">Docs</a>',
+    '<img src="../logo.svg">',
+    '<source srcset="https://example.org/logo.svg 1x, logo.svg 2x">',
 ])
 def test_readme_requires_https(tmp_path, link):
     (tmp_path / "README.md").write_text(link)

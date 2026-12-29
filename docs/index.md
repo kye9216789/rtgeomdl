@@ -8,20 +8,20 @@ Pure-Rust NURBS curve and tensor-product surface engine with Python/NumPy bindin
 
 ## Installation
 
-**This guide covers rtgeomdl 0.5.5.** From the repository
+**This guide covers rtgeomdl 0.5.6.** From the repository
 root with Python 3.12 and Rust installed, run `python -m pip install .` or
 `python -m pip install ".[torch]"` for optimization. For Rust, point a local
 path dependency at `crates/rtgeomdl-core`. The registry commands below
 install the latest compatible release.
 
-### WebAssembly for JavaScript and TypeScript (0.5.5)
+### WebAssembly for JavaScript and TypeScript (0.5.6)
 
-The CPU-only `rtgeomdl-wasm` bundle exposes curve and surface evaluation, tessellation, projection and basis functions through flat `Float64Array` and `Uint32Array` buffers. Download `rtgeomdl-wasm-v0.5.5.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.5.5).
+The CPU-only `rtgeomdl-wasm` bundle adds surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` now evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.5.6.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.5.6).
 Verify the archive and extract it in an empty directory.
 
 ```bash
-grep '  rtgeomdl-wasm-v0.5.5.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -
-tar -xzf rtgeomdl-wasm-v0.5.5.tar.gz
+grep '  rtgeomdl-wasm-v0.5.6.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf rtgeomdl-wasm-v0.5.6.tar.gz
 ```
 
 Serve the extracted files over HTTP for browsers. In a module, use

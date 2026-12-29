@@ -8,6 +8,7 @@ import tarfile
 import tomllib
 import zipfile
 from email.parser import BytesHeaderParser
+from html.parser import HTMLParser
 from pathlib import Path
 
 
@@ -52,14 +53,32 @@ def reject_wasm(names):
             raise ValueError(f"WASM file in Python distribution: {name}")
 
 
+def require_https(url):
+    if not url or not url.startswith("https://"):
+        raise ValueError(f"README.md links must use HTTPS: {url!r}")
+
+
+class ReadmeLinks(HTMLParser):
+    def handle_starttag(self, tag, attrs):
+        for key, value in attrs:
+            if key in ("href", "src"):
+                require_https(value)
+            elif key == "srcset":
+                for candidate in (value or "").split(","):
+                    require_https(candidate.strip().partition(" ")[0])
+
+
 def check_release_documents(root, version):
     readme = root / "README.md"
     if not readme.is_file():
         raise ValueError("Missing release document: README.md")
     links = r"(?:\]\(|^\s*\[[^\]\n]+\]:)\s*<?([^\s)>]*)"
-    for url in re.findall(links, readme.read_text(encoding="utf-8"), re.MULTILINE):
-        if not url.startswith("https://"):
-            raise ValueError(f"README.md links must use HTTPS: {url!r}")
+    content = readme.read_text(encoding="utf-8")
+    parser = ReadmeLinks()
+    parser.feed(content)
+    parser.close()
+    for url in re.findall(links, content, re.MULTILINE):
+        require_https(url)
 
     patterns = {
         "CITATION.cff": r"""^version:[ \t]*["']?([^"'\s]+)["']?[ \t]*$""",

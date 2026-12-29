@@ -71,7 +71,7 @@ def test_bridge_preserves_transitive_import_error(bridge, monkeypatch):
 
 
 def test_version_and_repr():
-    assert rg.__version__ == "0.5.5"
+    assert rg.__version__ == "0.5.6"
 
     c_bs = _make_nonrational_curve()
     c_rat = _make_rational_curve()
@@ -195,5 +195,5 @@ def test_scope_and_citation_files_exist():
     assert "Oracle-First" in scope_text
 
     citation_text = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    for required_key in ("cff-version: 1.2.0", "title:", "version: \"0.5.5\"", "license: MIT", "repository-code:"):
+    for required_key in ("cff-version: 1.2.0", "title:", "version: \"0.5.6\"", "license: MIT", "repository-code:"):
         assert required_key in citation_text
