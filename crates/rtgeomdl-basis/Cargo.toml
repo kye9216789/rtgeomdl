@@ -1,0 +1,20 @@
+[package]
+name = "rtgeomdl-basis"
+description = "Pure Rust scalar B-Spline knot vectors, span search, basis functions, zero-allocation workspaces, and sparse CSR/CSC layouts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[features]
+default = []
+exact-recovery = ["dep:num-bigint", "dep:num-integer"]
+diff = []
+
+[dependencies]
+num-bigint = { version = "0.4", optional = true }
+num-integer = { version = "0.1", optional = true }

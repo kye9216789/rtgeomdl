@@ -8,11 +8,15 @@ Pure-Rust NURBS curve and tensor-product surface engine with Python/NumPy bindin
 
 ## Installation
 
-**This guide covers rtgeomdl 0.5.3.** From the repository
+**This guide covers rtgeomdl 0.5.4.** From the repository
 root with Python 3.12 and Rust installed, run `python -m pip install .` or
 `python -m pip install ".[torch]"` for optimization. For Rust, point a local
 path dependency at `crates/rtgeomdl-core`. The registry commands below
 install the latest compatible release.
+
+### New in 0.5.4
+
+The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search, basis functions, derivatives and sparse matrices. It has zero external dependencies by default (`default = []`), forbids unsafe code (`#![forbid(unsafe_code)]`) and supports CPU execution on `wasm32-unknown-unknown`. Enable `exact-recovery` for exact arithmetic when derivative overflow is uncertain. `rtgeomdl-core` enables this feature and preserves all 175 public API entries.
 
 ### New in 0.5.0
 

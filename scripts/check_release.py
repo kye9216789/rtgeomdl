@@ -12,8 +12,9 @@ from pathlib import Path
 
 def release_version(packages, tag):
     versions = {p["name"]: p["version"] for p in packages}
-    version = versions["rtgeomdl-core"]
-    if versions["rtgeomdl-py"] != version or (tag is not None and tag != f"v{version}"):
+    version = versions.get("rtgeomdl-core")
+    if (not version or versions.get("rtgeomdl-basis") != version
+            or versions.get("rtgeomdl-py") != version or (tag is not None and tag != f"v{version}")):
         raise ValueError(f"Inconsistent release versions: {tag=}, {versions=}")
     return version
 
@@ -92,6 +93,11 @@ def check_artifact(path, version):
         with tarfile.open(path, "r:gz") as archive:
             [member] = [m for m in archive if m.name == f"{stem}/PKG-INFO" and m.isfile()]
             data = archive.extractfile(member).read()
+            for filename in ("Cargo.toml", "src/lib.rs", "src/error.rs", "src/knot.rs", "src/basis.rs"):
+                name = f"{stem}/crates/rtgeomdl-basis/{filename}"
+                matches = [m for m in archive.getmembers() if m.name == name]
+                if len(matches) != 1 or not matches[0].isfile():
+                    raise ValueError(f"Expected one regular file {name} in {path}")
     else:
         raise ValueError(f"Unexpected artifact {path}, expected {stem}")
     headers = BytesHeaderParser().parsebytes(data)

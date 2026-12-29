@@ -51,10 +51,12 @@
 
 ## Installation
 
-To build **rtgeomdl 0.5.3** from source, use Python 3.12
+To build **rtgeomdl 0.5.4** from source, use Python 3.12
 and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
+
+**New in 0.5.4.** The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search, basis functions, derivatives and sparse matrices. It has zero external dependencies by default (`default = []`), forbids unsafe code (`#![forbid(unsafe_code)]`) and supports CPU execution on `wasm32-unknown-unknown`. Enable `exact-recovery` for exact arithmetic when derivative overflow is uncertain. `rtgeomdl-core` enables this feature and preserves all 175 public API entries.
 
 The [0.5.0 changes](https://github.com/kye9216789/rtgeomdl/blob/main/CHANGELOG.md) include PyTorch dynamic curve and surface
 evaluation and curve projection on CUDA. Eligible surface projection and
