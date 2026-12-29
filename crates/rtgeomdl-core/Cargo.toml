@@ -16,7 +16,7 @@ parallel = ["dep:rayon", "faer/rayon"]
 diff = ["rtgeomdl-basis/diff"]
 
 [dependencies]
-rtgeomdl-basis = { path = "../rtgeomdl-basis", version = "=0.5.5", features = ["exact-recovery"] }
+rtgeomdl-basis = { path = "../rtgeomdl-basis", version = "=0.5.6", features = ["exact-recovery"] }
 num-bigint = "0.4"
 num-integer = "0.1"
 faer.workspace = true

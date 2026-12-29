@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use rtgeomdl_core::{
-    unique_knots_and_mults, Aabb, DerivWorkspace, EvalWorkspace, NurbsCurve, NurbsError,
-    NurbsSurface, ProjectionOptions, Side, SurfaceProjectionOptions,
+    unique_knots_and_mults, Aabb, DerivWorkspace, EvalWorkspace, FitOptions, NurbsCurve,
+    NurbsError, NurbsSurface, ParamMethod, ProjectionOptions, Side, SurfaceProjectionOptions,
 };
 
 pub fn bounds(mut aabb: Aabb) -> Vec<f64> {
@@ -13,6 +13,51 @@ pub fn bounds(mut aabb: Aabb) -> Vec<f64> {
 const CAPACITY_ERROR: NurbsError = NurbsError::InvalidRange {
     reason: "buffer exceeds wasm32 addressable memory",
 };
+
+const MAX_LIVE_BYTES: usize = 1 << 30;
+
+#[derive(Clone, Copy)]
+struct MemoryBudget {
+    remaining: usize,
+}
+
+impl MemoryBudget {
+    fn charge(&mut self, count: usize, bytes_each: usize) -> Result<(), NurbsError> {
+        let bytes = count.checked_mul(bytes_each).ok_or(CAPACITY_ERROR)?;
+        self.remaining = self.remaining.checked_sub(bytes).ok_or(CAPACITY_ERROR)?;
+        Ok(())
+    }
+
+    fn doubles(&mut self, len: usize, copies: usize) -> Result<(), NurbsError> {
+        self.charge(
+            len,
+            copies.checked_mul(size_of::<f64>()).ok_or(CAPACITY_ERROR)?,
+        )
+    }
+
+    fn basis(&mut self, degree: usize, order: usize) -> Result<(), NurbsError> {
+        let stride = width(degree)?;
+        self.doubles(output_len(stride, stride)?, 2)?;
+        self.doubles(stride, 6)?;
+        self.doubles(output_len(stride, width(order.min(degree))?)?, 1)
+    }
+}
+
+const WASM_BUDGET: MemoryBudget = MemoryBudget {
+    remaining: MAX_LIVE_BYTES,
+};
+
+fn reserved<T>(len: usize) -> Result<Vec<T>, NurbsError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| CAPACITY_ERROR)?;
+    Ok(buf)
+}
+
+fn zeros(len: usize) -> Result<Vec<f64>, NurbsError> {
+    let mut buf = reserved(len)?;
+    buf.resize(len, 0.);
+    Ok(buf)
+}
 
 pub fn parse_usize_arg(value: f64) -> Result<usize, NurbsError> {
     if !value.is_finite()
@@ -61,6 +106,11 @@ pub fn curve_stride(curve: &NurbsCurve, order: usize) -> Result<usize, NurbsErro
 }
 
 pub fn surface_stride(surface: &NurbsSurface, order: usize) -> Result<usize, NurbsError> {
+    if order > 256 {
+        return Err(NurbsError::InvalidRange {
+            reason: "surface derivative order must be <= 256",
+        });
+    }
     basis_scratch(surface.degree_u(), order)?;
     basis_scratch(surface.degree_v(), order)?;
     let rows = width(order)?;
@@ -307,6 +357,292 @@ pub fn surface_grid(
 ) -> Result<Vec<f64>, NurbsError> {
     grid_size(surface, us.len(), vs.len())?;
     surface.eval_grid(us, vs)
+}
+
+fn fit_surface_size(
+    [nu, nv]: [usize; 2],
+    dim: usize,
+    [pu, pv]: [usize; 2],
+    [cu, cv]: [usize; 2],
+    smoothing: bool,
+) -> Result<(), NurbsError> {
+    let mut shared = WASM_BUDGET;
+    let points = output_len(nu, nv)?;
+    let grid = output_len(points, dim)?;
+    let intermediate = output_len(output_len(cu, nv)?, dim)?;
+    let net = output_len(output_len(cu, cv)?, dim)?;
+    shared.doubles(grid, 3)?;
+    shared.doubles(points, 1)?;
+    shared.doubles(intermediate, 2)?;
+    shared.doubles(net, 2)?;
+    for (samples, degree, controls) in [(nu, pu, cu), (nv, pv, cv)] {
+        shared.basis(degree, 2)?;
+        shared.doubles(samples, 4)?;
+        shared.doubles(controls, 2)?;
+        shared.doubles(output_len(samples, width(degree)?)?, 1)?;
+    }
+    for (samples, degree, controls, rhs) in [(nu, pu, cu, nv), (nv, pv, cv, cu)] {
+        let mut axis = shared;
+        let band = output_len(controls, width(2 * degree)?)?;
+        axis.doubles(band, 4)?;
+        let mut rows = samples;
+        if smoothing && degree > 1 {
+            let order = degree - 1;
+            let nodes = order.div_ceil(16) * order.min(16);
+            let fairness = output_len(controls.saturating_sub(degree), nodes)?;
+            let bands = output_len(fairness, width(degree)?)?;
+            axis.doubles(bands.next_power_of_two(), 1)?;
+            axis.doubles(fairness.next_power_of_two(), 1)?;
+            axis.doubles(output_len(fairness, controls)?, 1)?;
+            rows = rows.checked_add(fairness).ok_or(CAPACITY_ERROR)?;
+        }
+        let padded_rows = rows.checked_next_multiple_of(16).ok_or(CAPACITY_ERROR)?;
+        let rhs_cols = output_len(rhs, dim)?;
+        let augmented = output_len(rows, controls)?;
+        let faer_matrix = output_len(padded_rows, controls)?;
+        let padded_rhs = output_len(padded_rows, rhs_cols)?;
+        axis.doubles(augmented, 1)?;
+        axis.doubles(faer_matrix, 3)?;
+        axis.doubles(padded_rhs, 5)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn approximate_surface_op(
+    points: &[f64],
+    samples: [usize; 2],
+    dim: usize,
+    degrees: [usize; 2],
+    controls: [usize; 2],
+    method: Option<&str>,
+    pin_endpoints: Option<bool>,
+    smoothing_lambda: Option<f64>,
+) -> Result<NurbsSurface, NurbsError> {
+    let param_method = match method.unwrap_or("chord").to_ascii_lowercase().as_str() {
+        "uniform" => ParamMethod::Uniform,
+        "chord" | "chord_length" | "chordlength" => ParamMethod::ChordLength,
+        "centripetal" => ParamMethod::Centripetal,
+        _ => {
+            return Err(NurbsError::InvalidParameters {
+                reason: "expected uniform, chord or centripetal parameterization",
+            })
+        }
+    };
+    let options = FitOptions {
+        param_method,
+        pin_endpoints: pin_endpoints.unwrap_or(true),
+        smoothing_lambda: smoothing_lambda.unwrap_or(0.),
+        ..FitOptions::default()
+    };
+    fit_surface_size(
+        samples,
+        dim,
+        degrees,
+        controls,
+        options.smoothing_lambda > 0.,
+    )?;
+    Ok(rtgeomdl_core::approximate_surface(
+        points,
+        samples[0],
+        samples[1],
+        dim,
+        degrees[0],
+        degrees[1],
+        controls[0],
+        controls[1],
+        &options,
+    )?
+    .surface)
+}
+
+fn paired_count(us: &[f64], vs: &[f64]) -> Result<usize, NurbsError> {
+    if us.len() != vs.len() {
+        return Err(NurbsError::InvalidParameters {
+            reason: "u and v parameter slices must have equal length",
+        });
+    }
+    Ok(us.len())
+}
+
+fn grid_count(surface: &NurbsSurface, us: &[f64], vs: &[f64]) -> Result<usize, NurbsError> {
+    for (params, (start, end)) in [(us, surface.domain_u()), (vs, surface.domain_v())] {
+        for &u in params {
+            if !u.is_finite() || !(start..=end).contains(&u) {
+                return Err(NurbsError::ParameterOutOfDomain { u, start, end });
+            }
+        }
+    }
+    output_len(us.len(), vs.len())
+}
+
+fn surface_budget(
+    surface: &NurbsSurface,
+    [nu, nv]: [usize; 2],
+    order: usize,
+) -> Result<MemoryBudget, NurbsError> {
+    let mut budget = WASM_BUDGET;
+    for len in [
+        nu,
+        nv,
+        surface.ctrlpts().len(),
+        surface.knots_u().len(),
+        surface.knots_v().len(),
+        surface.weights().map_or(0, <[f64]>::len),
+    ] {
+        budget.doubles(len, 1)?;
+    }
+    budget.basis(surface.degree_u(), order)?;
+    budget.basis(surface.degree_v(), order)?;
+    let q = width(surface.degree_v())?;
+    budget.doubles(output_len(q, surface.dim())?, 1)?;
+    if surface.is_rational() {
+        let cells = output_len(width(order)?, width(order)?)?;
+        let ad_buf = output_len(cells, surface.dim())?;
+        let homog_ders = output_len(cells, width(surface.dim())?)?;
+        budget.doubles(q, 1)?;
+        budget.doubles(ad_buf, 1)?;
+        budget.doubles(cells, 1)?;
+        budget.doubles(homog_ders, 1)?;
+    }
+    Ok(budget)
+}
+
+fn ders_size(
+    surface: &NurbsSurface,
+    inputs: [usize; 2],
+    count: usize,
+    order: usize,
+    grid: bool,
+) -> Result<(usize, usize), NurbsError> {
+    let stride = surface_stride(surface, order)?;
+    let len = output_len(count, stride)?;
+    if count > 0 {
+        let mut budget = surface_budget(surface, inputs, order)?;
+        budget.doubles(len, 1)?;
+        if grid {
+            budget.doubles(count, 2)?;
+        }
+    }
+    Ok((len, stride))
+}
+
+pub fn surface_ders_batch(
+    surface: &NurbsSurface,
+    us: &[f64],
+    vs: &[f64],
+    order: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let (len, _) = ders_size(
+        surface,
+        [us.len(), vs.len()],
+        paired_count(us, vs)?,
+        order,
+        false,
+    )?;
+    let mut out = zeros(len)?;
+    surface.eval_ders_batch_into(us, vs, order, &mut out)?;
+    Ok(out)
+}
+
+pub fn surface_ders_grid(
+    surface: &NurbsSurface,
+    us: &[f64],
+    vs: &[f64],
+    order: usize,
+) -> Result<Vec<f64>, NurbsError> {
+    let count = grid_count(surface, us, vs)?;
+    let (len, stride) = ders_size(surface, [us.len(), vs.len()], count, order, true)?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = zeros(len)?;
+    let mut row_us = zeros(vs.len())?;
+    for (&u, row) in us.iter().zip(out.chunks_exact_mut(vs.len() * stride)) {
+        row_us.fill(u);
+        surface.eval_ders_batch_into(&row_us, vs, order, row)?;
+    }
+    Ok(out)
+}
+
+pub struct SurfaceCurvatureBatch {
+    pub gaussian: Vec<f64>,
+    pub mean: Vec<f64>,
+    pub principal_min: Vec<f64>,
+    pub principal_max: Vec<f64>,
+    pub normals: Vec<f64>,
+    pub degenerate: Vec<u32>,
+}
+
+fn curvature_size(
+    surface: &NurbsSurface,
+    inputs: [usize; 2],
+    count: usize,
+) -> Result<usize, NurbsError> {
+    let stride = surface_stride(surface, 2)?;
+    let normals_len = output_len(count, 3)?;
+    buffer_len::<u32>(count, 1)?;
+    let mut budget = surface_budget(surface, inputs, 2)?;
+    budget.doubles(stride, 1)?;
+    budget.charge(count, 7 * size_of::<f64>() + size_of::<u32>())?;
+    Ok(normals_len)
+}
+
+fn collect_curvature(
+    surface: &NurbsSurface,
+    inputs: [usize; 2],
+    count: usize,
+    pairs: impl Iterator<Item = (f64, f64)>,
+) -> Result<SurfaceCurvatureBatch, NurbsError> {
+    if surface.dim() != 3 {
+        return Err(NurbsError::InvalidDimension { dim: surface.dim() });
+    }
+    let normals_len = curvature_size(surface, inputs, count)?;
+    let mut out = SurfaceCurvatureBatch {
+        gaussian: reserved(count)?,
+        mean: reserved(count)?,
+        principal_min: reserved(count)?,
+        principal_max: reserved(count)?,
+        normals: reserved(normals_len)?,
+        degenerate: reserved(count)?,
+    };
+    for (u, v) in pairs {
+        let k = surface.curvature(u, v)?;
+        out.gaussian.push(k.gaussian);
+        out.mean.push(k.mean);
+        out.principal_min.push(k.principal_min);
+        out.principal_max.push(k.principal_max);
+        out.normals.extend(k.normal);
+        out.degenerate.push(u32::from(k.degenerate));
+    }
+    Ok(out)
+}
+
+pub fn surface_curvature_batch(
+    surface: &NurbsSurface,
+    us: &[f64],
+    vs: &[f64],
+) -> Result<SurfaceCurvatureBatch, NurbsError> {
+    collect_curvature(
+        surface,
+        [us.len(), vs.len()],
+        paired_count(us, vs)?,
+        us.iter().copied().zip(vs.iter().copied()),
+    )
+}
+
+pub fn surface_curvature_grid(
+    surface: &NurbsSurface,
+    us: &[f64],
+    vs: &[f64],
+) -> Result<SurfaceCurvatureBatch, NurbsError> {
+    let pairs = us.iter().flat_map(|&u| vs.iter().map(move |&v| (u, v)));
+    collect_curvature(
+        surface,
+        [us.len(), vs.len()],
+        grid_count(surface, us, vs)?,
+        pairs,
+    )
 }
 
 pub fn resample(curve: &NurbsCurve, count: usize, tol: f64) -> Result<Vec<f64>, NurbsError> {
@@ -579,12 +915,126 @@ mod tests {
     }
 
     #[test]
+    fn surface_batches_match_scalar_samples_in_cartesian_order() {
+        let s = plane();
+        let us = [1., 0.25];
+        let vs = [0., 0.5, 1.];
+        let ders = surface_ders_grid(&s, &us, &vs, 2).unwrap();
+        let curvature = surface_curvature_grid(&s, &us, &vs).unwrap();
+        assert_eq!(curvature.degenerate, [0; 6]);
+        assert_eq!(curvature.gaussian, [0.; 6]);
+        for (i, block) in ders.chunks_exact(27).enumerate() {
+            let (u, v) = (us[i / 3], vs[i % 3]);
+            assert_eq!(block, s.eval_ders(u, v, 2).unwrap());
+            assert_eq!(&curvature.normals[i * 3..i * 3 + 3], &[0., 0., 1.]);
+        }
+        assert_eq!(
+            surface_ders_batch(&s, &us, &vs[..2], 0).unwrap(),
+            [1., 0., 0., 0.25, 0.5, 0.]
+        );
+        assert_eq!(
+            surface_curvature_batch(&s, &us, &vs[..2]).unwrap().mean,
+            [0.; 2]
+        );
+    }
+
+    #[test]
+    fn surface_batches_validate_even_when_empty() {
+        let s = plane();
+        assert!(surface_ders_batch(&s, &[], &[0.], 1).is_err());
+        assert!(surface_curvature_batch(&s, &[0.], &[]).is_err());
+        assert!(surface_ders_grid(&s, &[], &[], 257).is_err());
+        assert!(surface_ders_grid(&s, &[0.], &[], 2).unwrap().is_empty());
+        assert!(surface_curvature_grid(&s, &[], &[0.])
+            .unwrap()
+            .normals
+            .is_empty());
+        for x in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            for (us, vs) in [(&[x][..], &[][..]), (&[][..], &[x][..])] {
+                assert!(surface_ders_grid(&s, us, vs, 1).is_err());
+                assert!(surface_curvature_grid(&s, us, vs).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn wasm32_live_budget_is_inclusive_and_checked() {
+        let mut budget = WASM_BUDGET;
+        budget.doubles(1 << 26, 2).unwrap();
+        assert!(budget.charge(1, 1).is_err());
+        let mut budget = WASM_BUDGET;
+        assert!(budget.charge(usize::MAX, 2).is_err());
+        assert!(reserved::<f64>(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn wasm32_fit_counts_simultaneous_qr_buffers_on_either_axis() {
+        for n in [3200, 9300] {
+            assert!(fit_surface_size([n, 2], 3, [3, 1], [n, 2], true).is_err());
+            assert!(fit_surface_size([2, n], 3, [1, 3], [2, n], true).is_err());
+        }
+        assert!(fit_surface_size([33, 25], 3, [3, 3], [9, 7], true).is_ok());
+    }
+
+    #[test]
+    fn wasm32_curvature_counts_inputs_and_all_outputs() {
+        let s = plane();
+        assert!(curvature_size(&s, [8460; 2], 8460 * 8460).is_err());
+        for n in [15_000_000, 57_000_000] {
+            assert!(curvature_size(&s, [n; 2], n).is_err());
+        }
+        assert!(curvature_size(&s, [16384; 2], 16384).is_ok());
+    }
+
+    #[test]
+    fn wasm32_derivatives_count_rational_scratch_and_grid_staging() {
+        let knots = vec![0., 0., 1., 1.];
+        for dim in [800, 4095] {
+            let s = NurbsSurface::new(
+                1,
+                1,
+                2,
+                2,
+                dim,
+                vec![0.; 4 * dim],
+                knots.clone(),
+                knots.clone(),
+                Some(vec![1., 1., 1., 2.]),
+            )
+            .unwrap();
+            for grid in [false, true] {
+                assert!(ders_size(&s, [1, 1], 1, 255, grid).is_err());
+                assert!(ders_size(&s, [1, 1], 1, 2, grid).is_ok());
+            }
+        }
+        assert!(ders_size(&plane(), [6000, 5000], 30_000_000, 0, true).is_err());
+    }
+
+    #[test]
+    fn surface_fit_checks_dense_banded_and_augmented_sizes() {
+        let n = 16384;
+        assert!(fit_surface_size([n, n], 3, [1, 1], [2, 2], false).is_err());
+        assert!(fit_surface_size([2, n], 3, [1, 1], [2, n], false).is_err());
+        assert!(fit_surface_size([12000, 2], 3, [11500, 1], [12000, 2], false).is_err());
+        assert!(fit_surface_size([3000, 2], 3, [3, 1], [3000, 2], false).is_ok());
+        assert!(fit_surface_size([10000, 2], 3, [3, 1], [10000, 2], false).is_err());
+        assert!(fit_surface_size([10000, 2], 3, [3, 1], [10000, 2], true).is_err());
+        assert!(fit_surface_size([1000, 40000], 3, [3, 1], [1000, 2], true).is_err());
+        assert!(fit_surface_size([2, 2], 3, [usize::MAX, 1], [2, 2], true).is_err());
+    }
+
+    #[test]
     fn wasm32_capacity_checks_precede_output_and_scratch_allocations() {
         let n = 16384;
         let samples = vec![0.; n];
         let k = vec![0., 0., 1., 1.];
         let s = NurbsSurface::new(1, 1, 2, 2, n, vec![0.; 4 * n], k.clone(), k, None).unwrap();
         assert!(surface_batch(&s, &samples, &samples).is_err());
+        assert!(surface_ders_batch(&plane(), &samples, &samples, 127).is_err());
+        assert!(surface_ders_grid(&plane(), &samples, &samples, 0).is_err());
+        assert!(surface_curvature_grid(&plane(), &samples, &samples).is_err());
+        assert!(surface_curvature_grid(&plane(), &samples, &samples[..n / 2]).is_err());
+        assert!(surface_curvature_grid(&plane(), &samples, &samples[..5000]).is_err());
         assert_eq!(s.eval(0.5, 0.5).unwrap(), samples);
         assert!(surface_stride(&s, 127).is_err());
         assert!(grid_size(&s, n, 1).is_err());
@@ -760,6 +1210,72 @@ fn native_reference_fixture() -> Result<(), NurbsError> {
     record!("surfaceBatch", s.eval_batch(&us, &vs)?);
     record!("grid", s.eval_grid(&us, &vs)?);
     record!("surfaceDers", s.eval_ders(u, v, 2)?);
+    record!("surfaceDersBatch", surface_ders_batch(&s, &us, &vs, 2)?);
+    record!("surfaceDersGrid", surface_ders_grid(&s, &us, &vs[..2], 2)?);
+    let collapsed = NurbsSurface::new(
+        1,
+        1,
+        2,
+        2,
+        3,
+        vec![0.; 12],
+        s.knots_u().to_vec(),
+        s.knots_v().to_vec(),
+        None,
+    )?;
+    for (name, batch) in [
+        ("curvatureBatch", surface_curvature_batch(&s, &us, &vs)?),
+        ("curvatureGrid", surface_curvature_grid(&s, &us, &vs[..2])?),
+        (
+            "collapsed",
+            surface_curvature_batch(&collapsed, &[u], &[v])?,
+        ),
+    ] {
+        record!(format!("{name}Count"), batch.gaussian.len());
+        record!(format!("{name}Gaussian"), batch.gaussian);
+        record!(format!("{name}Mean"), batch.mean);
+        record!(format!("{name}PrincipalMin"), batch.principal_min);
+        record!(format!("{name}PrincipalMax"), batch.principal_max);
+        record!(format!("{name}Normals"), batch.normals);
+        record!(format!("{name}Degenerate"), batch.degenerate);
+    }
+    let mut wave = Vec::new();
+    for i in 0..11 {
+        for j in 0..9 {
+            let x = i as f64 / 10.;
+            let y = j as f64 / 8.;
+            let noise = ((i * 17 + j * 13) % 11) as f64 - 5.;
+            let z = (6. * x).sin() * (5. * y).cos() + 0.005 * noise;
+            wave.extend([x, y, (z * 1e6).round() / 1e6]);
+        }
+    }
+    record!("wave", wave);
+    for (name, method, pin, lambda, param_method) in [
+        ("defaultFit", None, None, None, ParamMethod::ChordLength),
+        (
+            "waveFit",
+            Some("uniform"),
+            Some(false),
+            Some(0.000018),
+            ParamMethod::Uniform,
+        ),
+    ] {
+        let fitted =
+            approximate_surface_op(&wave, [11, 9], 3, [3, 3], [6, 5], method, pin, lambda)?;
+        let options = FitOptions {
+            param_method,
+            pin_endpoints: pin.unwrap_or(true),
+            smoothing_lambda: lambda.unwrap_or(0.),
+            ..FitOptions::default()
+        };
+        let reference = core::approximate_surface(&wave, 11, 9, 3, 3, 3, 6, 5, &options)?.surface;
+        assert_eq!(fitted.ctrlpts(), reference.ctrlpts());
+        assert_eq!(fitted.eval_grid(&us, &vs)?, reference.eval_grid(&us, &vs)?);
+        record!(format!("{name}Ctrlpts"), reference.ctrlpts());
+        record!(format!("{name}KnotsU"), reference.knots_u());
+        record!(format!("{name}KnotsV"), reference.knots_v());
+        record!(format!("{name}Grid"), reference.eval_grid(&us, &vs)?);
+    }
     record!("normal", s.normal(u, v)?);
     record!("normalBatch", s.normal_batch(&us, &vs)?);
     let curv = s.curvature(u, v)?;

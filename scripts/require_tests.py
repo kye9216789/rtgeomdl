@@ -39,10 +39,17 @@ def declared_tests(body, prefix):
             yield qualified
 
 
-def inventory(target=None):
+def inventory(target=None, *, framework="all"):
     files = {str(target)} if target else {
         str(p) for pattern in DISCOVERY["python_files"] for p in Path("tests").rglob(pattern)
     }
+    if framework != "all":
+        if framework not in ("torch", "jax"):
+            raise ValueError(f"unknown framework: {framework}")
+        files = {path for path in files
+                 if ("jax" in Path(path).stem.split("_")) == (framework == "jax")}
+        if not files:
+            raise ValueError(f"empty {framework} inventory")
     declared = set()
     for path in sorted(files):
         tree = ast.parse(Path(path).read_bytes(), filename=path)
@@ -181,8 +188,10 @@ def covers(node, capability):
     return node.get("capability") == capability
 
 
-def verify_report(data, expected_sha, device, declared=None):
+def verify_report(data, expected_sha, device, declared=None, *, framework="all"):
     verify_run(data, expected_sha)
+    if data.get("framework", "all") != framework or (device != "cpu" and framework != "all"):
+        raise ValueError("wrong framework")
     unavailable = data.get("unavailable")
     if (data.get("revision") != expected_sha or data.get("target_device") != device
             or data.get("device") != device or device not in CAPABILITIES
@@ -196,7 +205,7 @@ def verify_report(data, expected_sha, device, declared=None):
         raise ValueError("inconsistent node records")
     if not any(n["phases"] == PASSED and covers(n, CAPABILITIES[device]) for n in nodes.values()):
         raise ValueError(f"no passing test for {CAPABILITIES[device]}")
-    required = training_nodes(device, nodes)
+    required = {} if framework == "jax" else training_nodes(device, nodes)
     if not all(required.values()) or not exact_fields(data.get("required_nodes"), required):
         raise ValueError("missing, misbound or incomplete training nodes")
 
@@ -284,8 +293,8 @@ class Audit:
         return node_counts(self.tests)
 
 
-def run(device, data, *, require_training=True):
-    definitions = inventory()
+def run(device, data, *, framework="all", require_training=True):
+    definitions = inventory(framework=framework)
     os.environ["JAX_PLATFORMS"] = "cpu"
     os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
     import pytest
@@ -321,14 +330,17 @@ def run(device, data, *, require_training=True):
     if jax.default_backend() != "cpu" or float(jax.jit(lambda x: x + 1)(1.0)) != 2:
         raise RuntimeError("JAX CPU execution failed")
 
-    return run_suite(device, unavailable, data, definitions=definitions, require_training=require_training)
+    return run_suite(device, unavailable, data, definitions=definitions, framework=framework,
+                     require_training=require_training)
 
 
-def run_suite(device, unavailable, data, *, definitions=None, require_training=True):
-    audit = Audit(unavailable, definitions or inventory())
-    run_pytest(audit, data, device, ["tests"])
+def run_suite(device, unavailable, data, *, definitions=None, framework="all", require_training=True):
+    audit = Audit(unavailable, definitions or inventory(framework=framework))
+    args = ["tests"] if framework == "all" else sorted(audit.files)
+    run_pytest(audit, data, device, args)
     data["tests"] = audit.tests
-    data["required_nodes"] = training_nodes(device, audit.tests) if require_training else {}
+    data["required_nodes"] = (training_nodes(device, audit.tests)
+                              if require_training and framework != "jax" else {})
     for node, verified in data["required_nodes"].items():
         if not verified:
             audit.errors.append(f"required training node missing, misbound or incomplete: {node}")
@@ -352,29 +364,39 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--allow-missing-training-nodes", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("device", choices=["cpu", "mps", "cuda"])
+    parser.add_argument("--framework", choices=("all", "torch", "jax"), default="all",
+                        help="CPU file partition (both frameworks required for parity tests)")
     parser.add_argument("--archive-dir", type=Path, default=Path("target/required-archive"))
     parser.add_argument("--verify-report", type=Path)
     parser.add_argument("--expected-sha")
     args = parser.parse_args()
     device = args.device
+    framework = args.framework
+    if framework != "all" and device != "cpu":
+        parser.error("--framework torch/jax requires cpu")
     if args.verify_report:
         if not args.expected_sha:
             parser.error("--verify-report requires --expected-sha")
         try:
-            verify_report(json.loads(args.verify_report.read_text()), args.expected_sha, device, inventory()[1])
+            verify_report(json.loads(args.verify_report.read_text()), args.expected_sha, device,
+                          inventory(framework=framework)[1], framework=framework)
         except ValueError as exc:
             parser.error(str(exc))
         return 0
-    path = Path(f"target/required-{device}.json")
+    label = device if framework == "all" else f"{device}-{framework}"
+    path = Path(f"target/required-{label}.json")
     data = provenance()
+    if framework != "all":
+        data["framework"] = framework
     data.update(device=device, target_device=device, python=sys.version, platform=platform.platform(),
                 revision=data["git_sha"], exit=1)
-    archive = args.archive_dir / (report_id(data, device) + ".json")
+    archive = args.archive_dir / (report_id(data, label) + ".json")
     for output_path in (path, archive):
         check_report_path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        data["exit"] = run(device, data, require_training=not args.allow_missing_training_nodes)
+        data["exit"] = run(device, data, framework=framework,
+                           require_training=not args.allow_missing_training_nodes)
     except Exception as exc:
         data["error"] = repr(exc)
         raise

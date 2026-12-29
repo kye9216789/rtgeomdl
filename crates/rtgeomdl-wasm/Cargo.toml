@@ -1,6 +1,6 @@
 [package]
 name = "rtgeomdl-wasm"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 rust-version = "1.86"
 license = "MIT"

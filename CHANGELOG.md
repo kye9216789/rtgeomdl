@@ -2,6 +2,14 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.5.6] - 2026-12-30
+
+### Added
+- `rtgeomdl-wasm` adds surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` now evaluates derivatives and curvature in batches and on grids.
+
+### Changed
+- CI runs Rust and Python on one macOS runner and tests PyTorch and JAX in parallel on Linux. The release workflow audits and packages the crates without repeating the full CI run.
+
 ## [0.5.5] - 2026-12-29
 
 ### Added

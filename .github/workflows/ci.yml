@@ -23,12 +23,8 @@ jobs:
       - run: cargo +1.86.0 check -p rtgeomdl-py --features pyo3/extension-module
 
   rust:
-    name: Rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Rust (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -76,8 +72,9 @@ jobs:
         run: cargo test -p rtgeomdl-core --no-default-features --features diff
       - name: Cargo test (parallel only)
         run: cargo test -p rtgeomdl-core --no-default-features --features parallel
-      - name: Cargo test
-        run: cargo test -p rtgeomdl-core
+      - run: cargo test --workspace
+      - run: cargo test -p rtgeomdl-core
+      - run: cargo test -p rtgeomdl-core --test public_api_snapshot
       - name: Replay valid fuzz cases against independent references
         if: runner.os == 'Linux'
         run: cargo test --manifest-path fuzz/Cargo.toml --lib
@@ -134,20 +131,15 @@ jobs:
         run: cargo package -p rtgeomdl-basis -p rtgeomdl-core
 
   python:
-    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.12"]
+    name: Python 3.12 (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           enable-cache: true
       - name: Sync environment
         run: uv sync --locked --no-install-project --extra dev
@@ -158,8 +150,70 @@ jobs:
       - name: Run pytest
         run: uv run --no-sync pytest -v
 
-  python-ml:
-    name: Differentiable Bridges (PyTorch + JAX, Python 3.12, ubuntu-latest)
+  macos:
+    name: macOS (Rust + Python 3.12, macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check public source invariants (see check_source.py for scope)
+        run: python3 scripts/check_source.py
+      - name: Cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p rtgeomdl-basis --no-default-features --all-targets -- -D warnings
+      - run: cargo clippy -p rtgeomdl-basis --features exact-recovery --all-targets -- -D warnings
+      - run: cargo clippy -p rtgeomdl-basis --all-features --all-targets -- -D warnings
+      - name: Document scalar basis
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps -p rtgeomdl-basis --all-features
+      - run: cargo test -p rtgeomdl-basis --no-default-features
+      - run: cargo test -p rtgeomdl-basis --features exact-recovery
+      - run: cargo test -p rtgeomdl-basis --all-features
+      - run: cargo test -p rtgeomdl-basis --no-default-features --test alloc_count -- --test-threads=1
+      - run: cargo test -p rtgeomdl-basis --features exact-recovery --test alloc_count -- --test-threads=1
+      - name: Cargo check extension-module
+        run: cargo check -p rtgeomdl-py --features pyo3/extension-module
+      - name: Cargo doc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps -p rtgeomdl-core
+      - name: Cargo clippy (no-default-features)
+        run: cargo clippy -p rtgeomdl-core --no-default-features --all-targets -- -D warnings
+      - name: Cargo clippy (diff only)
+        run: cargo clippy -p rtgeomdl-core --no-default-features --features diff --all-targets -- -D warnings
+      - name: Cargo clippy (parallel only)
+        run: cargo clippy -p rtgeomdl-core --no-default-features --features parallel --all-targets -- -D warnings
+      - name: Cargo test (no-default-features)
+        run: cargo test -p rtgeomdl-core --no-default-features
+      - name: Cargo test (diff only)
+        run: cargo test -p rtgeomdl-core --no-default-features --features diff
+      - name: Cargo test (parallel only)
+        run: cargo test -p rtgeomdl-core --no-default-features --features parallel
+      - run: cargo test --workspace
+      - run: cargo test -p rtgeomdl-core
+      - run: cargo test -p rtgeomdl-core --test public_api_snapshot
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Sync environment
+        run: uv sync --locked --no-install-project --extra dev
+      - name: Build release extension
+        run: uv run --no-sync maturin develop --release
+      - name: Check required CI and release dependencies
+        run: uv run --no-sync python scripts/check_workflows.py
+      - name: Run pytest
+        run: uv run --no-sync pytest -v
+
+  python-torch:
+    name: PyTorch Bridge (Python 3.12, ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -182,10 +236,38 @@ jobs:
       - name: Verify isolated CPU full-graph forward and backward
         run: uv run --no-sync python -I scripts/verify_device.py cpu
       - name: Require recursive CPU suite
-        run: uv run --no-sync python scripts/require_tests.py cpu
+        run: uv run --no-sync python scripts/require_tests.py cpu --framework torch
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: required-cpu-results
-          path: target/required-cpu.json
+          name: required-cpu-torch-results
+          path: target/required-cpu-torch.json
+          if-no-files-found: error
+
+  python-jax:
+    name: JAX Bridge (Python 3.12, ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Create venv and install CPU PyTorch + JAX
+        run: |
+          uv venv --clear --python 3.12
+          uv sync --locked --no-install-project --extra dev
+          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
+          uv pip install "jax[cpu]>=0.4.38"
+      - name: Build release extension
+        run: uv run --no-sync maturin develop --release
+      - name: Require recursive CPU suite
+        run: uv run --no-sync python scripts/require_tests.py cpu --framework jax
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: required-cpu-jax-results
+          path: target/required-cpu-jax.json
           if-no-files-found: error

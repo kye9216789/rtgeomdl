@@ -9,7 +9,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1] / ".github/workflows"
 PUBLISHERS = ("publish-pypi", "publish-crates", "github-release")
-GATES = ("ci", "docs", "linux", "macos", "sdist", "wasm")
+CI_JOBS = ("msrv", "rust", "audit", "python", "macos", "python-torch", "python-jax", "wasm")
+GATES = ("audit", "docs", "linux", "macos", "sdist", "wasm")
 ML = "uv run --no-sync python scripts/require_tests.py cpu"
 BUILD = "uv run --no-sync maturin develop --release"
 
@@ -143,47 +144,18 @@ def check_downloads(job, wasm_path=None):
     require([s.get("with") for s in downloads] == expected, "unexpected release downloads")
 
 
-def check(ci, release):
-    # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
-    events = ci.get("on", ci.get(True, {}))
-    require("workflow_call" in events, "CI must be reusable")
-    require("pull_request" in events and events["pull_request"] in (None, {}),
-            "CI must run on unfiltered pull requests")
-    require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
-    jobs = ci["jobs"]
-    require(not any(publishes(job) for job in jobs.values()), "CI cannot publish")
-    for name in ("msrv", "rust", "audit", "python", "python-ml", "wasm"):
-        blocking(jobs[name], name)
-        require("needs" not in jobs[name], f"unexpected prerequisite for {name}")
-    for name in ("rust", "python"):
-        require(jobs[name]["runs-on"] == "${{ matrix.os }}", f"{name} must run on matrix.os")
-        matrix = jobs[name]["strategy"]["matrix"]
-        require({"ubuntu-latest", "macos-latest"} <= set(matrix["os"]) and "exclude" not in matrix,
-                f"incomplete {name} matrix")
-    require("3.12" in jobs["python"]["strategy"]["matrix"]["python-version"], "missing CPython")
-    msrv = jobs["msrv"]
-    require(msrv["runs-on"] == "ubuntu-latest", "unexpected MSRV runner")
-    action(msrv, "actions/checkout")
-    action(msrv, "dtolnay/rust-toolchain")
-    require(any(step.get("uses") == "dtolnay/rust-toolchain@1.86.0" for step in msrv["steps"]),
-            "missing Rust 1.86.0")
-    command(msrv, "cargo +1.86.0 check -p rtgeomdl-core")
-    command(msrv, "cargo +1.86.0 check -p rtgeomdl-core --no-default-features")
-    command(msrv, "cargo +1.86.0 check -p rtgeomdl-py --features pyo3/extension-module")
-    rust = jobs["rust"]
+def check_rust(rust):
+    require(action(rust, "dtolnay/rust-toolchain").get("components") == "clippy", "missing clippy")
+    command(rust, "cargo test --workspace")
+    command(rust, "cargo test -p rtgeomdl-core --test public_api_snapshot")
     basis_modes = ("--no-default-features", "--features exact-recovery")
     for flags in basis_modes:
-        command(msrv, f"cargo +1.86.0 check -p rtgeomdl-basis {flags}")
         command(rust, f"cargo test -p rtgeomdl-basis {flags} --test alloc_count -- --test-threads=1")
     for flags in (*basis_modes, "--all-features"):
         command(rust, f"cargo test -p rtgeomdl-basis {flags}")
         command(rust, f"cargo clippy -p rtgeomdl-basis {flags} --all-targets -- -D warnings")
     basis_doc = command(rust, "cargo doc --no-deps -p rtgeomdl-basis --all-features")
     require(basis_doc.get("env", {}).get("RUSTDOCFLAGS") == "-D warnings", "basis rustdoc warnings")
-    install = command(rust, "rustup target add wasm32-unknown-unknown", "runner.os == 'Linux'")
-    wasm = command(rust, "cargo check -p rtgeomdl-basis --no-default-features --target wasm32-unknown-unknown",
-                   "runner.os == 'Linux'")
-    require(rust["steps"].index(install) < rust["steps"].index(wasm), "install wasm before check")
     for flags in ("", " --no-default-features", " --no-default-features --features diff",
                   " --no-default-features --features parallel"):
         command(rust, "cargo test -p rtgeomdl-core" + flags)
@@ -194,6 +166,45 @@ def check(ci, release):
         command(rust, f"cargo clippy -p rtgeomdl-core --no-default-features{flags} --all-targets -- -D warnings")
     doc = command(rust, "cargo doc --no-deps -p rtgeomdl-core")
     require(doc.get("env", {}).get("RUSTDOCFLAGS") == "-D warnings", "rustdoc warnings")
+
+
+def check(ci, release):
+    # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
+    events = ci.get("on", ci.get(True, {}))
+    require("workflow_call" in events, "CI must be reusable")
+    require("pull_request" in events and events["pull_request"] in (None, {}),
+            "CI must run on unfiltered pull requests")
+    require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
+    jobs = ci["jobs"]
+    require(not any(publishes(job) for job in jobs.values()), "CI cannot publish")
+    require(set(jobs) == set(CI_JOBS), "unexpected CI job graph")
+    for name in CI_JOBS:
+        job = jobs[name]
+        blocking(job, name)
+        require("needs" not in job and "strategy" not in job, f"{name} must run once independently")
+        runner = "macos-latest" if name == "macos" else "ubuntu-latest"
+        require(job["runs-on"] == runner, f"wrong runner for {name}")
+        action(job, "actions/checkout")
+        if name in ("python", "macos", "python-torch", "python-jax"):
+            require(action(job, "astral-sh/setup-uv").get("python-version") == "3.12", "missing CPython")
+    msrv = jobs["msrv"]
+    require(msrv["runs-on"] == "ubuntu-latest", "unexpected MSRV runner")
+    action(msrv, "actions/checkout")
+    action(msrv, "dtolnay/rust-toolchain")
+    require(any(step.get("uses") == "dtolnay/rust-toolchain@1.86.0" for step in msrv["steps"]),
+            "missing Rust 1.86.0")
+    command(msrv, "cargo +1.86.0 check -p rtgeomdl-core")
+    command(msrv, "cargo +1.86.0 check -p rtgeomdl-core --no-default-features")
+    command(msrv, "cargo +1.86.0 check -p rtgeomdl-py --features pyo3/extension-module")
+    for flags in ("--no-default-features", "--features exact-recovery"):
+        command(msrv, f"cargo +1.86.0 check -p rtgeomdl-basis {flags}")
+    rust = jobs["rust"]
+    check_rust(rust)
+    check_rust(jobs["macos"])
+    install = command(rust, "rustup target add wasm32-unknown-unknown", "runner.os == 'Linux'")
+    wasm = command(rust, "cargo check -p rtgeomdl-basis --no-default-features --target wasm32-unknown-unknown",
+                   "runner.os == 'Linux'")
+    require(rust["steps"].index(install) < rust["steps"].index(wasm), "install wasm before check")
     require(action(jobs["audit"], "EmbarkStudios/cargo-deny-action").get("arguments") == "--all-features",
             "cargo deny features")
     command(rust, "cargo test --manifest-path fuzz/Cargo.toml --lib", "runner.os == 'Linux'")
@@ -206,31 +217,48 @@ def check(ci, release):
     package = command(audit, "cargo package -p rtgeomdl-basis -p rtgeomdl-core")
     require(any(step.get("uses") == "dtolnay/rust-toolchain@1.90.0"
                 for step in audit["steps"][:audit["steps"].index(package)]), "package with Rust 1.90.0")
-    command(jobs["python"], BUILD)
-    command(jobs["python"], "uv run --no-sync pytest -v")
-    command(jobs["python"], "uv run --no-sync python scripts/check_workflows.py")
-    ml = jobs["python-ml"]
-    command(ml, '''uv venv --clear --python 3.12
+    for name in ("python", "macos"):
+        command(jobs[name], "uv sync --locked --no-install-project --extra dev")
+        command(jobs[name], BUILD)
+        command(jobs[name], "uv run --no-sync pytest -v")
+        command(jobs[name], "uv run --no-sync python scripts/check_workflows.py")
+    for framework in ("torch", "jax"):
+        ml = jobs[f"python-{framework}"]
+        command(ml, '''uv venv --clear --python 3.12
 uv sync --locked --no-install-project --extra dev
 uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
 uv pip install "jax[cpu]>=0.4.38"''')
-    for step in (BUILD, "uv run --no-sync python scripts/check_required_runner.py",
-                 "uv run --no-sync python -I scripts/verify_device.py cpu", ML):
-        command(ml, step)
-
-    report = action(ml, "actions/upload-artifact", "always()")
-    require(report.get("path") == "target/required-cpu.json"
-            and report.get("if-no-files-found") == "error", "required CPU report must be retained")
+        command(ml, BUILD)
+        command(ml, f"{ML} --framework {framework}")
+        report = action(ml, "actions/upload-artifact", "always()")
+        require(report == {"name": f"required-cpu-{framework}-results",
+                           "path": f"target/required-cpu-{framework}.json",
+                           "if-no-files-found": "error"}, "required CPU report must be retained")
+    command(jobs["python-torch"], "uv run --no-sync python scripts/check_required_runner.py")
+    command(jobs["python-torch"], "uv run --no-sync python -I scripts/verify_device.py cpu")
 
     jobs = release["jobs"]
     for name in (*GATES, "verify"):
         blocking(jobs[name], name)
         if name != "verify":
             require("needs" not in jobs[name], f"unexpected prerequisite for {name}")
-    require(jobs["ci"]["uses"] == "./.github/workflows/ci.yml", "wrong reusable CI")
+    require(not any(job.get("uses") == "./.github/workflows/ci.yml" for job in jobs.values()),
+            "release must not duplicate CI")
+    audit = jobs["audit"]
+    require(audit["runs-on"] == "ubuntu-latest", "wrong audit runner")
+    action(audit, "actions/checkout")
+    action(audit, "dtolnay/rust-toolchain")
+    action(audit, "taiki-e/install-action")
+    for use in ("dtolnay/rust-toolchain@1.90.0", "taiki-e/install-action@cargo-deny"):
+        require(any(step.get("uses") == use for step in audit["steps"]), f"missing {use}")
+    for line in ("cargo deny --all-features check", "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check",
+                 "cargo package -p rtgeomdl-basis -p rtgeomdl-core"):
+        require(command(audit, line).get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0",
+                "wrong release audit toolchain")
     command(jobs["docs"], "uv run --no-sync mkdocs build --strict")
     for name in ("linux", "macos", "sdist"):
         settings = action(jobs[name], "PyO3/maturin-action")
+        require(settings.get("rust-toolchain") == "1.90.0", f"wrong Maturin toolchain for {name}")
         require(settings.get("command", "build") == ("sdist" if name == "sdist" else "build"),
                 f"wrong build mode for {name}")
         action(jobs[name], "actions/upload-artifact")
@@ -248,7 +276,7 @@ uv pip install "jax[cpu]>=0.4.38"''')
     check_wasm(jobs["wasm"], release=True)
     verify = jobs["verify"]
     check_downloads(verify, "wasm-dist")
-    require(set(GATES) <= set(verify.get("needs", [])), "missing verification dependency")
+    require(verify.get("needs") == list(GATES), "missing verification dependency")
     command(verify, "python -m pip wheel --no-deps --no-cache-dir --wheel-dir rebuilt dist/*.tar.gz")
     command(verify, '''args=()
 if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -320,19 +348,12 @@ class WorkflowTests(unittest.TestCase):
                     events["pull_request"] = trigger
                 with self.assertRaises(ValueError):
                     check(ci, self.release)
-        for runner in ("macos-latest", "ubuntu-latest", "${{ matrix.other }}"):
+        for runner in ("macos-latest", "${{ matrix.other }}"):
             with self.subTest(runner=runner):
                 ci = deepcopy(self.ci)
                 ci["jobs"]["rust"]["runs-on"] = runner
                 with self.assertRaises(ValueError):
                     check(ci, self.release)
-        for missing in ("ubuntu-latest", "macos-latest"):
-            with self.subTest(missing=missing):
-                ci = deepcopy(self.ci)
-                ci["jobs"]["rust"]["strategy"]["matrix"]["os"].remove(missing)
-                with self.assertRaises(ValueError):
-                    check(ci, self.release)
-
     def test_additional_publishers(self):
         for name in PUBLISHERS:
             with self.subTest(publisher=name):
@@ -353,7 +374,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_required_report(self):
         ci = deepcopy(self.ci)
-        report = action(ci["jobs"]["python-ml"], "actions/upload-artifact", "always()")
+        report = action(ci["jobs"]["python-torch"], "actions/upload-artifact", "always()")
         report["if-no-files-found"] = "ignore"
         with self.assertRaises(ValueError):
             check(ci, self.release)
@@ -363,13 +384,13 @@ class WorkflowTests(unittest.TestCase):
                         {"if": "false"}, {"continue-on-error": True}, {"shell": "echo {0}"}):
             with self.subTest(changes=changes):
                 ci = deepcopy(self.ci)
-                step = next(s for s in ci["jobs"]["python-ml"]["steps"] if s.get("run") == ML)
+                step = next(s for s in ci["jobs"]["python-torch"]["steps"] if s.get("run") == ML + " --framework torch")
                 step.update(changes)
                 with self.assertRaises(ValueError):
                     check(ci, self.release)
 
     def test_jobs_cannot_skip_or_swallow_failures(self):
-        for original, names in ((self.ci, ("msrv", "rust", "audit", "python", "python-ml", "wasm")),
+        for original, names in ((self.ci, CI_JOBS),
                                 (self.release, (*GATES, "verify", *PUBLISHERS))):
             for name in names:
                 for changes in ({"if": "always()"}, {"continue-on-error": True}):
@@ -388,11 +409,11 @@ class WorkflowTests(unittest.TestCase):
                            ("msrv", "extension-module"), ("msrv", "rtgeomdl-basis --features exact-recovery"),
                            ("rust", "cargo test -p rtgeomdl-basis --all-features"),
                            ("rust", "--test alloc_count"), ("rust", "rustup target add"),
-                           ("rust", "--target wasm32"), ("audit", "cargo package"), ("python-ml", ML)):
+                           ("rust", "--target wasm32"), ("audit", "cargo package"), ("python-torch", ML)):
             for remove in (True, False):
                 with self.subTest(name=name, text=text, remove=remove):
                     ci, release = deepcopy((self.ci, self.release))
-                    steps = (ci if name in ci["jobs"] else release)["jobs"][name]["steps"]
+                    steps = (ci if name in ci["jobs"] and name != "macos" else release)["jobs"][name]["steps"]
                     step = next(s for s in steps if text in s.get("run", ""))
                     if remove:
                         steps.remove(step)

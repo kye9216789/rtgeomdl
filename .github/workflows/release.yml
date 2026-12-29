@@ -10,8 +10,21 @@ permissions:
   contents: read
 
 jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny --all-features check
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+      - run: cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+      - run: cargo package -p rtgeomdl-basis -p rtgeomdl-core
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
 
   docs:
     runs-on: ubuntu-latest
@@ -151,7 +164,7 @@ jobs:
           if-no-files-found: error
 
   verify:
-    needs: [ci, docs, linux, macos, sdist, wasm]
+    needs: [audit, docs, linux, macos, sdist, wasm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

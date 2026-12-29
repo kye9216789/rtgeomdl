@@ -86,9 +86,16 @@ dependencies and extension. Collection alone does not require a CUDA device.
 Reports record revision, dirty state, extension hash, versions and per-node
 outcomes. Executed counts include call-phase skips. Use `phase_counts.call.passed`
 for passing calls. Failed counts include setup and teardown failures.
-Collection errors are separate. CI uploads the CPU report even on test failure.
-Release verification depends on reusable CI, strict docs, Linux and macOS
-wheels and the sdist rebuild. All three publication jobs require verification.
+Collection errors are separate. CI uploads each CPU report even on failure.
+The CPU runner defaults to `--framework all`. CI runs files whose stem contains
+a `jax` token with `--framework jax` and every other file, including encoder
+training, with `--framework torch`. Both jobs install both frameworks because
+each group includes mixed tests. Shard reports use `required-cpu-<framework>.json`
+and must be verified with the same flag. MPS and CUDA require the full suite.
+
+Tag a commit only after CI passes. Release verification depends on Cargo
+audits and packaging, strict docs, Linux and macOS wheels, the extracted
+WASM bundle and the sdist rebuild. All three publication jobs require verification.
 Nightly fuzz campaigns and device runs remain separate.
 
 Required runs reject inherited `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, configured
@@ -105,7 +112,7 @@ device results with CPU results.
 Run `uv run --no-sync python scripts/check_workflows.py` in the dev environment
 to check the reusable CI and release jobs and exercise negative mutations.
 The checker matches complete required commands and the supported conditions.
-It checks unfiltered PRs, matrix runner binding and the verification dependency
+It checks unfiltered PRs, runner binding and the verification dependency
 of release jobs using the PyPI or GitHub release actions or direct `cargo publish`
 lines. Extend the recognizer when introducing a different publication mechanism.
 Update it alongside intentional workflow changes. It does not execute Actions
