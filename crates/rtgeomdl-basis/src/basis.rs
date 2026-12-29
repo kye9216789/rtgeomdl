@@ -725,6 +725,24 @@ fn basis_stride(degree: usize) -> Result<usize, BasisError> {
     degree.checked_add(1).ok_or(SIZE_OVERFLOW)
 }
 
+fn checked_span_recip_len_with_limit(degree: usize, max_bytes: usize) -> Result<usize, BasisError> {
+    let stride = basis_stride(degree)?;
+    let len = if degree & 1 == 0 {
+        (degree / 2).checked_mul(stride)
+    } else {
+        degree.checked_mul(stride / 2)
+    };
+    len.filter(|n| {
+        n.checked_mul(size_of::<f64>())
+            .is_some_and(|bytes| bytes <= max_bytes)
+    })
+    .ok_or(SIZE_OVERFLOW)
+}
+
+fn checked_span_recip_len(degree: usize) -> Result<usize, BasisError> {
+    checked_span_recip_len_with_limit(degree, isize::MAX as usize)
+}
+
 fn validate_span(span: usize, degree: usize, knots: &[f64]) -> Result<(), BasisError> {
     if span < degree
         || span
@@ -760,6 +778,7 @@ pub fn basis_funs_into(
     left: &mut [f64],
     right: &mut [f64],
 ) -> Result<(), BasisError> {
+    checked_span_recip_len(degree)?;
     let required = basis_stride(degree)?;
     if basis.len() < required {
         return Err(BasisError::OutputBufferMismatch {
@@ -793,6 +812,7 @@ pub fn basis_funs(
     knots: &[f64],
 ) -> Result<Vec<f64>, BasisError> {
     validate_span(span, degree, knots)?;
+    checked_span_recip_len(degree)?;
     let len = basis_stride(degree)?;
     let mut basis = vec![0.0; len];
     let mut left = vec![0.0; len];
@@ -935,6 +955,7 @@ impl<'a> BasisWorkspace<'a> {
             });
         }
         validate_basis_knots(knots, degree)?;
+        checked_span_recip_len(degree)?;
         derivative_len(degree, degree)?;
         for run in knots.chunk_by(|a, b| a == b) {
             if run.len() > degree + 1 {
@@ -2116,6 +2137,9 @@ pub fn basis_matrix_csr(
 ) -> Result<CsrMatrix, BasisError> {
     let ncols = validate_basis_knots(knots, degree)?;
     let jet_len = derivative_len(degree, deriv_order)?;
+    if deriv_order == 0 {
+        checked_span_recip_len(degree)?;
+    }
     let n = ncols - 1;
     let u_min = knots[degree];
     let u_max = knots[ncols];
@@ -2879,6 +2903,38 @@ mod tests {
                 check(&valid, bad);
             }
         }
+    }
+
+    #[test]
+    fn reciprocal_table_address_limits() {
+        let limit = i32::MAX as usize;
+        for degree in [0, 3, 23169] {
+            assert_eq!(
+                checked_span_recip_len_with_limit(degree, limit),
+                Ok(degree * (degree + 1) / 2)
+            );
+        }
+        for degree in [23170, 65536, usize::MAX / 2, usize::MAX] {
+            assert!(matches!(
+                checked_span_recip_len_with_limit(degree, limit),
+                Err(BasisError::InvalidRange { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn reciprocal_table_overflow_preserves_buffers() {
+        let degree = usize::MAX / 2;
+        let mut basis = [1.; 4];
+        let mut left = [2.; 4];
+        let mut right = [3.; 4];
+        assert!(matches!(
+            basis_funs_into(degree, 0.5, degree, &[], &mut basis, &mut left, &mut right),
+            Err(BasisError::InvalidRange { .. })
+        ));
+        assert_eq!(basis, [1.; 4]);
+        assert_eq!(left, [2.; 4]);
+        assert_eq!(right, [3.; 4]);
     }
 
     #[test]
