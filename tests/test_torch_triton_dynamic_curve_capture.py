@@ -42,7 +42,7 @@ def _audit(run, x, path, replay):
 @pytest.mark.cuda_graph
 @pytest.mark.requires_capability("cuda")
 @pytest.mark.skipif(not torch.cuda.is_available() or bool(torch.version.hip) or not fused._HAS_TRITON,
-                    reason="NVIDIA CUDA and Triton required")
+                    reason="CUDA with Triton unavailable")
 @pytest.mark.parametrize("bank", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_changed_inputs_and_calibrated_replay(tmp_path, bank, dtype):

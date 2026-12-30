@@ -10,7 +10,7 @@ from test_curve_queries import _homogeneous
 
 cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or bool(torch.version.hip) or not fused._HAS_TRITON,
-    reason="NVIDIA CUDA and Triton required",
+    reason="CUDA with Triton unavailable",
 )
 devices = ["cpu", pytest.param("cuda", marks=cuda)]
 
@@ -97,6 +97,7 @@ def test_fake_and_registered_second_pullback(monkeypatch, rat):
 
 
 @cuda
+@pytest.mark.requires_capability("cuda")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("rat", [False, True])
 @pytest.mark.parametrize("per_curve", [False, True])
@@ -179,6 +180,7 @@ def test_invalid_rows_and_repeated_endpoint(device):
 
 
 @cuda
+@pytest.mark.requires_capability("cuda")
 def test_deterministic_collision_owners():
     x, pts, w, knots, *_ = _case("cuda", torch.double, True, True)
     x = x.detach().repeat(23, 1, 1).requires_grad_()
