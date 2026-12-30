@@ -8,8 +8,7 @@ Pure-Rust NURBS curve and tensor-product surface engine with Python/NumPy bindin
 
 ## Installation
 
-**This guide covers rtgeomdl 0.6.0.** From the repository
-root with Python 3.12 and Rust installed, run `python -m pip install .` or
+From the repository root with standard CPython 3.10–3.13 and Rust installed, run `python -m pip install .` or
 `python -m pip install ".[torch]"` for optimization. For Rust, point a local
 path dependency at `crates/rtgeomdl-core`. The registry commands below
 install the latest compatible release.
@@ -44,14 +43,20 @@ The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search,
 
 === "Python"
 
-    !!! note "Supported Python Version and Platforms (`v0.5.x`)"
-        `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels target **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
+    !!! note "Python and platforms"
+        The next release targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
 
     ```bash
     pip install rtgeomdl
     ```
 
-    Install optional extras as needed:
+    With uv, use `uv pip install rtgeomdl` in a virtual environment or add it to your project.
+
+    ```bash
+    uv add rtgeomdl
+    ```
+
+    The `[jax]` extra requires `scipy>=1.13`. Core and `[torch]` do not require SciPy. On Linux, `[jax-cuda12]` supports Python 3.10+ and `[jax-cuda13]` requires Python 3.11+. Selecting `[jax-cuda13]` on Python 3.10 installs no extra dependencies.
 
     ```bash
     pip install "rtgeomdl[torch]"        # PyTorch >= 2.4 (CPU, CUDA, Apple MPS)

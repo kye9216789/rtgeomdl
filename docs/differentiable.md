@@ -25,7 +25,7 @@ in eager mode.
 ## Installation
 
 For the source APIs below, run `python -m pip install ".[torch]"` or
-`python -m pip install ".[jax]"` from the repository root with Python 3.12
+`python -m pip install ".[jax]"` from the repository root with standard CPython 3.10–3.13
 and Rust installed. The following commands install the latest compatible release.
 
 ```bash
@@ -34,6 +34,8 @@ pip install "rtgeomdl[jax]"          # JAX >= 0.4.38 (CPU; installs CPU-only jax
 pip install "rtgeomdl[jax-cuda12]"   # JAX >= 0.4.38 on Linux NVIDIA CUDA 12
 pip install "rtgeomdl[jax-cuda13]"   # JAX >= 0.8.0 on Linux NVIDIA CUDA 13
 ```
+
+The `[jax]` extra requires `scipy>=1.13`. Core and `[torch]` do not require SciPy. On Linux, `[jax-cuda12]` supports Python 3.10+ and `[jax-cuda13]` requires Python 3.11+. Selecting `[jax-cuda13]` on Python 3.10 installs no extra dependencies.
 
 Neither `torch` nor `jax` is a required dependency. The NumPy bindings include analytic VJP/JVP functions. Rust users need the `diff` feature, which is enabled by default.
 
@@ -202,7 +204,6 @@ Measured on **macOS arm64 M1 Pro** (`Python 3.12.9`, `PyTorch 2.16.0`, `JAX 0.12
 
 - **`RTGEOMDL-226`** (GPU rational surface batch fitting — nonlinear LM damping/retry not covered by fixed linear plans).
 - **`RTGEOMDL-228`** (GPU uniform tessellation — one-sided seam/break topology and readback costs require a consumer workload).
-- **`RTGEOMDL-142`** (post-release planning target for `cp310-abi3` / multi-Python wheels — `cp312` retained for `v0.5.0`).
 - **Metal kernel fusion for eager MPS projection** and **`optim` ALM/L-BFGS kernel-launch reduction** are post-release planning targets.
 
 #### Reproducible Device Gate Commands

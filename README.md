@@ -21,7 +21,7 @@
 
 <p>
   <img alt="Rust 1.86+" src="https://img.shields.io/badge/rust-1.86%2B-111827?style=flat-square&labelColor=1f2937">
-  <img alt="Python 3.12 (Linux | macOS)" src="https://img.shields.io/badge/python-3.12%20(Linux%20%7C%20macOS)-111827?style=flat-square&labelColor=1f2937">
+  <img alt="CPython 3.10–3.13 (Linux | macOS)" src="https://img.shields.io/badge/python-3.10%E2%80%933.13%20(Linux%20%7C%20macOS)-111827?style=flat-square&labelColor=1f2937">
   <img alt="forbid(unsafe_code)" src="https://img.shields.io/badge/core-forbid(unsafe__code)-111827?style=flat-square&labelColor=1f2937">
   <img alt="Linear Algebra: faer" src="https://img.shields.io/badge/linalg-faer%20(pure%20rust)-111827?style=flat-square&labelColor=1f2937">
 </p>
@@ -51,7 +51,7 @@
 
 ## Installation
 
-To build **rtgeomdl 0.6.0** from source, use Python 3.12
+To build the current checkout from source, use standard CPython 3.10–3.13
 and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
@@ -75,13 +75,23 @@ device eligibility, break-even tables, and residency guarantees.
 The unpinned registry commands below select the latest compatible release.
 
 > [!IMPORTANT]
-> **Supported Python & Platforms (`v0.5.x`):** `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels target **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**. Tested on macOS arm64 M1 Pro (Python `3.12.9`, PyTorch `2.16.0`, JAX `0.12.1`) and Linux RTX 4090 (Python `3.12.3`, PyTorch `2.16.0+cu132`, Triton `3.9.0`, JAX `0.12.1`, driver `610.88`), plus isolated floor smokes at `torch 2.4.0` and `jax 0.4.38`.
+> **Python and platforms.** The next release targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
+
+Previous benchmarks ran on macOS arm64 M1 Pro (Python `3.12.9`, PyTorch `2.16.0`, JAX `0.12.1`) and Linux RTX 4090 (Python `3.12.3`, PyTorch `2.16.0+cu132`, Triton `3.9.0`, JAX `0.12.1`, driver `610.88`), plus isolated floor smokes at `torch 2.4.0` and `jax 0.4.38`.
 
 ### Python
 
 ```bash
 pip install rtgeomdl
 ```
+
+With uv, use `uv pip install rtgeomdl` in a virtual environment or add it to your project.
+
+```bash
+uv add rtgeomdl
+```
+
+The `[jax]` extra requires `scipy>=1.13`. Core and `[torch]` do not require SciPy. On Linux, `[jax-cuda12]` supports Python 3.10+ and `[jax-cuda13]` requires Python 3.11+. Selecting `[jax-cuda13]` on Python 3.10 installs no extra dependencies.
 
 Install optional extras as needed:
 
@@ -365,7 +375,7 @@ flowchart LR
 
 ## Development and Verification
 
-Requires **Python 3.12 on Linux or macOS** (`requires-python = ">=3.12,<3.13"`):
+Development defaults to CPython 3.12. Set `UV_PYTHON` to select another supported minor on Linux or macOS.
 
 ```bash
 # 1. Sync virtual environment

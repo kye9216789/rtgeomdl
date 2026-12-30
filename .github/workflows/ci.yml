@@ -171,7 +171,13 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.90.0"
 
   python:
-    name: Python 3.12 (ubuntu-latest)
+    name: Python ${{ matrix.python }} (ubuntu-latest)
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     runs-on: >-
       ${{ fromJSON(
       github.repository == 'kye9216789/rtgeomdl' &&
@@ -187,7 +193,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           enable-cache: true
       - name: Sync environment
         run: uv sync --locked --no-install-project --extra dev
@@ -197,6 +203,22 @@ jobs:
         run: uv run --no-sync python scripts/check_workflows.py
       - name: Run pytest
         run: uv run --no-sync pytest -v
+      - name: Check fixed-basis transfers on older JAX
+        if: matrix.python == '3.10'
+        run: |
+          uv pip install --python .venv/bin/python "jax[cpu]==0.6.2"
+          uv run --no-sync pytest -v tests/test_jax_fixed_basis.py
+      - name: Build and audit one wheel for all supported interpreters
+        if: matrix.python == '3.12'
+        run: |
+          .venv/bin/maturin build --release --out dist -i .venv/bin/python
+          uvx --python 3.12 abi3audit --strict dist/*.whl
+          for minor in 3.10 3.11 3.12 3.13; do
+            envdir="$RUNNER_TEMP/wheel-$minor"
+            uv venv --python "$minor" "$envdir"
+            uv pip install --python "$envdir/bin/python" --only-binary=:all: dist/*-cp310-abi3-*.whl
+            "$envdir/bin/python" -I scripts/smoke_release.py
+          done
 
   macos:
     name: macOS (Rust + Python 3.12, macos-latest)

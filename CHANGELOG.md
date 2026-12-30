@@ -2,6 +2,11 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Expanded support to standard CPython 3.10–3.13 with one `cp310-abi3` wheel per Linux (including WSL2) and macOS target. The Linux `jax-cuda13` extra requires Python 3.11 or newer. CUDA 12 remains available on Python 3.10 (RTGEOMDL-142).
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
