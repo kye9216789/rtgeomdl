@@ -62,22 +62,33 @@ def _integrate(start, increments, cat, cumsum):
     return cat((start, start + cumsum(increments, -2)), -2)
 
 
-def monotone_control_points(
+def _monotone(
     theta, *, decreasing=False, min_step=0.0, softplus, cat, cumsum
 ):
     steps = softplus(theta[..., 1:, :]) + min_step
     return _integrate(theta[..., :1, :], -steps if decreasing else steps, cat, cumsum)
 
 
-def bounded_control_points(theta, low, high, *, sigmoid, where):
-    return _interpolate(sigmoid(theta), low, high, where)
+def monotone_control_points(theta, *, xp, **kwargs):
+    valid = xp.isfinite(theta)
+    result = _monotone(xp.where(valid, theta, 0.0), **kwargs)
+    return xp.where(valid, result, math.nan)
+
+
+def bounded_control_points(theta, low, high, *, sigmoid, xp):
+    valid = xp.isfinite(theta)
+    t = sigmoid(xp.where(valid, theta, 0.0))
+    return xp.where(valid, _interpolate(t, low, high, xp.where), math.nan)
 
 
 def convex_control_points(
-    theta, knots, degree, *, concave=False, softplus, cat, cumsum
+    theta, knots, degree, *, concave=False, softplus, cat, cumsum, xp
 ):
-    v = monotone_control_points(
+    valid = xp.isfinite(theta)
+    theta = xp.where(valid, theta, 0.0)
+    v = _monotone(
         theta[..., 1:, :], decreasing=concave, softplus=softplus, cat=cat, cumsum=cumsum
     )
     widths = knots[..., degree + 1 : -1] - knots[..., 1 : -degree - 1]
-    return _integrate(theta[..., :1, :], v * (widths[..., None] / degree), cat, cumsum)
+    result = _integrate(theta[..., :1, :], v * (widths[..., None] / degree), cat, cumsum)
+    return xp.where(valid, result, math.nan)

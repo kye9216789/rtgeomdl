@@ -200,7 +200,7 @@ def _query_rows(
     rows = _rows(x, window, degree, order)
     if weights is not None:
         rows = math_rows.rational_rows(
-            rows, w, reduce_sum=jnp.sum, leibniz=_leibniz_derivs_jax
+            rows, w, xp=jnp, arange=jnp.arange, leibniz=_leibniz_derivs_jax
         )
     return columns, rows, valid
 

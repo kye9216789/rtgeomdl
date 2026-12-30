@@ -257,3 +257,37 @@ def test_compensated_midpoint_slope(device):
     dx, = torch.autograd.grad(y[..., 0, :].sum(), x)
     for actual in (y[..., 1, 0], dx):
         torch.testing.assert_close(actual, ref.expand_as(x), rtol=2.e-15, atol=0.)
+
+
+@pytest.mark.parametrize(
+    "device,dtype,exponent",
+    [
+        ("cpu", torch.float32, 26),
+        ("cpu", torch.float64, 55),
+        ("mps", torch.float32, 26),
+        pytest.param("cuda", torch.float32, 26, marks=cuda),
+        pytest.param("cuda", torch.float64, 55, marks=cuda),
+    ],
+)
+def test_dominant_rational_slope(device, dtype, exponent):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    h = 2.0 ** -exponent
+    u = torch.tensor([[h / 2]], dtype=dtype, device=device, requires_grad=True)
+    p = u.new_tensor([[0.0], [1.0]], requires_grad=True)
+    w = u.new_tensor([1.0, 1 / h], requires_grad=True)
+    k = u.new_tensor([0.0, 0.0, h, h])
+    if device == "cuda":
+        assert fused.supported(u, p, w, k, torch.ones_like(u, dtype=torch.bool), 1, 1)
+    slope = api.eval_curve_ders(u, p, k, 1, 1, w)[0, 0, 1, 0]
+    expected = 4 / (1 + h) ** 2
+    torch.testing.assert_close(slope, u.new_tensor(expected))
+    dp = torch.autograd.grad(slope, p, create_graph=True)[0]
+    torch.testing.assert_close(dp.flatten(), u.new_tensor([-expected, expected]))
+    assert dp.sum().item() == 0
+    du = torch.autograd.grad(dp[1, 0], u, retain_graph=True)[0]
+    expected_du = -4 * expected * (1 - h) / (h * (1 + h))
+    torch.testing.assert_close(du, torch.full_like(u, expected_du))
+    mixed = torch.autograd.grad(dp.sum(), (u, w))
+    for g in mixed:
+        torch.testing.assert_close(g, torch.zeros_like(g))

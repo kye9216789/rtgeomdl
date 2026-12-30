@@ -1393,3 +1393,50 @@ def test_resident_control_transforms():
     actual = jax.jit(bank)(x, points)
     expected = rtj.eval_curve(jax.nn.sigmoid(x), convex, plan, 2)
     np.testing.assert_allclose(actual, expected, atol=16 * np.finfo(x.dtype).eps)
+
+
+def test_resident_dominant_rational_slope():
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    h = 2.0 ** (-55 if jax.config.jax_enable_x64 else -26)
+    k = jnp.array([0, 0, h, h], dtype)
+    u = jnp.array([[h / 2]], dtype)
+    p = jnp.array([[0], [1]], dtype)
+    w = jnp.array([1, 1 / h], dtype)
+
+    def slope(points, x, weights):
+        return rtj.eval_curve_ders(x, points, k, 1, 1, weights)[0, 0, 1, 0]
+
+    value, dp = jax.jit(jax.value_and_grad(slope))(p, u, w)
+    expected = 4 / (1 + h) ** 2
+    np.testing.assert_allclose(value, expected)
+    np.testing.assert_allclose(dp.ravel(), [-expected, expected])
+    assert dp.sum() == 0
+    mixed = jax.jvp(jax.grad(slope), (p, u, w), (jnp.zeros_like(p), u, w))[1]
+    np.testing.assert_allclose(mixed.sum(), 0, atol=1e-6)
+    np.testing.assert_allclose(mixed[1, 0], -2 * expected * (1 - h) / (1 + h), rtol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["monotone", "bounded", "convex"])
+def test_resident_invalid_raw_pullback(kind):
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    k = jnp.array([0.0] * 3 + [1.0] * 3, dtype)
+    u = jnp.array([[0.4]], dtype)
+    transform = {
+        "monotone": rtj.monotone_control_points,
+        "bounded": lambda a: rtj.bounded_control_points(a, 0, 1),
+        "convex": lambda a: rtj.convex_control_points(a, k, 2),
+    }[kind]
+
+    def loss(raw):
+        y = rtj.eval_curve_bank(u, transform(raw), k, 2)
+        return y[0, 1, 0], y[0, 0, 0]
+
+    evaluate = jax.jit(jax.value_and_grad(loss, has_aux=True))
+    raw = jnp.zeros((2, 3, 1), dtype)
+    (reference, _), expected = evaluate(raw)
+    for bad in (jnp.nan, jnp.inf, -jnp.inf):
+        (value, invalid), grad = evaluate(raw.at[0, 2, 0].set(bad))
+        assert jnp.isnan(invalid)
+        np.testing.assert_array_equal(value, reference)
+        np.testing.assert_array_equal(grad, expected)
+        np.testing.assert_array_equal(grad[0], 0)

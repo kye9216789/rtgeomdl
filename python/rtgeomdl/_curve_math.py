@@ -54,7 +54,14 @@ def local_rows(x, window, degree, order, *, zero, cat, stack):
     return stack(rows, -2)
 
 
-def rational_rows(rows, weights, *, reduce_sum, leibniz):
+def rational_rows(rows, weights, *, xp, arange, leibniz):
     numerator = rows * weights[..., None, :]
-    denominator = reduce_sum(numerator, -1)
-    return leibniz(numerator, denominator, rows.shape[-2] - 1)
+    denominator = xp.sum(numerator, -1)
+    result = leibniz(numerator, denominator, rows.shape[-2] - 1)
+    if rows.shape[-2] == 1:
+        return result
+    anchor = xp.argmax(result[..., 0, :], -1)
+    dominant = arange(rows.shape[-1]) == anchor[..., None, None]
+    peers = xp.where(dominant, 0.0, result[..., 1:, :])
+    derivatives = xp.where(dominant, -xp.sum(peers, -1)[..., None], peers)
+    return xp.concatenate((result[..., :1, :], derivatives), -2)

@@ -438,3 +438,96 @@ def test_convex_checkpoint_requires_identical_knots():
     )
     with pytest.raises(ValueError, match="matching knots"):
         bank.load_state_dict(state)
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+@pytest.mark.parametrize("kind", ["monotone", "bounded", "convex", "logits"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_invalid_raw_pullback(device, kind, bad):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    transform = {
+        "monotone": api.MonotoneControlPoints(),
+        "bounded": api.BoundedControlPoints(0, 1),
+        "convex": api.ConvexControlPoints([0.0] * 3 + [1.0] * 3, 2),
+        "logits": None,
+    }[kind]
+    rational = kind == "logits"
+    degree = 1 if rational else 2
+    bank = api.NurbsCurveBank(
+        2, degree, degree + 1, 1, device=device, init="zeros",
+        rational=rational, learnable_weights=rational, parameterization=transform,
+    )
+    raw = bank.weight_logits if rational else bank.ctrlpts
+    if rational:
+        with torch.no_grad():
+            bank.ctrlpts[:, 1] = 1
+    u = raw.new_tensor([[0.4]])
+    reference = bank(u)[0, 1]
+    expected = torch.autograd.grad(reference.sum(), raw)[0]
+    with torch.no_grad():
+        raw[0, 0 if rational else 2] = bad
+    y = bank(u)
+    assert y[0, 0].isnan().all()
+    torch.testing.assert_close(y[0, 1], reference, rtol=0, atol=0)
+    grad = torch.autograd.grad(y[0, 1].sum(), raw)[0]
+    torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+    assert not grad[0].count_nonzero()
+
+
+@pytest.mark.parametrize("degree", [0, 1])
+def test_host_knots_preserve_topology(degree):
+    a = 2**53
+    values = [0, a, a + 1, 2 * a] if not degree else [0, 0, a, a + 1, 2 * a, 2 * a]
+    for knots in (values, np.array(values, np.int64), np.array(values, np.uint64)):
+        with pytest.raises(ValueError):
+            api.prepare_curve_knots(knots, degree, dtype=F64)
+    large = [0] * (degree + 1) + [2**63, 2**63 + 1] + [2**64 - 1] * (degree + 1)
+    with pytest.raises(ValueError):
+        api.prepare_curve_knots(large, degree, dtype=F64)
+    for dtype in (bool, complex, str):
+        knots = np.repeat(np.array([0, 1], dtype=dtype), degree + 1)
+        with pytest.raises(TypeError):
+            api.prepare_curve_knots(knots, degree, dtype=F64)
+    plan = api.prepare_curve_knots([0] * (degree + 1) + [1] * (degree + 1), degree, dtype=F64)
+    assert plan.K.dtype == F64
+
+
+@pytest.mark.parametrize("mode", ["jvp", "dual"])
+def test_active_knot_tangent(mode):
+    u = torch.tensor([[0.25]])
+    p = torch.tensor([[0.0], [1.0]])
+    functions = [
+        (1, lambda k: api.eval_curve(u, p, k, 1)),
+        (1, lambda k: api.eval_curve_ders(u, p, k, 1)),
+        (1, lambda k: api.eval_curve_bank(u, p[None], k, 1)),
+        (1, lambda k: api.prepare_curve_knots(k, 1, dtype=k.dtype).K),
+        (1, lambda k: api.bspline_basis(u, k, 1, format="dense")),
+        (0, lambda k: api.bspline_basis(u, k, 0, format="dense")),
+        (0, lambda k: api.prepare_curve_knots(k, 0, dtype=k.dtype).K),
+        (2, lambda k: api.ConvexControlPoints(k, 2).knots),
+    ]
+    for degree, fn in functions:
+        k = torch.tensor([0.0, 1.0]).repeat_interleave(degree + 1)
+        tangent = torch.ones_like(k)
+        with pytest.raises(ValueError, match="constant"):
+            if mode == "jvp":
+                torch.func.jvp(fn, (k,), (tangent,))
+            else:
+                with torch.autograd.forward_ad.dual_level():
+                    fn(torch.autograd.forward_ad.make_dual(k, tangent))
+
+
+def test_fixed_knots_transforms():
+    k = torch.tensor([0.0, 0.0, 1.0, 1.0])
+    args = torch.tensor([[0.25]]), torch.tensor([[0.0], [1.0]]), torch.ones(2)
+
+    def evaluate(x, p, w):
+        return api.eval_curve(x, p, k, 1, w)
+
+    value, tangent = torch.func.jvp(evaluate, args, tuple(map(torch.ones_like, args)))
+    torch.testing.assert_close(tangent, torch.full_like(value, 2.0))
+    compiled = torch.compile(evaluate, fullgraph=True, backend="aot_eager")
+    torch.testing.assert_close(compiled(*args), value)
+    batched = torch.vmap(lambda knots: api.eval_curve(*args[:2], knots, 1, args[2]))
+    torch.testing.assert_close(batched(k.expand(2, -1)), value.expand(2, *value.shape))

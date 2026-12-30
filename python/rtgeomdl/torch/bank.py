@@ -13,7 +13,9 @@ from ._dynamic_basis import _query_basis, _query_window
 from ._dynamic_curve import (
     PreparedCurveKnots,
     _check_tensor,
+    _host_knots,
     _knot_data,
+    _reject_knot_grad,
     _resident_curve,
 )
 from ._dynamic_curve import prepare_curve_knots as _prepare
@@ -28,13 +30,14 @@ def _basis_orders(degree, order=0):
 def _basis_data(k, degree, dtype):
     if degree:
         return _knot_data(k, degree, dtype)
-    if k.requires_grad or not k.ndim or k.shape[-1] < 2:
+    _reject_knot_grad(k)
+    if not k.ndim or k.shape[-1] < 2:
         raise ValueError("degree zero requires at least two constant knots")
     k = k.to(dtype)
     valid = torch.isfinite(k).all(-1) & (k[..., 1:] > k[..., :-1]).all(-1)
     last = torch.full(k.shape[:-1], k.shape[-1] - 2, dtype=torch.long, device=k.device)
     return (
-        torch.where(valid[..., None], k, torch.arange(k.shape[-1], device=k.device)),
+        torch.where(valid[..., None], k, torch.arange(k.shape[-1], dtype=dtype, device=k.device)),
         last,
         valid,
     )
@@ -47,7 +50,7 @@ def prepare_curve_knots(knots, degree, *, dtype, device=None):
     if dtype not in (torch.float32, torch.float64):
         raise TypeError("plan dtype must be float32 or float64")
     if not isinstance(knots, Tensor):
-        knots = torch.as_tensor(knots, dtype=torch.float64, device="cpu")
+        knots = _host_knots(knots)
     _check_tensor(knots, knots.device)
     k, last, valid = _basis_data(knots, degree, dtype)
     if not valid.all():
@@ -88,6 +91,7 @@ def _query_inputs(u, knots, degree, mode, *others):
         knots = prepare_curve_knots(knots, degree, dtype=dtype, device=u.device)
     if isinstance(knots, PreparedCurveKnots):
         k = knots.K
+        _reject_knot_grad(k)
         if knots.degree != degree or k.dtype != dtype or k.device != u.device:
             raise ValueError(
                 "knot plan degree, dtype and device must match the evaluation"
@@ -253,6 +257,7 @@ class MonotoneControlPoints(nn.Module):
             softplus=softplus,
             cat=torch.cat,
             cumsum=torch.cumsum,
+            xp=torch,
         ).to(theta.dtype)
 
 
@@ -268,7 +273,7 @@ class BoundedControlPoints(nn.Module):
         if max(abs(self.low), abs(self.high)) > torch.finfo(theta.dtype).max:
             raise ValueError("bounds must be representable")
         return transforms.bounded_control_points(
-            theta, self.low, self.high, sigmoid=torch.sigmoid, where=torch.where
+            theta, self.low, self.high, sigmoid=torch.sigmoid, xp=torch
         )
 
 
@@ -296,6 +301,7 @@ class ConvexControlPoints(_KnotModule):
 
     def forward(self, theta):
         _check_tensor(self.knots, theta.device)
+        _reject_knot_grad(self.knots)
         wide = _wide(theta)
         if theta.shape[-2] + self.degree + 1 != self.knots.shape[-1]:
             raise ValueError("control count does not match knots")
@@ -312,6 +318,7 @@ class ConvexControlPoints(_KnotModule):
             softplus=softplus,
             cat=torch.cat,
             cumsum=torch.cumsum,
+            xp=torch,
         ).to(theta.dtype)
 
 
@@ -419,8 +426,10 @@ class NurbsCurveBank(_KnotModule):
                 "external weights require a rational bank without owned logits"
             )
         if self.weight_logits is not None:
-            weights = (
-                softplus(self.weight_logits) + torch.finfo(self.weight_logits.dtype).eps
+            valid = torch.isfinite(self.weight_logits)
+            logits = torch.where(valid, self.weight_logits, 0.0)
+            weights = torch.where(
+                valid, softplus(logits) + torch.finfo(logits.dtype).eps, math.nan
             )
         elif self.rational and weights is None:
             weights = points.new_ones(self.shape[-2])

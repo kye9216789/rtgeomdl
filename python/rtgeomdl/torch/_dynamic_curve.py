@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from math import comb
+from numbers import Real
 
 import numpy as np
 import torch
@@ -244,9 +245,36 @@ def _check_tensor(t, device):
         raise TypeError("expected real floating tensors")
 
 
-def _knot_data(knots, degree, dtype):
-    if knots.requires_grad:
+def _host_knots(knots):
+    if isinstance(knots, (list, tuple)):
+        raw = np.asarray(knots, dtype=object)
+        if any(isinstance(v, bool) or not isinstance(v, Real) for v in raw.flat):
+            raise TypeError("expected real knots")
+    else:
+        raw = np.asarray(knots)
+        if raw.dtype.kind not in "iuf":
+            raise TypeError("expected real knots")
+    try:
+        converted = np.array(raw, dtype=np.float64)
+    except OverflowError as exc:
+        raise ValueError("unrepresentable knots") from exc
+    if raw.ndim and (
+        np.any(raw[..., 1:] < raw[..., :-1])
+        or not np.array_equal(
+            raw[..., 1:] > raw[..., :-1], converted[..., 1:] > converted[..., :-1]
+        )
+    ):
+        raise ValueError("unrepresentable knot spans")
+    return torch.from_numpy(converted)
+
+
+def _reject_knot_grad(knots):
+    if knots.requires_grad or torch.autograd.forward_ad.unpack_dual(knots).tangent is not None:
         raise ValueError("knots must be constant")
+
+
+def _knot_data(knots, degree, dtype):
+    _reject_knot_grad(knots)
     if not knots.ndim or knots.shape[-1] < 2 * degree + 2:
         raise ValueError("expected at least 2 * degree + 2 knots")
     k = knots.to(dtype)
@@ -270,7 +298,7 @@ def prepare_curve_knots(knots, degree, *, dtype, device=None):
     if isinstance(knots, Tensor):
         _check_tensor(knots, knots.device)
     else:
-        knots = torch.from_numpy(np.array(knots, dtype=np.float64))
+        knots = _host_knots(knots)
     k, last, valid = _knot_data(knots, degree, dtype)
     if not valid.all():
         raise ValueError("invalid knots or unrepresentable knot spans")
@@ -317,8 +345,7 @@ def _resident_curve(u, ctrlpts, knots, degree, order, weights):
             raise ValueError("knot plan degree, dtype and device must match the evaluation")
     else:
         k = knots
-        if k.requires_grad:
-            raise ValueError("knots must be constant")
+    _reject_knot_grad(k)
     prefix = curve_prefix(u.shape, ctrlpts.shape, k.shape,
                           None if weights is None else weights.shape, degree)
     if 0 in prefix or not u.shape[-1]:
@@ -358,7 +385,10 @@ def _tensor_curve(x, ctrlpts, weights, k, last, valid, degree, order):
     rows = _query_basis(x, window.unsqueeze(-2), degree, order, valid[..., None])
     if weights is not None:
         local = local.unsqueeze(-2)
-        rows = rational_rows(rows, local, reduce_sum=torch.sum, leibniz=_leibniz_derivs_torch)
+        rows = rational_rows(
+            rows, local, xp=torch, arange=lambda n: torch.arange(n, device=x.device),
+            leibniz=_leibniz_derivs_torch,
+        )
     pi = _support_indices(ctrlpts.shape[:-2], valid.ndim - 1, x.device)
     points = ctrlpts[pi + (columns,)]
     mask = valid[..., None, None]

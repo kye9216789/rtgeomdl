@@ -71,6 +71,20 @@ if _HAS_TRITON:
                 for a in tl.static_range(1, j + 1):
                     acc -= BINOM[j][a] * sums[a] * rows[j - a][i]
                 values += (acc / tl.where(valid, sums[0], 1.),)
+            if j == 0:
+                best = values[0]
+                anchor = tl.full(scale.shape, 0, tl.int32)
+                for i in tl.static_range(1, P + 1):
+                    anchor = tl.where(values[i] > best, i, anchor)
+                    best = tl.maximum(best, values[i])
+            else:
+                peers = tl.full(scale.shape, 0, scale.dtype)
+                for i in tl.static_range(P + 1):
+                    peers += tl.where(anchor == i, 0., values[i])
+                corrected = ()
+                for i in tl.static_range(P + 1):
+                    corrected += (tl.where(anchor == i, -peers, values[i]),)
+                values = corrected
             rows += (values,)
         return rows, weights, valid
 

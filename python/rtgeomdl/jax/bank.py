@@ -136,6 +136,7 @@ def monotone_control_points(theta, *, decreasing=False, min_step=0.0):
         softplus=jax.nn.softplus,
         cat=jnp.concatenate,
         cumsum=jnp.cumsum,
+        xp=jnp,
     )
     return jnp.where(valid, result.astype(theta.dtype), jnp.nan)
 
@@ -155,7 +156,7 @@ def bounded_control_points(theta, low, high):
         jnp.where(valid, low, 0.0),
         jnp.where(valid, high, 1.0),
         sigmoid=jax.nn.sigmoid,
-        where=jnp.where,
+        xp=jnp,
     )
     return jnp.where(valid, result.astype(theta.dtype), jnp.nan)
 
@@ -191,5 +192,6 @@ def convex_control_points(theta, knots, degree, *, concave=False):
         softplus=jax.nn.softplus,
         cat=jnp.concatenate,
         cumsum=jnp.cumsum,
+        xp=jnp,
     )
     return jnp.where(valid[..., None, None], result.astype(theta.dtype), jnp.nan)
