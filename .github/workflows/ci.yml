@@ -5,11 +5,25 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+  workflow_dispatch:
+    inputs:
+      use_github_hosted:
+        default: false
+        required: false
+        type: boolean
 
 jobs:
   msrv:
     name: Rust MSRV (1.86.0)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,7 +38,15 @@ jobs:
 
   rust:
     name: Rust (ubuntu-latest)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -80,7 +102,15 @@ jobs:
         run: cargo test --manifest-path fuzz/Cargo.toml --lib
 
   wasm:
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -116,23 +146,41 @@ jobs:
 
   audit:
     name: Cargo Deny & Package Audit
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: --all-features
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: taiki-e/install-action@cargo-deny
       - run: cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check
         env:
           RUSTUP_TOOLCHAIN: "1.90.0"
+      - run: cargo deny --all-features check
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
       - name: Verify crates.io packages
         run: cargo package -p rtgeomdl-basis -p rtgeomdl-core
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
 
   python:
     name: Python 3.12 (ubuntu-latest)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -152,12 +200,26 @@ jobs:
 
   macos:
     name: macOS (Rust + Python 3.12, macos-latest)
-    runs-on: macos-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","macOS","ARM64","local-mac","ephemeral"]' || '"macos-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+          enable-cache: true
+      - name: Make Python 3.12 available to Rust and source checks
+        run: |
+          uv python install 3.12
+          interpreter=$(uv python find --system 3.12)
+          dirname "$interpreter" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
           components: clippy
@@ -199,10 +261,6 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test -p rtgeomdl-core
       - run: cargo test -p rtgeomdl-core --test public_api_snapshot
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-          enable-cache: true
       - name: Sync environment
         run: uv sync --locked --no-install-project --extra dev
       - name: Build release extension
@@ -214,7 +272,15 @@ jobs:
 
   python-torch:
     name: PyTorch Bridge (Python 3.12, ubuntu-latest)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -246,7 +312,15 @@ jobs:
 
   python-jax:
     name: JAX Bridge (Python 3.12, ubuntu-latest)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+      github.repository == 'kye9216789/rtgeomdl' &&
+      startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') &&
+      inputs.use_github_hosted != true &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) &&
+      '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]' || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0

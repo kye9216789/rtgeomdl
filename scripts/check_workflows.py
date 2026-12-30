@@ -27,7 +27,6 @@ def blocking(job, name, condition=None):
 
 
 def command(job, expected, condition=None):
-    # Match a complete run step. Echoes, comments, trailing || true and wrappers fail.
     for step in job["steps"]:
         if step.get("run", "").strip() == expected:
             blocking(step, expected, condition)
@@ -102,8 +101,26 @@ fi'''
     require(wait in core, "missing bounded API and sparse index propagation gate")
 
 
+def ci_runner(name):
+    if name == "macos":
+        labels = '["self-hosted","macOS","ARM64","local-mac","ephemeral"]'
+        hosted = "macos-latest"
+    else:
+        labels = '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]'
+        hosted = "ubuntu-latest"
+    return (
+        "${{ fromJSON( "
+        "github.repository == 'kye9216789/rtgeomdl' && "
+        "startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') && "
+        "inputs.use_github_hosted != true && "
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch' || "
+        "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) && "
+        f"'{labels}' || '\"{hosted}\"') " "}}"
+    )
+
+
 def check_wasm(job, *, release):
-    require(job["runs-on"] == "ubuntu-latest", "wrong WASM runner")
+    require(job["runs-on"] == ("ubuntu-latest" if release else ci_runner("wasm")), "wrong WASM runner")
     action(job, "actions/checkout")
     rust = action(job, "dtolnay/rust-toolchain")
     require(rust.get("targets") == "wasm32-unknown-unknown"
@@ -168,10 +185,28 @@ def check_rust(rust):
     require(doc.get("env", {}).get("RUSTDOCFLAGS") == "-D warnings", "rustdoc warnings")
 
 
+def check_audit(audit):
+    action(audit, "actions/checkout")
+    installs = ("dtolnay/rust-toolchain@1.90.0", "taiki-e/install-action@cargo-deny")
+    for use in installs:
+        action(audit, use.split("@")[0])
+    for line in ("cargo deny --all-features check", "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check",
+                 "cargo package -p rtgeomdl-basis -p rtgeomdl-core"):
+        step = command(audit, line)
+        require(step.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0",
+                "wrong WASM audit toolchain" if "--manifest-path" in line else "wrong audit toolchain")
+        earlier = audit["steps"][:audit["steps"].index(step)]
+        for use in installs:
+            require(any(s.get("uses") == use for s in earlier), f"missing {use} before {line}")
+
+
 def check(ci, release):
-    # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
     events = ci.get("on", ci.get(True, {}))
     require("workflow_call" in events, "CI must be reusable")
+    dispatch = events.get("workflow_dispatch") or {}
+    option = dispatch.get("inputs", {}).get("use_github_hosted", {})
+    require(option.get("default") is False and option.get("required") is False
+            and option.get("type") == "boolean", "missing hosted runner override")
     require("pull_request" in events and events["pull_request"] in (None, {}),
             "CI must run on unfiltered pull requests")
     require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
@@ -182,13 +217,13 @@ def check(ci, release):
         job = jobs[name]
         blocking(job, name)
         require("needs" not in job and "strategy" not in job, f"{name} must run once independently")
-        runner = "macos-latest" if name == "macos" else "ubuntu-latest"
-        require(job["runs-on"] == runner, f"wrong runner for {name}")
+        require(job.get("timeout-minutes") == 45, f"wrong timeout for {name}")
+        require(job["runs-on"] == ci_runner(name), f"wrong runner for {name}")
         action(job, "actions/checkout")
         if name in ("python", "macos", "python-torch", "python-jax"):
             require(action(job, "astral-sh/setup-uv").get("python-version") == "3.12", "missing CPython")
     msrv = jobs["msrv"]
-    require(msrv["runs-on"] == "ubuntu-latest", "unexpected MSRV runner")
+    require(msrv["runs-on"] == ci_runner("msrv"), "unexpected MSRV runner")
     action(msrv, "actions/checkout")
     action(msrv, "dtolnay/rust-toolchain")
     require(any(step.get("uses") == "dtolnay/rust-toolchain@1.86.0" for step in msrv["steps"]),
@@ -200,23 +235,22 @@ def check(ci, release):
         command(msrv, f"cargo +1.86.0 check -p rtgeomdl-basis {flags}")
     rust = jobs["rust"]
     check_rust(rust)
-    check_rust(jobs["macos"])
+    macos = jobs["macos"]
+    check_rust(macos)
+    prepare = command(macos, '''uv python install 3.12
+interpreter=$(uv python find --system 3.12)
+dirname "$interpreter" >> "$GITHUB_PATH"''')
+    steps = macos["steps"]
+    require(any(step.get("uses") == "astral-sh/setup-uv@v5" for step in steps[:steps.index(prepare)])
+            and steps.index(prepare) < steps.index(command(macos, "python3 scripts/check_source.py")),
+            "prepare macOS Python before source checks")
     install = command(rust, "rustup target add wasm32-unknown-unknown", "runner.os == 'Linux'")
     wasm = command(rust, "cargo check -p rtgeomdl-basis --no-default-features --target wasm32-unknown-unknown",
                    "runner.os == 'Linux'")
     require(rust["steps"].index(install) < rust["steps"].index(wasm), "install wasm before check")
-    require(action(jobs["audit"], "EmbarkStudios/cargo-deny-action").get("arguments") == "--all-features",
-            "cargo deny features")
     command(rust, "cargo test --manifest-path fuzz/Cargo.toml --lib", "runner.os == 'Linux'")
     check_wasm(jobs["wasm"], release=False)
-    audit = jobs["audit"]
-    action(audit, "taiki-e/install-action")
-    deny = command(audit, "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check")
-    require(deny.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0", "wrong WASM audit toolchain")
-    action(audit, "dtolnay/rust-toolchain")
-    package = command(audit, "cargo package -p rtgeomdl-basis -p rtgeomdl-core")
-    require(any(step.get("uses") == "dtolnay/rust-toolchain@1.90.0"
-                for step in audit["steps"][:audit["steps"].index(package)]), "package with Rust 1.90.0")
+    check_audit(jobs["audit"])
     for name in ("python", "macos"):
         command(jobs[name], "uv sync --locked --no-install-project --extra dev")
         command(jobs[name], BUILD)
@@ -246,15 +280,7 @@ uv pip install "jax[cpu]>=0.4.38"''')
             "release must not duplicate CI")
     audit = jobs["audit"]
     require(audit["runs-on"] == "ubuntu-latest", "wrong audit runner")
-    action(audit, "actions/checkout")
-    action(audit, "dtolnay/rust-toolchain")
-    action(audit, "taiki-e/install-action")
-    for use in ("dtolnay/rust-toolchain@1.90.0", "taiki-e/install-action@cargo-deny"):
-        require(any(step.get("uses") == use for step in audit["steps"]), f"missing {use}")
-    for line in ("cargo deny --all-features check", "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check",
-                 "cargo package -p rtgeomdl-basis -p rtgeomdl-core"):
-        require(command(audit, line).get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0",
-                "wrong release audit toolchain")
+    check_audit(audit)
     command(jobs["docs"], "uv run --no-sync mkdocs build --strict")
     for name in ("linux", "macos", "sdist"):
         settings = action(jobs[name], "PyO3/maturin-action")
@@ -348,7 +374,11 @@ class WorkflowTests(unittest.TestCase):
                     events["pull_request"] = trigger
                 with self.assertRaises(ValueError):
                     check(ci, self.release)
-        for runner in ("macos-latest", "${{ matrix.other }}"):
+        expected = ci_runner("rust")
+        for runner in ("macos-latest", "${{ matrix.other }}", "ubuntu-latest",
+                       expected.replace("github.workflow_ref", "github.ref"),
+                       expected.replace("inputs.use_github_hosted != true", "true"),
+                       expected.replace("github.event.pull_request.head.repo.full_name", "github.repository")):
             with self.subTest(runner=runner):
                 ci = deepcopy(self.ci)
                 ci["jobs"]["rust"]["runs-on"] = runner
@@ -409,7 +439,9 @@ class WorkflowTests(unittest.TestCase):
                            ("msrv", "extension-module"), ("msrv", "rtgeomdl-basis --features exact-recovery"),
                            ("rust", "cargo test -p rtgeomdl-basis --all-features"),
                            ("rust", "--test alloc_count"), ("rust", "rustup target add"),
-                           ("rust", "--target wasm32"), ("audit", "cargo package"), ("python-torch", ML)):
+                           ("rust", "--target wasm32"), ("audit", "cargo package"),
+                           ("audit", "cargo deny --all-features"), ("audit", "cargo deny --manifest-path"),
+                           ("python-torch", ML)):
             for remove in (True, False):
                 with self.subTest(name=name, text=text, remove=remove):
                     ci, release = deepcopy((self.ci, self.release))
