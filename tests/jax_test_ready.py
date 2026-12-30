@@ -2,6 +2,11 @@
 
 import jax
 
+try:
+    from builtins import ExceptionGroup
+except ImportError:
+    from exceptiongroup import ExceptionGroup
+
 
 def ready(result):
     # Empty buffers can be ready before validation. Conversely a failed buffer

@@ -79,10 +79,18 @@ def test_sdist_requires_regular_basis_files(tmp_path, filename, kind):
         checks["check_artifact"](tmp_path / "rtgeomdl-1.2.3.tar.gz", "1.2.3")
 
 
+def metadata(version, requires_python):
+    headers = f"Name: rtgeomdl\nVersion: {version}\n"
+    if requires_python is not None:
+        headers += f"Requires-Python: {requires_python}\n"
+    return headers.encode()
+
+
 def make_matrix(directory, tags, wheel_version="1.2.3", source_version="1.2.3", *,
+                wheel_python=">=3.10,<3.14", source_python=">=3.10,<3.14",
                 expand=False, invalid=None, kind=None):
     with tarfile.open(directory / "rtgeomdl-1.2.3.tar.gz", "w:gz") as archive:
-        data = f"Name: rtgeomdl\nVersion: {source_version}\n".encode()
+        data = metadata(source_version, source_python)
         member = tarfile.TarInfo("rtgeomdl-1.2.3/PKG-INFO")
         member.size = len(data)
         archive.addfile(member, io.BytesIO(data))
@@ -95,21 +103,19 @@ def make_matrix(directory, tags, wheel_version="1.2.3", source_version="1.2.3", 
             archive.addfile(member)
     for tag in tags:
         with zipfile.ZipFile(directory / f"rtgeomdl-1.2.3-{tag}.whl", "w") as wheel:
-            wheel.writestr("rtgeomdl-1.2.3.dist-info/METADATA", f"Name: rtgeomdl\nVersion: {wheel_version}\n")
+            wheel.writestr("rtgeomdl-1.2.3.dist-info/METADATA", metadata(wheel_version, wheel_python))
             if expand:
-                tag = tag.replace(".", "\nTag: cp312-cp312-")
+                tag = tag.replace(".", "\nTag: cp310-abi3-")
             wheel.writestr("rtgeomdl-1.2.3.dist-info/WHEEL", f"Tag: {tag}\n")
 
 
 @pytest.mark.parametrize(("replacement", "reason"), [
-    ("cp312-cp312-win_amd64", "Unexpected platform"),
-    ("cp312-cp312-macosx_14_0_arm64", "missing.*macosx_x86_64"),
-    ("cp311-cp311-macosx_10_12_x86_64", "CPython 3.12"),
-    ("cp312-abi3-macosx_10_12_x86_64", "CPython 3.12"),
-    ("cp312-cp312-manylinux_2_28_x86_64.macosx_10_12_x86_64", "Mixed wheel targets"),
+    ("cp310-abi3-win_amd64", "Unexpected platform"),
+    ("cp310-abi3-macosx_14_0_arm64", "missing.*macosx_x86_64"),
+    ("cp310-abi3-manylinux_2_28_x86_64.macosx_10_12_x86_64", "Mixed wheel targets"),
 ])
 def test_six_wheels_cannot_mask_missing_intel_mac(tmp_path, replacement, reason):
-    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in PLATFORMS[:-1]] + [replacement])
+    make_matrix(tmp_path, [f"cp310-abi3-{p}" for p in PLATFORMS[:-1]] + [replacement])
     with pytest.raises(ValueError, match=reason):
         check_distributions(tmp_path, "1.2.3")
 
@@ -117,14 +123,39 @@ def test_six_wheels_cannot_mask_missing_intel_mac(tmp_path, replacement, reason)
 @pytest.mark.parametrize("field", ["wheel_version", "source_version"])
 @pytest.mark.parametrize("bad_version", ["1.2.4", "1.2.3\nVersion: 1.2.4"])
 def test_matching_filename_cannot_mask_bad_metadata(tmp_path, field, bad_version):
-    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in PLATFORMS], **{field: bad_version})
+    make_matrix(tmp_path, [f"cp310-abi3-{p}" for p in PLATFORMS], **{field: bad_version})
     with pytest.raises(ValueError, match="metadata"):
         check_distributions(tmp_path, "1.2.3")
 
 
+@pytest.mark.parametrize("field", ["wheel_python", "source_python"])
+@pytest.mark.parametrize("bad_range", [
+    None, ">=3.11,<3.14", ">=3.10", ">=3.10,<3.15", ">=3.10,<3.14\nRequires-Python: >=3.10,<3.14",
+])
+def test_requires_python_must_match_once(tmp_path, field, bad_range):
+    make_matrix(tmp_path, ["cp310-abi3-macosx_11_0_arm64"], **{field: bad_range})
+    with pytest.raises(ValueError, match="Requires-Python"):
+        check_distributions(tmp_path, "1.2.3", local_target="macosx_arm64")
+
+
+@pytest.mark.parametrize("bad_tag", [
+    "cp39-abi3", "cp311-abi3", "cp312-abi3", "cp310-cp310", "cp311-cp311", "cp312-cp312",
+])
+@pytest.mark.parametrize("bad_field", ["filename", "header", "both"])
+def test_wheel_requires_cp310_abi3_in_both_tags(tmp_path, bad_tag, bad_field):
+    header = "cp310-abi3" if bad_field == "filename" else bad_tag
+    make_matrix(tmp_path, [f"{header}-macosx_11_0_arm64"])
+    if bad_field != "both":
+        filename = "cp310-abi3" if bad_field == "header" else bad_tag
+        wheel = next(tmp_path.glob("*.whl"))
+        wheel.rename(wheel.with_name(wheel.name.replace(header, filename)))
+    with pytest.raises(ValueError, match="Expected a cp310-abi3 wheel"):
+        check_distributions(tmp_path, "1.2.3", local_target="macosx_arm64")
+
+
 @pytest.mark.parametrize("index", range(6))
 def test_each_platform_is_required(tmp_path, index):
-    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in PLATFORMS])
+    make_matrix(tmp_path, [f"cp310-abi3-{p}" for p in PLATFORMS])
     check_distributions(tmp_path, "1.2.3")
     with pytest.raises(ValueError, match="Unexpected artifact"):
         check_distributions(tmp_path, "1.2.4")
@@ -137,7 +168,7 @@ def test_each_platform_is_required(tmp_path, index):
 
 
 def test_renamed_wheel_is_rejected(tmp_path):
-    make_matrix(tmp_path, ["cp312-cp312-win_amd64"])
+    make_matrix(tmp_path, ["cp310-abi3-win_amd64"])
     wheel = next(tmp_path.glob("*.whl"))
     wheel.rename(wheel.with_name(wheel.name.replace("win_amd64", "macosx_14_0_x86_64")))
     with pytest.raises(ValueError, match="disagree"):
@@ -161,7 +192,8 @@ def test_expanded_linux_headers_and_newer_mac_deployment(tmp_path):
         "macosx_14_0_arm64",
         "macosx_13_0_x86_64",
     ]
-    make_matrix(tmp_path, [f"cp312-cp312-{p}" for p in platforms], expand=True)
+    make_matrix(tmp_path, [f"cp310-abi3-{p}" for p in platforms], expand=True,
+                wheel_python=">=3.10, <3.14", source_python=">=3.10, <3.14")
     check_distributions(tmp_path, "1.2.3")
     next(tmp_path.glob("*.tar.gz")).unlink()
     with pytest.raises(ValueError, match="one sdist"):
@@ -184,8 +216,8 @@ def test_private_wasm_version(tmp_path, version, publish):
 @pytest.mark.parametrize("leak", ["crates/rtgeomdl-wasm/src/lib.rs", "rtgeomdl_wasm.js", "other.wasm"])
 @pytest.mark.parametrize("wheel", [True, False])
 def test_python_artifacts_reject_wasm(tmp_path, leak, wheel):
-    make_matrix(tmp_path, ["cp312-cp312-macosx_14_0_arm64"])
-    check_distributions(tmp_path, "1.2.3", local_target="macosx_arm64")
+    make_matrix(tmp_path, ["cp310-abi3-macosx_14_0_arm64"])
+    check_distributions(tmp_path, "1.2.3", local_target="macos-arm64")
     if wheel:
         with zipfile.ZipFile(next(tmp_path.glob("*.whl")), "a") as archive:
             archive.writestr(leak, b"x")

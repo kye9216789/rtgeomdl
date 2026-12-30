@@ -1,4 +1,4 @@
-from contextlib import chdir
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 import os
@@ -13,6 +13,16 @@ from require_tests import (
     training_nodes, verify_report,
 )
 from require_jax_cuda_tests import TARGET, verify_jax_cuda_report
+
+
+@contextmanager
+def chdir(directory):
+    previous = Path.cwd()
+    os.chdir(directory)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 def check_definitions(scripts):

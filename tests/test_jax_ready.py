@@ -2,6 +2,11 @@
 
 import pytest
 
+try:
+    from builtins import ExceptionGroup
+except ImportError:
+    from exceptiongroup import ExceptionGroup
+
 jax = pytest.importorskip("jax")
 from jax_test_ready import ready  # noqa: E402
 

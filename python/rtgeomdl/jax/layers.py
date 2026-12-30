@@ -174,7 +174,7 @@ def make_curve_eval_fn(
         basis = coefficients(field)
         gathered = jnp.take(field, indices(field), axis=-2)
         if k_order == 0:
-            return _einsum("mj,...mjd->...md", basis[:, 0, :], gathered)
+            return _einsum("mj,...mjd->...md", jnp.squeeze(basis, axis=1), gathered)
         return _einsum("mkj,...mjd->...mkd", basis, gathered)
 
     def eval_fn(ctrlpts: jax.Array, weights: jax.Array | None = None) -> jax.Array:
