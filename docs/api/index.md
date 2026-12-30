@@ -8,7 +8,7 @@ For the pure-Rust crate API, see [docs.rs/rtgeomdl-core](https://docs.rs/rtgeomd
 
 ## Modules
 
-Run these commands from the 0.5.3 checkout with Python 3.12 and Rust.
+Run these commands from the source checkout with Python 3.12 and Rust.
 For the published package, replace `.` with `rtgeomdl` and retain the selected extras.
 
 | Module | Summary | Install Command |
@@ -24,11 +24,137 @@ For the published package, replace `.` with `rtgeomdl` and retain the selected e
 
 ## Global Contracts
 
-- **Python & Platforms (`v0.5.3` source):** `requires-python = ">=3.12,<3.13"`; pre-built `cp312` wheels target Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
+- **Python & Platforms:** `requires-python = ">=3.12,<3.13"`; pre-built `cp312` wheels target Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
 - **NumPy FFI (`rtgeomdl`):** For native floating-point buffers, use C-contiguous `np.float64` (`np.ascontiguousarray(arr, dtype=np.float64)`). Preallocated `out=` buffers must be writeable, C-contiguous `np.float64`, with exact output shape.
 - **Tolerances:** Optional tolerance parameters (`tol=None`, `point_tol=None`, `corner_tol=None`) compute geometry-relative tolerances from the convex-hull AABB.
 - **Exceptions:** All domain errors inherit from `rtgeomdl.NurbsError`, which subclasses `ValueError` (`DomainError`, `SingularSystemError`, `ConvergenceError`, `UnsupportedRationalError`).
 
+
+## Migrating curve code between CPU, PyTorch and JAX
+
+CPU fits return a curve and diagnostics. Both bridges return **(ctrlpts, knots, params)**
+in that order. The last array holds the sample parameters used for fitting.
+Choose new queries `u` independently of those parameters.
+
+| Task | CPU (`rtgeomdl`) | PyTorch (`rtgeomdl.torch`) | JAX (`rtgeomdl.jax`) |
+| --- | --- | --- | --- |
+| Fit | `approximate_curve(points, degree, num_ctrlpts, ...)` → `FitResult`, read `.curve` | `fit_curve_lsq(points, degree, num_ctrlpts, ...)` → Tensor and two NumPy float64 arrays | `fit_curve_lsq(points, degree, num_ctrlpts, ...)` → three JAX arrays |
+| Values | `curve.eval_batch(u)` | `eval_curve(u, ctrlpts, knots, degree, weights=None)` | `eval_curve(u, ctrlpts, knots, degree, weights=None)` |
+| Derivatives | `curve.eval_ders_batch(u, order)` | `eval_curve_ders(u, ctrlpts, knots, degree, order=1, weights=None)` | `eval_curve_ders(u, ctrlpts, knots, degree, order=1, weights=None)` |
+| Multiple curves | `eval_ders_curves_batch(knots, degree, ctrlpts_batch, params, order, ...)` shares queries | `eval_curve_ders` with batched controls or queries | `eval_curve_ders` with batched controls or queries |
+| One query per curve | Evaluate each curve at its own parameter | `eval_curve_bank` or `NurbsCurveBank` | `eval_curve_bank` or `make_curve_bank_fn` |
+| Polynomial basis | `curve.basis_matrix_csr(params)` | `bspline_basis(u, knots, degree, ...)` | `bspline_basis(u, knots, degree, ...)` |
+| Fixed queries and knots | Reuse the basis matrix | `NurbsCurveLayer` | `make_curve_eval_fn` |
+
+In both bridges, `point_weights` gives one fitting weight per **sample**.
+CPU `approximate_curve` has no such keyword. Rational `weights` (`w`) give
+one positive weight per **control point** and change the evaluated geometry.
+Omit them to evaluate the polynomial fit.
+
+- **Query grid.** For controls `[N, D]` and queries `[Q]`, values have shape
+  `[Q, D]`. With `R` curves, values have shape `[R, Q, D]` and derivatives
+  through order `k` have shape `[R, Q, k+1, D]`. The CPU batch function takes
+  a shared `params` vector of shape `[Q]`. In either bridge, `eval_curve` also accepts
+  2D `u` of shape `[R, Q]` for a different grid per curve.
+- **Bank.** Both bridges expose
+  `eval_curve_bank(u, ctrlpts, knots, degree, weights=None, *, order=None, input_map="none")`.
+  Controls `[..., M, N, D]` and queries `[..., M]` or `[..., 1]` produce
+  `[..., M, D]` after broadcasting. Here `M` counts curves and `N` counts controls.
+- **Order axis.** Derivative slot zero contains values. Explicit `order=k`
+  in the derivative, bank and basis functions keeps all slots through `k`
+  before the final coordinate or basis axis, even for `k=0`. Bank and basis
+  calls omit that axis with `order=None`. The default local basis returns
+  `(span, rows)`. Use `format="dense"` for rows with all `N` columns.
+
+### Execution and automatic differentiation
+
+CPU calls use contiguous NumPy float64 arrays and run on the host. Use the
+explicit core JVP/VJP functions for sensitivities. For resident bridge calls,
+use real floating inputs on one device. Prepare constant knots outside
+compilation or tracing in the promoted work dtype (at least float32, float64
+for double inputs, requiring X64 in JAX). Host knot sequences can trigger setup
+on each call. Keep knots fixed when differentiating.
+
+| Path | PyTorch transfers and AD | JAX callbacks and AD |
+| --- | --- | --- |
+| Infer fit parameters or knots | Host float64 solve and first-order backward, accelerator copies synchronize | Requires local CPU, `pure_callback`, first-order reverse only |
+| Supply both fit parameters and knots | Cached operator runs on device with `create_graph=True` | Cached operator supports callback-free JVP and VJP |
+| Fixed queries | Host basis setup, weight checks can synchronize, higher-order AD in controls and weights | Host setup, callback-free JVP and VJP with higher orders |
+| Raw 1D knots and 1D queries in `eval_curve` or `eval_curve_ders` | Checked CUDA path synchronizes validation, otherwise host bridge. First-order backward only | With CPU, checked reverse-only path can call the host. Eligible CPU-free calls support JVP and VJP without callbacks |
+| Prepared plan, rank ≥ 2 queries or knots, bank or basis | Resident after setup, no host validation sync, `create_graph=True` and Hessian-vector products (HVPs) | Pure JAX after setup, no callbacks, JVP, VJP and HVPs |
+
+Fixed fit plans above the 64 MiB per-axis cache limit fall back to first-order
+host execution, which requires a local CPU in JAX.
+Higher-order AD applies on smooth spans. A resident evaluator cannot extend
+the AD order of an inferred fit upstream. See the [Torch](torch.md#dynamic-curve-banks-and-basis-functions)
+and [JAX](jax.md#resident-curves-and-banks) guides for dynamic queries.
+
+Each example runs independently on CPU. Install the Torch or JAX extra from the source checkout for the corresponding bridge.
+The bridge examples duplicate the fitted curve so that one bank call samples
+the first copy at 0.25 and the second at 0.75.
+
+### CPU fit and evaluation
+
+```python
+import numpy as np
+import rtgeomdl as rg
+
+points = np.array([[0., 0.], [1., 2.], [2., 2.], [3., 0.]], dtype=np.float64)
+fit = rg.approximate_curve(points=points, degree=2, num_ctrlpts=3)
+curve = fit.curve
+u = np.array([0.25, 0.75], dtype=np.float64)
+values = curve.eval_batch(u=u)
+jets = curve.eval_ders_batch(u=u, order=1)
+batch = rg.eval_ders_curves_batch(
+    knots=curve.knots, degree=2, ctrlpts_batch=np.stack([curve.ctrlpts, curve.ctrlpts]),
+    params=u, order=1,
+)
+assert batch.shape == (2, 2, 2, 2)
+np.testing.assert_allclose(jets[:, 0, :], values)
+np.testing.assert_allclose(batch[0], jets)
+```
+
+### PyTorch fit and evaluation
+
+```python
+import torch
+import rtgeomdl.torch as rt
+
+points = torch.tensor([[0., 0.], [1., 2.], [2., 2.], [3., 0.]], dtype=torch.float32)
+ctrlpts, knots, params = rt.fit_curve_lsq(points=points, degree=2, num_ctrlpts=3)
+plan = rt.prepare_curve_knots(knots=knots, degree=2, dtype=ctrlpts.dtype, device=ctrlpts.device)
+u = torch.tensor([0.25, 0.75], dtype=ctrlpts.dtype)
+values = rt.eval_curve(u=u, ctrlpts=ctrlpts, knots=plan, degree=2)
+jets = rt.eval_curve_ders(u=u, ctrlpts=ctrlpts, knots=plan, degree=2, order=1)
+rows = rt.bspline_basis(u=u, knots=plan, degree=2, format="dense")
+bank = rt.eval_curve_bank(
+    u=u, ctrlpts=torch.stack([ctrlpts, ctrlpts]), knots=plan, degree=2, order=1
+)
+assert values.shape == (2, 2) and jets.shape == bank.shape == (2, 2, 2)
+torch.testing.assert_close(rows @ ctrlpts, values)
+torch.testing.assert_close(bank, jets)
+```
+
+### JAX fit and evaluation
+
+```python
+import jax.numpy as jnp
+import rtgeomdl.jax as rt
+
+points = jnp.array([[0., 0.], [1., 2.], [2., 2.], [3., 0.]], dtype=jnp.float32)
+ctrlpts, knots, params = rt.fit_curve_lsq(points=points, degree=2, num_ctrlpts=3)
+plan = rt.prepare_curve_knots(knots=knots, degree=2, dtype=ctrlpts.dtype)
+u = jnp.array([0.25, 0.75], dtype=ctrlpts.dtype)
+values = rt.eval_curve(u=u, ctrlpts=ctrlpts, knots=plan, degree=2)
+jets = rt.eval_curve_ders(u=u, ctrlpts=ctrlpts, knots=plan, degree=2, order=1)
+rows = rt.bspline_basis(u=u, knots=plan, degree=2, format="dense")
+bank = rt.eval_curve_bank(
+    u=u, ctrlpts=jnp.stack([ctrlpts, ctrlpts]), knots=plan, degree=2, order=1
+)
+assert values.shape == (2, 2) and jets.shape == bank.shape == (2, 2, 2)
+assert jnp.allclose(rows @ ctrlpts, values)
+assert jnp.allclose(bank, jets)
+```
 
 ## Where public operations run
 
@@ -60,8 +186,8 @@ types. A tensor on an accelerator alone does not establish device residency.
   and MPS (`float32`).
 - **Host setup** builds an operator on the CPU before constructing framework
   tensors. Subsequent multiplies follow framework device and sparse support.
-- **Framework** describes the callable returned after JAX host basis setup.
-  Its contractions use JAX primitives and captured constants.
+- **Framework** covers resident PyTorch and JAX math after setup, including the callables returned by JAX basis setup.
+  Prepare knot plans before compilation to avoid host validation in the forward pass.
 - **Conditional** covers Torch tensor computation with host planning or
   control. Fixed layers prepare basis values on the CPU. Buffer moves can
   rebuild plans, weight validation can synchronize and chunked paths
@@ -74,13 +200,14 @@ types. A tensor on an accelerator alone does not establish device residency.
 | Namespace | Execution | Exports |
 | --- | --- | --- |
 | `rtgeomdl.torch` | Conditional | `NurbsCurveLayer`, `NurbsSurfaceLayer` |
-| `rtgeomdl.torch` | Host setup | `basis_matrix_torch_csr`, `hodograph_matrix`, `hodograph_matrix_torch_csr` |
+| `rtgeomdl.torch` | Framework | `BSplineBasis`, `BoundedControlPoints`, `ConvexControlPoints`, `MonotoneControlPoints`, `NurbsCurveBank`, `bspline_basis`, `eval_curve_bank`, `input_map` |
+| `rtgeomdl.torch` | Host setup | `prepare_curve_knots`, `basis_matrix_torch_csr`, `hodograph_matrix`, `hodograph_matrix_torch_csr` |
 | `rtgeomdl.torch` | Conditional dispatch | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance`, `project_surface`, `project_surface_distance` |
 | `rtgeomdl.torch` | Host bridge | `fit_curve_lsq`, `fit_surface_lsq` |
-| `rtgeomdl.jax` | Host setup | `basis_matrix_jax_bcoo`, `hodograph_matrix`, `hodograph_matrix_jax_bcoo` |
+| `rtgeomdl.jax` | Host setup | `basis_matrix_jax_bcoo`, `hodograph_matrix`, `hodograph_matrix_jax_bcoo`, `prepare_curve_knots` |
 | `rtgeomdl.jax` | Conditional dispatch | `eval_curve`, `eval_curve_ders`, `eval_surface`, `eval_surface_grid`, `fit_curve_lsq_with_plan`, `fit_surface_lsq_with_plan`, `project_curve`, `project_curve_distance`, `project_surface`, `project_surface_distance` |
 | `rtgeomdl.jax` | Host bridge | `fit_curve_lsq`, `fit_surface_lsq` |
-| `rtgeomdl.jax` | Framework | `make_curve_eval_fn`, `make_surface_eval_fn` |
+| `rtgeomdl.jax` | Framework | `bounded_control_points`, `bspline_basis`, `convex_control_points`, `eval_curve_bank`, `input_map`, `make_curve_bank_fn`, `make_curve_eval_fn`, `make_surface_eval_fn`, `monotone_control_points` |
 | `rtgeomdl.optim` | Host | `ALMConfig`, `LBFGSConfig` |
 | `rtgeomdl.optim` | Conditional | `AugmentedLagrangianState`, `BatchedALMSession`, `BatchedLBFGS`, `ConvexHullBounds`, `solve_batched_alm` |
 | `rtgeomdl.optim` | Host setup | `hodograph_matrix` |

@@ -13,12 +13,13 @@ Execution, AD order, invalid-target handling, and callback behavior depend on wh
 | Aspect | `JAX_PLATFORMS=cuda` (CPU-free) | `cuda,cpu` / `cpu` (CPU-enabled) |
 | :--- | :--- | :--- |
 | **Tier 1 fixed layers** (`make_*_eval_fn`) | Pure JAX; **JVP + VJP** (higher-order AD); `0` callbacks | Pure JAX; **JVP + VJP** (higher-order AD); `0` callbacks |
-| **Tier 2 dynamic eval** (`eval_*`) | Supported CPU-free paths: `custom_jvp` + transpose (**JVP + VJP**), invalid outputs masked to `NaN`; `0` callbacks | Checked `custom_vjp` (**reverse-only**; host dynamic evaluation rejects forward AD) with `lax.cond` host fallback (`pure_callback`) |
+| **Resident curves, bank and basis** | Pure JAX with JVP, VJP and higher-order AD, zero callbacks | Same |
+| **Shared raw knots with 1D curve queries and surface eval** | Supported CPU-free paths: `custom_jvp` + transpose (**JVP + VJP**), invalid outputs masked to `NaN`; `0` callbacks | Checked `custom_vjp` (**reverse-only**; host dynamic evaluation rejects forward AD) with `lax.cond` host fallback (`pure_callback`) |
 | **Tier 2 projection** (`project_*`) | Eligible nonempty batches use callback-free, reverse-only `custom_vjp`. Ineligible geometry is rejected. | Same device path for eligible nonempty batches. Ineligible geometry (e.g. degree 9) uses host `pure_callback`. |
 | **Nonfinite projection targets** | Concrete eager calls raise `NurbsError`. Traced targets on the eligible nonempty device path use the mask described below. | Same eager checks and device mask. Host projection rejects nonfinite targets, even under `jit`. |
 | **Tier 2 fixed-plan LSQ** (`fit_*_lsq_with_plan`) | Pure JAX within `64 MiB` per-axis operator cache (`jax.lax.Precision.HIGHEST`, **`custom_jvp`**, JVP + VJP); `0` callbacks; oversized plans require CPU and raise | Pure JAX within `64 MiB` per-axis cache (**`custom_jvp`**, JVP + VJP); oversized `> 64 MiB` plans fall back to host `pure_callback` (`custom_vjp`, reverse-only) |
 | **LSQ with inferred parameters or knots** (`fit_*_lsq`) | Raises without a local CPU | Host `pure_callback`, unbatched, reverse-only `custom_vjp` |
-| **Empty evaluation or projection** (`B=0` / `N=0`) | Valid concrete inputs return empty results. Dynamic validation requiring a CPU callback raises. | Valid inputs return empty results. Traced checks on remaining inputs use `jax.debug.callback`. |
+| **Empty checked evaluation or projection** (`B=0` / `N=0`) | Valid concrete inputs return empty results. Dynamic validation requiring a CPU callback raises. | Valid inputs return empty results. Traced checks on remaining inputs use `jax.debug.callback`. |
 
 For eligible nonempty device projection only, traced nonfinite targets are
 replaced by a detached first control point before solving. The device path
@@ -56,7 +57,7 @@ uv run --no-sync python scripts/require_jax_cuda_tests.py
 
 | Symbol | Description |
 | :--- | :--- |
-| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
+| `eval_curve`, `eval_curve_ders` | Differentiable curve evaluation and derivatives w.r.t. `(u, ctrlpts, weights)` with arbitrary leading batch dims and `B=0`. Resident curves also support higher-order AD. |
 | `eval_surface`, `eval_surface_grid` | Differentiable scattered and grid surface evaluation w.r.t. `(u, v, ctrlpts, weights)` with arbitrary leading batch dims and `B=0` (1st-order AD). |
 | `project_curve_distance`, `project_surface_distance` | Pure-JAX device-resident envelope-theorem point-to-NURBS distance (zero callbacks on eligible non-empty batches) with host fallback only when a local CPU is available (1st-order AD). |
 | `project_curve`, `project_surface` | Pure-JAX device-resident 4-state KKT-IFT foot-point projection (zero callbacks on eligible non-empty batches) returning `(params, points, distances)` or `(params_u, params_v, points, distances)` (1st-order AD). |
@@ -139,6 +140,101 @@ Return a sparse `jax.experimental.sparse.BCOO` B-spline basis matrix of shape `(
 ::: rtgeomdl.jax.eval_curve_ders
 ::: rtgeomdl.jax.eval_surface
 ::: rtgeomdl.jax.eval_surface_grid
+
+### Resident curves and banks
+
+See the [CPU, PyTorch and JAX comparison](index.md#migrating-curve-code-between-cpu-pytorch-and-jax)
+and [JAX fit example](index.md#jax-fit-and-evaluation). Unpack the three JAX
+arrays and prepare the returned knots before tracing. Use `make_curve_eval_fn`
+for fixed queries, `eval_curve` with 2D `u` for per-curve grids, or
+`make_curve_bank_fn` for one changing query per curve. The bank callable
+keeps controls and optional rational weights as inputs.
+
+`eval_curve` and `eval_curve_ders` use pure JAX when the query or knot
+array has rank two or higher, or when you pass a prepared plan. This also
+works with a local CPU backend. For a one-dimensional query and shared raw
+knots, the checked path described below still applies.
+
+For controls `A + (N, D)`, optional weights `C + (N,)`, knots
+`H + (N + degree + 1,)` and queries `U + (Q,)`, the prefixes A, C, H and U
+broadcast from the right to R. Values have shape `R + (Q, D)`. Derivatives
+through order k have shape `R + (Q, k+1, D)`, including the order axis for
+k = 0. Empty batches and queries have zero pullbacks.
+
+```python
+import jax
+import jax.numpy as jnp
+import rtgeomdl.jax as rtj
+
+p = jnp.array([[[0.], [1.], [2.]], [[1.], [0.], [1.]]])
+plan = rtj.prepare_curve_knots([0, 0, 0, 1, 1, 1], 2, dtype=p.dtype)
+u = jnp.array([[0.1, 0.4], [0.6, 0.8]])
+trajectories = rtj.eval_curve_ders(u, p, plan, 2, order=1)
+bank = jax.jit(rtj.make_curve_bank_fn(plan, 2, input_map="sigmoid"))
+values = bank(u, p)
+assert trajectories.shape == (2, 2, 2, 1)
+assert values.shape == (2, 2, 1)
+```
+
+`eval_curve_bank(u, ctrlpts, knots, degree, weights=None, *, order=None,
+input_map="none")` takes one query per curve. Controls end in `(M, N, D)`,
+queries in `(M,)` or `(1,)`, and weights in `(M, N)` or `(1, N)`, or use
+shared `(N,)` weights. Knots are shared or shaped `(M, L)`. Example prefixes
+broadcast, so both shared and per-example controls work when batch size
+equals M. The result ends in `(M, D)` or `(M, k+1, D)`.
+`make_curve_bank_fn(knots, degree, *, order=None, input_map="none")`
+binds knots before tracing and takes `(u, ctrlpts, weights=None)` on each call.
+For host sequences the builder uses the default JAX floating precision.
+Use an explicit plan to choose another precision.
+
+`bspline_basis(u, knots, degree, *, order=None, format="local",
+layout="queries", input_map="none")` supports degree zero. Local output
+is `(span, rows)` with columns `span-degree` through `span`.
+`format="dense"` returns just the rows with N columns. Explicit order adds
+an axis before the columns. Use `layout="bank"` for one query per curve.
+Interior ties choose the right span and the upper endpoint chooses the
+last nonempty left span in work precision. Derivatives at breaks are one-sided.
+
+Prepare constant knots outside transforms with
+`prepare_curve_knots(knots, degree, *, dtype, device=None)`. Setup rejects
+invalid vectors and spans lost on conversion. Plan precision must match the
+promoted floating inputs (at least float32, float64 requires X64). Raw JAX
+knots are validated on device. Invalid knot vectors, nonfinite controls or
+nonpositive or nonfinite weights invalidate their curves. Nonfinite or
+out-of-domain mapped queries invalidate individual samples. Invalid rows
+return NaN with zero pullback. There is no endpoint snapping or host recovery
+for extreme scales. Small spans and large weight ratios can overflow jets.
+Hold knots fixed for JVP, VJP and higher derivatives of queries and parameters.
+
+`input_map(x, lo, hi, mode="none")` accepts `none`, `clamp`, `sigmoid`,
+`tanh`, `atan` (alias `real.arctan`), `real.rational`, `nonneg.rational`
+or a traceable shape-preserving callable returning normalized values in
+[0, 1]. Clamp retains unit slope at equality. Saturating built-ins use
+exact limits with zero slope at infinity. Negative inputs to
+`nonneg.rational` give NaN. Returned derivative rows refer to mapped
+coordinates. AD through the map includes its chain rule.
+
+Control transforms operate per coordinate along the penultimate axis.
+
+- `monotone_control_points(theta, *, decreasing=False, min_step=0.0)`
+  integrates signed softplus steps from the first control.
+- `bounded_control_points(theta, low, high)` uses sigmoid interpolation.
+- `convex_control_points(theta, knots, degree, *, concave=False)` integrates
+  a monotone hodograph using knot widths. Polynomial degree must be at
+  least two and interior multiplicity at most degree minus one. Invalid
+  device knot vectors give NaN. Rational weights and nonlinear input maps
+  can invalidate convexity in the original coordinate.
+
+::: rtgeomdl.jax.prepare_curve_knots
+::: rtgeomdl.jax.eval_curve_bank
+::: rtgeomdl.jax.make_curve_bank_fn
+::: rtgeomdl.jax.bspline_basis
+::: rtgeomdl.jax.input_map
+::: rtgeomdl.jax.monotone_control_points
+::: rtgeomdl.jax.bounded_control_points
+::: rtgeomdl.jax.convex_control_points
+
+### Checked shared-knot curves and surfaces
 
 Curves recompute local basis rows from the current parameters using JAX
 operations for degrees 1 through 5 and derivative orders 0 through 3.

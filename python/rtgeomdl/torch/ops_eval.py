@@ -23,12 +23,15 @@ from rtgeomdl._core import (
     surface_eval_vjp,
     surface_eval_vjp_batch,
 )
+from rtgeomdl._curve_math import host_knots
 from rtgeomdl._diff_common import (
     reduce_broadcast_grad as _reduce_broadcast_grad,
     validate_empty_curve_batch as _validate_empty_curve_batch,
     validate_empty_surface_batch as _validate_empty_surface_batch,
 )
-from rtgeomdl.torch._dynamic_curve import _try_curve
+from rtgeomdl.torch._dynamic_curve import (
+    PreparedCurveKnots, _reject_knot_grad, _resident_curve, _try_curve,
+)
 from rtgeomdl.torch._dynamic_surface import _try_surface
 from rtgeomdl.torch._common import (
     _as_f64_1d,
@@ -668,14 +671,35 @@ class _EvalSurfaceGridFn(torch.autograd.Function):
         return grad_u, grad_v, grad_p, grad_w, None, None, None, None
 
 
+def _resident_queries(u, knots):
+    if u.ndim >= 2 or isinstance(knots, PreparedCurveKnots):
+        return True
+    if isinstance(knots, Tensor):
+        return knots.ndim >= 2
+    return np.asarray(knots, dtype=object).ndim >= 2
+
+
+def _curve_knots_1d(knots, degree):
+    if isinstance(knots, Tensor):
+        if knots.is_complex() or knots.dtype == torch.bool:
+            raise TypeError("expected real knots")
+        if not knots.is_floating_point():
+            return host_knots(knots.detach().cpu().resolve_neg().numpy(), degree, np.float64)
+        _reject_knot_grad(knots)
+        return _as_f64_1d(knots)
+    return host_knots(knots, degree, np.float64)
+
+
 def eval_curve(
     u: Tensor,
     ctrlpts: Tensor,
-    knots: npt.ArrayLike,
+    knots: npt.ArrayLike | Tensor | PreparedCurveKnots,
     degree: int,
     weights: Tensor | None = None,
 ) -> Tensor:
-    k, p = _as_f64_1d(knots), int(degree)
+    if _resident_queries(u, knots):
+        return _resident_curve(u, ctrlpts, knots, degree, 0, weights).squeeze(-2)
+    k, p = _curve_knots_1d(knots, int(degree)), int(degree)
     if ctrlpts.is_cuda:
         result = _try_curve(u, ctrlpts, weights, k, p, None)
         if result is not None:
@@ -686,12 +710,14 @@ def eval_curve(
 def eval_curve_ders(
     u: Tensor,
     ctrlpts: Tensor,
-    knots: npt.ArrayLike,
+    knots: npt.ArrayLike | Tensor | PreparedCurveKnots,
     degree: int,
     order: int = 1,
     weights: Tensor | None = None,
 ) -> Tensor:
-    k, p, d = _as_f64_1d(knots), int(degree), int(order)
+    if _resident_queries(u, knots):
+        return _resident_curve(u, ctrlpts, knots, degree, order, weights)
+    k, p, d = _curve_knots_1d(knots, int(degree)), int(degree), int(order)
     if ctrlpts.is_cuda:
         result = _try_curve(u, ctrlpts, weights, k, p, d)
         if result is not None:

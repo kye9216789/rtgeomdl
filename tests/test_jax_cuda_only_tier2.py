@@ -1125,3 +1125,386 @@ def test_surface_small_denominator(device_only, fn):
 
 if __name__ == "__main__":
     _cuda_probe()
+
+
+@pytest.mark.parametrize("rational", [False, True])
+def test_resident_curve_references(rational):
+    from scipy.interpolate import BSpline
+
+    rng = np.random.default_rng(402)
+    k = jnp.array([[0.0] * 4 + [t, t, 0.75] + [1.0] * 4 for t in (0.25, 0.375)])
+    x = jnp.array(
+        [[[0.0, 0.125, 0.25, 0.375, 0.75, 1.0]], [[0.01, 0.18, 0.47, 0.56, 0.81, 0.99]]]
+    )
+    p = jnp.asarray(rng.uniform(-1, 1, (2, 7, 2)))
+    w = jnp.asarray(rng.uniform(0.75, 1.25, (2, 1, 7))) if rational else None
+    plan = rtj.prepare_curve_knots(k, 3, dtype=x.dtype)
+    jets = jax.jit(lambda u, knots: rtj.eval_curve_ders(u, p, knots, 3, 3, w))
+    actual = jets(x, k)
+    assert actual.shape == (2, 2, 6, 4, 2)
+    eps = np.finfo(x.dtype).eps
+    np.testing.assert_allclose(jets(x, plan), actual, rtol=64 * eps, atol=128 * eps)
+    np.testing.assert_allclose(
+        rtj.eval_curve(x, p, plan, 3, w),
+        actual[..., 0, :],
+        atol=16 * eps,
+        rtol=16 * eps,
+    )
+    basis = rtj.bspline_basis(x, k, 3, order=3, format="dense")
+    for b, m in np.ndindex(2, 2):
+        knots = np.asarray(k[m], float)
+        samples = np.asarray(x[b, 0], float)
+        weights = np.asarray(w[b, 0], float) if rational else None
+        curve = rt.NurbsCurve(3, np.asarray(p[m], float), knots, weights)
+        reference = curve.eval_ders_batch(samples, 3)
+        spline = BSpline(knots, np.eye(7), 3)
+        for j in range(4):
+            atol = 32 * eps * 12**j
+            np.testing.assert_allclose(
+                actual[b, m, :, j], reference[:, j], atol=atol, rtol=64 * eps
+            )
+            row = basis[b, m, :, j]
+            np.testing.assert_allclose(
+                row, spline(samples, nu=j), atol=atol, rtol=32 * eps
+            )
+            np.testing.assert_allclose(row.sum(-1), float(j == 0), atol=atol)
+
+
+def test_resident_curve_linear_and_cancellation():
+    x = jnp.array([0.125, 0.5, 0.75])
+    plan = rtj.prepare_curve_knots([0, 0, 1, 1], 1, dtype=x.dtype)
+    p = jnp.array([[2.0], [5.0]])
+    w = jnp.array([1.0, 2.0])
+    expected = jnp.stack(
+        (
+            (2 + 8 * x) / (1 + x),
+            6 / (1 + x) ** 2,
+            -12 / (1 + x) ** 3,
+            36 / (1 + x) ** 4,
+        ),
+        -1,
+    )
+    y = jax.jit(lambda u: rtj.eval_curve_ders(u, p, plan, 1, 3, w * 2.0**40))(x)
+    np.testing.assert_allclose(y[..., 0], expected, rtol=32 * np.finfo(x.dtype).eps)
+    k = jnp.repeat(jnp.array([0.0, 1.0]), 3)
+
+    @jax.jit
+    def check(x, p, w):
+        def jets(u, weights):
+            return rtj.eval_curve_ders(u, p, k, 2, 1, weights)[0, 0, :, 0]
+
+        dx = jax.grad(lambda u: jets(u, w)[0])(x)
+        dw = jax.grad(lambda a: jets(x, a)[1])(w)
+        return jets(x, w)[1], dx[0, 0], dw[1]
+
+    result = check(jnp.array([[0.5]]), jnp.array([[0.01], [1e18], [0.02]]), jnp.ones(3))
+    np.testing.assert_allclose(
+        result, [0.01, 0.01, -0.005], rtol=16 * np.finfo(x.dtype).eps
+    )
+
+
+def test_resident_basis_ties_and_degree_zero():
+    mid = jnp.array(0.5)
+    x = jnp.array([jnp.nextafter(mid, 0.0), mid, jnp.nextafter(mid, 1.0), 1.0])
+    k = jnp.array([0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 2.0])
+    plan = rtj.prepare_curve_knots(k, 1, dtype=x.dtype)
+    assert plan.last.dtype == jnp.int32 and plan.last == 3
+    spans, rows = jax.jit(lambda u: rtj.bspline_basis(u, plan, 1, order=2))(x)
+    np.testing.assert_array_equal(spans, [1, 3, 3, 3])
+    np.testing.assert_array_equal(rows[:, 1], [[-2, 2]] * 4)
+    np.testing.assert_array_equal(rows[:, 2], 0.0)
+    np.testing.assert_array_equal(rows[-1, 0], [0, 1])
+    dense = rtj.bspline_basis(x, [0, 0.5, 1], 0, format="dense", order=1)
+    np.testing.assert_array_equal(dense[:, 0], [[1, 0], [0, 1], [0, 1], [0, 1]])
+    np.testing.assert_array_equal(dense[:, 1], 0.0)
+    np.testing.assert_array_equal(
+        jax.jacfwd(lambda t: rtj.bspline_basis(t, plan, 1, order=2)[1][:, 2])(x), 0.0
+    )
+
+
+def test_resident_bank_layout_and_mixed_ad():
+    x = jnp.array([[0.12, 0.31], [0.52, 0.84]])
+    p = jnp.array([[[0.4], [0.5], [-0.2], [0.7]], [[0.3], [-0.4], [0.8], [0.2]]])
+    w = jnp.array([0.8, 0.9, 1.0, 1.1])
+    k = jnp.array([[0.0, 0.0, 0.0, t, 1.0, 1.0, 1.0] for t in (0.25, 0.625)])
+    plan = rtj.prepare_curve_knots(k, 2, dtype=x.dtype)
+    bank = rtj.make_curve_bank_fn(plan, 2)
+    y = jax.jit(bank)(x, p, w)
+    assert y.shape == (2, 2, 1)
+    eps = np.finfo(x.dtype).eps
+    np.testing.assert_allclose(
+        jax.vmap(bank, (0, None, None))(x, p, w), y, atol=8 * eps
+    )
+    external = jnp.stack((p, p + 1))
+    jets = rtj.eval_curve_bank(x, external, k, 2, w, order=0)
+    assert jets.shape == (2, 2, 1, 1)
+    np.testing.assert_allclose(
+        jets[..., 0, :], y + jnp.arange(2)[:, None, None], atol=8 * eps
+    )
+    dense = rtj.bspline_basis(x, k, 2, layout="bank", format="dense")
+    span, local = rtj.bspline_basis(x, plan, 2, layout="bank")
+    columns = span[..., None] + jnp.arange(-2, 1)
+    np.testing.assert_allclose(
+        local, jnp.take_along_axis(dense, columns, -1), atol=8 * eps
+    )
+    np.testing.assert_allclose(
+        rtj.eval_curve_bank(x, p, k, 2), (dense[..., None] * p).sum(-2), atol=8 * eps
+    )
+
+    def loss(*args):
+        return jnp.sum(bank(*args) ** 2)
+
+    args = (x, p, w)
+    direction = tuple(jnp.cos(a) / 4 for a in args)
+    grad = jax.grad(loss, (0, 1, 2))
+
+    def derivatives(*args):
+        return jax.jvp(loss, args, direction)[1], jax.jvp(grad, args, direction)[1]
+
+    for fn in (
+        bank,
+        grad,
+        derivatives,
+        lambda u, p, w: rtj.eval_curve_ders(u, p, k, 2, 2, w),
+        lambda u, p, w: rtj.bspline_basis(u, k, 2, layout="bank", format="dense"),
+    ):
+        graph = jax.make_jaxpr(jax.jit(fn))(*args).jaxpr
+        assert not any("callback" in eq.primitive.name for eq in _equations(graph))
+    tangent, hvp = jax.jit(derivatives)(*args)
+    h = eps ** (1 / 3)
+    plus, minus = [
+        tuple(a + step * d for a, d in zip(args, direction, strict=True))
+        for step in (h, -h)
+    ]
+    tol = 48 * h**2
+    np.testing.assert_allclose(
+        tangent, (loss(*plus) - loss(*minus)) / (2 * h), rtol=tol, atol=tol
+    )
+    for actual, hi, lo in zip(hvp, grad(*plus), grad(*minus), strict=True):
+        np.testing.assert_allclose(actual, (hi - lo) / (2 * h), atol=tol, rtol=tol)
+    hessian = jax.jit(jax.hessian(lambda u: loss(u, p, w)))(x).reshape(4, 4)
+    np.testing.assert_allclose(hessian, hessian.T, atol=64 * eps)
+
+
+def test_resident_masks_and_empty_pullbacks():
+    x = jnp.array([[0.25, jnp.nan, 1.1]] * 4)
+    p = jnp.tile(jnp.array([[1.0], [3.0]]), (4, 1, 1)).at[1, 1, 0].set(jnp.inf)
+    w = jnp.ones((4, 2)).at[2, 0].set(0.0)
+    k = jnp.tile(jnp.array([0.0, 0.0, 1.0, 1.0]), (4, 1)).at[3, 2].set(jnp.nan)
+
+    @jax.jit
+    def check(x, p, w, k):
+        y, pull = jax.vjp(lambda a, b, c: rtj.eval_curve(a, b, k, 1, c), x, p, w)
+        return y, pull(jnp.ones_like(y))
+
+    y, (dx, dp, dw) = check(x, p, w, k)
+    assert y[0, 0, 0] == 1.5 and jnp.isnan(y.ravel()[1:]).all()
+    np.testing.assert_array_equal(dx[0], [2, 0, 0])
+    np.testing.assert_array_equal(dp[0, :, 0], [0.75, 0.25])
+    np.testing.assert_array_equal(dw[0], [-0.375, 0.375])
+    for g in (dx, dp, dw):
+        np.testing.assert_array_equal(g[1:], 0.0)
+    for shape in ((0, 3), (2, 0)):
+        y, grads = check(jnp.empty(shape), p[0], w[0], k[0])
+        assert y.shape == (*shape, 1)
+        for g in grads:
+            np.testing.assert_array_equal(g, 0.0)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "none",
+        "clamp",
+        "tanh",
+        "sigmoid",
+        "atan",
+        "real.arctan",
+        "real.rational",
+        "nonneg.rational",
+    ],
+)
+def test_resident_maps(mode):
+    x = jnp.array([-jnp.inf, -2.0, -1.0, 0.0, 1.0, 2.0, jnp.inf, jnp.nan])
+
+    def mapped(a):
+        return rtj.input_map(a, -1.0, 1.0, mode)
+
+    y, grad = jax.jit(
+        jax.value_and_grad(lambda a: (mapped(a).sum(), mapped(a)), has_aux=True)
+    )(x)
+    y = y[1]
+    assert jnp.isnan(y[-1])
+    a = np.asarray(x[1:6], float)
+    if mode == "none":
+        np.testing.assert_array_equal(x, y)
+        np.testing.assert_array_equal(grad, 1.0)
+        return
+    if mode == "clamp":
+        ref, slope = np.clip(a, -1, 1), (np.abs(a) <= 1).astype(float)
+    elif mode == "sigmoid":
+        ref, slope = np.tanh(a / 2), 0.5 / np.cosh(a / 2) ** 2
+    elif mode == "tanh":
+        ref, slope = np.tanh(a), 1 / np.cosh(a) ** 2
+    elif mode == "real.rational":
+        ref, slope = a / np.hypot(1, a), np.hypot(1, a) ** -3
+    elif mode == "nonneg.rational":
+        assert jnp.isnan(y[:3]).all()
+        ref = np.full(5, np.nan)
+        slope = np.zeros(5)
+        ref[2:] = 1 - 2 / (1 + a[2:])
+        slope[2:] = 2 / (1 + a[2:]) ** 2
+    else:
+        ref, slope = 2 * np.arctan(a) / np.pi, 2 / (np.pi * (1 + a * a))
+    if mode != "nonneg.rational":
+        assert y[0] == -1.0
+    assert y[-2] == 1.0
+    np.testing.assert_array_equal(grad[jnp.array([0, 6, 7])], 0.0)
+    tol = 8 * np.finfo(x.dtype).eps
+    np.testing.assert_allclose(y[1:6], ref, atol=tol, rtol=tol)
+    np.testing.assert_allclose(grad[1:6], slope, atol=tol, rtol=tol)
+
+
+def test_resident_control_transforms():
+    k = jnp.array([0.0, 0.0, 0.0, 0.125, 0.625, 1.0, 1.0, 1.0])
+    theta = jnp.linspace(-2.0, 2.0, 10).reshape(5, 2)
+    plan = rtj.prepare_curve_knots(k, 2, dtype=theta.dtype)
+
+    def transforms(t):
+        return (
+            rtj.monotone_control_points(t, decreasing=True, min_step=0.1),
+            rtj.bounded_control_points(t, -2.0, 1.0),
+            rtj.convex_control_points(t, plan, 2),
+        )
+
+    (mono, bounded, convex), pull = jax.vjp(jax.jit(transforms), theta)
+    assert jnp.all(jnp.diff(mono, axis=0) <= -0.1)
+    assert jnp.all((bounded >= -2.0) & (bounded <= 1.0))
+    v = 2 * jnp.diff(convex, axis=0) / (k[3:-1] - k[1:-3])[:, None]
+    np.testing.assert_allclose(
+        jnp.diff(v, axis=0),
+        jax.nn.softplus(theta[2:]),
+        atol=32 * np.finfo(theta.dtype).eps,
+    )
+    assert jnp.isfinite(pull((mono, bounded, convex))[0]).all()
+    x = jnp.array([[0.25], [-0.5]])
+    bank = rtj.make_curve_bank_fn(k, 2, input_map=jax.nn.sigmoid)
+    points = convex[None, ...]
+    actual = jax.jit(bank)(x, points)
+    expected = rtj.eval_curve(jax.nn.sigmoid(x), convex, plan, 2)
+    np.testing.assert_allclose(actual, expected, atol=16 * np.finfo(x.dtype).eps)
+
+
+def test_resident_dominant_rational_slope():
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    h = 2.0 ** (-55 if jax.config.jax_enable_x64 else -26)
+    k = jnp.array([0, 0, h, h], dtype)
+    u = jnp.array([[h / 2]], dtype)
+    p = jnp.array([[0], [1]], dtype)
+    w = jnp.array([1, 1 / h], dtype)
+
+    def slope(points, x, weights):
+        return rtj.eval_curve_ders(x, points, k, 1, 1, weights)[0, 0, 1, 0]
+
+    value, dp = jax.jit(jax.value_and_grad(slope))(p, u, w)
+    expected = 4 / (1 + h) ** 2
+    np.testing.assert_allclose(value, expected)
+    np.testing.assert_allclose(dp.ravel(), [-expected, expected])
+    assert dp.sum() == 0
+    mixed = jax.jvp(jax.grad(slope), (p, u, w), (jnp.zeros_like(p), u, w))[1]
+    np.testing.assert_allclose(mixed.sum(), 0, atol=1e-6)
+    np.testing.assert_allclose(mixed[1, 0], -2 * expected * (1 - h) / (1 + h), rtol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["monotone", "bounded", "convex"])
+def test_resident_invalid_raw_pullback(kind):
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    k = jnp.array([0.0] * 3 + [1.0] * 3, dtype)
+    u = jnp.array([[0.4]], dtype)
+    transform = {
+        "monotone": rtj.monotone_control_points,
+        "bounded": lambda a: rtj.bounded_control_points(a, 0, 1),
+        "convex": lambda a: rtj.convex_control_points(a, k, 2),
+    }[kind]
+
+    def loss(raw):
+        y = rtj.eval_curve_bank(u, transform(raw), k, 2)
+        return y[0, 1, 0], y[0, 0, 0]
+
+    evaluate = jax.jit(jax.value_and_grad(loss, has_aux=True))
+    raw = jnp.zeros((2, 3, 1), dtype)
+    (reference, _), expected = evaluate(raw)
+    for index in range(3):
+        for bad in (jnp.nan, jnp.inf, -jnp.inf):
+            (value, invalid), grad = evaluate(raw.at[0, index, 0].set(bad))
+            assert jnp.isnan(invalid)
+            np.testing.assert_array_equal(value, reference)
+            np.testing.assert_array_equal(grad, expected)
+            np.testing.assert_array_equal(grad[0], 0)
+
+
+@pytest.mark.parametrize("convex", [False, True])
+def test_resident_invalid_control_prefix(convex):
+    k = jnp.array([0.0] * 3 + [1.0] * 3)
+    transform = (lambda a: rtj.convex_control_points(a, k, 2)) if convex else rtj.monotone_control_points
+    clean = jnp.zeros((2, 3, 2)).at[0, 0, 0].set(10)
+    reference = transform(clean)
+    for index in range(3):
+        expected = reference.at[0, index:, 0].set(jnp.nan)
+        for bad in (jnp.nan, jnp.inf, -jnp.inf):
+            y, pull = jax.vjp(transform, clean.at[0, index, 0].set(bad))
+            np.testing.assert_array_equal(y, expected)
+            downstream = pull(jnp.isnan(y).astype(y.dtype))[0]
+            np.testing.assert_array_equal(downstream, 0)
+            grad = pull(jnp.isfinite(y).astype(y.dtype))[0]
+            assert jnp.isfinite(grad).all()
+            np.testing.assert_array_equal(grad[0, index:, 0], 0)
+
+
+@pytest.mark.parametrize("fn", [rtj.eval_curve, rtj.eval_curve_ders])
+@pytest.mark.parametrize("dtype", [jnp.int64, jnp.uint64, jnp.bool_, jnp.complex128])
+def test_legacy_native_knots(fn, dtype):
+    u = jnp.array([0.25])
+    p = jnp.arange(4, dtype=u.dtype)[:, None]
+    a = 2**53
+    with enable_x64(True):
+        k = jnp.array([0, 0, 1, 1], dtype=dtype)
+        if dtype in (jnp.int64, jnp.uint64):
+            collapsed = jnp.array([0, 0, a, a + 1, 2 * a, 2 * a], dtype=dtype)
+    if dtype in (jnp.bool_, jnp.complex128):
+        with pytest.raises(TypeError):
+            fn(u, p[:2], k, 1)
+        return
+    with pytest.raises(ValueError, match="spans"):
+        fn(jnp.array([a], dtype=u.dtype), p, collapsed, 1)
+    expected = fn(u, p[:2], jnp.array([0.0, 0.0, 1.0, 1.0]), 1)
+    np.testing.assert_array_equal(fn(u, p[:2], k, 1), expected)
+
+
+def test_resident_exact_host_knots():
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    a, b = 2**53, 2**63
+    mixed = [0, 0, np.float64(a), a + 1, 2 * a, 2 * a]
+    for knots in (
+        mixed,
+        [0, 0, b, b + 1, b + 4096, b + 4096],
+        np.asarray(mixed, dtype=object),
+        np.asarray(mixed, dtype=np.int64),
+        np.asarray(mixed, dtype=np.uint64),
+    ):
+        with pytest.raises(ValueError):
+            rtj.prepare_curve_knots(knots, 1, dtype=dtype)
+    for degree, knots in (
+        (0, [False, 1]),
+        (1, [False, 0, 1, 1]),
+        (1, [0, 0, 1j, 1]),
+        (1, np.array([0, 0, 1, 1], dtype="datetime64[ns]")),
+    ):
+        with pytest.raises(TypeError):
+            rtj.prepare_curve_knots(knots, degree, dtype=dtype)
+    for shape in ((1,), (1, 1)):
+        u = jnp.ones(shape, dtype=dtype)
+        p = jnp.ones((4, 1), dtype=dtype)
+        for fn in (rtj.eval_curve, rtj.eval_curve_ders):
+            with pytest.raises(ValueError):
+                fn(u, p, mixed, 1)

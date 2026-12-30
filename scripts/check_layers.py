@@ -383,6 +383,15 @@ def check_python(root):
 
 
 FRAMEWORK_DISPATCH = {
+    "BSplineBasis": "Framework",
+    "BoundedControlPoints": "Framework",
+    "ConvexControlPoints": "Framework",
+    "MonotoneControlPoints": "Framework",
+    "NurbsCurveBank": "Framework",
+    "bspline_basis": "Framework",
+    "eval_curve_bank": "Framework",
+    "input_map": "Framework",
+    "prepare_curve_knots": "Host setup",
     "eval_curve": "Conditional dispatch",
     "eval_curve_ders": "Conditional dispatch",
     "eval_surface": "Conditional dispatch",
@@ -430,7 +439,7 @@ def execution_locations(root: Path):
                 if location != expected:
                     raise ValueError(f"{package}.{name} requires {expected}")
             if package in {"rtgeomdl.torch", "rtgeomdl.jax"}:
-                if source.startswith(("eval_", "project_", "fit_")):
+                if source in FRAMEWORK_DISPATCH or source.startswith(("eval_", "project_", "fit_")):
                     if source not in FRAMEWORK_DISPATCH:
                         raise ValueError(f"{package}.{name} has no dispatch classification")
                     expected = FRAMEWORK_DISPATCH[source]

@@ -16,6 +16,17 @@ from rtgeomdl.torch._common import (
     hodograph_matrix,
     hodograph_matrix_torch_csr,
 )
+from rtgeomdl.torch.bank import (
+    BoundedControlPoints,
+    BSplineBasis,
+    ConvexControlPoints,
+    MonotoneControlPoints,
+    NurbsCurveBank,
+    bspline_basis,
+    eval_curve_bank,
+    input_map,
+    prepare_curve_knots,
+)
 from rtgeomdl.torch.layers import NurbsCurveLayer, NurbsSurfaceLayer
 from rtgeomdl.torch.ops_eval import (
     eval_curve,
@@ -35,10 +46,17 @@ from rtgeomdl.torch.ops_project_fit import (
 )
 
 __all__ = [
+    "BSplineBasis",
+    "BoundedControlPoints",
+    "ConvexControlPoints",
+    "MonotoneControlPoints",
+    "NurbsCurveBank",
     "NurbsCurveLayer",
     "NurbsSurfaceLayer",
     "basis_matrix_torch_csr",
+    "bspline_basis",
     "eval_curve",
+    "eval_curve_bank",
     "eval_curve_ders",
     "eval_surface",
     "eval_surface_grid",
@@ -48,6 +66,8 @@ __all__ = [
     "fit_surface_lsq_with_plan",
     "hodograph_matrix",
     "hodograph_matrix_torch_csr",
+    "input_map",
+    "prepare_curve_knots",
     "project_curve",
     "project_curve_distance",
     "project_surface",

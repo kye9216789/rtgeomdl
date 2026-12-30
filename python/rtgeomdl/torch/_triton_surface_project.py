@@ -2,6 +2,7 @@
 
 import torch
 
+from ._triton_basis import search_depth
 from ._triton_kernels import _HAS_TRITON, _is_triton_available, tl, triton
 
 
@@ -12,6 +13,7 @@ def supported(device, pu, pv, dim):
 
 
 if _HAS_TRITON:
+    from ._triton_basis import _basis
 
     @triton.jit
     def _seeds(X, Grid, U, V, SeedsU, SeedsV, M, MU: tl.constexpr, MV: tl.constexpr,
@@ -47,46 +49,6 @@ if _HAS_TRITON:
             rest = tl.where(i == z, float("inf"), rest)
 
     @triton.jit
-    def _basis(K, x, P: tl.constexpr, STOP: tl.constexpr, ORDER: tl.constexpr):
-        # Upper bound in K[P+1:STOP], excluding the repeated right endpoint.
-        first = tl.full(x.shape, 0, tl.int32)
-        # The 2048-sample grid cap and C1 interior multiplicities bound
-        # the number of knots searched on either axis below 2048.
-        for bit in tl.static_range(10, -1, -1):
-            if (1 << bit) <= STOP - P - 1:
-                test = first + (1 << bit)
-                knot = tl.load(K + P + test, test < STOP - P, 0.)
-                first = tl.where((test < STOP - P) & (knot <= x), test, first)
-        zero = tl.full(x.shape, 0, x.dtype)
-        rows = ()
-        for order in tl.static_range(ORDER + 1):
-            values = (zero + 1.,)
-            for j in tl.static_range(1, P + 1):
-                left = ()
-                right = (zero,)
-                for i in tl.static_range(j):
-                    lo = tl.load(K + first + P + 1 - j + i)
-                    hi = tl.load(K + first + P + 1 + i)
-                    if j <= P - order:
-                        left += (values[i] * ((hi - x) / (hi - lo)),)
-                        right += (values[i] * ((x - lo) / (hi - lo)),)
-                    else:
-                        flux = values[i] / (hi - lo)
-                        left += (-flux,)
-                        right += (flux,)
-                left += (zero,)
-                values = ()
-                for i in tl.static_range(j + 1):
-                    value = left[i] + right[i]
-                    if order > P:
-                        value = zero
-                    elif j > P - order:
-                        value = value * j
-                    values += (value,)
-            rows += (values,)
-        return first, rows
-
-    @triton.jit
     def _row(values, i, P: tl.constexpr):
         value = values[0]
         for j in tl.static_range(1, P + 1):
@@ -97,8 +59,8 @@ if _HAS_TRITON:
     def _patch(Pts, W, Ku, Kv, base, u, v, NV: tl.constexpr, PU: tl.constexpr,
                PV: tl.constexpr, EU: tl.constexpr, EV: tl.constexpr,
                D: tl.constexpr, RAT: tl.constexpr, ORDER: tl.constexpr):
-        i0, a = _basis(Ku, u, PU, EU, ORDER)
-        j0, b = _basis(Kv, v, PV, EV, ORDER)
+        i0, a = _basis(Ku, u, EU[0], None, PU, EU[1], ORDER, 1)
+        j0, b = _basis(Kv, v, EV[0], None, PV, EV[1], ORDER, 1)
         origin = base + i0 * NV + j0
         zero = tl.full(u.shape, 0, u.dtype)
         scale = zero + 1.
@@ -343,7 +305,9 @@ if _HAS_TRITON:
 
 def _metadata(ua, va, dim, rational, shared):
     return dict(NU=ua.n_ctrl, NV=va.n_ctrl, PU=ua.degree, PV=va.degree,
-                EU=ua.f64_plan._stop, EV=va.f64_plan._stop, D=dim, RAT=rational, SHARED=shared)
+                EU=(ua.f64_plan._stop - 1, search_depth(ua.f64_plan._stop, ua.degree)),
+                EV=(va.f64_plan._stop - 1, search_depth(va.f64_plan._stop, va.degree)),
+                D=dim, RAT=rational, SHARED=shared)
 
 
 def project(x, p, w, ua, va, grid, points, scales, shared, point_tol, cosine_tol, max_iter):

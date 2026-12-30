@@ -228,8 +228,10 @@ def test_jax_x32_vmap_auto_lsq_and_ndim_checks() -> None:
     assert gs_lsq.shape == (6, 5, 3) and gs_lsq.dtype == jnp.float32
     assert bool(jnp.all(jnp.isfinite(gs_lsq)))
 
+    batch = rtj.eval_curve(jnp.zeros((2, 1), dtype=jnp.float32), ctrl_b[0], knots_01, 2)
+    np.testing.assert_allclose(batch, np.broadcast_to(ctrl_b[0, 0], (2, 1, ctrl_b.shape[-1])))
     with pytest.raises(ValueError, match="ndim=1"):
-        rtj.eval_curve(jnp.zeros((2, 1), dtype=jnp.float32), ctrl_b[0], knots_01, 2)
+        rtj.eval_curve(jnp.array(0.), ctrl_b[0], knots_01, 2)
     with pytest.raises(ValueError, match="ndim >= 2"):
         rtj.project_curve_distance(jnp.zeros((2,), dtype=jnp.float32), ctrl_b[0], knots_01, 2)
     with pytest.raises(ValueError, match="ndim=2"):
@@ -375,3 +377,47 @@ def test_jax_x32_batched_projection_and_empty_batch() -> None:
     x0 = jnp.empty((0, 2, 2), dtype=jnp.float32)
     d0 = jax.jit(lambda x_, p_: rtj.project_curve_distance(x_, p_, knots_01, 2))(x0, ctrl_b[0])
     assert d0.shape == (0, 2) and d0.dtype == jnp.float32
+
+
+def test_resident_curve_metadata():
+    u = jnp.ones((2, 3), jnp.float16)
+    p = jnp.ones((2, 3, 1), jnp.bfloat16)
+    k = [0, 0, 0, 1, 1, 1]
+    plan = rtj.prepare_curve_knots(k, 2, dtype=jnp.float32)
+    assert rtj.eval_curve(u, p, plan, 2).dtype == jnp.float32
+    with pytest.raises(ValueError, match="broadcast"):
+        rtj.eval_curve(u, jnp.ones((3, 3, 1)), plan, 2)
+    with pytest.raises(ValueError, match="D > 0"):
+        rtj.eval_curve(u, p[..., :0], plan, 2)
+    with pytest.raises(ValueError, match="weights"):
+        rtj.eval_curve(u, p, plan, 2, jnp.ones(4))
+    with pytest.raises(TypeError, match="floating"):
+        rtj.eval_curve(u.astype(jnp.int32), p, plan, 2)
+    for order in (-1, 1.5, True, None):
+        with pytest.raises(ValueError, match="order"):
+            rtj.eval_curve_ders(u, p, plan, 2, order)
+    with pytest.raises(ValueError, match="degree"):
+        rtj.eval_curve(u, p, plan, 0)
+    with pytest.raises(ValueError, match="degree"):
+        rtj.eval_curve(u, p, plan, 1)
+    with pytest.raises(ValueError, match="1 or M"):
+        rtj.eval_curve_bank(u, p, plan, 2)
+    with pytest.raises(ValueError, match="M > 0"):
+        rtj.eval_curve_bank(u, p[:0], plan, 2)
+    with pytest.raises(ValueError, match="constant"):
+        jax.grad(lambda knots: rtj.eval_curve(u, p, knots, 2).sum())(plan.K)
+    with pytest.raises(ValueError, match="multiplicity"):
+        rtj.convex_control_points(jnp.ones((5, 1)), [0, 0, 0, 0.5, 0.5, 1, 1, 1], 2)
+    with pytest.raises(ValueError, match="min_step"):
+        rtj.monotone_control_points(p, min_step=-1.0)
+    with pytest.raises(ValueError, match="low"):
+        rtj.bounded_control_points(p, 2.0, 1.0)
+    for knots in (
+        [0, 0, 1, 1, 1],
+        [0, 0, 0.5, 0.5 + 1e-10, 1, 1],
+        [0, 0, 1, 0.5],
+        [0, 0, np.nan, 1],
+        [-3e38, -3e38, 3e38, 3e38],
+    ):
+        with pytest.raises(ValueError, match="knots"):
+            rtj.prepare_curve_knots(knots, 1, dtype=jnp.float32)

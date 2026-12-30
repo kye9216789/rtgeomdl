@@ -2,6 +2,20 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- PyTorch and JAX now share a dynamic curve interface with right-aligned broadcasting. Pass `u[B, Q]` to sample each trajectory on its own grid, or use `eval_curve_bank` for one query per curve. Both support polynomial and rational curves, values and derivatives.
+- PyTorch adds `NurbsCurveBank` for learned or external controls and `BSplineBasis` for local or dense basis rows. Use `prepare_curve_knots`, `bspline_basis` and `input_map` independently. Control-point parameterizations support monotone, bounded and convex curves subject to the documented knot and weight constraints.
+- Eligible PyTorch CUDA calls use fused Triton `dynamic_curve_fwd` and `dynamic_curve_bwd` operators with deterministic reduction when requested. The measured paths support CUDA Graph replay, higher-order eager AD with `create_graph=True` and separate `torch.compile(fullgraph=True)` forward and VJP workloads.
+- Functional JAX equivalents support JIT, JVP and VJP without host callbacks on resident paths. The [CPU, PyTorch and JAX migration guide](docs/api/index.md#migrating-curve-code-between-cpu-pytorch-and-jax) explains shapes, fit results and differentiation limits (RTGEOMDL-398).
+
+### Changed
+- `rtgeomdl.compat.exchange.__all__` limits wildcard imports to `export_json` and `import_json` (RTGEOMDL-368).
+
+### Benchmarks
+- On an RTX 4090, identity-map bank device medians beat pinned torchcurves in every matched pair. Standalone input maps were slower in eager and CUDA Graph modes. All 128 connected ChronoPath and LieFlow eager and replay rows passed. All 120 calibrated CUPTI audits recorded 0/0/0 host-to-device transfers, device-to-host transfers and synchronizations in the measured regions. See the [results and compilation limits](docs/benchmarks/curve_training.md#rtx-4090-results).
+
 ## [0.5.6] - 2026-12-30
 
 ### Added

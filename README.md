@@ -51,12 +51,14 @@
 
 ## Installation
 
-To build **rtgeomdl 0.5.6** from source, use Python 3.12
+To build **rtgeomdl 0.6.0** from source, use Python 3.12
 and a Rust toolchain, then run `python -m pip install .` from the repository
 root. Use `python -m pip install ".[torch]"` for the Torch bridge and optimizer.
 Rust projects can use a local path dependency on `crates/rtgeomdl-core`.
 
-**New in 0.5.6.** The CPU-only `rtgeomdl-wasm` bundle adds surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` now evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.5.6.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.5.6). See the [browser and Node.js examples](https://github.com/kye9216789/rtgeomdl/blob/main/crates/rtgeomdl-wasm/README.md). The bundle ships separately from PyPI and crates.io.
+**New in 0.6.0.** Train a neural curve bank with PyTorch `NurbsCurveBank`, or use `eval_curve_bank` with external controls in PyTorch or JAX. Pass `u[B, Q]` to `eval_curve` to sample each of B trajectories at its own Q parameters in one call. See the [migration guide](https://github.com/kye9216789/rtgeomdl/blob/main/docs/api/index.md#migrating-curve-code-between-cpu-pytorch-and-jax) and [RTX 4090 benchmarks](https://github.com/kye9216789/rtgeomdl/blob/main/docs/benchmarks/curve_training.md#rtx-4090-results).
+
+**WebAssembly.** The separate CPU-only `rtgeomdl-wasm-v0.6.0.tar.gz` release bundle includes surface fitting, batched derivatives and curvature. See the [browser and Node.js examples](https://github.com/kye9216789/rtgeomdl/blob/main/crates/rtgeomdl-wasm/README.md).
 
 CI runs Rust and Python on one macOS runner and tests PyTorch and JAX in parallel on Linux. The release workflow audits and packages the crates without repeating the full CI run.
 

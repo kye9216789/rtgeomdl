@@ -16,6 +16,16 @@ from rtgeomdl.jax._common import (
     hodograph_matrix,
     hodograph_matrix_jax_bcoo,
 )
+from rtgeomdl.jax.bank import (
+    bounded_control_points,
+    bspline_basis,
+    convex_control_points,
+    eval_curve_bank,
+    input_map,
+    make_curve_bank_fn,
+    monotone_control_points,
+    prepare_curve_knots,
+)
 from rtgeomdl.jax.layers import make_curve_eval_fn, make_surface_eval_fn
 from rtgeomdl.jax.ops_eval import (
     eval_curve,
@@ -38,7 +48,11 @@ from rtgeomdl.jax.ops_project import (
 
 __all__ = [
     "basis_matrix_jax_bcoo",
+    "bounded_control_points",
+    "bspline_basis",
+    "convex_control_points",
     "eval_curve",
+    "eval_curve_bank",
     "eval_curve_ders",
     "eval_surface",
     "eval_surface_grid",
@@ -48,8 +62,12 @@ __all__ = [
     "fit_surface_lsq_with_plan",
     "hodograph_matrix",
     "hodograph_matrix_jax_bcoo",
+    "input_map",
+    "make_curve_bank_fn",
     "make_curve_eval_fn",
     "make_surface_eval_fn",
+    "monotone_control_points",
+    "prepare_curve_knots",
     "project_curve",
     "project_curve_distance",
     "project_surface",

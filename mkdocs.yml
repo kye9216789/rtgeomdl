@@ -67,3 +67,4 @@ nav:
       - SciPy Interop & Mesh Adapters: api/interop.md
       - geomdl Compatibility (rtgeomdl.compat): api/compat.md
   - Benchmarks: benchmarks.md
+  - Curve training benchmarks: benchmarks/curve_training.md

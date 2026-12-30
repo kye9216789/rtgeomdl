@@ -26,6 +26,7 @@ from rtgeomdl._core import (
     surface_eval_vjp,
     surface_eval_vjp_batch,
 )
+from rtgeomdl._curve_math import host_knots
 from rtgeomdl._diff_common import (
     reduce_broadcast_grad as _reduce_broadcast_grad,
     validate_empty_curve_batch as _validate_empty_curve_batch,
@@ -47,6 +48,7 @@ from rtgeomdl.jax._common import (
     _require_ndim,
     _snap_params_to_domain,
 )
+from rtgeomdl.jax._dynamic_basis import PreparedCurveKnots, _resident_curve
 from rtgeomdl.jax._dynamic_curve import _dispatch
 from rtgeomdl.jax._dynamic_surface import _grid, _paired
 
@@ -288,6 +290,24 @@ def _use_host_fallback(axes, ctrlpts, weights):
     return False
 
 
+def _resident_inputs(u, knots):
+    if u.ndim >= 2 or isinstance(knots, PreparedCurveKnots):
+        return True
+    if isinstance(knots, jax.Array):
+        return knots.ndim >= 2
+    return np.asarray(knots, dtype=object).ndim >= 2
+
+
+def _curve_knots_1d(knots, degree):
+    if isinstance(knots, jax.Array):
+        if jnp.issubdtype(knots.dtype, jnp.floating):
+            return _as_f64_1d(knots)
+        if not jnp.issubdtype(knots.dtype, jnp.integer):
+            raise TypeError("expected real knots")
+        knots = np.asarray(knots)
+    return host_knots(knots, degree, np.float64)
+
+
 def eval_curve(
     u: jax.Array,
     ctrlpts: jax.Array,
@@ -295,12 +315,14 @@ def eval_curve(
     degree: int,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    if _resident_inputs(u, knots):
+        return _resident_curve(u, ctrlpts, knots, degree, None, weights)
     _require_ndim(u, 1, "u")
     _require_min_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
         _require_min_ndim(weights, 1, "weights")
-    knots_np = _as_f64_1d(knots)
     deg = int(degree)
+    knots_np = _curve_knots_1d(knots, deg)
     out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
     u = _ensure_float_array(u, out_dtype)
     ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
@@ -327,12 +349,16 @@ def eval_curve_ders(
     order: int = 1,
     weights: jax.Array | None = None,
 ) -> jax.Array:
+    if _resident_inputs(u, knots):
+        if order is None:
+            raise ValueError("order must be a nonnegative integer")
+        return _resident_curve(u, ctrlpts, knots, degree, order, weights)
     _require_ndim(u, 1, "u")
     _require_min_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
         _require_min_ndim(weights, 1, "weights")
-    knots_np = _as_f64_1d(knots)
     deg = int(degree)
+    knots_np = _curve_knots_1d(knots, deg)
     k_order = int(order)
     out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
     u = _ensure_float_array(u, out_dtype)

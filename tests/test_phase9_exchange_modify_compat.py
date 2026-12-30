@@ -13,6 +13,36 @@ import rtgeomdl as rg
 from rtgeomdl import compat
 
 
+def test_exchange_public_exports():
+    assert compat.exchange.__all__ == ["export_json", "import_json"]
+    exports = {}
+    exec("from rtgeomdl.compat.exchange import *", {}, exports)
+    assert exports == {
+        "export_json": compat.exchange.export_json,
+        "import_json": compat.exchange.import_json,
+    }
+
+
+def test_exchange_rational_curve_round_trip(tmp_path):
+    curve = compat.NURBS.Curve()
+    curve.degree = 2
+    curve.ctrlpts = [[0.0, 0.0], [1.0, 2.0], [3.0, 1.0], [4.0, 0.0]]
+    curve.weights = [1.0, 0.5, 2.0, 1.0]
+    curve.knotvector = [0.0, 0.0, 0.0, 0.375, 1.0, 1.0, 1.0]
+    curve.delta = 0.125
+
+    path = tmp_path / "curve.json"
+    compat.exchange.export_json(curve, path)
+    (restored,) = compat.exchange.import_json(path)
+
+    assert isinstance(restored, compat.NURBS.Curve)
+    assert restored.degree == curve.degree
+    assert restored.delta == curve.delta
+    np.testing.assert_array_equal(restored.knotvector, curve.knotvector)
+    np.testing.assert_array_equal(restored.ctrlpts, curve.ctrlpts)
+    np.testing.assert_array_equal(restored.weights, curve.weights)
+
+
 def test_a6_1_a6_2_power_matrices_and_horner_parity():
     np.testing.assert_array_equal(rg.bezier_to_power_matrix(0), [[1.0]])
     np.testing.assert_array_equal(rg.power_to_bezier_matrix(0), [[1.0]])

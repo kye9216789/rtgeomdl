@@ -11,7 +11,7 @@ from rtgeomdl import DomainError, NurbsError
 from rtgeomdl import torch as api
 from rtgeomdl.torch import ops_eval
 from rtgeomdl.torch._dynamic_basis import _LocalBasis
-from rtgeomdl.torch._dynamic_curve import _curve_trusted, _try_curve
+from rtgeomdl.torch._dynamic_curve import _curve_trusted, _try_curve, prepare_curve_knots
 
 
 @pytest.fixture(params=["cpu", "cuda"])
@@ -453,3 +453,103 @@ def test_small_normal_forward_and_value_pullback(device):
         value = _try_curve(u, p, w, k, degree, None)
         du, = torch.autograd.grad(value[0, 0], u)
         torch.testing.assert_close(du[0], ref, atol=0., rtol=0.)
+
+
+def test_prepared_queries_select_one_sided_spans():
+    k = torch.tensor([0., 0., .5, .5, 1., 1.], dtype=torch.double)
+    plan = prepare_curve_knots(k, 1, dtype=k.dtype)
+    k.zero_()
+    x = _leaf(k.new_tensor([0., math.nextafter(.5, 0.), .5, math.nextafter(.5, 1.), 1.]))
+    p = _leaf(k.new_tensor([[0.], [1.], [4.], [6.]]))
+    y = api.eval_curve_ders(x, p, plan, 1, 2)
+    torch.testing.assert_close(y[:, 0, 0], x.new_tensor([0., 1., 4., 4., 6.]))
+    torch.testing.assert_close(y[:, 1, 0], x.new_tensor([2., 2., 4., 4., 4.]))
+    slope, = torch.autograd.grad(y[:, 0].sum(), x, create_graph=True)
+    torch.testing.assert_close(slope, y[:, 1, 0])
+    curvature, = torch.autograd.grad(slope.sum(), x)
+    torch.testing.assert_close(curvature, torch.zeros_like(x))
+    trailing = k.new_tensor([[0., 0., .25, 1., 1., 2.], [0., 0., .5, .5, 1., 1.]])
+    jets = api.eval_curve_ders(x, p, trailing, 1)
+    torch.testing.assert_close(jets[:, -1, :, 0], k.new_tensor([[4., 4.], [6., 4.]]))
+
+
+@pytest.mark.parametrize("batch,q", [(0, 3), (2, 0), (0, 0)])
+def test_empty_resident_pullbacks(batch, q):
+    x = torch.empty(batch, 1, q, requires_grad=True)
+    p = torch.ones(3, 2, 1, requires_grad=True)
+    w = torch.ones(2, requires_grad=True)
+    k = prepare_curve_knots([0., 0., 1., 1.], 1, dtype=x.dtype)
+    y = api.eval_curve_ders(x, p, k, 1, 0, w)
+    assert y.shape == (batch, 3, q, 1, 1)
+    for g in torch.autograd.grad(y.sum(), (x, p, w)):
+        assert not g.count_nonzero()
+
+
+def test_invalid_curves_and_queries_are_isolated():
+    k = torch.tensor([[0., 0., 1., 1.]] * 5, dtype=torch.double)
+    k[1, 2] = float("nan")
+    k[2, 1] = 2.
+    p = k.new_tensor([[[1.], [2.]]] * 5)
+    p[3, 0] = float("inf")
+    w = k.new_ones(5, 2)
+    w[4, 1] = 0.
+    x = _leaf(k.new_tensor([[[.4, -.1, float("nan"), float("inf")]], [[.7, 2., -.5, 3.]]]))
+    p, w = _leaf(p), _leaf(w)
+    y = api.eval_curve_ders(x, p, k, 1, 2, w)
+    assert y[:, 0, 0].isfinite().all() and y[:, 1:].isnan().all() and y[:, :, 1:].isnan().all()
+    grads = torch.autograd.grad(y, (x, p, w), torch.ones_like(y), create_graph=True)
+    ref = api.eval_curve_ders(x[:, :, :1], p[:1], k[:1], 1, 2, w[:1])
+    for g, expected in zip(grads, torch.autograd.grad(ref.sum(), (x, p, w)), strict=True):
+        torch.testing.assert_close(g, expected)
+    assert all(g.isfinite().all() for g in torch.autograd.grad(sum(g.sum() for g in grads), (x, p, w)))
+
+
+def test_plan_validation_and_work_precision():
+    for knots in ([0., 0., .5, .5 + 1.e-10, 1., 1.], [0., 0., 0., 1.],
+                  [0., 0., 1., .5], [-3.e38, -3.e38, 3.e38, 3.e38]):
+        with pytest.raises(ValueError):
+            prepare_curve_knots(knots, 1, dtype=torch.float32)
+    k = torch.tensor([0., 0., 1., 1.])
+    x = torch.ones(2, 1, dtype=torch.float16)
+    p = torch.ones(2, 1, dtype=torch.bfloat16)
+    plan = prepare_curve_knots(k, 1, dtype=torch.float32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert api.eval_curve(x, p, plan, 1).dtype == torch.float32
+        assert api.eval_curve(x, p.double(), k, 1).dtype == torch.double
+    with pytest.raises(ValueError, match="plan"):
+        api.eval_curve(x.double(), p, plan, 1)
+    with pytest.raises(ValueError, match="constant"):
+        api.eval_curve(x, p, k.requires_grad_(), 1)
+    for order in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="order"):
+            api.eval_curve_ders(x, p, plan, 1, order)
+    with pytest.raises(TypeError):
+        api.eval_curve(x.long(), p, plan, 1)
+
+
+@pytest.mark.parametrize("ratio", [None, 1., 2.**32])
+def test_resident_midpoint_cancellation(ratio):
+    x = torch.tensor([[.5]], dtype=torch.double, requires_grad=True)
+    p = x.new_tensor([[0.], [2.**32], [2.**-32]])
+    w = None if ratio is None else x.new_tensor([1., ratio, 1.])
+    k = x.new_tensor([0.] * 3 + [1.] * 3)
+    expected = x.new_full(x.shape, 2.**-31 / (1 + (ratio or 1)))
+    y = api.eval_curve_ders(x, p, k, 2, 1, w)
+    dx, = torch.autograd.grad(y[..., 0, :].sum(), x)
+    for actual in (y[..., 1, 0], dx):
+        torch.testing.assert_close(actual, expected, atol=0., rtol=2.e-15)
+
+
+def test_strided_broadcast_leaf_pullbacks():
+    base = torch.arange(24, dtype=torch.double)
+    p = _leaf(base.sin().reshape(1, 3, 4, 2))
+    w = _leaf((1.5 + base[:8].cos()).reshape(2, 1, 4))
+    x = _leaf((base[:6] + .5).reshape(2, 3, 1) / 6)
+    k = x.new_tensor([[0., 0., 0., t, 1., 1., 1.] for t in (.4, .63, .8)])
+    plan = prepare_curve_knots(k, 2, dtype=x.dtype)
+    actual = api.eval_curve_ders(x, p, plan, 2, 2, w)
+    expected = torch.stack([
+        torch.stack([api.eval_curve_ders(x[b, m], p[0, m], k[m], 2, 2, w[b, 0])
+                     for m in range(3)]) for b in range(2)
+    ])
+    _compare(actual, expected, (x, p, w))

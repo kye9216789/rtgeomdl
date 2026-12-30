@@ -8,18 +8,27 @@ import tempfile
 from pathlib import Path
 
 
-def analyze(events):
+def analyze(events, *, kernel_names=None):
     def span(name):
         (marker,) = [
             e
             for e in events
-            if e.get("name") == name and e.get("ph") == "X" and e.get("cat") == "user_annotation"
+            if e.get("name") == name
+            and e.get("ph") == "X"
+            and e.get("cat") == "user_annotation"
         ]
         return marker["ts"], marker["ts"] + marker["dur"]
 
     windows = {key: span(key) for key in ("CALIB_SPAN", "SOLVE_SPAN", "POST_WAIT")}
     stats = {
-        key: {"h2d": 0, "d2h": 0, "sync": 0, "kernels": 0, "kernel_us": 0.0, "graph_launches": 0}
+        key: {
+            "h2d": 0,
+            "d2h": 0,
+            "sync": 0,
+            "kernels": 0,
+            "kernel_us": 0.0,
+            "graph_launches": 0,
+        }
         for key in windows
     }
     owners = {}
@@ -33,8 +42,11 @@ def analyze(events):
                 record["sync"] += int("Synchronize" in name)
                 record["graph_launches"] += int("GraphLaunch" in name)
                 correlation = event.get("args", {}).get("correlation")
-                if correlation is not None:
-                    owners[correlation] = key
+                if (
+                    correlation is not None
+                    and owners.setdefault(correlation, key) != key
+                ):
+                    raise ValueError(f"Ambiguous correlation: {correlation}")
     for event in events:
         category = event.get("cat")
         if category not in ("kernel", "gpu_memcpy"):
@@ -44,6 +56,8 @@ def analyze(events):
             raise ValueError(f"Unattributed GPU activity: {event['name']}")
         record = stats[owner]
         if category == "kernel":
+            if owner == "SOLVE_SPAN" and kernel_names is not None:
+                kernel_names.add(event["name"])
             record["kernels"] += 1
             record["kernel_us"] += event["dur"]
         else:
@@ -60,13 +74,35 @@ def analyze(events):
 def capture(case, dtype, mode, path, preset):
     import torch
     from bench_optim import current, make_session
-    from torch.profiler import ProfilerActivity, profile, record_function
 
     x, session = make_session(
-        current, case, "cuda", getattr(torch, dtype), mode == "graph", path == "trial", preset
+        current,
+        case,
+        "cuda",
+        getattr(torch, dtype),
+        mode == "graph",
+        path == "trial",
+        preset,
     )
     for _ in range(3):
         session.replay(x)
+    with tempfile.TemporaryDirectory() as folder:
+        result = calibrated_trace(
+            lambda: session.replay(x), x, Path(folder) / "profile.json", mode == "graph"
+        )
+    print(
+        json.dumps(
+            dict(case=case, dtype=dtype, mode=mode, path=path, preset=preset, **result)
+        ),
+        flush=True,
+    )
+    return int(not result["passed"])
+
+
+def calibrated_trace(run, x, file, replay):
+    import torch
+    from torch.profiler import ProfilerActivity, profile, record_function
+
     host = torch.empty_like(x, device="cpu", pin_memory=True)
     probe = torch.empty_like(x)
     torch.cuda.synchronize()
@@ -76,13 +112,16 @@ def capture(case, dtype, mode, path, preset):
             host.copy_(probe, non_blocking=True)
             torch.cuda.synchronize()
         with record_function("SOLVE_SPAN"):
-            session.replay(x)
+            run()
         with record_function("POST_WAIT"):
             torch.cuda.synchronize()
-    with tempfile.TemporaryDirectory() as folder:
-        file = Path(folder) / "profile.json"
-        trace.export_chrome_trace(str(file))
-        stats = analyze(json.loads(file.read_text())["traceEvents"])
+    trace.export_chrome_trace(str(file))
+    return assess(json.loads(file.read_text())["traceEvents"], replay)
+
+
+def assess(events, replay):
+    names = set()
+    stats = analyze(events, kernel_names=names)
     calib, solve = stats["CALIB_SPAN"], stats["SOLVE_SPAN"]
     keys = ("h2d", "d2h", "sync")
     calibrated = all(calib[k] > 0 for k in keys) and stats["POST_WAIT"]["sync"] > 0
@@ -91,24 +130,11 @@ def capture(case, dtype, mode, path, preset):
         and not any(solve[k] for k in keys)
         and solve["kernels"] > 0
         and solve["kernel_us"] > 0
-        and bool(solve["graph_launches"]) == (mode == "graph")
+        and bool(solve["graph_launches"]) == replay
     )
-    print(
-        json.dumps(
-            dict(
-                case=case,
-                dtype=dtype,
-                mode=mode,
-                path=path,
-                preset=preset,
-                calibrated=calibrated,
-                passed=passed,
-                **stats,
-            )
-        ),
-        flush=True,
+    return dict(
+        calibrated=calibrated, passed=passed, kernel_names=sorted(names), **stats
     )
-    return int(not passed)
 
 
 def main():
@@ -120,11 +146,18 @@ def main():
         default=["A", "B", "C", "D1", "D32", "D64"],
     )
     parser.add_argument(
-        "--dtypes", nargs="+", choices=["float32", "float64"], default=["float32", "float64"]
+        "--dtypes",
+        nargs="+",
+        choices=["float32", "float64"],
+        default=["float32", "float64"],
     )
-    parser.add_argument("--modes", nargs="+", choices=["eager", "graph"], default=["eager", "graph"])
+    parser.add_argument(
+        "--modes", nargs="+", choices=["eager", "graph"], default=["eager", "graph"]
+    )
     parser.add_argument("--path", choices=["trial", "split"], default="trial")
-    parser.add_argument("--preset", choices=["bounds", "obstacles"], default="obstacles")
+    parser.add_argument(
+        "--preset", choices=["bounds", "obstacles"], default="obstacles"
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     import torch
