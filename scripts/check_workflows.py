@@ -235,7 +235,15 @@ def check(ci, release):
         command(msrv, f"cargo +1.86.0 check -p rtgeomdl-basis {flags}")
     rust = jobs["rust"]
     check_rust(rust)
-    check_rust(jobs["macos"])
+    macos = jobs["macos"]
+    check_rust(macos)
+    prepare = command(macos, '''uv python install 3.12
+interpreter=$(uv python find --system 3.12)
+dirname "$interpreter" >> "$GITHUB_PATH"''')
+    steps = macos["steps"]
+    require(any(step.get("uses") == "astral-sh/setup-uv@v5" for step in steps[:steps.index(prepare)])
+            and steps.index(prepare) < steps.index(command(macos, "python3 scripts/check_source.py")),
+            "prepare macOS Python before source checks")
     install = command(rust, "rustup target add wasm32-unknown-unknown", "runner.os == 'Linux'")
     wasm = command(rust, "cargo check -p rtgeomdl-basis --no-default-features --target wasm32-unknown-unknown",
                    "runner.os == 'Linux'")

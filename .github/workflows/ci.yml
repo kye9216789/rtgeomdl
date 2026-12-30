@@ -211,9 +211,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+          enable-cache: true
+      - name: Make Python 3.12 available to Rust and source checks
+        run: |
+          uv python install 3.12
+          interpreter=$(uv python find --system 3.12)
+          dirname "$interpreter" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
           components: clippy
@@ -255,10 +261,6 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test -p rtgeomdl-core
       - run: cargo test -p rtgeomdl-core --test public_api_snapshot
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-          enable-cache: true
       - name: Sync environment
         run: uv sync --locked --no-install-project --extra dev
       - name: Build release extension
