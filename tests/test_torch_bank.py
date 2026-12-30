@@ -494,11 +494,16 @@ def test_host_knots_preserve_topology(degree):
     assert plan.K.dtype == F64
 
 
-@pytest.mark.parametrize("mode", ["jvp", "dual"])
-def test_active_knot_tangent(mode):
-    u = torch.tensor([[0.25]])
-    p = torch.tensor([[0.0], [1.0]])
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+@pytest.mark.parametrize("mode", ["jvp", "dual", "requires_grad"])
+def test_active_knot_tangent(mode, device):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    u = torch.tensor([[0.25]], device=device)
+    p = u.new_tensor([[0.0], [1.0]])
     functions = [
+        (1, lambda k: api.eval_curve(u[0], p, k, 1)),
+        (1, lambda k: api.eval_curve_ders(u[0], p, k, 1)),
         (1, lambda k: api.eval_curve(u, p, k, 1)),
         (1, lambda k: api.eval_curve_ders(u, p, k, 1)),
         (1, lambda k: api.eval_curve_bank(u, p[None], k, 1)),
@@ -509,10 +514,12 @@ def test_active_knot_tangent(mode):
         (2, lambda k: api.ConvexControlPoints(k, 2).knots),
     ]
     for degree, fn in functions:
-        k = torch.tensor([0.0, 1.0]).repeat_interleave(degree + 1)
+        k = u.new_tensor([0.0, 1.0]).repeat_interleave(degree + 1)
         tangent = torch.ones_like(k)
         with pytest.raises(ValueError, match="constant"):
-            if mode == "jvp":
+            if mode == "requires_grad":
+                fn(k.requires_grad_())
+            elif mode == "jvp":
                 torch.func.jvp(fn, (k,), (tangent,))
             else:
                 with torch.autograd.forward_ad.dual_level():
@@ -534,8 +541,10 @@ def test_fixed_knots_transforms():
     torch.testing.assert_close(batched(k.expand(2, -1)), value.expand(2, *value.shape))
 
 
-@pytest.mark.parametrize("device", ["cpu", "mps"])
-def test_batched_knot_jvp(device):
+@pytest.mark.parametrize("device,backend", [
+    ("cpu", None), ("mps", None), ("cpu", "aot_eager"), ("cpu", "inductor")
+])
+def test_batched_knot_jvp(device, backend):
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("MPS unavailable")
     x = torch.tensor([[0.25]], device=device)
@@ -548,17 +557,83 @@ def test_batched_knot_jvp(device):
     def evaluate(u, k):
         return api.eval_curve(u, p, k, 1)
 
+    def batched(u, ks):
+        return torch.vmap(lambda k: evaluate(u, k))(ks)
+
+    def batch_jvp(u, ks):
+        return torch.vmap(lambda k: jvp(lambda z: evaluate(z, k), u))(ks)
+
+    def jvp_batch(u, ks):
+        return jvp(lambda z: batched(z, ks), u)
+
+    def run(fn):
+        if backend:
+            fn = torch.compile(fn, fullgraph=True, backend=backend)
+        return fn(x, knots)
+
+    expected = x.new_tensor([0.25, 0.125])
+    torch.testing.assert_close(run(batched).flatten(), expected, rtol=0, atol=0)
+    for fn in (batch_jvp, jvp_batch):
+        value, tangent = run(fn)
+        torch.testing.assert_close(value.flatten(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(tangent.flatten(), x.new_tensor([1.0, 0.5]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_nested_active_knots(device):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    x = torch.tensor([[0.5]], device=device)
+    p = x.new_tensor([[0.0], [1.0], [0.0]])
+    knots = x.new_tensor([[0, 0, 0.5, 1, 1], [0, 0, 1, 2, 2]])
+
+    def jvp(fn, arg):
+        return torch.func.jvp(fn, (arg,), (torch.ones_like(arg),))
+
+    def evaluate(u, k):
+        return api.eval_curve(u, p, k, 1)
+
+    def query_grad(k):
+        return torch.func.grad(lambda u: evaluate(u, k).sum())(x)
+
     batched = torch.vmap(evaluate, in_dims=(None, 0))
-    for value, tangent in (
-        jvp(lambda u: batched(u, knots), x),
-        torch.vmap(lambda k: jvp(lambda u: evaluate(u, k), x))(knots),
-    ):
-        torch.testing.assert_close(value.flatten(), x.new_tensor([0.25, 0.125]))
-        torch.testing.assert_close(tangent.flatten(), x.new_tensor([1.0, 0.5]))
     with pytest.raises(ValueError, match="constant"):
         jvp(lambda k: batched(x, k), knots)
     with pytest.raises(ValueError, match="constant"):
         torch.vmap(lambda k: jvp(lambda a: evaluate(x, a), k))(knots)
+    with pytest.raises(ValueError, match="constant"):
+        torch.func.grad(lambda k: batched(x, k).sum())(knots)
+    with pytest.raises(ValueError, match="constant"):
+        torch.vmap(torch.func.grad(lambda k: evaluate(x, k).sum()))(knots)
+    with pytest.raises(ValueError, match="constant"):
+        jvp(query_grad, knots[0])
+    with pytest.raises(ValueError, match="constant"):
+        jvp(lambda k: jvp(lambda u: evaluate(u, k), x)[1], knots[0])
+    with pytest.raises(ValueError, match="constant"):
+        jvp(lambda k: torch.func.grad(lambda u: batched(u, k).sum())(x), knots)
+    with pytest.raises(ValueError, match="constant"):
+        torch.func.jacfwd(query_grad)(knots[0])
+    with torch.autograd.forward_ad.dual_level(), pytest.raises(ValueError, match="constant"):
+        query_grad(torch.autograd.forward_ad.make_dual(knots[0], torch.ones_like(knots[0])))
+
+
+@pytest.mark.parametrize("fn", [api.eval_curve, api.eval_curve_ders])
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64, torch.bool, torch.complex128])
+def test_legacy_native_knots(fn, dtype):
+    u = torch.tensor([0.25], dtype=F64)
+    p = torch.arange(4, dtype=F64)[:, None]
+    k = torch.tensor([0, 0, 1, 1], dtype=dtype)
+    if dtype in (torch.bool, torch.complex128):
+        with pytest.raises(TypeError):
+            fn(u, p[:2], k, 1)
+        return
+    a = 2**53
+    collapsed = torch.tensor([0, 0, a, a + 1, 2 * a, 2 * a], dtype=dtype)
+    with pytest.raises(ValueError, match="spans"):
+        fn(u.new_tensor([a]), p, collapsed, 1)
+    with torch.inference_mode():
+        expected = fn(u, p[:2], k.double(), 1)
+        torch.testing.assert_close(fn(u, p[:2], k, 1), expected)
 
 
 @pytest.mark.parametrize("device", ["cpu", "mps"])

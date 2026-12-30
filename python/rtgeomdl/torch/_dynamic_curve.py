@@ -249,11 +249,34 @@ def _host_knots(knots, degree, dtype):
     return torch.from_numpy(host_knots(knots, degree, target))
 
 
-def _reject_knot_grad(knots):
-    while torch._C._functorch.is_batchedtensor(knots):
-        knots = torch._C._functorch.get_unwrapped(knots)
-    if knots.requires_grad or torch.autograd.forward_ad.unpack_dual(knots).tangent is not None:
+class _ConstantKnots(torch.autograd.Function):
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(k):
+        return k.clone()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        if ctx.needs_input_grad[0]:
+            raise ValueError("knots must be constant")
+
+    @staticmethod
+    def backward(ctx, grad_output):
         raise ValueError("knots must be constant")
+
+    @staticmethod
+    def jvp(ctx, grad_input):
+        if grad_input is not None:
+            raise ValueError("knots must be constant")
+        return None
+
+
+def _reject_knot_grad(knots):
+    if knots.requires_grad:
+        raise ValueError("knots must be constant")
+    if knots.is_floating_point():
+        _ConstantKnots.apply(knots)
 
 
 def _knot_data(knots, degree, dtype):

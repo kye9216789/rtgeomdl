@@ -1461,6 +1461,26 @@ def test_resident_invalid_control_prefix(convex):
             np.testing.assert_array_equal(grad[0, index:, 0], 0)
 
 
+@pytest.mark.parametrize("fn", [rtj.eval_curve, rtj.eval_curve_ders])
+@pytest.mark.parametrize("dtype", [jnp.int64, jnp.uint64, jnp.bool_, jnp.complex128])
+def test_legacy_native_knots(fn, dtype):
+    u = jnp.array([0.25])
+    p = jnp.arange(4, dtype=u.dtype)[:, None]
+    a = 2**53
+    with enable_x64(True):
+        k = jnp.array([0, 0, 1, 1], dtype=dtype)
+        if dtype in (jnp.int64, jnp.uint64):
+            collapsed = jnp.array([0, 0, a, a + 1, 2 * a, 2 * a], dtype=dtype)
+    if dtype in (jnp.bool_, jnp.complex128):
+        with pytest.raises(TypeError):
+            fn(u, p[:2], k, 1)
+        return
+    with pytest.raises(ValueError, match="spans"):
+        fn(jnp.array([a], dtype=u.dtype), p, collapsed, 1)
+    expected = fn(u, p[:2], jnp.array([0.0, 0.0, 1.0, 1.0]), 1)
+    np.testing.assert_array_equal(fn(u, p[:2], k, 1), expected)
+
+
 def test_resident_exact_host_knots():
     dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
     a, b = 2**53, 2**63

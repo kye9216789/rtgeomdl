@@ -298,6 +298,16 @@ def _resident_inputs(u, knots):
     return np.asarray(knots, dtype=object).ndim >= 2
 
 
+def _curve_knots_1d(knots, degree):
+    if isinstance(knots, jax.Array):
+        if jnp.issubdtype(knots.dtype, jnp.floating):
+            return _as_f64_1d(knots)
+        if not jnp.issubdtype(knots.dtype, jnp.integer):
+            raise TypeError("expected real knots")
+        knots = np.asarray(knots)
+    return host_knots(knots, degree, np.float64)
+
+
 def eval_curve(
     u: jax.Array,
     ctrlpts: jax.Array,
@@ -312,7 +322,7 @@ def eval_curve(
     if weights is not None:
         _require_min_ndim(weights, 1, "weights")
     deg = int(degree)
-    knots_np = _as_f64_1d(knots) if isinstance(knots, jax.Array) else host_knots(knots, deg, np.float64)
+    knots_np = _curve_knots_1d(knots, deg)
     out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
     u = _ensure_float_array(u, out_dtype)
     ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
@@ -348,7 +358,7 @@ def eval_curve_ders(
     if weights is not None:
         _require_min_ndim(weights, 1, "weights")
     deg = int(degree)
-    knots_np = _as_f64_1d(knots) if isinstance(knots, jax.Array) else host_knots(knots, deg, np.float64)
+    knots_np = _curve_knots_1d(knots, deg)
     k_order = int(order)
     out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
     u = _ensure_float_array(u, out_dtype)

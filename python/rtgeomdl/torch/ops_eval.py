@@ -681,6 +681,10 @@ def _resident_queries(u, knots):
 
 def _curve_knots_1d(knots, degree):
     if isinstance(knots, Tensor):
+        if knots.is_complex() or knots.dtype == torch.bool:
+            raise TypeError("expected real knots")
+        if not knots.is_floating_point():
+            return host_knots(knots.detach().cpu().resolve_neg().numpy(), degree, np.float64)
         _reject_knot_grad(knots)
         return _as_f64_1d(knots)
     return host_knots(knots, degree, np.float64)
