@@ -124,8 +124,11 @@ def record_extension(data):
     import rtgeomdl._core as core
 
     data["extension"] = core.__file__
+    digest = hashlib.sha256()
     with open(core.__file__, "rb") as binary:
-        data["sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+        while chunk := binary.read(1024 * 1024):
+            digest.update(chunk)
+    data["sha256"] = digest.hexdigest()
 
 
 def exact_fields(actual, expected):

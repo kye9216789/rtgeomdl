@@ -6,7 +6,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import tarfile
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "crates/rtgeomdl-wasm"

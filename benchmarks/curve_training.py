@@ -89,6 +89,14 @@ def git_head(folder):
     return result.stdout.strip() or None
 
 
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def package_info(name):
     spec = importlib.util.find_spec(name)
     if not spec or not spec.origin:
@@ -104,10 +112,7 @@ def package_info(name):
     if name in ("lieflow", "chronopath", "rtgeomdl", "torchcurves"):
         for file in folder.rglob("*"):
             if file.suffix in (".so", ".pyd", ".dylib"):
-                with file.open("rb") as stream:
-                    binaries[str(file)] = hashlib.file_digest(
-                        stream, "sha256"
-                    ).hexdigest()
+                binaries[str(file)] = _file_sha256(file)
         if not commit and "site-packages" not in folder.parts:
             commit = next(
                 (git_head(root) for root in folder.parents if (root / ".git").exists()),
@@ -386,11 +391,7 @@ def audit(script, c, path):
             }
         evidence = json.loads(result.read_text())
         if trace.is_file():
-            with trace.open("rb") as stream:
-                evidence.update(
-                    trace=str(trace),
-                    trace_sha256=hashlib.file_digest(stream, "sha256").hexdigest(),
-                )
+            evidence.update(trace=str(trace), trace_sha256=_file_sha256(trace))
         elif evidence.get("passed"):
             return {"passed": False, "reason": "worker produced no trace"}
         return evidence

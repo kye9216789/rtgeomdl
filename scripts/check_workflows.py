@@ -27,19 +27,20 @@ def blocking(job, name, condition=None):
 
 
 def command(job, expected, condition=None):
-    for step in job["steps"]:
-        if step.get("run", "").strip() == expected:
-            blocking(step, expected, condition)
-            return step
-    raise ValueError(f"missing required command: {expected}")
+    matches = [s for s in job["steps"] if s.get("run", "").strip() == expected]
+    require(len(matches) == 1, f"expected one blocking command: {expected}")
+    blocking(matches[0], expected, condition)
+    return matches[0]
 
 
 def action(job, prefix, condition=None):
-    for step in job["steps"]:
-        if step.get("uses", "").startswith(prefix + "@"):
-            blocking(step, prefix, condition)
-            return step.get("with", {})
-    raise ValueError(f"missing action: {prefix}")
+    matches = [s for s in job["steps"] if s.get("uses", "").startswith(prefix + "@")]
+    require(len(matches) == 1, f"expected one action: {prefix}")
+    step = matches[0]
+    blocking(step, prefix, condition)
+    if prefix == "astral-sh/setup-uv":
+        require(step["uses"] == "astral-sh/setup-uv@v5", "wrong setup-uv version")
+    return step.get("with", {})
 
 
 def publishes(job):
@@ -200,6 +201,54 @@ def check_audit(audit):
             require(any(s.get("uses") == use for s in earlier), f"missing {use} before {line}")
 
 
+MINORS = ["3.10", "3.11", "3.12", "3.13"]
+MATRIX_PYTHON = "${{ matrix.python }}"
+ABI_AUDIT = "uvx --python 3.12 abi3audit --strict dist/*.whl"
+TARGETS = {
+    "linux": [
+        {"target": arch, "runner": runner, "manylinux": policy}
+        for policy in ("manylinux_2_28", "musllinux_1_2")
+        for arch, runner in (("x86_64", "ubuntu-latest"), ("aarch64", "ubuntu-24.04-arm"))
+    ],
+    "macos": [
+        {"target": "aarch64-apple-darwin", "runner": "macos-15"},
+        {"target": "x86_64-apple-darwin", "runner": "macos-15-intel"},
+    ],
+}
+
+
+def wheel_smoke(directory):
+    return f'''for minor in {" ".join(MINORS)}; do
+  envdir="$RUNNER_TEMP/wheel-$minor"
+  uv venv --python "$minor" "$envdir"
+  uv pip install --python "$envdir/bin/python" --only-binary=:all: {directory}/*-cp310-abi3-*.whl
+  "$envdir/bin/python" -I scripts/smoke_release.py
+done'''
+
+
+def check_python_matrix(job):
+    require(job.get("strategy") == {"fail-fast": False, "matrix": {"python": MINORS}},
+            "wrong Linux Python matrix")
+    require(job.get("env", {}).get("UV_PYTHON") == MATRIX_PYTHON
+            and all("UV_PYTHON" not in step.get("env", {}) for step in job["steps"]),
+            "bind UV_PYTHON to the matrix")
+    command(job, '''uv pip install --python .venv/bin/python "jax[cpu]==0.6.2"
+uv run --no-sync pytest -v tests/test_jax_fixed_basis.py''', "matrix.python == '3.10'")
+    build = ".venv/bin/maturin build --release --out dist -i .venv/bin/python"
+    command(job, "\n".join((build, ABI_AUDIT, wheel_smoke("dist"))), "matrix.python == '3.12'")
+
+
+def check_release_runners(jobs):
+    for name, job in jobs.items():
+        if name in TARGETS:
+            require(job.get("runs-on") == "${{ matrix.runner }}" and job.get("strategy") == {
+                "fail-fast": False, "matrix": {"include": TARGETS[name]},
+            }, f"wrong hosted wheel matrix for {name}")
+        else:
+            require(job.get("runs-on") == "ubuntu-latest" and "strategy" not in job,
+                    f"wrong hosted runner for {name}")
+
+
 def check(ci, release):
     events = ci.get("on", ci.get(True, {}))
     require("workflow_call" in events, "CI must be reusable")
@@ -216,12 +265,18 @@ def check(ci, release):
     for name in CI_JOBS:
         job = jobs[name]
         blocking(job, name)
-        require("needs" not in job and "strategy" not in job, f"{name} must run once independently")
+        require("needs" not in job, f"{name} must run independently")
+        if name == "python":
+            check_python_matrix(job)
+        else:
+            require("strategy" not in job, f"{name} must run once")
         require(job.get("timeout-minutes") == 45, f"wrong timeout for {name}")
         require(job["runs-on"] == ci_runner(name), f"wrong runner for {name}")
         action(job, "actions/checkout")
         if name in ("python", "macos", "python-torch", "python-jax"):
-            require(action(job, "astral-sh/setup-uv").get("python-version") == "3.12", "missing CPython")
+            version = MATRIX_PYTHON if name == "python" else "3.12"
+            require(action(job, "astral-sh/setup-uv").get("python-version") == version,
+                    "missing CPython")
     msrv = jobs["msrv"]
     require(msrv["runs-on"] == ci_runner("msrv"), "unexpected MSRV runner")
     action(msrv, "actions/checkout")
@@ -272,6 +327,7 @@ uv pip install "jax[cpu]>=0.4.38"''')
     command(jobs["python-torch"], "uv run --no-sync python -I scripts/verify_device.py cpu")
 
     jobs = release["jobs"]
+    check_release_runners(jobs)
     for name in (*GATES, "verify"):
         blocking(jobs[name], name)
         if name != "verify":
@@ -281,23 +337,33 @@ uv pip install "jax[cpu]>=0.4.38"''')
     audit = jobs["audit"]
     require(audit["runs-on"] == "ubuntu-latest", "wrong audit runner")
     check_audit(audit)
+    require(action(jobs["docs"], "astral-sh/setup-uv").get("python-version") == "3.12",
+            "wrong docs Python")
+    command(jobs["docs"], "uv sync --locked --no-install-project --extra docs")
     command(jobs["docs"], "uv run --no-sync mkdocs build --strict")
     for name in ("linux", "macos", "sdist"):
         settings = action(jobs[name], "PyO3/maturin-action")
         require(settings.get("rust-toolchain") == "1.90.0", f"wrong Maturin toolchain for {name}")
         require(settings.get("command", "build") == ("sdist" if name == "sdist" else "build"),
                 f"wrong build mode for {name}")
+        if name in TARGETS:
+            require(settings.get("args") == "--release --out dist -i python3.12"
+                    and settings.get("target") == "${{ matrix.target }}", "wrong wheel build")
+            if name == "linux":
+                require(settings.get("manylinux") == "${{ matrix.manylinux }}", "wrong Linux policy")
         action(jobs[name], "actions/upload-artifact")
-    smoke = "\n".join((
-        'python -m venv "$RUNNER_TEMP/wheel-smoke"',
-        '"$RUNNER_TEMP/wheel-smoke/bin/python" -m pip install dist/*.whl',
-        '"$RUNNER_TEMP/wheel-smoke/bin/python" -I scripts/smoke_release.py',
-    ))
-    command(jobs["macos"], smoke)
-    command(jobs["linux"], smoke, "matrix.manylinux == 'manylinux_2_28'")
-    alpine = ('docker run --rm -v "$PWD:/checkout:ro" -w /checkout python:3.12-alpine ' + '\\'
-              + "\n  sh -ec 'python -m pip install --only-binary=:all: dist/*.whl; "
-              "python -I scripts/smoke_release.py'")
+    for name in ("macos", "verify"):
+        require(action(jobs[name], "actions/setup-python").get("python-version") == "3.12",
+                f"wrong build Python for {name}")
+        action(jobs[name], "astral-sh/setup-uv")
+    command(jobs["macos"], wheel_smoke("dist"))
+    glibc = "matrix.manylinux == 'manylinux_2_28'"
+    action(jobs["linux"], "astral-sh/setup-uv", glibc)
+    command(jobs["linux"], wheel_smoke("dist"), glibc)
+    alpine = rf'''for minor in {" ".join(MINORS)}; do
+  docker run --rm -v "$PWD:/checkout:ro" -w /checkout "python:$minor-alpine" \
+    sh -ec 'python -m venv /tmp/smoke; /tmp/smoke/bin/python -m pip install --only-binary=:all: dist/*-cp310-abi3-*.whl; /tmp/smoke/bin/python -I scripts/smoke_release.py'
+done'''
     command(jobs["linux"], alpine, "matrix.manylinux == 'musllinux_1_2'")
     check_wasm(jobs["wasm"], release=True)
     verify = jobs["verify"]
@@ -309,9 +375,8 @@ if [[ "$GITHUB_REF_TYPE" == tag ]]; then
   args+=(--tag "$GITHUB_REF_NAME")
 fi
 python scripts/check_release.py --dist dist --rebuilt rebuilt --wasm-dist wasm-dist "${args[@]}"''')
-    command(verify, '''python -m venv "$RUNNER_TEMP/sdist-smoke"
-"$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install rebuilt/*.whl
-"$RUNNER_TEMP/sdist-smoke/bin/python" -I scripts/smoke_release.py''')
+    command(verify, ABI_AUDIT)
+    command(verify, wheel_smoke("rebuilt"))
     github = jobs["github-release"]
     check_crates(jobs["publish-crates"])
     for job, name in (
@@ -350,7 +415,7 @@ cp "${files[@]}" packages/''')
         job = jobs[name]
         blocking(job, name, "startsWith(github.ref, 'refs/tags/v')")
         needs = job.get("needs", [])
-        require(needs == "verify" or isinstance(needs, list) and "verify" in needs,
+        require(needs == "verify" or needs == ["verify"],
                 f"{name} must depend on verify")
 
 

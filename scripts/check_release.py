@@ -5,11 +5,15 @@ import json
 import re
 import subprocess
 import tarfile
-import tomllib
 import zipfile
 from email.parser import BytesHeaderParser
 from html.parser import HTMLParser
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 
 def release_version(packages, tag):
@@ -127,9 +131,9 @@ def release_target(platforms):
 
 
 def wheel_platforms(tag):
-    prefix = "cp312-cp312-"
+    prefix = "cp310-abi3-"
     if not tag.startswith(prefix):
-        raise ValueError(f"Expected a CPython 3.12 wheel, got {tag}")
+        raise ValueError(f"Expected a cp310-abi3 wheel, got {tag}")
     return set(tag.removeprefix(prefix).split("."))
 
 
@@ -165,6 +169,9 @@ def check_artifact(path, version):
     headers = BytesHeaderParser().parsebytes(data)
     if headers.get_all("Name") != ["rtgeomdl"] or headers.get_all("Version") != [version]:
         raise ValueError(f"Expected {stem} metadata in {path}, got {headers.items()[:3]}")
+    ranges = headers.get_all("Requires-Python", [])
+    if len(ranges) != 1 or [part.strip() for part in ranges[0].split(",")] != [">=3.10", "<3.14"]:
+        raise ValueError(f"Expected Requires-Python: >=3.10,<3.14 in {path}")
     print(f"Verified {path}")
     return platforms
 
@@ -182,6 +189,8 @@ def check_distributions(directory, version, *, rebuilt=False, local_target=None)
             raise ValueError("Expected one rebuilt wheel")
         return
     targets = {release_target(platforms) for platforms in wheels}
+    if local_target == "macos-arm64":
+        local_target = "macosx_arm64"
     required = {local_target} if local_target else TARGETS
     if len(files) != len(wheels) + 1 or len(wheels) != len(required) or targets != required:
         raise ValueError(f"Expected one sdist and one wheel per target, missing {required - targets}")
@@ -193,7 +202,7 @@ if __name__ == "__main__":
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--rebuilt", type=Path, required=True)
     parser.add_argument("--wasm-dist", type=Path, required=True)
-    parser.add_argument("--local-target", choices=sorted(TARGETS),
+    parser.add_argument("--local-target", choices=sorted(TARGETS | {"macos-arm64"}),
                         help="Check a single native build locally. Publication requires all six targets.")
     args = parser.parse_args()
     metadata = subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])

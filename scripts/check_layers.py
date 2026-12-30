@@ -8,7 +8,11 @@ import ast
 from importlib.util import resolve_name
 from pathlib import Path
 import re
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 
 RANKS = {

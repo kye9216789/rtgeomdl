@@ -8,20 +8,19 @@ Pure-Rust NURBS curve and tensor-product surface engine with Python/NumPy bindin
 
 ## Installation
 
-**This guide covers rtgeomdl 0.6.0.** From the repository
-root with Python 3.12 and Rust installed, run `python -m pip install .` or
+From the repository root with standard CPython 3.10–3.13 and Rust installed, run `python -m pip install .` or
 `python -m pip install ".[torch]"` for optimization. For Rust, point a local
 path dependency at `crates/rtgeomdl-core`. The registry commands below
 install the latest compatible release.
 
-### WebAssembly for JavaScript and TypeScript (0.6.0)
+### WebAssembly for JavaScript and TypeScript (0.6.1)
 
-The CPU-only `rtgeomdl-wasm` bundle includes surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.6.0.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.6.0).
+The CPU-only `rtgeomdl-wasm` bundle includes surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.6.1.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.6.1).
 Verify the archive and extract it in an empty directory.
 
 ```bash
-grep '  rtgeomdl-wasm-v0.6.0.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -
-tar -xzf rtgeomdl-wasm-v0.6.0.tar.gz
+grep '  rtgeomdl-wasm-v0.6.1.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf rtgeomdl-wasm-v0.6.1.tar.gz
 ```
 
 Serve the extracted files over HTTP for browsers. In a module, use
@@ -44,14 +43,20 @@ The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search,
 
 === "Python"
 
-    !!! note "Supported Python Version and Platforms (`v0.5.x`)"
-        `pyproject.toml` sets `requires-python = ">=3.12,<3.13"`. Pre-built `cp312` wheels target **Linux (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`)** and **macOS (`arm64`, `x86_64`)**.
+    !!! note "Python and platforms"
+        rtgeomdl 0.6.1 targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
 
     ```bash
     pip install rtgeomdl
     ```
 
-    Install optional extras as needed:
+    With uv, use `uv pip install rtgeomdl` in a virtual environment or add it to your project.
+
+    ```bash
+    uv add rtgeomdl
+    ```
+
+    The `[jax]` extra requires `scipy>=1.13`. Core and `[torch]` do not require SciPy. On Linux, `[jax-cuda12]` supports Python 3.10+ and `[jax-cuda13]` requires Python 3.11+. Selecting `[jax-cuda13]` on Python 3.10 installs no extra dependencies.
 
     ```bash
     pip install "rtgeomdl[torch]"        # PyTorch >= 2.4 (CPU, CUDA, Apple MPS)

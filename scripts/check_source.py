@@ -10,7 +10,11 @@ checks kernel reuse, GIL boundaries and broken geomdl oracles.
 
 from pathlib import Path
 import re
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "crates/rtgeomdl-core/src"

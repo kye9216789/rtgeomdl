@@ -31,8 +31,11 @@ def test_eval_ders_curves_batch_matches_scipy_and_single_curve(
     stacked_c = np.transpose(ctrlpts, (1, 0, 2)).reshape(num_ctrlpts, batch_size * dim)
     sp = BSpline(knots, stacked_c, degree)
     for k in range(order + 1):
-        ref_k = sp(params, nu=k).reshape(params.size, batch_size, dim)
-        ref_k = np.transpose(ref_k, (1, 0, 2))
+        if k <= degree:
+            ref_k = sp(params, nu=k).reshape(params.size, batch_size, dim)
+            ref_k = np.transpose(ref_k, (1, 0, 2))
+        else:
+            ref_k = np.zeros((batch_size, params.size, dim), dtype=ctrlpts.dtype)
         got_k = out[:, :, k, :]
         denom = max(float(np.linalg.norm(ref_k)), 1e-15)
         rel_l2 = float(np.linalg.norm(got_k - ref_k) / denom)

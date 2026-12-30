@@ -29,6 +29,10 @@ uv run --no-sync pytest -v
 
 ## Required Python validation
 
+rtgeomdl 0.6.1 targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
+Linux CI sets `UV_PYTHON` for each minor before the locked sync and pytest run.
+Use `export UV_PYTHON=3.10` to override the checkout default of 3.12 locally.
+
 The lightweight dev environment can still run pytest with optional bridges absent.
 For the full gate from the checkout root, use Python 3.12 and a matching Torch build.
 
@@ -64,7 +68,7 @@ Parametrize encoder training directly. The runner checks the resolved device
 argument at call time and rejects indirect fixtures.
 For CUDA release verification on Linux, install CUDA Torch with Triton and
 select the matching `--extra jax-cuda12` or `--extra jax-cuda13` in place of
-`--extra jax` above. Check that the JAX CUDA plugin matches the driver.
+`--extra jax` above. CUDA 13 requires Python 3.11+. Check that the JAX CUDA plugin matches the driver.
 Run both commands on the same clean checkout and build.
 
 ```bash
@@ -95,7 +99,10 @@ and must be verified with the same flag. MPS and CUDA require the full suite.
 
 Tag a commit only after CI passes. Release verification depends on Cargo
 audits and packaging, strict docs, Linux and macOS wheels, the extracted
-WASM bundle and the sdist rebuild. All three publication jobs require verification.
+WASM bundle and the sdist rebuild. Build one wheel per target with Python 3.12.
+Run `abi3audit --strict` on the six wheels and smoke each wheel on all four
+minors, including Alpine for musllinux. Repeat the four smokes on the wheel
+rebuilt from the sdist. All three publication jobs require verification.
 Nightly fuzz campaigns and device runs remain separate.
 
 Required runs reject inherited `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, configured

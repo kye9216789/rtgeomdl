@@ -1,10 +1,10 @@
-# rtgeomdl 0.6.0
+# rtgeomdl 0.6.1
 
-Use Python 3.12 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. Check the installed version before running the examples.
+Use standard CPython 3.10–3.13 and Rust from a source checkout. Run `python -m pip install .` or `python -m pip install ".[torch]"` at the repository root. Check the installed version before running the examples.
 
 > Pure-Rust NURBS curve and tensor-product surface math kernel (`rtgeomdl-core`, `#![forbid(unsafe_code)]`, zero external BLAS/LAPACK) with Python/NumPy (`PyO3` + `rust-numpy`, `gil_used = false`) bindings and optional PyTorch (`rtgeomdl.torch`) and JAX (`rtgeomdl.jax`) differentiation bridges.
 
-The CPU-only `rtgeomdl-wasm` bundle includes surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.6.0.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.6.0). Use `web/` for browser modules and `node/` for CommonJS. The isolated bundle is distributed separately from PyPI and crates.io.
+The CPU-only `rtgeomdl-wasm` bundle includes surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.6.1.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.6.1). Use `web/` for browser modules and `node/` for CommonJS. The isolated bundle is distributed separately from PyPI and crates.io.
 
 The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search, basis functions, derivatives and sparse matrices. It has zero external dependencies by default (`default = []`), forbids unsafe code (`#![forbid(unsafe_code)]`) and supports CPU execution on `wasm32-unknown-unknown`. Enable `exact-recovery` for exact arithmetic when derivative overflow is uncertain. `rtgeomdl-core` enables this feature and preserves all 175 public API entries.
 
@@ -31,11 +31,12 @@ Non-goals (not in `rtgeomdl`):
 
 ## Registry installation and extras
 
-- **Python / Wheel Target (`RTGEOMDL-142`)**: `requires-python = ">=3.12,<3.13"` (`pyproject.toml`); pre-built `cp312` wheels for Linux (`x86_64`/`aarch64`, `manylinux_2_28`/`musllinux_1_2`) and macOS (`arm64`/`x86_64`) only (no `abi3`).
-- Core: `pip install rtgeomdl` (`numpy>=1.26`)
+- **Python and wheels (RTGEOMDL-142).** rtgeomdl 0.6.1 targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
+- Core: `pip install rtgeomdl`, `uv pip install rtgeomdl` or `uv add rtgeomdl` (`numpy>=1.26`)
 - PyTorch: `pip install "rtgeomdl[torch]"` (`torch>=2.4`)
 - JAX CPU: `pip install "rtgeomdl[jax]"` (`jax>=0.4.38`; CPU-only `jaxlib` on Linux)
-- JAX Linux CUDA: `pip install "rtgeomdl[jax-cuda12]"` (`jax[cuda12]>=0.4.38`) or `pip install "rtgeomdl[jax-cuda13]"` (`jax[cuda13]>=0.8.0`)
+- JAX Linux CUDA: `pip install "rtgeomdl[jax-cuda12]"` (`jax[cuda12]>=0.4.38`) or `pip install "rtgeomdl[jax-cuda13]"` (`jax[cuda13]>=0.8.0`, Python 3.11+ only)
+- `[jax]` requires `scipy>=1.13`. Core and `[torch]` do not require SciPy.
 - SciPy interop: `pip install "rtgeomdl[scipy]"` (`scipy>=1.13`)
 - Mesh adapters: `pip install "rtgeomdl[mesh]"` (`trimesh>=4.0`, `meshio>=5.3`; `pyvista` is NOT included — install `pyvista` separately)
 - Docs: `pip install "rtgeomdl[docs]"` (`mkdocs-material>=9.5`, `mkdocstrings[python]>=0.26`)

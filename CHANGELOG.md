@@ -2,6 +2,16 @@
 
 All notable changes to `rtgeomdl` are documented in this file.
 
+## [0.6.1] - 2026-12-30
+
+### Changed
+- Expanded support to standard CPython 3.10–3.13 with one `cp310-abi3` wheel per Linux (including WSL2) and macOS target. The Linux `jax-cuda13` extra requires Python 3.11 or newer. CUDA 12 remains available on Python 3.10 (RTGEOMDL-142).
+- CI tests all four Python minors. Release checks run `abi3audit --strict` on all six wheels and smoke-test each wheel on all four minors (24 combinations).
+
+### Fixed
+- Restored Python 3.10 compatibility for standard-library helpers, benchmark hashing and strict documentation builds. The SciPy 1.15.3 test reference now returns analytical zeros for derivatives above the spline degree.
+- Fixed an unintended host-to-device transfer in JAX 0.6.2 and 0.4.38 by squeezing the singleton basis axis during curve evaluation.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

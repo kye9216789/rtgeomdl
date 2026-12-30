@@ -32,14 +32,12 @@ import rtgeomdl._core
 print(rtgeomdl.__version__, rtgeomdl._core.__file__)
 ```
 
-- **No matching distribution.** This release requires Python `>=3.12,<3.13`.
-  Its workflow targets CPython 3.12 (`cp312`) on Linux x86_64/aarch64
-  (`manylinux_2_28` or `musllinux_1_2`) and macOS arm64/x86_64.
-  It does not build Windows or `abi3` wheels. Run `python -m pip debug --verbose`
+- **No matching distribution.** rtgeomdl 0.6.1 targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
+  Check that the requested release includes these wheels. Run `python -m pip debug --verbose`
   and compare the compatible tags with the wheel filename. A source build
   still has the same Python version requirement.
 - **Missing package or Torch extra.** On a supported platform, create an
-  isolated environment with `python3.12 -m venv .venv`, activate it with
+  isolated environment with `python -m venv .venv`, activate it with
   `source .venv/bin/activate`, then run `python -m pip install "rtgeomdl[torch]"`.
   For core-only use, install `rtgeomdl` without the extra. Select the same
   interpreter in your IDE or notebook.
@@ -145,7 +143,7 @@ and `(1, G, M, D)`. The resulting distances have shape `(B, G, N)`.
 
 ## 10. JAX Issues (Linux GPU, `x32`, `B=0` `JaxRuntimeError`)
 
-- **JAX runs on CPU on a Linux NVIDIA GPU host:** `pip install "rtgeomdl[jax]"` installs CPU-only `jaxlib`. Install `pip install "rtgeomdl[jax-cuda12]"` or `pip install "rtgeomdl[jax-cuda13]"`.
+- **JAX runs on CPU on a Linux NVIDIA GPU host:** `pip install "rtgeomdl[jax]"` installs CPU-only `jaxlib`. Install `pip install "rtgeomdl[jax-cuda12]"` or, on Python 3.11+, `pip install "rtgeomdl[jax-cuda13]"`.
 - **`check_grads` fails in `x32`:** JAX defaults to `float32`. Call `jax.config.update("jax_enable_x64", True)` before constructing arrays.
 - **Validation errors on empty batches inside `jax.jit`.** Valid empty evaluation and projection inputs return empty arrays. With a local CPU, `jax.debug.callback` can report invalid remaining inputs at synchronization. Inspect the chained exception for domain, control or weight errors. CPU-free `JAX_PLATFORMS=cuda` rejects dynamic checks that require a CPU callback.
 
