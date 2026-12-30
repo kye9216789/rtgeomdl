@@ -185,6 +185,21 @@ def check_rust(rust):
     require(doc.get("env", {}).get("RUSTDOCFLAGS") == "-D warnings", "rustdoc warnings")
 
 
+def check_audit(audit):
+    action(audit, "actions/checkout")
+    installs = ("dtolnay/rust-toolchain@1.90.0", "taiki-e/install-action@cargo-deny")
+    for use in installs:
+        action(audit, use.split("@")[0])
+    for line in ("cargo deny --all-features check", "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check",
+                 "cargo package -p rtgeomdl-basis -p rtgeomdl-core"):
+        step = command(audit, line)
+        require(step.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0",
+                "wrong audit toolchain")
+        earlier = audit["steps"][:audit["steps"].index(step)]
+        for use in installs:
+            require(any(s.get("uses") == use for s in earlier), f"missing {use} before {line}")
+
+
 def check(ci, release):
     events = ci.get("on", ci.get(True, {}))
     require("workflow_call" in events, "CI must be reusable")
@@ -225,18 +240,9 @@ def check(ci, release):
     wasm = command(rust, "cargo check -p rtgeomdl-basis --no-default-features --target wasm32-unknown-unknown",
                    "runner.os == 'Linux'")
     require(rust["steps"].index(install) < rust["steps"].index(wasm), "install wasm before check")
-    require(action(jobs["audit"], "EmbarkStudios/cargo-deny-action").get("arguments") == "--all-features",
-            "cargo deny features")
     command(rust, "cargo test --manifest-path fuzz/Cargo.toml --lib", "runner.os == 'Linux'")
     check_wasm(jobs["wasm"], release=False)
-    audit = jobs["audit"]
-    action(audit, "taiki-e/install-action")
-    deny = command(audit, "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check")
-    require(deny.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0", "wrong WASM audit toolchain")
-    action(audit, "dtolnay/rust-toolchain")
-    package = command(audit, "cargo package -p rtgeomdl-basis -p rtgeomdl-core")
-    require(any(step.get("uses") == "dtolnay/rust-toolchain@1.90.0"
-                for step in audit["steps"][:audit["steps"].index(package)]), "package with Rust 1.90.0")
+    check_audit(jobs["audit"])
     for name in ("python", "macos"):
         command(jobs[name], "uv sync --locked --no-install-project --extra dev")
         command(jobs[name], BUILD)
@@ -266,15 +272,7 @@ uv pip install "jax[cpu]>=0.4.38"''')
             "release must not duplicate CI")
     audit = jobs["audit"]
     require(audit["runs-on"] == "ubuntu-latest", "wrong audit runner")
-    action(audit, "actions/checkout")
-    action(audit, "dtolnay/rust-toolchain")
-    action(audit, "taiki-e/install-action")
-    for use in ("dtolnay/rust-toolchain@1.90.0", "taiki-e/install-action@cargo-deny"):
-        require(any(step.get("uses") == use for step in audit["steps"]), f"missing {use}")
-    for line in ("cargo deny --all-features check", "cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check",
-                 "cargo package -p rtgeomdl-basis -p rtgeomdl-core"):
-        require(command(audit, line).get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0",
-                "wrong release audit toolchain")
+    check_audit(audit)
     command(jobs["docs"], "uv run --no-sync mkdocs build --strict")
     for name in ("linux", "macos", "sdist"):
         settings = action(jobs[name], "PyO3/maturin-action")
@@ -433,7 +431,9 @@ class WorkflowTests(unittest.TestCase):
                            ("msrv", "extension-module"), ("msrv", "rtgeomdl-basis --features exact-recovery"),
                            ("rust", "cargo test -p rtgeomdl-basis --all-features"),
                            ("rust", "--test alloc_count"), ("rust", "rustup target add"),
-                           ("rust", "--target wasm32"), ("audit", "cargo package"), ("python-torch", ML)):
+                           ("rust", "--target wasm32"), ("audit", "cargo package"),
+                           ("audit", "cargo deny --all-features"), ("audit", "cargo deny --manifest-path"),
+                           ("python-torch", ML)):
             for remove in (True, False):
                 with self.subTest(name=name, text=text, remove=remove):
                     ci, release = deepcopy((self.ci, self.release))

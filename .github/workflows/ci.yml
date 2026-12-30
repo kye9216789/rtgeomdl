@@ -157,16 +157,18 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: --all-features
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny --all-features check
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
       - run: cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check
         env:
           RUSTUP_TOOLCHAIN: "1.90.0"
       - name: Verify crates.io packages
         run: cargo package -p rtgeomdl-basis -p rtgeomdl-core
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
 
   python:
     name: Python 3.12 (ubuntu-latest)
