@@ -1,9 +1,9 @@
 # Curve training release benchmarks
 
-**Awaiting the RTX 4090 live run.** Two decisions remain open. Bank performance
-requires repeatable wins on matched, accurate cells. Robotics requires a
-working connected training path in addition to the isolated comparison.
-A faster isolated operator alone leaves the end-to-end claim on hold.
+On the [RTX 4090 run](#rtx-4090-results), curve banks won every matched
+identity-map comparison. Standalone input maps often cost more than the
+comparator. Native trajectory batches accelerated the isolated operator,
+and the connected training path passed in eager and CUDA Graph modes.
 
 ## Reproduction
 
@@ -120,12 +120,119 @@ insufficient. Archive the JSON and raw traces with the wheels.
 
 ## RTX 4090 results
 
-| Decision | Matched cells / failures | Device median / p95 | Wall median / p95 | Queries/s | Peak bytes | Max errors | CUPTI and traces |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Bank owned / external / maps | Pending | Pending | Pending | Pending | Pending | Pending | Pending |
-| Robotics loop / native | Pending | Pending | Pending | Pending | Pending | Pending | Pending |
-| Robotics connected loss / VJP | Pending | Pending | Pending | Pending | Pending | Pending | Pending |
+These measurements come from the December 30, 2026 development build before
+the 0.6.0 version bump. Each speedup divides the baseline median CUDA event
+time by the rtgeomdl median for the same cell. Ranges below span group
+medians unless explicitly identified as a single observation.
 
-Publish per-cell results before drawing any conclusions. Report upstream
-limitations independently and restrict any leadership claim to measured
-shapes, layouts, dtypes and modes.
+### Gate 1 · Curve banks against torchcurves
+
+**Conditional pass.** With the identity map, rtgeomdl won every matched
+forward and VJP pair. The initial summary reported **468/468**. Recounting
+the archived JSON by pair ID with both statuses `ok`, both accuracy checks
+passing, `mapping=none` and workload `owned` or `external` gives **622/622**
+(456 FP32 and 166 FP64). The table uses the reproducible count. The original
+summary did not specify a filter that yields 468.
+
+| Controls | Dtype | Pairs per mode, forward / VJP | Eager, forward / VJP | CUDA Graph, forward / VJP |
+| --- | --- | ---: | ---: | ---: |
+| Owned | FP32 | 57 / 57 | 1.61× / 1.92× | 2.76× / 3.43× |
+| External | FP32 | 57 / 57 | 1.72× / 2.00× | 2.79× / 3.41× |
+| Owned | FP64 | 6 / 57 | 2.55× / 3.97× | 1.97× / 2.66× |
+| External | FP64 | 6 / 14 | 1.63× / 3.95× | 1.97× / 2.06× |
+
+The medians span **1.61×–3.97× eager** and **1.97×–3.43× CUDA Graph**.
+The largest individual ratio was 22.65×. For the large owned FP32 VJP
+below, torchcurves allocated about 2.3× as much peak incremental VRAM.
+Across owned and external runs, maximum absolute differences from FP64
+SciPy were 1.37e-6 in FP32 and 4.00e-15 in FP64 for rtgeomdl.
+
+- Standalone FP32 `input_map` medians for `real.rational` and `real.arctan`
+  were **0.01×–0.38× eager**, **0.11×–0.29× CUDA Graph** and **0.94×–1.03×
+  under Inductor** (forward and VJP for Inductor). Combined map and bank
+  workloads included losses of 0.45×–0.97× at small and medium shapes.
+  At 4096 × 256 × 32 × 8, owned FP32 CUDA Graph VJP reached 2.01× for
+  rational and 2.14× for arctan.
+- rtgeomdl ran `torch.compile(backend="inductor", fullgraph=True)` forward
+  and VJP with zero forward graph breaks, plus eager and CUDA Graph
+  higher-order AD with `create_graph=True`. Pinned torchcurves passed
+  0/72 compiled bank forward/VJP cases and 0/24 eager/replay higher-order
+  bank cases. Its `BSplineCurve` lacks rational weights, so weighted
+  NURBS has no speed ratio.
+- Of 976 rows per implementation, rtgeomdl had 960 successes and 16
+  Inductor higher-order errors (backward compiled with non-empty donated
+  buffers). torchcurves had 864 successes, 72 errors and 40 unavailable
+  cases. Failed and unsupported cases contribute no wins.
+
+### Gate 2 · Batched trajectories and connected training
+
+**Pass for eager and CUDA Graph.** All **1,188/1,188** isolated rows
+passed (594 loop/native pairs). Each trajectory had seven coordinates.
+The table compares a Python loop with one native `u[B, Q]` call.
+
+| B | Median device speedups across dtypes and modes | Coverage |
+| ---: | ---: | --- |
+| 1 | 1.00×–1.10× | Some individual cells favored the loop |
+| 32 | 24.6×–204.9× | Core and RoboMimic shapes |
+| 64 | 43.5×–60.0× | RoboMimic shapes, N = 8…16, FP32 eager and replay |
+| 128 | 50.9×–154.4× | Core shapes, individual Inductor forward peak of 3,583× |
+
+Against SciPy, native maximum absolute errors for values / order-two jets
+were 1.482e-7 / 5.934e-3 in FP32 and 2.290e-16 / 4.093e-12 in FP64.
+All met the mixed tolerances above.
+
+The connected rtgeomdl → ChronoPath → rtgeomdl → LieFlow loss passed
+**128/128** eager and CUDA Graph rows across FP32 and FP64, forward and
+VJP, contiguous and strided inputs, six core and four RoboMimic shapes.
+Solver validity, velocity and acceleration chain rules and replay agreement
+passed. Maximum directional gradient differences against centered finite
+differences were **4.46e-12 FP64** and **7.60e-6 FP32**. All 12 additional
+Inductor rows reported `upstream_error` because Dynamo rejected the custom
+JVP in `chronopath.torch.Solve`. The isolated speedups do not measure
+end-to-end acceleration.
+
+### Representative contiguous FP32 CUDA Graph VJPs
+
+The bank uses the identity map and 4096 × 256 × 32 × 8. Robotics uses
+128 × 128 × 12 with polynomial controls and order-two jets. Times are
+median / p95 in milliseconds. Memory is peak incremental allocation.
+
+| Path | Device ms | Wall ms | Million queries/s | Bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Owned bank | 0.946 / 0.952 | 2.191 / 2.646 | 1,108.2 | 135,276,032 |
+| torchcurves | 5.258 / 6.125 | 6.479 / 8.162 | 199.4 | 314,844,160 |
+| Loop | 4.292 / 7.584 | 4.429 / 7.716 | 3.82 | 5,580,288 |
+| Native | 0.058 / 0.184 | 0.171 / 0.218 | 282.25 | 5,531,136 |
+| Connected | 100.167 / 100.226 | 100.280 / 101.005 | 0.164 | 42,285,568 |
+
+### Calibrated CUPTI audit
+
+**120/120** sampled regions passed. H2D / D2H / synchronization counts
+were `CALIB_SPAN 1/1/1` and `SOLVE_SPAN 0/0/0`. Gate 1 covered 38 rtgeomdl
+and 30 torchcurves rows. All 32 rtgeomdl curve rows recorded
+`dynamic_kernel=True`. The flag was inapplicable to six standalone maps
+and the comparator. Gate 2 observed the dynamic kernel in all 19 loop,
+19 native and 14 connected audits.
+
+### Build and sampling record
+
+The drivers ran sequentially on an idle NVIDIA GeForce RTX 4090 (24,564 MiB),
+driver 610.88, WSL2 Linux `6.18.58.1-microsoft-standard-WSL2`, Python 3.12.3,
+Torch 2.16.0+cu132, CUDA 13.2, Triton 3.9.0, JAX 0.12.1, NumPy 2.5.5 and
+SciPy 1.18.1. Input bundle `v060_t6_bench.bundle` had SHA-256
+`4bd3d1c29542036e477ca4fd5b6522312a2b18f8aeb38c34f6b061bc5a94402f`.
+
+| Component | Git commit | Loaded native binary SHA-256 |
+| --- | --- | --- |
+| rtgeomdl 0.5.6, `_core` | `96eb049c45d2c93e58b9b9257ac7a8dcfbbe5641` | `17bcd5aba90b85c57603d5fa454abc75a4fb960aa8aa7cc02c190ae57a525d9d` |
+| torchcurves | `1a995547398db0277c419ebc8490fb78b6840717` | Pure Python |
+| ChronoPath CUDA, `_native` | `8ed2a1f4fe6411ea75961454a9f16cf86c5429b0` | `51730146dfd8332b666cbe6e3ee603d9b9f9e6e1316a79a708d40e28f8bfa67c` |
+| LieFlow 0.1.0 CUDA, `_core` | `3dd134850e84d683f7b573ecd23bec561de83f3e` | `9efd7b4479dc2b58961240437d3a236fe60b3412a9bca9035bc73bfc0dba78d0` |
+
+Both runs used seed 404 and sampled the full profiles above. Gate 1 used
+10 warmups and 31 repeats for 976 pairs. All 54 shapes covered FP32
+owned/external forward and VJP and FP64 owned VJP with identity mapping
+in eager and replay. Additional factors included striding, maps and
+compilation at 64 × 16 × 8 × 1, 512 × 64 × 16 × 8 and 4096 × 256 × 32 × 8.
+Gate 2 used 5 warmups and 15 repeats for 1,328 rows, including all 36
+synthetic RoboMimic chunk shapes in the isolated sweep.
