@@ -194,7 +194,7 @@ def check_audit(audit):
                  "cargo package -p rtgeomdl-basis -p rtgeomdl-core"):
         step = command(audit, line)
         require(step.get("env", {}).get("RUSTUP_TOOLCHAIN") == "1.90.0",
-                "wrong audit toolchain")
+                "wrong WASM audit toolchain" if "--manifest-path" in line else "wrong audit toolchain")
         earlier = audit["steps"][:audit["steps"].index(step)]
         for use in installs:
             require(any(s.get("uses") == use for s in earlier), f"missing {use} before {line}")

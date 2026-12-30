@@ -159,10 +159,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: taiki-e/install-action@cargo-deny
-      - run: cargo deny --all-features check
+      - run: cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check
         env:
           RUSTUP_TOOLCHAIN: "1.90.0"
-      - run: cargo deny --manifest-path crates/rtgeomdl-wasm/Cargo.toml check
+      - run: cargo deny --all-features check
         env:
           RUSTUP_TOOLCHAIN: "1.90.0"
       - name: Verify crates.io packages
