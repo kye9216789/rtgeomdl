@@ -13,14 +13,14 @@ From the repository root with standard CPython 3.10–3.13 and Rust installed, r
 path dependency at `crates/rtgeomdl-core`. The registry commands below
 install the latest compatible release.
 
-### WebAssembly for JavaScript and TypeScript (0.6.0)
+### WebAssembly for JavaScript and TypeScript (0.6.1)
 
-The CPU-only `rtgeomdl-wasm` bundle includes surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.6.0.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.6.0).
+The CPU-only `rtgeomdl-wasm` bundle includes surface fitting. Fit a rectangular sample grid with `approximateSurface` using `method`, `pinEndpoints` and `smoothingLambda`. `WasmNurbsSurface` evaluates derivatives and curvature in batches and on grids. Download `rtgeomdl-wasm-v0.6.1.tar.gz` and `SHA256SUMS.txt` from the [GitHub release](https://github.com/kye9216789/rtgeomdl/releases/tag/v0.6.1).
 Verify the archive and extract it in an empty directory.
 
 ```bash
-grep '  rtgeomdl-wasm-v0.6.0.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -
-tar -xzf rtgeomdl-wasm-v0.6.0.tar.gz
+grep '  rtgeomdl-wasm-v0.6.1.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf rtgeomdl-wasm-v0.6.1.tar.gz
 ```
 
 Serve the extracted files over HTTP for browsers. In a module, use
@@ -44,7 +44,7 @@ The standalone Rust crate `rtgeomdl-basis` provides B-spline knots, span search,
 === "Python"
 
     !!! note "Python and platforms"
-        The next release targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
+        rtgeomdl 0.6.1 targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
 
     ```bash
     pip install rtgeomdl

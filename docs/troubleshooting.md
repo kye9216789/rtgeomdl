@@ -32,7 +32,7 @@ import rtgeomdl._core
 print(rtgeomdl.__version__, rtgeomdl._core.__file__)
 ```
 
-- **No matching distribution.** The next release targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
+- **No matching distribution.** rtgeomdl 0.6.1 targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
   Check that the requested release includes these wheels. Run `python -m pip debug --verbose`
   and compare the compatible tags with the wheel filename. A source build
   still has the same Python version requirement.

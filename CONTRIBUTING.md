@@ -29,7 +29,7 @@ uv run --no-sync pytest -v
 
 ## Required Python validation
 
-The next release targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
+rtgeomdl 0.6.1 targets standard CPython 3.10–3.13 (`>=3.10,<3.14`). Its `cp310-abi3` wheels cover Linux including WSL2 (`x86_64`, `aarch64`, `manylinux_2_28`, `musllinux_1_2`) and macOS (`arm64`, `x86_64`). Windows and free-threaded builds are outside the prebuilt wheel targets.
 Linux CI sets `UV_PYTHON` for each minor before the locked sync and pytest run.
 Use `export UV_PYTHON=3.10` to override the checkout default of 3.12 locally.
 
