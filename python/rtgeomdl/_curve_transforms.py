@@ -69,10 +69,15 @@ def _monotone(
     return _integrate(theta[..., :1, :], -steps if decreasing else steps, cat, cumsum)
 
 
+def _mask_prefix(valid, result, xp):
+    prefix_valid = xp.cumsum(~valid, -2, dtype=xp.int32) == 0
+    return xp.where(prefix_valid, result, math.nan)
+
+
 def monotone_control_points(theta, *, xp, **kwargs):
     valid = xp.isfinite(theta)
     result = _monotone(xp.where(valid, theta, 0.0), **kwargs)
-    return xp.where(valid, result, math.nan)
+    return _mask_prefix(valid, result, xp)
 
 
 def bounded_control_points(theta, low, high, *, sigmoid, xp):
@@ -91,4 +96,4 @@ def convex_control_points(
     )
     widths = knots[..., degree + 1 : -1] - knots[..., 1 : -degree - 1]
     result = _integrate(theta[..., :1, :], v * (widths[..., None] / degree), cat, cumsum)
-    return xp.where(valid, result, math.nan)
+    return _mask_prefix(valid, result, xp)

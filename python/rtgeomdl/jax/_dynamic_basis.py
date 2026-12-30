@@ -80,21 +80,10 @@ def prepare_curve_knots(knots, degree, *, dtype, device=None):
         _work_dtype(knots)
         if device is None and len(knots.devices()) == 1:
             device = next(iter(knots.devices()))
-    raw = np.asarray(knots)
-    if raw.dtype.kind not in "iuf" and raw.dtype != jnp.bfloat16:
-        raise TypeError("expected real knots")
-    if not raw.ndim or raw.shape[-1] < 2 * degree + 2:
-        raise ValueError("insufficient knots")
-    index = _index_dtype(*raw.shape)
-    with np.errstate(over="ignore", invalid="ignore"):
-        k = raw.astype(dtype)
-        valid = _valid_knots(k, degree, np)
-    if (
-        not valid.all()
-        or np.any((raw[..., 1:] > raw[..., :-1]) != (k[..., 1:] > k[..., :-1]))
-        or np.any(raw[..., 1:] < raw[..., :-1])
-    ):
-        raise ValueError("invalid knots or unrepresentable knot spans")
+        if knots.dtype == jnp.bfloat16:
+            knots = np.asarray(knots, dtype=np.float32)
+    k = math_rows.host_knots(knots, degree, dtype)
+    index = _index_dtype(*k.shape)
     last = (k < k[..., -degree - 1, None]).sum(-1, dtype=index) - 1
     with jax.ensure_compile_time_eval():
         return PreparedCurveKnots(

@@ -441,9 +441,10 @@ def test_convex_checkpoint_requires_identical_knots():
 
 
 @pytest.mark.parametrize("device", ["cpu", "mps"])
+@pytest.mark.parametrize("index", range(3))
 @pytest.mark.parametrize("kind", ["monotone", "bounded", "convex", "logits"])
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
-def test_invalid_raw_pullback(device, kind, bad):
+def test_invalid_raw_pullback(device, kind, bad, index):
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("MPS unavailable")
     transform = {
@@ -466,7 +467,7 @@ def test_invalid_raw_pullback(device, kind, bad):
     reference = bank(u)[0, 1]
     expected = torch.autograd.grad(reference.sum(), raw)[0]
     with torch.no_grad():
-        raw[0, 0 if rational else 2] = bad
+        raw[0, index % raw.shape[1]] = bad
     y = bank(u)
     assert y[0, 0].isnan().all()
     torch.testing.assert_close(y[0, 1], reference, rtol=0, atol=0)
@@ -531,3 +532,82 @@ def test_fixed_knots_transforms():
     torch.testing.assert_close(compiled(*args), value)
     batched = torch.vmap(lambda knots: api.eval_curve(*args[:2], knots, 1, args[2]))
     torch.testing.assert_close(batched(k.expand(2, -1)), value.expand(2, *value.shape))
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_batched_knot_jvp(device):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    x = torch.tensor([[0.25]], device=device)
+    p = x.new_tensor([[0.0], [1.0]])
+    knots = x.new_tensor([[0, 0, 1, 1], [0, 0, 2, 2]])
+
+    def jvp(fn, arg):
+        return torch.func.jvp(fn, (arg,), (torch.ones_like(arg),))
+
+    def evaluate(u, k):
+        return api.eval_curve(u, p, k, 1)
+
+    batched = torch.vmap(evaluate, in_dims=(None, 0))
+    for value, tangent in (
+        jvp(lambda u: batched(u, knots), x),
+        torch.vmap(lambda k: jvp(lambda u: evaluate(u, k), x))(knots),
+    ):
+        torch.testing.assert_close(value.flatten(), x.new_tensor([0.25, 0.125]))
+        torch.testing.assert_close(tangent.flatten(), x.new_tensor([1.0, 0.5]))
+    with pytest.raises(ValueError, match="constant"):
+        jvp(lambda k: batched(x, k), knots)
+    with pytest.raises(ValueError, match="constant"):
+        torch.vmap(lambda k: jvp(lambda a: evaluate(x, a), k))(knots)
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+@pytest.mark.parametrize("convex", [False, True])
+def test_invalid_control_prefix(device, convex):
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS unavailable")
+    k = torch.tensor([0.0] * 3 + [1.0] * 3, device=device)
+    transform = api.ConvexControlPoints(k, 2) if convex else api.MonotoneControlPoints()
+    clean = k.new_zeros((2, 3, 2))
+    clean[0, 0, 0] = 10
+    reference = transform(clean)
+    for index, bad in itertools.product(range(3), (math.nan, math.inf, -math.inf)):
+        raw = clean.clone()
+        raw[0, index, 0] = bad
+        y = transform(raw.requires_grad_())
+        expected = reference.clone()
+        expected[0, index:, 0] = math.nan
+        torch.testing.assert_close(y, expected, equal_nan=True, rtol=0, atol=0)
+        downstream = torch.autograd.grad(y[0, index:, 0].sum(), raw, retain_graph=True)[0]
+        assert not downstream.count_nonzero()
+        grad = torch.autograd.grad(y.nansum(), raw)[0]
+        assert grad.isfinite().all() and not grad[0, index:, 0].count_nonzero()
+
+
+def test_resident_exact_host_knots():
+    dtype = F64
+    a, b = 2**53, 2**63
+    mixed = [0, 0, np.float64(a), a + 1, 2 * a, 2 * a]
+    for knots in (
+        mixed,
+        [0, 0, b, b + 1, b + 4096, b + 4096],
+        np.asarray(mixed, dtype=object),
+        np.asarray(mixed, dtype=np.int64),
+        np.asarray(mixed, dtype=np.uint64),
+    ):
+        with pytest.raises(ValueError):
+            api.prepare_curve_knots(knots, 1, dtype=dtype)
+    for degree, knots in (
+        (0, [False, 1]),
+        (1, [False, 0, 1, 1]),
+        (1, [0, 0, 1j, 1]),
+        (1, np.array([0, 0, 1, 1], dtype="datetime64[ns]")),
+    ):
+        with pytest.raises(TypeError):
+            api.prepare_curve_knots(knots, degree, dtype=dtype)
+    for shape in ((1,), (1, 1)):
+        u = torch.ones(shape, dtype=dtype)
+        p = torch.ones((4, 1), dtype=dtype)
+        for fn in (api.eval_curve, api.eval_curve_ders):
+            with pytest.raises(ValueError):
+                fn(u, p, mixed, 1)

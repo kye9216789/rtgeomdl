@@ -1,4 +1,51 @@
+import math
+from fractions import Fraction
 from numbers import Integral
+
+import numpy as np
+
+
+def _exact_knot(value):
+    if isinstance(value, (bool, np.bool_, np.timedelta64)):
+        raise TypeError("expected real knots")
+    if isinstance(value, Integral):
+        return Fraction(int(value))
+    if isinstance(value, (float, np.floating)):
+        if not math.isfinite(value):
+            raise ValueError("expected finite knots")
+        return Fraction(*value.as_integer_ratio())
+    if isinstance(value, Fraction):
+        return value
+    raise TypeError("expected real knots")
+
+
+def host_knots(knots, degree, dtype):
+    raw = knots if isinstance(knots, np.ndarray) else np.asarray(knots, dtype=object)
+    if raw.dtype.kind not in "iufO":
+        raise TypeError("expected real knots")
+    if degree < 0 or not raw.ndim or raw.shape[-1] < 2 * degree + 2:
+        raise ValueError("insufficient knots")
+    exact = np.fromiter((_exact_knot(v) for v in raw.flat), dtype=object, count=raw.size)
+    exact = exact.reshape(raw.shape)
+    strict = exact[..., 1:] > exact[..., :-1]
+    if (
+        np.any(exact[..., 1:] < exact[..., :-1])
+        or np.any(exact[..., degree + 1:] <= exact[..., :-degree - 1])
+        or np.any(exact[..., degree] >= exact[..., -degree - 1])
+    ):
+        raise ValueError("invalid knots or knot multiplicity")
+    with np.errstate(over="ignore", invalid="ignore"):
+        try:
+            k = raw.astype(dtype)
+        except OverflowError as exc:
+            raise ValueError("unrepresentable knots") from exc
+        if (
+            not np.isfinite(k).all()
+            or not np.array_equal(strict, k[..., 1:] > k[..., :-1])
+            or (degree and not np.isfinite(k[..., degree:] - k[..., :-degree]).all())
+        ):
+            raise ValueError("invalid knots or unrepresentable knot spans")
+    return k
 
 
 def curve_orders(degree, order=0):

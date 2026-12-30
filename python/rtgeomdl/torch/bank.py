@@ -50,7 +50,7 @@ def prepare_curve_knots(knots, degree, *, dtype, device=None):
     if dtype not in (torch.float32, torch.float64):
         raise TypeError("plan dtype must be float32 or float64")
     if not isinstance(knots, Tensor):
-        knots = _host_knots(knots)
+        knots = _host_knots(knots, degree, dtype)
     _check_tensor(knots, knots.device)
     k, last, valid = _basis_data(knots, degree, dtype)
     if not valid.all():

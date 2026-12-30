@@ -1434,9 +1434,57 @@ def test_resident_invalid_raw_pullback(kind):
     evaluate = jax.jit(jax.value_and_grad(loss, has_aux=True))
     raw = jnp.zeros((2, 3, 1), dtype)
     (reference, _), expected = evaluate(raw)
-    for bad in (jnp.nan, jnp.inf, -jnp.inf):
-        (value, invalid), grad = evaluate(raw.at[0, 2, 0].set(bad))
-        assert jnp.isnan(invalid)
-        np.testing.assert_array_equal(value, reference)
-        np.testing.assert_array_equal(grad, expected)
-        np.testing.assert_array_equal(grad[0], 0)
+    for index in range(3):
+        for bad in (jnp.nan, jnp.inf, -jnp.inf):
+            (value, invalid), grad = evaluate(raw.at[0, index, 0].set(bad))
+            assert jnp.isnan(invalid)
+            np.testing.assert_array_equal(value, reference)
+            np.testing.assert_array_equal(grad, expected)
+            np.testing.assert_array_equal(grad[0], 0)
+
+
+@pytest.mark.parametrize("convex", [False, True])
+def test_resident_invalid_control_prefix(convex):
+    k = jnp.array([0.0] * 3 + [1.0] * 3)
+    transform = (lambda a: rtj.convex_control_points(a, k, 2)) if convex else rtj.monotone_control_points
+    clean = jnp.zeros((2, 3, 2)).at[0, 0, 0].set(10)
+    reference = transform(clean)
+    for index in range(3):
+        expected = reference.at[0, index:, 0].set(jnp.nan)
+        for bad in (jnp.nan, jnp.inf, -jnp.inf):
+            y, pull = jax.vjp(transform, clean.at[0, index, 0].set(bad))
+            np.testing.assert_array_equal(y, expected)
+            downstream = pull(jnp.isnan(y).astype(y.dtype))[0]
+            np.testing.assert_array_equal(downstream, 0)
+            grad = pull(jnp.isfinite(y).astype(y.dtype))[0]
+            assert jnp.isfinite(grad).all()
+            np.testing.assert_array_equal(grad[0, index:, 0], 0)
+
+
+def test_resident_exact_host_knots():
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    a, b = 2**53, 2**63
+    mixed = [0, 0, np.float64(a), a + 1, 2 * a, 2 * a]
+    for knots in (
+        mixed,
+        [0, 0, b, b + 1, b + 4096, b + 4096],
+        np.asarray(mixed, dtype=object),
+        np.asarray(mixed, dtype=np.int64),
+        np.asarray(mixed, dtype=np.uint64),
+    ):
+        with pytest.raises(ValueError):
+            rtj.prepare_curve_knots(knots, 1, dtype=dtype)
+    for degree, knots in (
+        (0, [False, 1]),
+        (1, [False, 0, 1, 1]),
+        (1, [0, 0, 1j, 1]),
+        (1, np.array([0, 0, 1, 1], dtype="datetime64[ns]")),
+    ):
+        with pytest.raises(TypeError):
+            rtj.prepare_curve_knots(knots, degree, dtype=dtype)
+    for shape in ((1,), (1, 1)):
+        u = jnp.ones(shape, dtype=dtype)
+        p = jnp.ones((4, 1), dtype=dtype)
+        for fn in (rtj.eval_curve, rtj.eval_curve_ders):
+            with pytest.raises(ValueError):
+                fn(u, p, mixed, 1)

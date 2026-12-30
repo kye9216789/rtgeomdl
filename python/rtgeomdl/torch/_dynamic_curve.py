@@ -3,13 +3,12 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from math import comb
-from numbers import Real
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from rtgeomdl._curve_math import curve_orders, curve_prefix, rational_rows
+from rtgeomdl._curve_math import curve_orders, curve_prefix, host_knots, rational_rows
 
 from . import _triton_dynamic_curve as fused
 from ._common import _promote_dtypes, _reject_higher_order_autograd
@@ -245,30 +244,14 @@ def _check_tensor(t, device):
         raise TypeError("expected real floating tensors")
 
 
-def _host_knots(knots):
-    if isinstance(knots, (list, tuple)):
-        raw = np.asarray(knots, dtype=object)
-        if any(isinstance(v, bool) or not isinstance(v, Real) for v in raw.flat):
-            raise TypeError("expected real knots")
-    else:
-        raw = np.asarray(knots)
-        if raw.dtype.kind not in "iuf":
-            raise TypeError("expected real knots")
-    try:
-        converted = np.array(raw, dtype=np.float64)
-    except OverflowError as exc:
-        raise ValueError("unrepresentable knots") from exc
-    if raw.ndim and (
-        np.any(raw[..., 1:] < raw[..., :-1])
-        or not np.array_equal(
-            raw[..., 1:] > raw[..., :-1], converted[..., 1:] > converted[..., :-1]
-        )
-    ):
-        raise ValueError("unrepresentable knot spans")
-    return torch.from_numpy(converted)
+def _host_knots(knots, degree, dtype):
+    target = np.float64 if dtype == torch.float64 else np.float32
+    return torch.from_numpy(host_knots(knots, degree, target))
 
 
 def _reject_knot_grad(knots):
+    while torch._C._functorch.is_batchedtensor(knots):
+        knots = torch._C._functorch.get_unwrapped(knots)
     if knots.requires_grad or torch.autograd.forward_ad.unpack_dual(knots).tangent is not None:
         raise ValueError("knots must be constant")
 
@@ -298,7 +281,7 @@ def prepare_curve_knots(knots, degree, *, dtype, device=None):
     if isinstance(knots, Tensor):
         _check_tensor(knots, knots.device)
     else:
-        knots = _host_knots(knots)
+        knots = _host_knots(knots, degree, dtype)
     k, last, valid = _knot_data(knots, degree, dtype)
     if not valid.all():
         raise ValueError("invalid knots or unrepresentable knot spans")

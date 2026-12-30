@@ -26,6 +26,7 @@ from rtgeomdl._core import (
     surface_eval_vjp,
     surface_eval_vjp_batch,
 )
+from rtgeomdl._curve_math import host_knots
 from rtgeomdl._diff_common import (
     reduce_broadcast_grad as _reduce_broadcast_grad,
     validate_empty_curve_batch as _validate_empty_curve_batch,
@@ -290,7 +291,11 @@ def _use_host_fallback(axes, ctrlpts, weights):
 
 
 def _resident_inputs(u, knots):
-    return u.ndim >= 2 or isinstance(knots, PreparedCurveKnots) or np.ndim(knots) >= 2
+    if u.ndim >= 2 or isinstance(knots, PreparedCurveKnots):
+        return True
+    if isinstance(knots, jax.Array):
+        return knots.ndim >= 2
+    return np.asarray(knots, dtype=object).ndim >= 2
 
 
 def eval_curve(
@@ -306,8 +311,8 @@ def eval_curve(
     _require_min_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
         _require_min_ndim(weights, 1, "weights")
-    knots_np = _as_f64_1d(knots)
     deg = int(degree)
+    knots_np = _as_f64_1d(knots) if isinstance(knots, jax.Array) else host_knots(knots, deg, np.float64)
     out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
     u = _ensure_float_array(u, out_dtype)
     ctrlpts = _ensure_float_array(ctrlpts, out_dtype)
@@ -342,8 +347,8 @@ def eval_curve_ders(
     _require_min_ndim(ctrlpts, 2, "ctrlpts")
     if weights is not None:
         _require_min_ndim(weights, 1, "weights")
-    knots_np = _as_f64_1d(knots)
     deg = int(degree)
+    knots_np = _as_f64_1d(knots) if isinstance(knots, jax.Array) else host_knots(knots, deg, np.float64)
     k_order = int(order)
     out_dtype = _promote_jax_dtype(u, ctrlpts, weights)
     u = _ensure_float_array(u, out_dtype)
