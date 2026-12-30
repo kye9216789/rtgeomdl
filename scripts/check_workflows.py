@@ -27,7 +27,6 @@ def blocking(job, name, condition=None):
 
 
 def command(job, expected, condition=None):
-    # Match a complete run step. Echoes, comments, trailing || true and wrappers fail.
     for step in job["steps"]:
         if step.get("run", "").strip() == expected:
             blocking(step, expected, condition)
@@ -102,8 +101,26 @@ fi'''
     require(wait in core, "missing bounded API and sparse index propagation gate")
 
 
+def ci_runner(name):
+    if name == "macos":
+        labels = '["self-hosted","macOS","ARM64","local-mac","ephemeral"]'
+        hosted = "macos-latest"
+    else:
+        labels = '["self-hosted","Linux","X64","ubuntu-2404","ephemeral"]'
+        hosted = "ubuntu-latest"
+    return (
+        "${{ fromJSON( "
+        "github.repository == 'kye9216789/rtgeomdl' && "
+        "startsWith(github.workflow_ref, 'kye9216789/rtgeomdl/.github/workflows/ci.yml@') && "
+        "inputs.use_github_hosted != true && "
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch' || "
+        "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'kye9216789/rtgeomdl')) && "
+        f"'{labels}' || '\"{hosted}\"') " "}}"
+    )
+
+
 def check_wasm(job, *, release):
-    require(job["runs-on"] == "ubuntu-latest", "wrong WASM runner")
+    require(job["runs-on"] == ("ubuntu-latest" if release else ci_runner("wasm")), "wrong WASM runner")
     action(job, "actions/checkout")
     rust = action(job, "dtolnay/rust-toolchain")
     require(rust.get("targets") == "wasm32-unknown-unknown"
@@ -169,9 +186,12 @@ def check_rust(rust):
 
 
 def check(ci, release):
-    # PyYAML's safe loader reads the unquoted YAML 1.1 key 'on' as True.
     events = ci.get("on", ci.get(True, {}))
     require("workflow_call" in events, "CI must be reusable")
+    dispatch = events.get("workflow_dispatch") or {}
+    option = dispatch.get("inputs", {}).get("use_github_hosted", {})
+    require(option.get("default") is False and option.get("required") is False
+            and option.get("type") == "boolean", "missing hosted runner override")
     require("pull_request" in events and events["pull_request"] in (None, {}),
             "CI must run on unfiltered pull requests")
     require("defaults" not in ci and "defaults" not in release, "unexpected shell defaults")
@@ -182,13 +202,13 @@ def check(ci, release):
         job = jobs[name]
         blocking(job, name)
         require("needs" not in job and "strategy" not in job, f"{name} must run once independently")
-        runner = "macos-latest" if name == "macos" else "ubuntu-latest"
-        require(job["runs-on"] == runner, f"wrong runner for {name}")
+        require(job.get("timeout-minutes") == 45, f"wrong timeout for {name}")
+        require(job["runs-on"] == ci_runner(name), f"wrong runner for {name}")
         action(job, "actions/checkout")
         if name in ("python", "macos", "python-torch", "python-jax"):
             require(action(job, "astral-sh/setup-uv").get("python-version") == "3.12", "missing CPython")
     msrv = jobs["msrv"]
-    require(msrv["runs-on"] == "ubuntu-latest", "unexpected MSRV runner")
+    require(msrv["runs-on"] == ci_runner("msrv"), "unexpected MSRV runner")
     action(msrv, "actions/checkout")
     action(msrv, "dtolnay/rust-toolchain")
     require(any(step.get("uses") == "dtolnay/rust-toolchain@1.86.0" for step in msrv["steps"]),
@@ -348,7 +368,11 @@ class WorkflowTests(unittest.TestCase):
                     events["pull_request"] = trigger
                 with self.assertRaises(ValueError):
                     check(ci, self.release)
-        for runner in ("macos-latest", "${{ matrix.other }}"):
+        expected = ci_runner("rust")
+        for runner in ("macos-latest", "${{ matrix.other }}", "ubuntu-latest",
+                       expected.replace("github.workflow_ref", "github.ref"),
+                       expected.replace("inputs.use_github_hosted != true", "true"),
+                       expected.replace("github.event.pull_request.head.repo.full_name", "github.repository")):
             with self.subTest(runner=runner):
                 ci = deepcopy(self.ci)
                 ci["jobs"]["rust"]["runs-on"] = runner
